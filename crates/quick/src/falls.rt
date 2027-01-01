@@ -1,0 +1,318 @@
+//! Fast rendering paths for Taito TC0690 (mapper 48).
+//!
+//! Unlike MMC3, a TC0690 has no CPU-cycle filter on A12: `cart::many::mixes` is false, and only
+//! pattern table reads (`addr < 0x2000`) update the board (`a12_last` and the IRQ counter on
+//! `1 -> 0` falls of A12). Nametable reads and PPU address latches leave it unchanged.
+//!
+//! https://www.nesdev.org/wiki/INES_Mapper_048
+//! https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+#![dialect(Rust)]
+
+use cart::board::paged::{Paged, PagedKind};
+use cart::{Board, Cart};
+use ppu::jump as ppu_jump;
+use ppu::many;
+use ppu::timing::RegionTiming;
+use ppu::{Ppu, Video};
+use crate::jump;
+use crate::line;
+use crate::look::{self, Look};
+
+/// Whether the cartridge is a Taito TC0690 (mapper 48).
+/// https://www.nesdev.org/wiki/INES_Mapper_048
+pub(crate) fn is_m48(cart: &Cart) -> bool
+    ensures sem { result ≡ true → specs.Is48 cart.now }
+{
+    match &cart.board {
+        Board::Paged(b) => match b.kind {
+            PagedKind::M48 => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `step` can take dots 257 to 340 of a visible line on mapper 48 from here.
+pub(crate) fn late_ready(ppu: &Ppu, cart: &Cart, left: u64) -> bool {
+    left >= 84 && is_m48(cart) && line::late_starts(ppu) && look::covers(cart)
+}
+
+/// Whether `step` can take the rest of the pre-render line on mapper 48 from here.
+pub(crate) fn pre_render_ready(ppu: &Ppu, t: &RegionTiming, cart: &Cart, left: u64) -> bool {
+    if ppu.scanline != t.pre_render_line || !is_m48(cart) || !line::pre_render_starts(ppu) {
+        return false;
+    }
+    let end: u64 = if line::skips_last(ppu) { 340 } else { 341 };
+    left >= end - ppu.dot as u64 && look::covers(cart)
+}
+
+/// Fast paths for Taito TC0690 (mapper 48): multi-line visible runs, whole lines, early/late
+/// halves, the pre-render line, and deferred line 0. Returns how many dots were taken, or 0.
+/// https://www.nesdev.org/wiki/INES_Mapper_048
+pub fn step(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    if !is_m48(cart) {
+        return 0;
+    }
+    if line::starts(ppu) {
+        if left >= 341 && look::covers(cart) {
+            let look = look::find(cart);
+            return lines(ppu, cart, &look, video, left);
+        }
+        let need = (257 - ppu.dot as u32) as u64;
+        if left >= need && look::covers(cart) {
+            let look = look::find(cart);
+            return early(ppu, cart, &look, video);
+        }
+        return 0;
+    }
+    step_rest(ppu, cart, video, left)
+}
+
+/// Late half, pre-render line, and deferred line 0 for mapper 48.
+fn step_rest(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
+    requires board { specs.Is48 cart.old }
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    if ppu.dot == 257 && left >= 84 && line::late_starts(ppu) && look::covers(cart) {
+        let look = look::find(cart);
+        return late(ppu, cart, &look, video);
+    }
+    if line::pre_render_starts(ppu) {
+        let short = line::skips_last(ppu);
+        let end: u32 = if short { 340 } else { 341 };
+        let need = (end - ppu.dot as u32) as u64;
+        if left >= need && look::covers(cart) {
+            let look = look::find(cart);
+            return pre_render(ppu, cart, &look, short, video);
+        }
+        return 0;
+    }
+    if line::deferred_starts(ppu) {
+        let need = (341 - ppu.dot as u32) as u64;
+        if left >= need && look::covers(cart) {
+            let look = look::find(cart);
+            return deferred_line0(ppu, cart, &look, video);
+        }
+    }
+    0
+}
+
+/// Clocks a TC0690 IRQ counter once (wraps `0xFF -> 0` and raises `irq_pending`).
+/// https://www.nesdev.org/wiki/INES_Mapper_048
+#[inline(always)]
+fn clock_48(b: &mut Paged)
+    ensures sem { b.new ≡ specs.paged_clock_48 b.old }
+{
+    if b.irq_count == 0xFF {
+        b.irq_count = 0;
+        b.irq_pending = true;
+    } else {
+        b.irq_count = b.irq_count.wrapping_add(1);
+    }
+}
+
+/// Applies one pattern read at A12 = `high` to a TC0690.
+/// https://www.nesdev.org/wiki/INES_Mapper_048
+#[inline(always)]
+fn step_board(b: &mut Paged, high: bool)
+    ensures sem { b.new ≡ specs.fall_step high b.old }
+{
+    if b.a12_last && !high {
+        clock_48(b);
+    }
+    b.a12_last = high;
+}
+
+/// Applies one pattern read at A12 = `high` to a mapper 48 cartridge.
+fn see_half(cart: &mut Cart, high: bool)
+    ensures sem { cart.new ≡ specs.fall_cart high cart.old }
+{
+    match &mut cart.board {
+        Board::Paged(b) => step_board(b, high),
+        _ => {}
+    }
+}
+
+/// Applies the 8 sprite pattern fetches and 2 background prefetch tiles of dots 257..340.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn see_late(cart: &mut Cart, tiles: bool, sprites: &[bool; 8])
+    ensures sem { cart.new ≡ specs.fall_late tiles (specs.flags sprites.now) cart.old }
+{
+    let mut i: usize = 0;
+    while i < 8 {
+        see_half(cart, sprites[i]);
+        i += 1;
+    }
+    see_half(cart, tiles);
+}
+
+/// Applies a whole rendering line (BG tiles, 8 sprites, 2 BG prefetch tiles) to a mapper 48 cart.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn see_line(cart: &mut Cart, tiles: bool, sprites: &[bool; 8])
+    ensures sem { cart.new ≡ specs.fall_line tiles (specs.flags sprites.now) cart.old }
+{
+    see_half(cart, tiles);
+    see_late(cart, tiles, sprites);
+}
+
+/// Applies `lines` consecutive rendering lines starting at `ppu.scanline` to a mapper 48 cart.
+/// https://www.nesdev.org/wiki/INES_Mapper_048
+fn see_lines(ppu: &Ppu, cart: &mut Cart, lines: u16)
+    requires some { 0 < lines }
+    requires inside { ppu.now.scanline + lines ≤ 240 }
+    ensures sem { cart.new ≡ specs.fall_lines lines ppu.now cart.old }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let first = ppu.scanline;
+    let big = ppu.ctrl_out & 0x20 != 0;
+    let end = first + lines;
+    let last = if big { end } else { first };
+    let on = ppu_jump::find(ppu, first as usize, last as usize);
+    let mut k: u16 = 0;
+    while k < lines {
+        let sprites = jump::halves(ppu, &on, first + k);
+        see_line(cart, tiles, &sprites);
+        k += 1;
+    }
+}
+
+/// As many whole visible lines as fit in `left` dots on mapper 48.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn lines(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video, left: u64) -> u64
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Is48 cart.old }
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    let mut done: u64 = 0;
+    while left - done >= 341 && line::starts(ppu) {
+        let count = one_or_many(ppu, cart, look, video, left - done);
+        many::decay(ppu, count);
+        done += count as u64;
+    }
+    done
+}
+
+/// One visible line, or many in one step via `jump::drawn`, without latch decay.
+fn one_or_many(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video, left: u64) -> u32
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Is48 cart.old }
+    requires starts { specs.Starts ppu.old }
+    requires room { 341 ≤ left }
+    ensures moves { 0 < result }
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_dot result ppu.old cart.old video.old }
+    ensures board { specs.Sees look.now cart.new × specs.Is48 cart.new }
+{
+    let more = jump::room(ppu, left);
+    if more > 0 {
+        see_lines(ppu, cart, more + 1);
+        jump::drawn(ppu, cart, look, video, more);
+        return (more as u32 + 1) * 341;
+    }
+    let count = 341 - ppu.dot as u32;
+    whole(ppu, cart, look, video);
+    count
+}
+
+/// One whole visible line from dot 0 or 1 on mapper 48, without latch decay.
+fn whole(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Is48 cart.old }
+    requires starts { specs.Starts ppu.old }
+    ensures sem {
+        (ppu.new, cart.new, video.new)
+            ≡ specs.iter_dot (341 - ppu.old.dot) ppu.old cart.old video.old
+    }
+    ensures board { specs.Sees look.now cart.new × specs.Is48 cart.new }
+{
+    line::front(ppu, cart, look, video);
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::after(ppu, cart, look, video);
+    see_line(cart, tiles, &sprites);
+}
+
+/// Dots 0 or 1 to 256 of a visible line on mapper 48.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn early(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video) -> u64
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Is48 cart.old }
+    requires starts { specs.Starts ppu.old }
+    ensures count { result ≡ 257 - ppu.old.dot }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    let count = 257 - ppu.dot as u32;
+    let high = ppu.ctrl_out & 0x10 != 0;
+    line::to_257(ppu, cart, look, video);
+    see_half(cart, high);
+    many::decay(ppu, count);
+    count as u64
+}
+
+/// Dots 257 to 340 of a visible line on mapper 48.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn late(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video) -> u64
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Is48 cart.old }
+    requires starts { specs.LateStarts ppu.old }
+    ensures count { result ≡ 84 }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::to_end(ppu, cart, look, video);
+    see_late(cart, tiles, &sprites);
+    many::decay(ppu, 84);
+    84
+}
+
+/// The rest of the pre-render line on mapper 48 (dots 2..=340, or 2..=339 on a short odd NTSC frame).
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+fn pre_render(ppu: &mut Ppu, cart: &mut Cart, look: &Look, short: bool, video: &mut Video) -> u64
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Is48 cart.old }
+    requires starts { specs.PreStarts ppu.old }
+    requires dot { ppu.old.dot ≤ 249 }
+    requires short { short ≡ specs.skips_last ppu.old }
+    ensures count { result ≡ specs.cond short 340 341 - ppu.old.dot }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    let end: u32 = if short { 340 } else { 341 };
+    let count = end - ppu.dot as u32;
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::run_pre_render(ppu, cart, look, short, video);
+    see_line(cart, tiles, &sprites);
+    many::decay(ppu, count);
+    count as u64
+}
+
+/// Line 0 after a skipped pre-render dot (`counting_reset_pending = true`) on mapper 48.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+fn deferred_line0(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video) -> u64
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Is48 cart.old }
+    requires starts { specs.DeferredStarts ppu.old }
+    ensures count { result ≡ 341 - ppu.old.dot }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    let count = 341 - ppu.dot as u32;
+    let back = line::bg_zero(ppu);
+    let spr = line::front_zero(ppu);
+    let hit0 = line::hit_zero(ppu, back, spr);
+    let pixel0 = line::pixel_zero(ppu, back, spr);
+    line::prepare_deferred(ppu, hit0);
+    line::front(ppu, cart, look, video);
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::after(ppu, cart, look, video);
+    see_line(cart, tiles, &sprites);
+    line::put_pixel0(video, pixel0);
+    many::decay(ppu, count);
+    count as u64
+}

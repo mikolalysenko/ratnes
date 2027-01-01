@@ -1,0 +1,974 @@
+-- Fast rendering paths for Taito TC0690 (mapper 48, `src/falls.rt`).
+--
+-- Only pattern table reads (`addr < 8192`) affect a TC0690 (`paged_ppu_read_step`): each updates
+-- `a12_last` and clocks the IRQ counter on a `1 -> 0` fall of A12 (`fall_step`). Because
+-- `fall_step h (fall_step h b) ≡ fall_step h b`, any non-empty run of background columns acts as
+-- a single `fall_cart (tiles_high p)`, each sprite fetch acts as `fall_cart (sprite_high p i)`,
+-- and all nametable/attribute fetches and PPU address latches are no-ops.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/INES_Mapper_048
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use paged_clock_48
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.types use
+    Board, Cart, board-paged-Paged as Paged, board-paged-PagedKind as PagedKind
+from Rattle.ppu.specs.Background use at_addr, nt_addr, pt_addr
+from Rattle.ppu.specs.Board use
+    asked, board_columns, board_from_start, board_rest_of_frame, board_sprites, column_board,
+    columns_board, line_board, lines_board, loads_board, sprite_board, sprites_board, start_addr
+from Rattle.ppu.specs.Choice use below_eight, cond_holds, elim_bool
+from Rattle.ppu.specs.Columns use
+    Column, at_addr_small, byte_on_bus, fetch_after, fetch_dots_add, fetch_on_bus, fetch_place,
+    fits_bus, latched, nt_addr_small, on_bus, take_column, take_columns, tile_addr, tile_addr_high
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Ends use
+    first_dot, rest_of_frame, rest_of_frame_dots, rest_of_short_frame, rest_of_short_frame_dots,
+    skips_last
+from Rattle.ppu.specs.Evaluation use Found, evaluated, found_on
+from Rattle.ppu.specs.Falls use Here48, board48, cart48, falls_plain
+from Rattle.ppu.specs.Finds use at_line
+from Rattle.ppu.specs.Forget use Going, crossed, found_by
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Given use
+    GivenFetches, GivenPicture, Takes, early_given, early_given_from_start, line_given,
+    line_given_from_start, rest_given
+from Rattle.ppu.specs.Hears use
+    Small, attributes-above, found_small, name-above, sprite-low, tile-high-low, tile-low
+from Rattle.ppu.specs.Jump use
+    Starting, lines_and_one, lines_and_one_are_dots, place_on, start_going
+from Rattle.ppu.specs.Levels use
+    a12_latched, a12_on_bus, a12_sprite_high, a12_tile, a12_tile_high, latched_small, sprite_in_row
+from Rattle.ppu.specs.Line use fetches_done, picture_done, start_is_fresh, start_is_ready
+from Rattle.ppu.specs.Loads use entry_byte, entry_of, last_pixels, sprite_addr, sprite_row, take_sprite, take_sprites
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.Pipeline use show_dots_same
+from Rattle.ppu.specs.Plain use
+    OnBus, PlainPicture, column_read, first_read, on_bus_columns, on_bus_sprites, plain_columns,
+    plain_load, plain_sprites, plain_take, sprite_read
+from Rattle.ppu.specs.Shown use early_shown, line_shown
+from Rattle.ppu.specs.Sprites use spr_show_secondary
+from Rattle.ppu.specs.Tiles use Bytes, Row, Wide, line_value, settled_shows, strikes
+from Rattle.ppu.specs.Timing use finish_frame_video
+from Rattle.ppu.specs.Units use
+    chip, chip_settled, fetch_dot, fetch_dots, fetched_in_chip, raise, reloaded_v, settled_is_chip,
+    shots_of, unseen_dots
+from Rattle.ppu.specs.Unseen use passed
+from Rattle.ppu.specs.Watch use a12, sprite_high, tiles_high
+from Rattle.ppu.specs.Whole use loads_at
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Draw use Painted, Part
+from Rattle.quick.specs.Line use Fetched, LateStarts, Starts, starts_takes
+from Rattle.quick.specs.LineZero use
+    DeferredStarts, d0-keeps-pixel0, d0-line-value, d0-picture-done, d0-strikes, deferred_after_d0,
+    deferred_dot0, deferred_from_one, dot0_bus, hit_zero, pixel_zero, set_pixel0, shift_deferred,
+    shift_deferred_starts, shift_slots_sized, unfold-dot1
+from Rattle.quick.specs.Look use Sees
+from Rattle.quick.specs.PreRender use
+    FetchState, PreRun, PreStarts, fetch_dots_keeps, passes_from, pre_render_plain
+from Rattle.quick.types use look-Look as Look
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, length, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from native.Bits use bit_and-le_left, bit_and-le_right, bit_and-zero, bit_and_run, mul-two-pow-bit_or
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Board state and fall transitions
+-- ============================================================================
+
+-- That `c` is a Taito TC0690 (mapper 48) cartridge.
+-- https://www.nesdev.org/wiki/INES_Mapper_048
+abbrev pub Is48 : Cart → Type 0
+Is48 c = (b : Paged) × (c.board ≡ Board.Paged b) × (b.kind ≡ PagedKind.M48)
+
+-- One pattern read at A12 = `high` on a TC0690.
+abbrev pub fall_step : Bool → Paged → Paged
+fall_step high b =
+  record (cond (b.a12_last && not high) (paged_clock_48 b) b) { a12_last = high }
+
+abbrev pub fall_cart : Bool → Cart → Cart
+fall_cart high c =
+  record c { board = elim c.board [ Board.Paged b ↦ Board.Paged (fall_step high b) | other ↦ other ] }
+
+-- `n` sprite fetches starting at slot `i`, given their A12 halves `f`.
+unfoldable pub fall_sprites : ℕ → ℕ → (ℕ → Bool) → Cart → Cart
+fall_sprites zero _ _ d = d
+fall_sprites (suc n) i f d = fall_sprites n (i + 1) f (fall_cart (f i) d)
+
+pub fall_sprites_zero : (i : ℕ) (f : ℕ → Bool) (d : Cart) → fall_sprites 0 i f d ≡ d
+unfolding fall_sprites
+fall_sprites_zero _ _ _ = refl
+
+pub fall_sprites_suc :
+  (n i : ℕ) (f : ℕ → Bool) (d : Cart) →
+  fall_sprites (suc n) i f d ≡ fall_sprites n (i + 1) f (fall_cart (f i) d)
+unfolding fall_sprites
+fall_sprites_suc _ _ _ _ = refl
+
+-- Dots 257 to 340 on mapper 48: 8 sprites then 2 background prefetch columns.
+abbrev pub fall_late : Bool → (ℕ → Bool) → Cart → Cart
+fall_late tiles sprites d = fall_cart tiles (fall_sprites 8 0 sprites d)
+
+-- A whole rendering line on mapper 48: BG tiles, 8 sprites, 2 BG prefetch columns.
+abbrev pub fall_line : Bool → (ℕ → Bool) → Cart → Cart
+fall_line tiles sprites d = fall_late tiles sprites (fall_cart tiles d)
+
+-- `n` consecutive visible lines starting at `p.scanline` on mapper 48.
+unfoldable pub fall_lines : ℕ → Ppu → Cart → Cart
+fall_lines zero _ d = d
+fall_lines (suc n) p d =
+  fall_line (tiles_high p) (sprite_high (evaluated (at_line (p.scanline + n) p))) (fall_lines n p d)
+
+pub fall_lines_zero : (p : Ppu) (d : Cart) → fall_lines 0 p d ≡ d
+unfolding fall_lines
+fall_lines_zero _ _ = refl
+
+pub fall_lines_suc :
+  (n : ℕ) (p : Ppu) (d : Cart) →
+  fall_lines (suc n) p d
+    ≡ fall_line (tiles_high p) (sprite_high (evaluated (at_line (p.scanline + n) p))) (fall_lines n p d)
+unfolding fall_lines
+fall_lines_suc _ _ _ = refl
+
+-- ---- Idempotence and congruence ----
+
+fall-step-idem : (h : Bool) (b : Paged) → fall_step h (fall_step h b) ≡ fall_step h b
+fall-step-idem true _ = refl
+fall-step-idem false _ = refl
+
+pub fall_cart_idem : (h : Bool) (c : Cart) → fall_cart h (fall_cart h c) ≡ fall_cart h c
+fall_cart_idem h c =
+  elim c.board as (λ (bd : Board). fall_cart h (fall_cart h (record c { board = bd })) ≡ fall_cart h (record c { board = bd })) [
+    Board.Paged b ↦ ap (λ (x : Paged). record c { board = Board.Paged x }) (fall-step-idem h b)
+    | _ ↦ refl
+  ]
+
+pub fall_sprites_same :
+  (n i : ℕ) (f g : ℕ → Bool) (d : Cart) →
+  ((j : ℕ) → i ≤ j → j < i + n → f j ≡ g j) →
+  fall_sprites n i f d ≡ fall_sprites n i g d
+unfolding fall_sprites
+fall_sprites_same zero _ _ _ _ _ = refl
+fall_sprites_same (suc n) i f g d same =
+  let one : f i ≡ g i = same i omega omega in
+  ap (fall_sprites n (i + 1) f) (ap (λ (b : Bool). fall_cart b d) one)
+  ∙ fall_sprites_same n (i + 1) f g (fall_cart (g i) d) (λ j h1 h2. same j (omega (h1)) (omega (h2)))
+
+pub fall_late_same :
+  (tiles : Bool) (f g : ℕ → Bool) (d : Cart) →
+  ((j : ℕ) → j < 8 → f j ≡ g j) →
+  fall_late tiles f d ≡ fall_late tiles g d
+fall_late_same tiles f g d same =
+  ap (fall_cart tiles) (fall_sprites_same 8 0 f g d (λ j _ hj. same j hj))
+
+pub fall_line_same :
+  (tiles : Bool) (f g : ℕ → Bool) (d : Cart) →
+  ((j : ℕ) → j < 8 → f j ≡ g j) →
+  fall_line tiles f d ≡ fall_line tiles g d
+fall_line_same tiles f g d same =
+  fall_late_same tiles f g (fall_cart tiles d) same
+
+-- ---- Preservation of `Here48`, `Is48`, and `Sees` ----
+
+pub is48_here : (c : Cart) (h : Is48 c) → Here48 c h.0 c
+is48_here c h =
+  ( h.0.irq_count, h.0.irq_pending, h.0.a12_last
+  , λ i. record c { board = (h.1 ∙ (λ j. Board.Paged (record h.0 { kind = h.2 j }))) i }
+  )
+
+pub here_is48 : (c : Cart) (b : Paged) (k : Cart) → Here48 c b k → Is48 k
+here_is48 c b k hk = (board48 b hk.0 hk.1 hk.2, ap (λ (x : Cart). x.board) hk.3, refl)
+
+fall-step-here :
+  (b : Paged) (n : ℕ) (req high to : Bool) →
+  (n1 : ℕ) × (req1 : Bool) × (fall_step to (board48 b n req high) ≡ board48 b n1 req1 to)
+fall-step-here b n req high to =
+  let own : Paged = board48 b n req high in
+  let P : Paged → Type 0 = λ x. (n1 : ℕ) × (req1 : Bool) × (record x { a12_last = to } ≡ board48 b n1 req1 to) in
+  let clocked : P (paged_clock_48 own) =
+    cond_holds P (eqb n 255)
+      (record own { irq_count = 0; irq_pending = true })
+      (record own { irq_count = (n + 1) % 65536 })
+      (0, true, refl)
+      ((n + 1) % 65536, req, refl) in
+  cond_holds P (high && not to) (paged_clock_48 own) own clocked (n, req, refl)
+
+pub fall_cart_here : (c : Cart) (b : Paged) (k : Cart) (to : Bool) → Here48 c b k → Here48 c b (fall_cart to k)
+fall_cart_here c b k to hk =
+  let s = fall-step-here b hk.0 hk.1 hk.2 to in
+  ( s.0, s.1, to
+  , ap (fall_cart to) hk.3 ∙ ap (λ (x : Paged). record c { board = Board.Paged x }) s.2
+  )
+
+pub fall_sprites_here :
+  (c : Cart) (b : Paged) (n i : ℕ) (f : ℕ → Bool) (k : Cart) →
+  Here48 c b k → Here48 c b (fall_sprites n i f k)
+unfolding fall_sprites
+fall_sprites_here _ _ zero _ _ _ hk = hk
+fall_sprites_here c b (suc n) i f k hk =
+  fall_sprites_here c b n (i + 1) f (fall_cart (f i) k) (fall_cart_here c b k (f i) hk)
+
+pub fall_late_here :
+  (c : Cart) (b : Paged) (tiles : Bool) (sprites : ℕ → Bool) (k : Cart) →
+  Here48 c b k → Here48 c b (fall_late tiles sprites k)
+fall_late_here c b tiles sprites k hk =
+  fall_cart_here c b (fall_sprites 8 0 sprites k) tiles (fall_sprites_here c b 8 0 sprites k hk)
+
+pub fall_line_here :
+  (c : Cart) (b : Paged) (tiles : Bool) (sprites : ℕ → Bool) (k : Cart) →
+  Here48 c b k → Here48 c b (fall_line tiles sprites k)
+fall_line_here c b tiles sprites k hk =
+  fall_late_here c b tiles sprites (fall_cart tiles k) (fall_cart_here c b k tiles hk)
+
+pub fall_lines_here :
+  (c : Cart) (b : Paged) (n : ℕ) (p : Ppu) (k : Cart) →
+  Here48 c b k → Here48 c b (fall_lines n p k)
+unfolding fall_lines
+fall_lines_here _ _ zero _ _ hk = hk
+fall_lines_here c b (suc n) p k hk =
+  fall_line_here c b (tiles_high p) (sprite_high (evaluated (at_line (p.scanline + n) p)))
+    (fall_lines n p k) (fall_lines_here c b n p k hk)
+
+pub sees_here48 :
+  (l : Look) (c : Cart) (b : Paged) (k : Cart) →
+  Here48 c b c → Here48 c b k → Sees l c → Sees l k
+sees_here48 l c b k hc hk sees =
+  let plain = falls_plain c b in
+  let h0 : Here48 c b (cart48 c b hk.0 hk.1 hk.2) = (hk.0, hk.1, hk.2, refl) in
+  let s : Sees l (cart48 c b hk.0 hk.1 hk.2) =
+    ( sees.0
+    , sees.1
+    , λ a ciram ha. plain.2 (cart48 c b hk.0 hk.1 hk.2) c a ciram (omega (ha)) h0 hc ∙ sees.2 a ciram ha
+    , sees.3
+    , λ a ciram h1 h2. plain.2 (cart48 c b hk.0 hk.1 hk.2) c a ciram h2 h0 hc ∙ sees.4 a ciram h1 h2
+    , sees.5
+    ) in
+  subst (Sees l) (sym hk.3) s
+
+pub is48_fall_line :
+  (tiles : Bool) (sprites : ℕ → Bool) (c : Cart) → Is48 c → Is48 (fall_line tiles sprites c)
+is48_fall_line tiles sprites c h =
+  here_is48 c h.0 (fall_line tiles sprites c) (fall_line_here c h.0 tiles sprites c (is48_here c h))
+
+pub sees_fall_line :
+  (l : Look) (tiles : Bool) (sprites : ℕ → Bool) (c : Cart) →
+  Is48 c → Sees l c → Sees l (fall_line tiles sprites c)
+sees_fall_line l tiles sprites c h sees =
+  let hc = is48_here c h in
+  sees_here48 l c h.0 (fall_line tiles sprites c) hc (fall_line_here c h.0 tiles sprites c hc) sees
+
+pub is48_fall_lines : (n : ℕ) (p : Ppu) (c : Cart) → Is48 c → Is48 (fall_lines n p c)
+is48_fall_lines n p c h =
+  here_is48 c h.0 (fall_lines n p c) (fall_lines_here c h.0 n p c (is48_here c h))
+
+pub sees_fall_lines :
+  (l : Look) (n : ℕ) (p : Ppu) (c : Cart) → Is48 c → Sees l c → Sees l (fall_lines n p c)
+sees_fall_lines l n p c h sees =
+  let hc = is48_here c h in
+  sees_here48 l c h.0 (fall_lines n p c) hc (fall_lines_here c h.0 n p c hc) sees
+
+-- ============================================================================
+-- Bus actions on a TC0690
+-- ============================================================================
+
+addr-noop : (c : Cart) (b : Paged) (k : Cart) (a : ℕ) → Here48 c b k → cart_ppu_addr k a ≡ k
+addr-noop _ _ _ a hk = ap (λ (x : Cart). cart_ppu_addr x a) hk.3 ∙ sym hk.3
+
+read-above-noop :
+  (c : Cart) (b : Paged) (k : Cart) (a : ℕ) → Here48 c b k → 8192 ≤ a → cart_ppu_read_state k a ≡ k
+read-above-noop c b k a hk far =
+  let own : Paged = board48 b hk.0 hk.1 hk.2 in
+  let above : ltb a 8192 ≡ false = (ltb-eq-false_iff a 8192).1 far in
+  ap (λ (x : Cart). cart_ppu_read_state x a) hk.3
+  ∙ ap (λ (t : Bool). record c { board = Board.Paged (cond t (fall_step (a12 a) own) own) }) above
+  ∙ sym hk.3
+
+asked-above-noop :
+  (c : Cart) (b : Paged) (k : Cart) (a : ℕ) → Here48 c b k → 8192 ≤ a → asked a k ≡ k
+asked-above-noop c b k a hk far =
+  ap (λ (x : Cart). cart_ppu_read_state x a) (addr-noop c b k a hk) ∙ read-above-noop c b k a hk far
+
+read-below-fall :
+  (c : Cart) (b : Paged) (k : Cart) (a : ℕ) (to : Bool) →
+  Here48 c b k → a < 8192 → a12 a ≡ to → cart_ppu_read_state k a ≡ fall_cart to k
+read-below-fall c b k a to hk low level =
+  let own : Paged = board48 b hk.0 hk.1 hk.2 in
+  let below : ltb a 8192 ≡ true = (ltb-eq-true_iff a 8192).1 low in
+  ap (λ (x : Cart). cart_ppu_read_state x a) hk.3
+  ∙ ap (λ (t : Bool). record c { board = Board.Paged (cond t (fall_step (a12 a) own) own) }) below
+  ∙ ap (λ (t : Bool). record c { board = Board.Paged (fall_step t own) }) level
+  ∙ sym (ap (fall_cart to) hk.3)
+
+asked-below-fall :
+  (c : Cart) (b : Paged) (k : Cart) (a : ℕ) (to : Bool) →
+  Here48 c b k → a < 8192 → a12 a ≡ to → asked a k ≡ fall_cart to k
+asked-below-fall c b k a to hk low level =
+  ap (λ (x : Cart). cart_ppu_read_state x a) (addr-noop c b k a hk) ∙ read-below-fall c b k a to hk low level
+
+-- The first nametable fetch of a sprite reads through the external latch; it stays >= 8192.
+latched-sum : (a low : ℕ) → low < 256 → bit_or (bit_and a 16128) low ≡ a % 16384 / 256 * 256 + low
+latched-sum a low hlow =
+  let hi : bit_and a 16128 ≡ a % 16384 / 256 * 256 = omega (bit_and_run a 16128, bit_and-zero a) in
+  ap (λ (x : ℕ). bit_or x low) hi ∙ mul-two-pow-bit_or 8 (a % 16384 / 256) low hlow
+
+first-above : (v v1 : ℕ) → 8192 ≤ first_read v v1
+first-above v v1 =
+  let a = nt_addr v1 in
+  let low = bit_and (nt_addr v) 255 in
+  let sum = latched-sum a low (omega (bit_and-le_right (nt_addr v) 255)) in
+  omega (sum, name-above v1, nt_addr_small v1)
+
+latched-above : (a low : ℕ) → 8192 ≤ a → a < 16384 → low < 256 → 8192 ≤ bit_or (bit_and a 16128) low
+latched-above a low h1 h2 hlow = omega (latched-sum a low hlow, h1, h2)
+
+latched-below : (a low : ℕ) → a < 8192 → low < 256 → bit_or (bit_and a 16128) low < 8192
+latched-below a low h1 hlow = omega (latched-sum a low hlow, h1, hlow)
+
+-- ============================================================================
+-- Columns, sprites, loads, line, and multi-line board equations
+-- ============================================================================
+
+column-board-fall :
+  (c : Cart) (b : Paged) (p : Ppu) (name : ℕ) (d : Cart) →
+  Here48 c b d → name < 256 → column_board p name d ≡ fall_cart (tiles_high p) d
+column-board-fall c b p name d hd small =
+  let t = tiles_high p in
+  let low = bit_and (tile_addr p name) 16383 in
+  let high = tile_addr_high p name in
+  let d1 = asked (nt_addr p.v) d in
+  let d2 = asked (at_addr p.v) d1 in
+  let d3 = asked low d2 in
+  let e1 : d1 ≡ d = asked-above-noop c b d (nt_addr p.v) hd (name-above p.v) in
+  let e2 : d2 ≡ d = ap (asked (at_addr p.v)) e1 ∙ asked-above-noop c b d (at_addr p.v) hd (attributes-above p.v) in
+  let low_lt : low < 8192 = omega (tile-low p name small, bit_and-le_left (tile_addr p name) 16383) in
+  let e3 : d3 ≡ fall_cart t d =
+    ap (asked low) e2 ∙ asked-below-fall c b d low t hd low_lt (a12_on_bus (tile_addr p name) ∙ a12_tile p name small) in
+  ap (asked high) e3
+  ∙ asked-below-fall c b (fall_cart t d) high t (fall_cart_here c b d t hd)
+      (tile-high-low p name small) (a12_tile_high p name small)
+  ∙ fall_cart_idem t d
+
+columns-board-stay :
+  (c : Cart) (b : Paged) (n k : ℕ) (p : Ppu) (e d : Cart) →
+  Here48 c b d → Bytes p e →
+  columns_board n k p e (fall_cart (tiles_high p) d) ≡ fall_cart (tiles_high p) d
+unfolding columns_board
+columns-board-stay _ _ zero _ _ _ _ _ _ = refl
+columns-board-stay c b (suc n) k p e d hd bytes =
+  let t = tiles_high p in
+  let r = column_read p e in
+  let small : r.0 < 256 = bytes (nt_addr p.v) (nt_addr_small p.v) in
+  let q = take_column p r (eqb k 31) in
+  let one : column_board p r.0 (fall_cart t d) ≡ fall_cart t d =
+    column-board-fall c b p r.0 (fall_cart t d) (fall_cart_here c b d t hd) small ∙ fall_cart_idem t d in
+  ap (columns_board n (k + 1) q e) one ∙ columns-board-stay c b n (k + 1) q e d hd bytes
+
+columns-board-fall :
+  (c : Cart) (b : Paged) (n k : ℕ) (p : Ppu) (e d : Cart) →
+  Here48 c b d → Bytes p e →
+  columns_board (suc n) k p e d ≡ fall_cart (tiles_high p) d
+unfolding columns_board
+columns-board-fall c b n k p e d hd bytes =
+  let r = column_read p e in
+  let small : r.0 < 256 = bytes (nt_addr p.v) (nt_addr_small p.v) in
+  let q = take_column p r (eqb k 31) in
+  ap (columns_board n (k + 1) q e) (column-board-fall c b p r.0 d hd small)
+  ∙ columns-board-stay c b n (k + 1) q e d hd bytes
+
+sprite-board-fall :
+  (c : Cart) (b : Paged) (v1 i : ℕ) (p : Ppu) (d : Cart) →
+  Here48 c b d → entry_byte p i 1 < 256 →
+  sprite_board v1 p i d ≡ fall_cart (sprite_high p i) d
+sprite-board-fall c b v1 i p d hd small =
+  let s = sprite_high p i in
+  let e = entry_of p i in
+  let row = sprite_row p.scanline e.0 in
+  let attr = bit_and e.2 227 in
+  let a = sprite_addr p e in
+  let r = first_read p.v v1 in
+  let d1 = cart_ppu_read_state (cart_ppu_addr d (nt_addr p.v)) r in
+  let d2 = asked (nt_addr v1) d1 in
+  let e1 : d1 ≡ d =
+    ap (λ (x : Cart). cart_ppu_read_state x r) (addr-noop c b d (nt_addr p.v) hd)
+    ∙ read-above-noop c b d r hd (first-above p.v v1) in
+  let e2 : d2 ≡ d = ap (asked (nt_addr v1)) e1 ∙ asked-above-noop c b d (nt_addr v1) hd (name-above v1) in
+  let below : a < 8192 = sprite-low p.ctrl_out row e.1 attr small in
+  let place : a % 16 < 8 = sprite_in_row p.ctrl_out row e.1 attr in
+  let one = bit_and a 16383 in
+  let two = bit_and (a + 8) 16383 in
+  let one_lt : one < 8192 = omega (below, bit_and-le_left a 16383) in
+  let two_lt : two < 8192 = omega (below, place, bit_and-le_left (a + 8) 16383) in
+  let e3 : asked one d2 ≡ fall_cart s d =
+    ap (asked one) e2 ∙ asked-below-fall c b d one s hd one_lt (a12_on_bus a) in
+  ap (asked two) e3
+  ∙ asked-below-fall c b (fall_cart s d) two s (fall_cart_here c b d s hd) two_lt
+      (a12_on_bus (a + 8) ∙ a12_sprite_high p.ctrl_out row e.1 attr)
+  ∙ fall_cart_idem s d
+
+sprites-board-fall :
+  (c : Cart) (b : Paged) (pre : Bool) (n i : ℕ) (p : Ppu) (e d : Cart) →
+  Here48 c b d → Small p.spr.secondary_oam →
+  sprites_board pre n i p e d ≡ fall_sprites n i (sprite_high p) d
+unfolding sprites_board fall_sprites
+sprites-board-fall _ _ _ zero _ _ _ _ _ _ = refl
+sprites-board-fall c b pre (suc n) i p e d hd small =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let q = take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i e) in
+  let d1 = fall_cart (sprite_high p i) d in
+  ap (sprites_board pre n (i + 1) q e) (sprite-board-fall c b v1 i p d hd (small (4 * i + 1)))
+  ∙ sprites-board-fall c b pre n (i + 1) q e d1 (fall_cart_here c b d (sprite_high p i) hd) small
+
+plain-sprites-keep :
+  (pre : Bool) (n i : ℕ) (p : Ppu) (e : Cart) →
+  let q = plain_sprites pre n i p e in (q.ctrl_out ≡ p.ctrl_out) × (q.ciram ≡ p.ciram)
+unfolding plain_sprites
+plain-sprites-keep _ zero _ _ _ = (refl, refl)
+plain-sprites-keep pre (suc n) i p e =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  plain-sprites-keep pre n (i + 1) (take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i e)) e
+
+loads-board-fall :
+  (c : Cart) (b : Paged) (pre : Bool) (p : Ppu) (e d : Cart) →
+  Here48 c b d → Bytes p e → Small p.spr.secondary_oam →
+  loads_board pre p e d ≡ fall_late (tiles_high p) (sprite_high p) d
+loads-board-fall c b pre p e d hd bytes small =
+  let x = loads_at pre p e in
+  let kept = plain-sprites-keep pre 8 0 p e in
+  let d1 = sprites_board pre 8 0 p e d in
+  let s1 = fall_sprites 8 0 (sprite_high p) d in
+  let e1 : d1 ≡ s1 = sprites-board-fall c b pre 8 0 p e d hd small in
+  let hs1 : Here48 c b s1 = fall_sprites_here c b 8 0 (sprite_high p) d hd in
+  let bytes1 : Bytes x.0 e =
+    subst (λ (names : List ℕ). (a : ℕ) → a < 16384 → cart_ppu_read_val e a names < 256) (sym kept.1) bytes in
+  let t_eq : tiles_high x.0 ≡ tiles_high p = ap (λ (k : ℕ). not (eqb (bit_and k 16) 0)) kept.0 in
+  let d2 = columns_board 2 40 x.0 e d1 in
+  let s2 = fall_late (tiles_high p) (sprite_high p) d in
+  let e2 : d2 ≡ s2 =
+    ap (columns_board 2 40 x.0 e) e1
+    ∙ columns-board-fall c b 1 40 x.0 e s1 hs1 bytes1
+    ∙ ap (λ (t : Bool). fall_cart t s1) t_eq in
+  let hs2 : Here48 c b s2 = fall_late_here c b (tiles_high p) (sprite_high p) d hd in
+  let a = nt_addr x.1.v in
+  ap (λ (y : Cart). asked a (asked a y)) e2
+  ∙ ap (asked a) (asked-above-noop c b s2 a hs2 (name-above x.1.v))
+  ∙ asked-above-noop c b s2 a hs2 (name-above x.1.v)
+
+line-board-fall :
+  (c : Cart) (b : Paged) (p : Ppu) (e d : Cart) →
+  Here48 c b d → Bytes p e → Small p.oam →
+  line_board p e d ≡ fall_line (tiles_high p) (sprite_high (evaluated p)) d
+unfolding line_board
+line-board-fall c b p e d hd bytes small =
+  let q = chip p 257 (evaluated p) (plain_columns 32 0 p e) p in
+  let d1 = columns_board 32 0 p e d in
+  let s1 = fall_cart (tiles_high p) d in
+  let e1 : d1 ≡ s1 = columns-board-fall c b 31 0 p e d hd bytes in
+  let hs1 : Here48 c b s1 = fall_cart_here c b d (tiles_high p) hd in
+  ap (loads_board false q e) e1
+  ∙ loads-board-fall c b false q e s1 hs1 bytes (found_small p small)
+
+place-on-sprites :
+  (n : ℕ) (p : Ppu) (i : ℕ) →
+  sprite_high (evaluated (place_on n p)) i ≡ sprite_high (evaluated (at_line (p.scanline + n) p)) i
+place-on-sprites n p i =
+  let f : (found_on (place_on n p)).1 ≡ (found_on (at_line (p.scanline + n) p)).1 =
+    ap (λ (x : Found). x.1) (found_by (place_on n p) (at_line (p.scanline + n) p) refl refl refl) in
+  ap (λ (oam2 : List ℕ). sprite_high (record (at_line (p.scanline + n) p) { spr = record p.spr { secondary_oam = oam2 } }) i) f
+
+lines-board-fall :
+  (c : Cart) (b : Paged) (n : ℕ) (p : Ppu) (e d : Cart) →
+  Here48 c b d → Bytes p e → Small p.oam →
+  lines_board n p e d ≡ fall_lines n p d
+unfolding lines_board fall_lines
+lines-board-fall _ _ zero _ _ _ _ _ _ = refl
+lines-board-fall c b (suc n) p e d hd bytes small =
+  let q = place_on n p in
+  let prev = lines_board n p e d in
+  let ih : prev ≡ fall_lines n p d = lines-board-fall c b n p e d hd bytes small in
+  let hprev : Here48 c b (fall_lines n p d) = fall_lines_here c b n p d hd in
+  let line_eq : line_board q e prev ≡ fall_lines (suc n) p d =
+    ap (line_board q e) ih
+    ∙ line-board-fall c b q e (fall_lines n p d) hprev bytes small
+    ∙ fall_line_same (tiles_high p) (sprite_high (evaluated q))
+        (sprite_high (evaluated (at_line (p.scanline + n) p))) (fall_lines n p d)
+        (λ j _. place-on-sprites n p j) in
+  let hline : Here48 c b (fall_lines (suc n) p d) = fall_lines_here c b (suc n) p d hd in
+  ap (λ (x : Cart). cart_ppu_addr x (start_addr q e)) line_eq
+  ∙ addr-noop c b (fall_lines (suc n) p d) (start_addr q e) hline
+
+-- ============================================================================
+-- Early, late, whole line, and multi-line dot equivalences
+-- ============================================================================
+
+pub falls_early_dots :
+  (p : Ppu) (c : Cart) (vid new : Video) (hit : Bool) (a b d : Column) →
+  Is48 c → Starts p → Takes p c → GivenPicture p c hit a b d →
+  Part p.scanline 252 (line_value p c) vid new →
+  length vid.pixels ≡ 61440 → length new.pixels ≡ 61440 →
+  (picture_done hit a b d p, fall_cart (tiles_high p) c, new) ≡ iter_dot (257 - p.dot) p c vid
+falls_early_dots p c vid new hit a b d h48 starts takes given part h1 h2 =
+  let here = Here48 c h48.0 in
+  let plain = falls_plain c h48.0 in
+  let hc : here c = is48_here c h48 in
+  let image : show_dots 256 1 p.scanline (line_value p c) vid ≡ new =
+    early_shown p.scanline (line_value p c) vid new.pixels starts.1 h1 h2 part.0 part.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym part.2 i }) in
+  elim (either (eqb p.dot 0)) [
+    inl first ↦
+      let dot : p.dot ≡ 0 = (eqb-eq-true_iff p.dot 0).0 first in
+      let at = bit_and (pt_addr p) 16383 in
+      let c1 = cart_ppu_addr c at in
+      let e1 : c1 ≡ c = addr-noop c h48.0 c at hc in
+      let hc1 : here c1 = subst here (sym e1) hc in
+      let g = early_given_from_start here plain p c c vid hc hc takes starts.1 dot hit a b d given in
+      let board : (iter_dot 257 p c vid).1 ≡ fall_cart (tiles_high p) c =
+        g.2 ∙ ap (columns_board 32 0 p c) e1 ∙ columns-board-fall c h48.0 31 0 p c c hc takes.3.0 in
+      let count : 257 ≡ 257 - p.dot = omega (dot) in
+      sym (λ i. (g.0 i, board i, (g.3 ∙ image) i)) ∙ ap (λ (n : ℕ). iter_dot n p c vid) count
+    | inr second ↦
+      let dot : p.dot ≡ 1 = omega ((eqb-eq-false_iff p.dot 0).0 second, starts.0) in
+      let g = early_given here plain p c c vid hc hc takes starts.1 dot hit a b d given in
+      let board : (iter_dot 256 p c vid).1 ≡ fall_cart (tiles_high p) c =
+        g.2 ∙ columns-board-fall c h48.0 31 0 p c c hc takes.3.0 in
+      let count : 256 ≡ 257 - p.dot = omega (dot) in
+      sym (λ i. (g.0 i, board i, (g.3 ∙ image) i)) ∙ ap (λ (n : ℕ). iter_dot n p c vid) count
+  ]
+
+pub falls_late_dots :
+  (p : Ppu) (c : Cart) (vid : Video) (last : Ppu) →
+  Is48 c → LateStarts p → Bytes p c → Wide p → length p.pixel.out ≡ 2 →
+  Small p.spr.secondary_oam → Fetched p c last →
+  (last, fall_late (tiles_high p) (sprite_high p) c, (last_pixels p vid).1) ≡ iter_dot 84 p c vid
+falls_late_dots p c vid last h48 starts bytes wide two small f =
+  let here = Here48 c h48.0 in
+  let plain = falls_plain c h48.0 in
+  let hc : here c = is48_here c h48 in
+  let row : Row p c = (bytes, wide, starts.3, settled_shows p starts.4) in
+  let g =
+    rest_given here plain p c c vid hc hc starts.4 starts.2 starts.1 starts.0 starts.5 row two
+      f.0 f.1 f.2 f.3 f.4 f.5 in
+  let board : (iter_dot 84 p c vid).1 ≡ fall_late (tiles_high p) (sprite_high p) c =
+    g.2 ∙ loads-board-fall c h48.0 false p c c hc bytes small in
+  sym (λ i. ((g.0 ∙ sym f.6) i, board i, g.3 i))
+
+pub falls_line_dots :
+  (p : Ppu) (c : Cart) (vid new : Video) (last : Ppu) (hit : Bool) (a b d : Column) →
+  Is48 c → Starts p → Takes p c → Small p.oam → GivenPicture p c hit a b d →
+  Fetched (picture_done hit a b d p) c last → Painted p.scanline (line_value p c) vid new →
+  length vid.pixels ≡ 61440 → length new.pixels ≡ 61440 →
+  (last, fall_line (tiles_high p) (sprite_high (evaluated p)) c, new) ≡ iter_dot (341 - p.dot) p c vid
+falls_line_dots p c vid new last hit a b d h48 starts takes small given f painted h1 h2 =
+  let here = Here48 c h48.0 in
+  let plain = falls_plain c h48.0 in
+  let hc : here c = is48_here c h48 in
+  let image : show_dots 260 1 p.scanline (line_value p c) vid ≡ new =
+    line_shown p.scanline (line_value p c) vid new.pixels starts.1 h1 h2 painted.0 painted.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym painted.2 i }) in
+  elim (either (eqb p.dot 0)) [
+    inl first ↦
+      let dot : p.dot ≡ 0 = (eqb-eq-true_iff p.dot 0).0 first in
+      let at = bit_and (pt_addr p) 16383 in
+      let c1 = cart_ppu_addr c at in
+      let e1 : c1 ≡ c = addr-noop c h48.0 c at hc in
+      let g =
+        line_given_from_start here plain p c c vid hc hc takes starts.1 dot hit a b d given
+          f.0 f.1 f.2 f.3 f.4 f.5 in
+      let board : (iter_dot 341 p c vid).1 ≡ fall_line (tiles_high p) (sprite_high (evaluated p)) c =
+        g.2 ∙ ap (line_board p c) e1 ∙ line-board-fall c h48.0 p c c hc takes.3.0 small in
+      let count : 341 ≡ 341 - p.dot = omega (dot) in
+      sym (λ i. ((g.0 ∙ sym f.6) i, board i, (g.3 ∙ image) i)) ∙ ap (λ (n : ℕ). iter_dot n p c vid) count
+    | inr second ↦
+      let dot : p.dot ≡ 1 = omega ((eqb-eq-false_iff p.dot 0).0 second, starts.0) in
+      let g =
+        line_given here plain p c c vid hc hc takes starts.1 dot hit a b d given f.0 f.1 f.2 f.3 f.4 f.5 in
+      let board : (iter_dot 340 p c vid).1 ≡ fall_line (tiles_high p) (sprite_high (evaluated p)) c =
+        g.2 ∙ line-board-fall c h48.0 p c c hc takes.3.0 small in
+      let count : 340 ≡ 341 - p.dot = omega (dot) in
+      sym (λ i. ((g.0 ∙ sym f.6) i, board i, (g.3 ∙ image) i)) ∙ ap (λ (n : ℕ). iter_dot n p c vid) count
+  ]
+
+pub falls_many_dots :
+  (n : ℕ) (p : Ppu) (c c1 : Cart) (vid new : Video) (last : Ppu) →
+  Is48 c → Starts p → p.dot ≡ 0 → p.sprite_overflow_pending ≡ false → p.scanline + n < 240 →
+  c1 ≡ fall_lines (n + 1) p c → (last, new) ≡ lines_and_one n (crossed p) c1 vid →
+  Bytes p c1 → Wide p → length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 →
+  Sized (shots_of p) → Small p.oam →
+  (last, c1, new) ≡ iter_dot ((n + 1) * 341) p c vid
+falls_many_dots n p c c1 vid new last h48 starts dot calm inside hc1 drawn bytes wide h32 h2 sized small =
+  let here = Here48 c h48.0 in
+  let plain = falls_plain c h48.0 in
+  let hc : here c = is48_here c h48 in
+  let sn : n + 1 ≡ suc n = omega in
+  let c1_eq : c1 ≡ fall_lines (suc n) p c = hc1 ∙ ap (λ (m : ℕ). fall_lines m p c) sn in
+  let hc1_here : here c1 = subst here (sym c1_eq) (fall_lines_here c h48.0 (suc n) p c hc) in
+  let bytes_c : Bytes p c = λ a ha.
+    subst (λ (v : ℕ). v < 256) (plain.2 c1 c a p.ciram ha hc1_here hc) (bytes a ha) in
+  let takes_c1 : Takes p c1 = starts_takes p c1 starts bytes wide h32 h2 sized in
+  let start_c1 : Starting p c1 =
+    ( start_is_ready p starts.5 takes_c1.0 takes_c1.1 takes_c1.4 takes_c1.5
+    , takes_c1.3
+    , (starts.2, sized.0, sized.1, sized.2, sized.3)
+    , dot
+    , calm
+    ) in
+  let takes_c : Takes p c = starts_takes p c starts bytes_c wide h32 h2 sized in
+  let start_c : Starting p c =
+    ( start_is_ready p starts.5 takes_c.0 takes_c.1 takes_c.4 takes_c.5
+    , takes_c.3
+    , (starts.2, sized.0, sized.1, sized.2, sized.3)
+    , dot
+    , calm
+    ) in
+  let at_first = bit_and (pt_addr p) 16383 in
+  let d0 = cart_ppu_addr c at_first in
+  let ed0 : d0 ≡ c = addr-noop c h48.0 c at_first hc in
+  let hd0 : here d0 = subst here (sym ed0) hc in
+  let first = first_dot p c vid start_c.0.0 start_c.0.1 starts.1 dot start_c.0.2 in
+  let split : suc n * 341 ≡ 1 + (n * 341 + 340) = omega in
+  let all : iter_dot (suc n * 341) p c vid ≡ iter_dot (n * 341 + 340) (crossed p) d0 vid =
+    ap (λ (m : ℕ). iter_dot m p c vid) split
+    ∙ iter_dot_add 1 (n * 341 + 340) p c vid
+    ∙ ap (λ (x : Ppu × Cart × Video). iter_dot (n * 341 + 340) x.0 x.1 x.2) first in
+  let pv = lines_and_one_are_dots here plain n (crossed p) c1 d0 vid hc1_here hd0 (start_going p c1 start_c1) inside in
+  let board : (iter_dot (suc n * 341) p c vid).1 ≡ c1 =
+    board_from_start here plain n p c c vid hc hc start_c inside
+    ∙ ap (λ (x : Cart). line_board (place_on n p) c (lines_board n p c x)) ed0
+    ∙ ap (line_board (place_on n p) c) (lines-board-fall c h48.0 n p c c hc bytes_c small)
+    ∙ line-board-fall c h48.0 (place_on n p) c (fall_lines n p c) (fall_lines_here c h48.0 n p c hc) bytes_c small
+    ∙ fall_line_same (tiles_high p) (sprite_high (evaluated (place_on n p)))
+        (sprite_high (evaluated (at_line (p.scanline + n) p))) (fall_lines n p c)
+        (λ j _. place-on-sprites n p j)
+    ∙ sym c1_eq in
+  let r0 : (iter_dot (suc n * 341) p c vid).0 ≡ last =
+    ap (λ (x : Ppu × Cart × Video). x.0) all ∙ pv.0 ∙ sym (ap (λ (x : Ppu × Video). x.0) drawn) in
+  let r2 : (iter_dot (suc n * 341) p c vid).2 ≡ new =
+    ap (λ (x : Ppu × Cart × Video). x.2) all ∙ pv.2 ∙ sym (ap (λ (x : Ppu × Video). x.1) drawn) in
+  sym (λ i. (r0 i, board i, r2 i)) ∙ ap (λ (m : ℕ). iter_dot (m * 341) p c vid) (sym sn)
+
+-- ============================================================================
+-- Pre-render line on mapper 48
+-- ============================================================================
+
+abbrev StayOrFall : Bool → Cart → Cart → Type 0
+StayOrFall t c0 d = (d ≡ c0) ⊎ (d ≡ fall_cart t c0)
+
+fetch-after-nt :
+  (p q : Ppu) (dot byte : ℕ) → q.bg.latch_nt < 256 → byte < 256 → (step : ℕ) → step < 8 →
+  (fetch_after step (chip p p.dot p q p) dot byte).bg.latch_nt < 256
+fetch-after-nt p q dot byte hnt hbyte =
+  below_eight (λ step. (fetch_after step (chip p p.dot p q p) dot byte).bg.latch_nt < 256)
+    hnt hnt hbyte hnt hnt hnt hnt hnt
+
+fetch-dot-bus-fall :
+  (c : Cart) (b : Paged) (p q : Ppu) (d : Cart) (dot : ℕ) →
+  Here48 c b d → FetchState p q → q.bg.latch_nt < 256 →
+  let step = bit_and dot 7 in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step (chip p p.dot p q p) in
+  let out = on_bus asks a (chip p p.dot p q p) d in
+  (step ≡ 0 → out ≡ fall_cart (tiles_high p) d)
+  × ((out ≡ d) ⊎ (out ≡ fall_cart (tiles_high p) d))
+fetch-dot-bus-fall c b p q d dot hd hq hnt =
+  let q1 = chip p p.dot p q p in
+  let step = bit_and dot 7 in
+  let t = tiles_high p in
+  let ha = hq.3 in
+  let read-above : (a : ℕ) → 8192 ≤ a → a < 16384 → cart_ppu_read_state d (bit_and (latched a q1) 16383) ≡ d =
+    λ a h1 h2.
+      let lt = latched_small a q.addr_latch ha in
+      ap (cart_ppu_read_state d) (fits_bus (latched a q1) lt)
+      ∙ read-above-noop c b d (latched a q1) hd (latched-above a q.addr_latch h1 h2 ha) in
+  let read-below : (a : ℕ) → a < 8192 → a12 a ≡ t → cart_ppu_read_state d (bit_and (latched a q1) 16383) ≡ fall_cart t d =
+    λ a h1 hlv.
+      let lt = latched_small a q.addr_latch ha in
+      let blt = latched-below a q.addr_latch h1 ha in
+      let lv : a12 (latched a q1) ≡ t =
+        ap a12 (sym (fits_bus (latched a q1) lt)) ∙ a12_latched a q.addr_latch ha ∙ hlv in
+      ap (cart_ppu_read_state d) (fits_bus (latched a q1) lt)
+      ∙ read-below-fall c b d (latched a q1) t hd blt lv in
+  below_eight
+    (λ s.
+      let asks = eqb (bit_and s 1) 1 in
+      let a = fetch_place s q1 in
+      let out = on_bus asks a q1 d in
+      (s ≡ 0 → out ≡ fall_cart t d) × ((out ≡ d) ⊎ (out ≡ fall_cart t d)))
+    ( let e = read-below (tile_addr_high q1 q.bg.latch_nt) (tile-high-low q1 q.bg.latch_nt hnt) (a12_tile_high q1 q.bg.latch_nt hnt) in
+      (λ _. e, inr e) )
+    ( (λ bad. absurd (omega (bad)), inl (addr-noop c b d (bit_and (nt_addr q.v) 16383) hd)) )
+    ( (λ bad. absurd (omega (bad)), inl (read-above (nt_addr q.v) (name-above q.v) (nt_addr_small q.v))) )
+    ( (λ bad. absurd (omega (bad)), inl (addr-noop c b d (bit_and (at_addr q.v) 16383) hd)) )
+    ( (λ bad. absurd (omega (bad)), inl (read-above (at_addr q.v) (attributes-above q.v) (at_addr_small q.v))) )
+    ( (λ bad. absurd (omega (bad)), inl (addr-noop c b d (bit_and (tile_addr q1 q.bg.latch_nt) 16383) hd)) )
+    ( let e = read-below (tile_addr q1 q.bg.latch_nt) (tile-low q1 q.bg.latch_nt hnt) (a12_tile q1 q.bg.latch_nt hnt) in
+      (λ bad. absurd (omega (bad)), inr e) )
+    ( (λ bad. absurd (omega (bad)), inl (addr-noop c b d (bit_and (tile_addr_high q1 q.bg.latch_nt) 16383) hd)) )
+    step (omega (bit_and-le_right dot 7))
+
+fetch-step-fall :
+  (c : Cart) (b : Paged) (p q : Ppu) (d : Cart) (dot : ℕ) →
+  Here48 c b c → Bytes p c → Here48 c b d → StayOrFall (tiles_high p) c d →
+  FetchState p q → q.bg.latch_nt < 256 →
+  let r = fetch_dot q dot d in
+  (bit_and dot 7 ≡ 0 → r.1 ≡ fall_cart (tiles_high p) c)
+  × StayOrFall (tiles_high p) c r.1
+  × (r.0.bg.latch_nt < 256)
+fetch-step-fall c b p q d dot hc bytes hd hsf hq hnt =
+  let plain = falls_plain c b in
+  let q1 = chip p p.dot p q p in
+  let step = bit_and dot 7 in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step q1 in
+  let byte = byte_on_bus asks a q1 d in
+  let bus_eq : fetch_dot q dot d ≡ (fetch_after step q1 dot byte, on_bus asks a q1 d) =
+    ap (λ x. fetch_dot x dot d) hq.0 ∙ fetch_on_bus p q dot d in
+  let hbyte : byte < 256 =
+    let at = latched a q1 in
+    let hat : at < 16384 = latched_small a q.addr_latch hq.3 in
+    let val : cart_ppu_read_val d at p.ciram < 256 =
+      subst (λ n. n < 256) (sym (plain.2 d c at p.ciram hat hd hc)) (bytes at hat) in
+    cond_holds (λ n. n < 256) asks 0 (cart_ppu_read_val d at p.ciram) omega val in
+  let nt1 : (fetch_dot q dot d).0.bg.latch_nt < 256 =
+    subst (λ (x : Ppu). x.bg.latch_nt < 256) (sym (ap (λ (y : Ppu × Cart). y.0) bus_eq))
+      (fetch-after-nt p q dot byte hnt hbyte step (omega (bit_and-le_right dot 7))) in
+  let bf = fetch-dot-bus-fall c b p q d dot hd hq hnt in
+  let c_eq : (fetch_dot q dot d).1 ≡ on_bus asks a q1 d = ap (λ (y : Ppu × Cart). y.1) bus_eq in
+  let collapse : fall_cart (tiles_high p) d ≡ fall_cart (tiles_high p) c =
+    elim hsf [
+      inl same ↦ ap (fall_cart (tiles_high p)) same
+      | inr fallen ↦ ap (fall_cart (tiles_high p)) fallen ∙ fall_cart_idem (tiles_high p) c
+    ] in
+  let sf1 : StayOrFall (tiles_high p) c (fetch_dot q dot d).1 =
+    elim bf.1 [
+      inl stay ↦
+        elim hsf [
+          inl same ↦ inl (c_eq ∙ stay ∙ same)
+          | inr fallen ↦ inr (c_eq ∙ stay ∙ fallen)
+        ]
+      | inr fall ↦ inr (c_eq ∙ fall ∙ collapse)
+    ] in
+  (λ z0. c_eq ∙ bf.0 z0 ∙ collapse, sf1, nt1)
+
+fetch-dots-stay-or-fall :
+  (c : Cart) (b : Paged) (p : Ppu) → Here48 c b c → Bytes p c →
+  (n dot : ℕ) (q : Ppu) (d : Cart) →
+  Here48 c b d → StayOrFall (tiles_high p) c d → FetchState p q → q.bg.latch_nt < 256 →
+  let r = fetch_dots n dot q d in
+  Here48 c b r.1 × StayOrFall (tiles_high p) c r.1 × FetchState p r.0 × (r.0.bg.latch_nt < 256)
+unfolding fetch_dots
+fetch-dots-stay-or-fall _ _ _ _ _ zero _ _ _ hd hsf hq hnt = (hd, hsf, hq, hnt)
+fetch-dots-stay-or-fall c b p hc bytes (suc n) dot q d hd hsf hq hnt =
+  let kept = fetch_dots_keeps (Here48 c b) (falls_plain c b) p c hc bytes 1 dot q d hd hq in
+  let one = fetch-step-fall c b p q d dot hc bytes hd hsf hq hnt in
+  let r = fetch_dot q dot d in
+  fetch-dots-stay-or-fall c b p hc bytes n (dot + 1) r.0 r.1 kept.0 one.1 kept.1 one.2
+
+fetch-dots-to-257-fall :
+  (c : Cart) (b : Paged) (p : Ppu) → Here48 c b c → Bytes p c →
+  PreStarts p → Wide p → p.addr_latch < 256 → p.bg.latch_nt < 256 → p.bg.latch_lo < 256 →
+  (fetch_dots (257 - p.dot) p.dot p c).1 ≡ fall_cart (tiles_high p) c
+unfolding fetch_dots
+fetch-dots-to-257-fall c b p hc bytes starts wide ha hnt hlo =
+  let d = p.dot in
+  let d_le : d ≤ 249 = elim starts.1 [ inl a ↦ omega (a) | inr b1 ↦ b1.1 ] in
+  let m = 256 - d in
+  let split : 257 - d ≡ m + 1 = omega (d_le) in
+  let at256 : d + m ≡ 256 = omega (d_le) in
+  let fstate0 : FetchState p p = (settled_is_chip p starts.6 starts.3, starts.4, wide, ha, hlo) in
+  let pre = fetch-dots-stay-or-fall c b p hc bytes m d p c hc (inl refl) fstate0 hnt in
+  let r0 = fetch_dots m d p c in
+  let last = fetch-step-fall c b p r0.0 r0.1 (d + m) hc bytes pre.0 pre.1 pre.2 pre.3 in
+  let bit0 : bit_and (d + m) 7 ≡ 0 = ap (λ (k : ℕ). bit_and k 7) at256 in
+  ap (λ (k : ℕ). (fetch_dots k d p c).1) split
+  ∙ ap (λ (x : Ppu × Cart). x.1) (fetch_dots_add m 1 d p c)
+  ∙ last.0 bit0
+
+rest-short-frame-fall :
+  (c : Cart) (b : Paged) (p : Ppu) (d : Cart) (vid : Video) →
+  Here48 c b c → Here48 c b d → Bytes p c → Small p.spr.secondary_oam →
+  (rest_of_short_frame p d vid).1 ≡ fall_late (tiles_high p) (sprite_high p) d
+unfolding rest_of_short_frame
+rest-short-frame-fall c b p d vid hc hd bytes small =
+  let here = Here48 c b in
+  let plain = falls_plain c b in
+  let s = take_sprites true 8 0 p d in
+  let hs = plain_load OnBus here plain true 8 0 p c d hc hd (on_bus_sprites true 8 0 p c) in
+  let bs : s.1 ≡ fall_sprites 8 0 (sprite_high p) d =
+    board_sprites OnBus here plain true 8 0 p c d hc hd (on_bus_sprites true 8 0 p c)
+    ∙ sprites-board-fall c b true 8 0 p c d hd small in
+  let a = take_columns 2 40 s.0 s.1 in
+  let kept = plain-sprites-keep true 8 0 p c in
+  let bytes1 : Bytes s.0 c =
+    subst (λ (names : List ℕ). (k : ℕ) → k < 16384 → cart_ppu_read_val c k names < 256)
+      (sym (ap (λ (x : Ppu). x.ciram) hs.0 ∙ kept.1)) bytes in
+  let t_eq : tiles_high s.0 ≡ tiles_high p =
+    ap tiles_high hs.0 ∙ ap (λ (k : ℕ). not (eqb (bit_and k 16) 0)) kept.0 in
+  let ba : a.1 ≡ fall_late (tiles_high p) (sprite_high p) d =
+    board_columns OnBus here plain 2 40 s.0 c s.1 hc hs.1 (on_bus_columns 2 40 s.0 c)
+    ∙ ap (columns_board 2 40 s.0 c) bs
+    ∙ columns-board-fall c b 1 40 s.0 c (fall_sprites 8 0 (sprite_high p) d)
+        (fall_sprites_here c b 8 0 (sprite_high p) d hd) bytes1
+    ∙ ap (λ (t : Bool). fall_cart t (fall_sprites 8 0 (sprite_high p) d)) t_eq in
+  let res = fall_late (tiles_high p) (sprite_high p) d in
+  let hres : here res = fall_late_here c b (tiles_high p) (sprite_high p) d hd in
+  let addr = nt_addr a.0.v in
+  ap (λ (y : Cart). cart_ppu_addr (asked addr y) addr) ba
+  ∙ ap (λ (y : Cart). cart_ppu_addr y addr) (asked-above-noop c b res addr hres (name-above a.0.v))
+  ∙ addr-noop c b res addr hres
+
+pub falls_pre_render_dots :
+  (p : Ppu) (c : Cart) (vid : Video) (out : Ppu) →
+  Is48 c → PreStarts p → Bytes p c → Wide p →
+  p.addr_latch < 256 → p.bg.latch_nt < 256 → p.bg.latch_lo < 256 → Small p.spr.secondary_oam →
+  PreRun p c (skips_last p) out →
+  (out, fall_line (tiles_high p) (sprite_high p) c, finish_frame_video vid)
+    ≡ iter_dot (cond (skips_last p) 340 341 - p.dot) p c vid
+falls_pre_render_dots p c vid out h48 starts bytes wide ha hnt hlo small run =
+  let here = Here48 c h48.0 in
+  let plain = falls_plain c h48.0 in
+  let hc : here c = is48_here c h48 in
+  let d = p.dot in
+  let d_le : d ≤ 249 = elim starts.1 [ inl a ↦ omega (a) | inr b1 ↦ b1.1 ] in
+  let n1 = 257 - d in
+  let at257 : d + n1 ≡ 257 = omega (d_le) in
+  let r1 = fetch_dots n1 d p c in
+  let r1_fall : r1.1 ≡ fall_cart (tiles_high p) c =
+    fetch-dots-to-257-fall c h48.0 p hc bytes starts wide ha hnt hlo in
+  let hr1 : here r1.1 = subst here (sym r1_fall) (fall_cart_here c h48.0 c (tiles_high p) hc) in
+  let x = chip p 257 (passed p) r1.0 p in
+  let out_w : p.out_wait ≡ 0 = grind only (starts.6) in
+  let u_dots : iter_dot n1 p c vid ≡ (x, r1.1, vid) =
+    unseen_dots n1 p c vid starts.6 starts.3 starts.2 starts.0 (omega (d_le))
+    ∙ (λ i. (chip p (at257 i) (passes_from p out_w starts.0 starts.1 i) r1.0 p, r1.1, vid)) in
+  let still : settled x ≡ true = chip_settled p 257 (passed p) r1.0 p in
+  let pr = pre_render_plain here plain p c vid out hc starts bytes wide ha hlo run in
+  let cart_eq : (iter_dot (cond (skips_last p) 340 341 - d) p c vid).1 ≡ fall_line (tiles_high p) (sprite_high p) c =
+    elim (either (skips_last p)) [
+      inl is_short ↦
+        let total : cond (skips_last p) 340 341 - d ≡ n1 + 83 =
+          ap (λ b. cond b 340 341 - d) is_short ∙ omega (d_le) in
+        let over : iter_dot (cond (skips_last p) 340 341 - d) p c vid ≡ rest_of_short_frame x r1.1 vid =
+          ap (λ m. iter_dot m p c vid) total
+          ∙ iter_dot_add n1 83 p c vid
+          ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 83 y.0 y.1 y.2) u_dots
+          ∙ rest_of_short_frame_dots x r1.1 vid still refl starts.2 refl refl is_short in
+        (λ i. (over i).1)
+        ∙ rest-short-frame-fall c h48.0 x r1.1 vid hc hr1 bytes small
+        ∙ ap (fall_late (tiles_high p) (sprite_high p)) r1_fall
+      | inr not_short ↦
+        let total : cond (skips_last p) 340 341 - d ≡ n1 + 84 =
+          ap (λ b. cond b 340 341 - d) not_short ∙ omega (d_le) in
+        let over : iter_dot (cond (skips_last p) 340 341 - d) p c vid ≡ rest_of_frame x r1.1 vid =
+          ap (λ m. iter_dot m p c vid) total
+          ∙ iter_dot_add n1 84 p c vid
+          ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 84 y.0 y.1 y.2) u_dots
+          ∙ rest_of_frame_dots x r1.1 vid still refl starts.2 refl refl not_short in
+        (λ i. (over i).1)
+        ∙ board_rest_of_frame here plain x c r1.1 vid hc hr1
+        ∙ loads-board-fall c h48.0 true x c r1.1 hr1 bytes small
+        ∙ ap (fall_late (tiles_high p) (sprite_high p)) r1_fall
+    ] in
+  sym (λ i. (pr.0 i, cart_eq i, pr.2 i))
+
+-- ============================================================================
+-- Deferred line 0 on mapper 48
+-- ============================================================================
+
+pub falls_deferred_dots :
+  (p : Ppu) (c : Cart) (vid new : Video) (last : Ppu) (hit : Bool) (a b col : Column) →
+  Is48 c → DeferredStarts p → Bytes p c → Wide p → p.addr_latch < 256 →
+  length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 → Sized (shots_of p) → Small p.oam →
+  let p' = shift_deferred (hit_zero p) p in
+  GivenPicture p' c hit a b col →
+  Fetched (picture_done hit a b col p') c last →
+  Painted 0 (line_value p' c) vid new →
+  length vid.pixels ≡ 61440 → length new.pixels ≡ 61440 →
+  (last, fall_line (tiles_high p) (sprite_high (evaluated p')) c, set_pixel0 new (pixel_zero p))
+    ≡ iter_dot (341 - p.dot) p c vid
+falls_deferred_dots p c vid new last hit a b col h48 ds bytes wide hlatch h32 h2 sized small given f painted hv1 hv2 =
+  let p' = shift_deferred (hit_zero p) p in
+  let here = Here48 c h48.0 in
+  let plain = falls_plain c h48.0 in
+  let hc : here c = is48_here c h48 in
+  let starts' : Starts p' = shift_deferred_starts p (hit_zero p) ds sized in
+  let sized' : Sized (shots_of p') = shift_slots_sized 8 0 (shots_of p) sized in
+  let takes' : Takes p' c = starts_takes p' c starts' bytes wide h32 h2 sized' in
+  let image : show_dots 260 1 0 (line_value p' c) vid ≡ new =
+    line_shown 0 (line_value p' c) vid new.pixels omega hv1 hv2 painted.0 painted.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym painted.2 i }) in
+  elim (either (eqb p.dot 0)) [
+    inl is0 ↦
+      let dot0 : p.dot ≡ 0 = (eqb-eq-true_iff p.dot 0).0 is0 in
+      let at = latched (nt_addr p.v) p in
+      let at_above : 8192 ≤ at = latched-above (nt_addr p.v) p.addr_latch (name-above p.v) (nt_addr_small p.v) hlatch in
+      let c1 = cart_ppu_read_state c at in
+      let ec1 : c1 ≡ c = read-above-noop c h48.0 c at hc at_above in
+      let hc1 : here c1 = subst here (sym ec1) hc in
+      let p1 = deferred_after_d0 p c in
+      let p1' = shift_deferred (hit_zero p1) p1 in
+      let keep0 = d0-keeps-pixel0 p c ds.4 in
+      let p1'_eq : p1' ≡ shift_deferred (hit_zero p) p1 = λ k. shift_deferred (keep0.0 k) p1 in
+      let ds1 : DeferredStarts p1 =
+        (omega, ds.1, refl, ds.3, chip_settled p 1 (spr_show_secondary (raise p)) (dot0_bus p c) p, ds.5, ds.6, ds.7) in
+      let starts1' : Starts p1' = shift_deferred_starts p1 (hit_zero p1) ds1 sized in
+      let takes1' : Takes p1' c = starts_takes p1' c starts1' bytes wide h32 h2 sized' in
+      let g_str : strikes p1' c 255 ≡ strikes p' c 255 =
+        ap (λ z. strikes z c 255) p1'_eq ∙ d0-strikes p c c (hit_zero p) 255 ds.4 in
+      let g1 : GivenPicture p1' c hit a b col =
+        (ap (λ x. x || hit) (λ k. p.sprite0_hit || keep0.0 k) ∙ given.0 ∙ sym g_str, given.1, given.2, given.3) in
+      let pic_eq : picture_done hit a b col p1' ≡ picture_done hit a b col p' =
+        ap (picture_done hit a b col) p1'_eq
+        ∙ d0-picture-done hit a b col p c (hit_zero p) ds.4 ds.2 (start_is_fresh p' starts'.5 sized') in
+      let gf1 : GivenFetches false (picture_done hit a b col p1') c f.0 f.1 f.2 f.3 f.4 =
+        subst (λ z. GivenFetches false z c f.0 f.1 f.2 f.3 f.4) (sym pic_eq) f.5 in
+      let step0 : iter_dot 1 p c vid ≡ (p1, c1, vid) =
+        unfold-dot1 p c vid ∙ deferred_dot0 p c vid ds.4 ds.2 ds.1 dot0 ds.6 hlatch in
+      let rest1 = deferred_from_one p1 c1 vid ds1.4 refl ds.1 refl ds.5 ds.6 h32 h2 sized in
+      let lg = line_given here plain p1' c c1 vid hc hc1 takes1' (omega (ds.1)) refl hit a b col g1 f.0 f.1 f.2 f.3 f.4 gf1 in
+      let val_eq : show_dots 260 1 0 (line_value p1' c) vid ≡ new =
+        show_dots_same 260 1 0 (line_value p1' c) (line_value p' c) vid
+          (λ x _ _. ap (λ z. line_value z c x) p1'_eq ∙ d0-line-value p c c (hit_zero p) x ds.4)
+        ∙ image in
+      let found_eq : (found_on p1').1 ≡ (found_on p').1 =
+        ap (λ (x : Found). x.1) (found_by p1' p' refl refl refl) in
+      let spr_eq : (j : ℕ) → j < 8 → sprite_high (evaluated p1') j ≡ sprite_high (evaluated p') j =
+        λ j _. ap (λ (oam2 : List ℕ). sprite_high (record p' { spr = record p'.spr { secondary_oam = oam2 } }) j) found_eq in
+      let board : line_board p1' c c1 ≡ fall_line (tiles_high p) (sprite_high (evaluated p')) c =
+        ap (line_board p1' c) ec1
+        ∙ line-board-fall c h48.0 p1' c c hc bytes small
+        ∙ fall_line_same (tiles_high p) (sprite_high (evaluated p1')) (sprite_high (evaluated p')) c spr_eq in
+      let count : 341 ≡ 341 - p.dot = omega (dot0) in
+      let all : iter_dot 341 p c vid ≡ (last, fall_line (tiles_high p) (sprite_high (evaluated p')) c, set_pixel0 new (pixel_zero p)) =
+        iter_dot_add 1 340 p c vid
+        ∙ ap (λ (x : Ppu × Cart × Video). iter_dot 340 x.0 x.1 x.2) step0
+        ∙ rest1
+        ∙ (λ k.
+            ( (lg.0 ∙ ap (fetches_done false f.0 f.1 f.2 f.3 f.4) pic_eq ∙ sym f.6) k
+            , (lg.2 ∙ board) k
+            , set_pixel0 ((lg.3 ∙ (λ j. show_dots 260 1 (ds.1 j) (line_value p1' c) vid) ∙ val_eq) k) (keep0.1 k)
+            )) in
+      sym all ∙ ap (λ n. iter_dot n p c vid) count
+    | inr not0 ↦
+      let dot1 : p.dot ≡ 1 = omega ((eqb-eq-false_iff p.dot 0).0 not0, ds.0) in
+      let rest1 = deferred_from_one p c vid ds.4 ds.2 ds.1 dot1 ds.5 ds.6 h32 h2 sized in
+      let lg = line_given here plain p' c c vid hc hc takes' (omega (ds.1)) dot1 hit a b col given f.0 f.1 f.2 f.3 f.4 f.5 in
+      let board : line_board p' c c ≡ fall_line (tiles_high p) (sprite_high (evaluated p')) c =
+        line-board-fall c h48.0 p' c c hc bytes small in
+      let count : 340 ≡ 341 - p.dot = omega (dot1) in
+      let all : iter_dot 340 p c vid ≡ (last, fall_line (tiles_high p) (sprite_high (evaluated p')) c, set_pixel0 new (pixel_zero p)) =
+        rest1
+        ∙ (λ k.
+            ( (lg.0 ∙ sym f.6) k
+            , (lg.2 ∙ board) k
+            , set_pixel0 ((lg.3 ∙ (λ j. show_dots 260 1 (ds.1 j) (line_value p' c) vid) ∙ image) k) (pixel_zero p)
+            )) in
+      sym all ∙ ap (λ n. iter_dot n p c vid) count
+  ]

@@ -9,6 +9,7 @@ References:
 - https://www.nesdev.org/wiki/Sachen_8259#Errata
 - https://www.nesdev.org/wiki/INES_Mapper_141
 - https://www.nesdev.org/wiki/INES_Mapper_077
+- https://www.nesdev.org/wiki/INES_Mapper_048
 """
 import os
 import random
@@ -638,6 +639,274 @@ def build_m77_rom(schedule, four_screen=True, seed=77):
     return nes2(prg, bytes(chr_buf), mapper=77, submapper=0, four_screen=four_screen)
 
 
+def build_m48_rom(schedule, seed=48):
+    """Builds a synthetic mapper 48 (Taito TC0690) ROM exercising CHR banks ($8002/$8003 2 KiB,
+    $A000-$A003 1 KiB), mirroring ($E000 bit 6), and the A12-falling IRQ counter ($C000-$C003)
+    with interrupts on, off, and unanswered, mid-picture bank/mirroring writes, 8x8 and 8x16
+    sprites from both halves, and sprite 0 hit polling.
+    https://www.nesdev.org/wiki/INES_Mapper_048
+
+    Schedule rows:
+    `(ctrl, b0, b1, b2, b3, b4, b5, mir, latch, irq_cfg, mid_b0, mid_b2, mid_mir, sx, sy)`.
+    """
+    n = len(schedule)
+    a = Asm(0xC000)
+
+    a.label("delay_x")
+    a.emit(DEX)
+    a.br(BNE, "delay_x")
+    a.emit(RTS)
+
+    a.label("delay_y_pages")
+    a.imm(LDX_IMM, 0x00)
+    a.abs_label(JSR, "delay_x")
+    a.emit(DEY)
+    a.br(BNE, "delay_y_pages")
+    a.emit(RTS)
+
+    a.label("reset")
+    a.emit(SEI, CLD)
+    a.imm(LDX_IMM, 0xFF)
+    a.emit(TXS)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2000)
+    a.abs(STA_ABS, 0x2001)
+    a.abs(STA_ABS, 0x4010)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x4017)
+
+    # Clear ZP $00..$0F and disable/ack TC0690 IRQ.
+    a.imm(LDA_IMM, 0x00)
+    for zp in range(0x10):
+        a.imm(STA_ZP, zp)
+    a.abs(STA_ABS, 0xC003)
+    a.abs(STA_ABS, 0xC000)
+    a.abs(STA_ABS, 0xC001)
+    a.abs(STA_ABS, 0xE000)
+    a.abs(STA_ABS, 0x8000)
+    a.imm(LDA_IMM, 0x01)
+    a.abs(STA_ABS, 0x8001)
+
+    _emit_init_ppu(a, fill_chr_ram=False)
+
+    # Enable rendering + NMI.
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2005)
+    a.abs(STA_ABS, 0x2005)
+    a.imm(LDA_IMM, CTRL_NMI | CTRL_SPR_HI)
+    a.abs(STA_ABS, 0x2000)
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+
+    a.label("main_loop")
+    a.imm(LDA_ZP, 0x01)
+    a.br(BEQ, "main_loop")
+    a.imm(LDA_IMM, 0x00)
+    a.imm(STA_ZP, 0x01)
+
+    # Poll $2002 briefly for sprite 0 hit (wait for hit or timeout) so status caching runs too.
+    a.imm(LDY_IMM, 0x06)
+    a.label("poll_outer")
+    a.imm(LDX_IMM, 0x40)
+    a.label("poll_inner")
+    a.abs(LDA_ABS, 0x2002)
+    a.imm(AND_IMM, 0x40)
+    a.br(BNE, "poll_done")
+    a.emit(DEX)
+    a.br(BNE, "poll_inner")
+    a.emit(DEY)
+    a.br(BNE, "poll_outer")
+    a.label("poll_done")
+    a.imm(LDX_ZP, 0x00)
+    a.imm(CMP_IMM, 0x00)  # keep A = status & $40
+    a.abs(STA_ABSX, 0x07C0)
+
+    # Mid-picture delay into visible lines, then perform optional mid-picture actions.
+    a.imm(LDY_IMM, 0x04)
+    a.abs_label(JSR, "delay_y_pages")
+
+    # Bit 4 of irq_cfg ($04): answer any unanswered IRQ (CLI) and switch CHR/mirroring mid-frame.
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x10)
+    a.br(BEQ, "no_mid_cli")
+    a.emit(CLI)
+    a.imm(LDA_ZP, 0x06)
+    a.abs(STA_ABS, 0x8002)
+    a.imm(LDA_ZP, 0x07)
+    a.abs(STA_ABS, 0xA000)
+    a.imm(LDA_ZP, 0x08)
+    a.abs(STA_ABS, 0xE000)
+    a.label("no_mid_cli")
+
+    # Bit 5 of irq_cfg ($04): enable IRQ ($C002) + CLI mid-frame to catch pending IRQ raised while off.
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x20)
+    a.br(BEQ, "no_mid_en")
+    a.abs(STA_ABS, 0xC002)
+    a.emit(CLI)
+    a.label("no_mid_en")
+
+    # Bit 6 of irq_cfg ($04): brief PPUMASK off -> on mid-picture.
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x40)
+    a.br(BEQ, "no_mid_off")
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2001)
+    a.imm(LDX_IMM, 0x30)
+    a.abs_label(JSR, "delay_x")
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+    a.label("no_mid_off")
+
+    a.abs_label(JMP_ABS, "main_loop")
+
+    # NMI handler: OAM DMA, program next schedule entry's CHR banks, mirroring, IRQ counter, scroll.
+    a.label("nmi")
+    a.emit(PHA, TXA, PHA, TYA, PHA)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2003)
+    a.imm(LDA_IMM, 0x02)
+    a.abs(STA_ABS, 0x4014)
+
+    a.imm(INC_ZP, 0x00)
+    a.imm(LDX_ZP, 0x00)
+    a.imm(LDA_ZP, 0x05)
+    a.abs(STA_ABSX, 0x0780)
+    a.imm(LDA_IMM, 0x00)
+    a.imm(STA_ZP, 0x05)
+
+    a.imm(LDX_ZP, 0x02)
+    # CHR banks: $8002/$8003 (2 KiB) and $A000-$A003 (1 KiB).
+    for tbl, reg in (
+        ("tbl_b0", 0x8002), ("tbl_b1", 0x8003),
+        ("tbl_b2", 0xA000), ("tbl_b3", 0xA001),
+        ("tbl_b4", 0xA002), ("tbl_b5", 0xA003),
+        ("tbl_mir", 0xE000),
+    ):
+        a.abs_label(LDA_ABSX, tbl)
+        a.abs(STA_ABS, reg)
+
+    # Save mid-picture parameters in ZP.
+    a.abs_label(LDA_ABSX, "tbl_mid_b0")
+    a.imm(STA_ZP, 0x06)
+    a.abs_label(LDA_ABSX, "tbl_mid_b2")
+    a.imm(STA_ZP, 0x07)
+    a.abs_label(LDA_ABSX, "tbl_mid_mir")
+    a.imm(STA_ZP, 0x08)
+    a.abs_label(LDA_ABSX, "tbl_cfg")
+    a.imm(STA_ZP, 0x04)
+
+    # Program IRQ latch ($C000), optional reload ($C001), and enable/disable ($C002/$C003).
+    a.abs_label(LDA_ABSX, "tbl_latch")
+    a.abs(STA_ABS, 0xC000)
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x04)
+    a.br(BEQ, "skip_reload")
+    a.abs(STA_ABS, 0xC001)
+    a.label("skip_reload")
+
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x01)
+    a.br(BEQ, "irq_off")
+    a.abs(STA_ABS, 0xC002)
+    a.br(BNE, "irq_en_done")
+    a.label("irq_off")
+    a.abs(STA_ABS, 0xC003)
+    a.label("irq_en_done")
+
+    # Scroll, PPUCTRL, PPUMASK.
+    a.abs(BIT_ABS, 0x2002)
+    a.abs_label(LDA_ABSX, "tbl_sx")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(LDA_ABSX, "tbl_sy")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(LDA_ABSX, "tbl_ctrl")
+    a.abs(STA_ABS, 0x2000)
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+
+    # Advance schedule index modulo n.
+    a.emit(INX)
+    a.emit(TXA)
+    a.imm(CMP_IMM, n)
+    a.br(BCC, "idx_ok")
+    a.imm(LDA_IMM, 0x00)
+    a.label("idx_ok")
+    a.imm(STA_ZP, 0x02)
+
+    # Set I flag on the saved status byte on stack according to irq_cfg bit 1 (CLI vs SEI on RTI).
+    # Stack: [SP+1]=Y, [SP+2]=X, [SP+3]=A, [SP+4]=P. Use PLA/PHA? Simpler: main_loop uses RTI's P,
+    # so adjust P via TSX; LDA $0104,X; AND #$FB / ORA #$04; STA $0104,X.
+    a.emit(0xBA)  # TSX
+    a.abs(LDA_ABSX, 0x0104)
+    a.imm(AND_IMM, 0xFB)  # clear I
+    a.imm(LDY_ZP, 0x04)
+    a.emit(TYA)
+    a.imm(AND_IMM, 0x02)
+    a.br(BNE, "want_cli")
+    a.abs(LDA_ABSX, 0x0104)
+    a.imm(0x09, 0x04)  # ORA #$04 (set I -> SEI)
+    a.br(BNE, "store_p")
+    a.label("want_cli")
+    a.abs(LDA_ABSX, 0x0104)
+    a.imm(AND_IMM, 0xFB)  # clear I -> CLI
+    a.label("store_p")
+    a.abs(STA_ABSX, 0x0104)
+
+    a.imm(LDA_IMM, 0x01)
+    a.imm(STA_ZP, 0x01)
+    a.emit(PLA, TAY, PLA, TAX, PLA, RTI)
+
+    # IRQ handler: log count, switch CHR/mirroring/scroll mid-picture, re-arm once or disable.
+    a.label("irq")
+    a.emit(PHA, TXA, PHA)
+    a.imm(INC_ZP, 0x03)
+    a.imm(INC_ZP, 0x05)
+    # Switch CHR banks & mirroring mid-picture inside the IRQ!
+    a.imm(LDA_ZP, 0x06)
+    a.abs(STA_ABS, 0x8002)
+    a.imm(LDA_ZP, 0x07)
+    a.abs(STA_ABS, 0xA000)
+    a.imm(LDA_ZP, 0x08)
+    a.abs(STA_ABS, 0xE000)
+    # Re-arm once on first IRQ if irq_cfg bit 3 is set; otherwise ack & disable.
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x08)
+    a.br(BEQ, "irq_stop")
+    a.imm(LDA_ZP, 0x05)
+    a.imm(CMP_IMM, 0x02)
+    a.br(BCC, "irq_rearm")
+    a.label("irq_stop")
+    a.abs(STA_ABS, 0xC003)
+    a.abs(STA_ABS, 0xC001)
+    a.abs_label(JMP_ABS, "irq_done")
+    a.label("irq_rearm")
+    a.imm(LDA_IMM, 0xF8)  # 8 more falls
+    a.abs(STA_ABS, 0xC000)
+    a.abs(STA_ABS, 0xC001)
+    a.abs(STA_ABS, 0xC002)
+    a.label("irq_done")
+    a.emit(PLA, TAX, PLA, RTI)
+
+    cols = [
+        "tbl_ctrl", "tbl_b0", "tbl_b1", "tbl_b2", "tbl_b3", "tbl_b4", "tbl_b5",
+        "tbl_mir", "tbl_latch", "tbl_cfg", "tbl_mid_b0", "tbl_mid_b2", "tbl_mid_mir",
+        "tbl_sx", "tbl_sy",
+    ]
+    for ci, name in enumerate(cols):
+        a.data(name, [row[ci] for row in schedule])
+
+    code = a.finish(16384, "nmi", "reset", "irq")
+    # 32 KiB PRG: first 16 KiB data banks, last 16 KiB fixed at $C000-$FFFF.
+    prg = _noise(16384, seed) + code
+    # 128 KiB CHR ROM = 128 distinct 1 KiB banks; solid tile 0 in every 1 KiB bank for sprite 0 hits.
+    chr_buf = bytearray(_tagged_chr(131072, seed + 40))
+    for bk in range(128):
+        for i in range(32):
+            chr_buf[bk * 1024 + i] = 0xFF
+    return nes2(prg, bytes(chr_buf), mapper=48, submapper=0)
+
+
 class MorePicturesTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -745,6 +1014,48 @@ class MorePicturesTests(unittest.TestCase):
                         min_nmi_frames=len(schedule) + 1,
                         expect_sprite0_hit=True,
                     )
+
+    def test_mapper_48_banks_mirroring_and_irq(self):
+        """Mapper 48 (Taito TC0690): 2 KiB + 1 KiB CHR banks, $E000 mirroring, A12-falling IRQ
+        counter at many lines with IRQ on, off, and unanswered, mid-picture bank & mirroring writes,
+        8x8 and 8x16 sprites from both halves (including mixed halves), across NTSC, PAL, and Dendy."""
+        # irq_cfg bits: 0x01=enable($C002), 0x02=CLI, 0x04=reload($C001), 0x08=rearm in IRQ,
+        #               0x10=mid-frame CLI+bank/mir write, 0x20=mid-frame $C002+CLI, 0x40=mid PPUMASK toggle
+        # (ctrl, b0, b1, b2, b3, b4, b5, mir, latch, irq_cfg, mid_b0, mid_b2, mid_mir, sx, sy)
+        schedule = [
+            # 1. 8x8 BG low / spr high, IRQ on + reload + rearm, latch $FC (4 falls -> early split + 2nd IRQ).
+            (CTRL_NMI | CTRL_SPR_HI, 0, 2, 10, 11, 12, 13, 0x00, 0xFC, 0x0F, 5, 20, 0x40, 0, 0),
+            # 2. 8x8 BG high / spr low, IRQ on + reload, latch $F0 (16 falls -> mid-screen IRQ).
+            (CTRL_NMI | CTRL_BG_HI, 4, 6, 14, 15, 16, 17, 0x40, 0xF0, 0x07, 9, 30, 0x00, 12, 8),
+            # 3. 8x8 BG low / spr high, IRQ on + reload, latch $FF (1 fall -> very first line!).
+            (CTRL_NMI | CTRL_SPR_HI, 8, 10, 18, 19, 20, 21, 0x00, 0xFF, 0x07, 13, 40, 0x40, 24, 16),
+            # 4. 8x8 BG low / spr high, IRQ OFF ($C003) + reload, latch $E0 (32 falls -> sets pending while masked),
+            #    then mid-frame $C002 + CLI catches the pending IRQ!
+            (CTRL_NMI | CTRL_SPR_HI, 12, 14, 22, 23, 24, 25, 0x40, 0xE0, 0x24, 17, 50, 0x00, 36, 24),
+            # 5. 8x8 BG low / spr high, IRQ ON ($C002) + UNANSWERED (SEI!), latch $F8 (8 falls),
+            #    then mid-frame CLI answers it + switches banks/mirroring!
+            (CTRL_NMI | CTRL_SPR_HI, 16, 18, 26, 27, 28, 29, 0x00, 0xF8, 0x15, 21, 60, 0x40, 48, 32),
+            # 6. 8x8 both low (0 falls/line!), IRQ OFF, no mid-writes -> long multi-line jump + deferred line 0.
+            (CTRL_NMI, 20, 22, 30, 31, 32, 33, 0x40, 0xC0, 0x04, 25, 70, 0x00, 8, 4),
+            # 7. 8x8 both high (0 falls/line!), IRQ ON, latch $FE -> no falls, multi-line jump across whole screen!
+            (CTRL_NMI | CTRL_BG_HI | CTRL_SPR_HI, 24, 26, 34, 35, 36, 37, 0x00, 0xFE, 0x07, 29, 80, 0x40, 16, 12),
+            # 8. 8x16 sprites (mixed even & odd tiles in BAND_SPRITES = multiple falls per line!),
+            #    IRQ ON + reload + rearm, latch $D0 (48 falls).
+            (CTRL_NMI | CTRL_TALL, 28, 30, 38, 39, 40, 41, 0x40, 0xD0, 0x0F, 33, 90, 0x00, 20, 20),
+            # 9. 8x16 sprites + BG high, IRQ OFF + reload, latch $80 (128 falls) + mid PPUMASK off->on toggle.
+            (CTRL_NMI | CTRL_TALL | CTRL_BG_HI, 32, 34, 42, 43, 44, 45, 0x00, 0x80, 0x44, 37, 100, 0x40, 28, 28),
+            # 10. 8x16 sprites + BG low, IRQ ON without reload (continues counter across frames!), mid-frame write.
+            (CTRL_NMI | CTRL_TALL, 36, 38, 46, 47, 48, 49, 0x40, 0xA0, 0x13, 41, 110, 0x00, 4, 8),
+        ]
+        rom = build_m48_rom(schedule, seed=48)
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region=region):
+                ram = self._compare(
+                    rom, len(schedule) + 6, "--region", region,
+                    min_nmi_frames=len(schedule) + 1,
+                    expect_sprite0_hit=True,
+                )
+                self.assertGreaterEqual(ram[0x03], 6, f"expected >= 6 mapper 48 IRQs, got {ram[0x03]}")
 
 
 if __name__ == "__main__":
