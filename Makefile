@@ -29,9 +29,10 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           ppu=crates/ppu/src/lib.rt,core,std,cart \
           apu=crates/apu/src/lib.rt,core,std \
           nes=crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu \
+          hash=crates/hash/src/lib.rt,core,std \
           movie=crates/movie/src/lib.rt,core,std \
-          search=crates/search/src/lib.rt,core,std \
-          exact=crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search \
+          search=crates/search/src/lib.rt,core,std,hash \
+          exact=crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,hash,search \
           quick=crates/quick/src/lib.rt,core,std,cart,cpu,ppu,apu,nes \
           lift=crates/lift/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,movie
 
@@ -42,7 +43,7 @@ fast: flags = -O3 --whole-program $(if $(PROFILE),--profile $(PROFILE))
 dev fast:
 	mkdir -p $(OUT)
 	$(build) --crate-name ratnes --output $(OUT)/ratnes-$@ $(library) $(crates) \
-		ratnes=src/main.rt,core,std,apu,cart,nes,quick,movie,search,exact
+		ratnes=src/main.rt,core,std,apu,cart,nes,quick,hash,movie,search,exact
 
 # The harnesses that tests drive: see each one's first lines under tools.
 cpucheck:
@@ -68,12 +69,12 @@ apucheck:
 statecheck:
 	mkdir -p $(OUT)
 	$(build) --crate-name statecheck --output $(OUT)/statecheck $(library) $(crates) \
-		statecheck=tools/statecheck/src/main.rt,core,std,cart,nes,search
+		statecheck=tools/statecheck/src/main.rt,core,std,cart,nes,hash,search
 
 liftcheck:
 	mkdir -p $(OUT)
 	$(build) --crate-name liftcheck --output $(OUT)/liftcheck $(library) $(crates) \
-		liftcheck=tools/liftcheck/src/main.rt,core,std,cart,lift,movie
+		liftcheck=tools/liftcheck/src/main.rt,core,std,cart,lift,hash,movie
 
 # Runs the suite against the unproved build. Set RATNES and the five *CHECK
 # variables to test other executables, such as the ones `make check` leaves

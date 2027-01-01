@@ -237,11 +237,11 @@ A board's memory has these lengths since its sound is emulated, so that an older
 `LengthMismatch`: `vram` 1,055 for mapper 5, 132 for 19, 4,116 for 24 and 26, 4,129 for 69 and 4,226 for 85.
 States of other boards are as they were, and so is the format's version.
 
-## State Hash (`crates/search`)
+## State Hash (`crates/hash`)
 
-`search::hash128(bytes)` computes **MurmurHash3_x64_128** (Austin Appleby,
+`hash::murmur3::hash128(bytes)` computes **MurmurHash3_x64_128** (Austin Appleby,
 2011, seed `0`, SMHasher verification checksum `0x6384BA69`). That it does so for every
-input is proved against [`Murmur.antt`](../crates/search/specs/Murmur.antt).
+input is proved against [`Murmur3.antt`](../crates/hash/specs/Murmur3.antt).
 
 It is a fast, **non-cryptographic** 128-bit hash for in-memory hash tables.
 Two distinct keys can collide. An exhaustive search MUST compare the full key

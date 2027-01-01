@@ -97,11 +97,12 @@ the ones listed.
 | `crates/apu` | The 2A03's sound channels, frame counter and DMC | |
 | `crates/nes` | The console: clocks, bus decoding, open bus, RAM, DMA, controller ports, and `cycle` | all of the above |
 | `crates/quick` | `run_frame` once more, by whole blocks of instructions, with the picture and sound chips catching up later: proved to be the one of `crates/nes` | `cart`, `cpu`, `ppu`, `apu`, `nes` |
+| `crates/hash` | SHA-256 and MD5, which name files, and MurmurHash3, which names states in a table | |
 | `crates/movie` | Input movies (`.rnm` and FM2) and exact rational time arithmetic | |
-| `crates/search` | What a search needs beyond the machine: full-key state deduplication (`SeenTable`), search trees, beam heaps | |
-| `crates/exact` | Verified single-frame exhaustive BFS solver, edge-replaying certificate checker, prefix replay, and per-cycle input reduction | `cart`, `cpu`, `ppu`, `apu`, `nes`, `search` |
+| `crates/search` | What a search needs beyond the machine: full-key state deduplication (`SeenTable`), search trees, beam heaps | `hash` |
+| `crates/exact` | Verified single-frame exhaustive BFS solver, edge-replaying certificate checker, prefix replay, and per-cycle input reduction | `cart`, `cpu`, `ppu`, `apu`, `nes`, `hash`, `search` |
 | `crates/lift` | The lifted machine **L**, proved abstract interpreter, Theorem `R1` console reduction, RLFT v1/v2/v3 certificate checker (`R3`), and `--joint` contract-book verifier | `cart`, `cpu`, `ppu`, `apu`, `nes`, `movie` |
-| `src/` | The `ratnes` program: files, the command line, traces, pictures, sound, movies, search, `pipe`, `serve` | `cart`, `nes`, `quick`, `movie`, `search`, `exact` |
+| `src/` | The `ratnes` program: files, the command line, traces, pictures, sound, movies, search, `pipe`, `serve` | `cart`, `nes`, `quick`, `hash`, `movie`, `search`, `exact` |
 
 Standalone verification harnesses and tools live under `tools/` (including `tools/liftcheck`,
 which drives `crates/lift`, and the untrusted C exploration/measurement tools under `tools/lift/`).
@@ -162,7 +163,7 @@ layers:
    bad index or an overflow aborts instead of corrupting memory, and the checked build proves the
    program memory safe. Hardware behaviour is pinned by test ROMs and per-cycle CPU traces
    ([properties.md](properties.md)).
-2. **Totality.** Every function across all ten machine crates is proved `#![total]` (`0 #[partial]`,
+2. **Totality.** Every function across all eleven machine crates is proved `#![total]` (`0 #[partial]`,
    `0` axioms): `cycle` never panics and always returns for every state, cartridge, and input, and
    `run_frame` always terminates.
 3. **Functional specifications and game reductions.** Each crate's `specs/` folder writes its

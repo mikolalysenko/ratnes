@@ -3,9 +3,10 @@
 The last write and the second controller's Start latch both depend on the
 OAM alignment cycle. The command-line checks use the default launch.
 The driver boots through `Nes::power_on` with each `get_first`, `dot_offset`
-and `alignment`, so `get_first = true` is the APU clocked once
-(`Apu::power_on_with_phase`, the launch `R1Power.power` uses), never the
-power-on APU with only `odd_cycle` flipped.
+and `alignment`, so `get_first = true` is the APU clocked once, with the frame
+counter where a reset on a GET cycle puts it (`Apu::power_on_with_phase`, the
+launch `R1Power.power` uses), never the power-on APU with only `odd_cycle`
+flipped.
 https://www.nesdev.org/wiki/DMA
 https://www.nesdev.org/wiki/Standard_controller
 https://www.nesdev.org/wiki/PPU_frame_timing
@@ -141,10 +142,11 @@ def boot_row(get, dot_offset, alignment):
     # The machine as `Nes::power_on` leaves it, before its first cycle. The
     # APU (odd_cycle, frame.cycle, dmc.timer_counter) is the power-on APU,
     # (false, 0, 1023), clocked once when the first cycle is a GET: the parity
-    # flips, the frame counter counts one cycle, and the DMC timer counts
-    # down (`Apu::power_on_with_phase`, spec `apu_power_on_phase`). Then
-    # the clock's `ppu_wait` and the PPU's scanline and dot.
-    apu = (True, 1, 1022) if get else (False, 0, 1023)
+    # flips and the DMC timer counts down. The frame counter then stands at 2,
+    # as after a reset (`Apu::power_on_with_phase`, spec `apu_power_on_phase`;
+    # docs/pinning.md, "What a reset leaves of the APU"). Then the clock's
+    # `ppu_wait` and the PPU's scanline and dot.
+    apu = (True, 2, 1022) if get else (False, 0, 1023)
     fields = apu + (first_wait(alignment), 0, lead_dots(dot_offset))
     text = " ".join(str(f).lower() for f in fields)
     return f"boot {str(get).lower()} {dot_offset} {alignment} {text}"

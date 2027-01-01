@@ -676,7 +676,7 @@ def check_readme(issues, root, m):
     check_regex(
         issues, rel, text, "footnote crates count",
         r"every function across all (\w+) machine crates",
-        {7: "seven", 8: "eight", 9: "nine", 10: "ten"}.get(m["crates.count"], str(m["crates.count"])),
+        {7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven"}.get(m["crates.count"], str(m["crates.count"])),
     )
     check_regex(issues, rel, text, "footnote fns", r"machine crates \(`([\d,]+)` functions", fmt_int(m["crates.fns"]))
     check_regex(issues, rel, text, "footnote partial", r"functions, `(\d+ #\[partial\])`", f"{m['crates.partial']} #[partial]")
@@ -758,7 +758,7 @@ def check_comparison(issues, root, m):
 def check_properties(issues, root, m):
     rel = "docs/properties.md"
     text = read_text(os.path.join(root, rel))
-    for cname in ("cpu", "apu", "cart", "movie", "ppu", "nes", "quick", "search", "exact", "lift"):
+    for cname in ("cpu", "apu", "cart", "movie", "ppu", "nes", "quick", "hash", "search", "exact", "lift"):
         if f"crate.{cname}.fns" not in m:
             continue
         check_regex(
@@ -824,6 +824,11 @@ def check_svg(issues, root, m):
     )
     check_regex(issues, rel, text, "verdict ROMs", r"Verdict ROMs: (\d+/\d+) judged", f"{m['verdict.pass']}/{m['verdict.judged']}")
     check_regex(issues, rel, text, "legend partial", r">(\d+ #\[partial\])</text>", f"{m['crates.partial']} #[partial]")
+    check_regex(
+        issues, rel, text, "footer ensures",
+        r"All \d+ crates proved total in CI \(([\d,]+ fns with [\d,]+) ensures clauses\)",
+        f"{fmt_int(m['crates.ensures_fns'])} fns with {fmt_int(m['crates.ensures_clauses'])}",
+    )
     for cname in sorted(k.split(".")[1] for k in m if k.startswith("crate.") and k.endswith(".rt_lines")):
         rt = m[f"crate.{cname}.rt_lines"]
         antt = m[f"crate.{cname}.antt_lines"]
