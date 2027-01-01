@@ -73,8 +73,8 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 153 | 0 |
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 2802 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; base64; the time arithmetic | 94 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 278 | 0 |
-| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 158 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 283 | 0 |
+| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 159 | 0 |
 | `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 530 | 0 |
 | `crates/hash` | SHA-256, MD5 and MurmurHash3 | 15 | 0 |
 | `crates/search` | The table of seen states, the search tree, the beam's heap | 26 | 0 |
@@ -158,8 +158,9 @@ Some other functional facts are proved as well:
 | OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
 | NROM cartridges | No sequence of CPU or PPU accesses changes the board, the ROM, or what a later read of PRG or CHR ROM returns ([`crates/cart/proofs/Theorems.antt`](../crates/cart/proofs/Theorems.antt)). Super Mario Bros. is one |
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
-| `Nes::cycle`, `Nes::cycle_lines`, `Nes::hold_reset` | In a console that runs from power-on, once the PPU has warmed up, its NMI output is the vblank flag gated by its enable bit and nothing else, whatever the program does: the state's own bit `suppress_nmi` can't be seen in it. A state loaded from a file isn't covered ([`crates/nes/specs/SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt)) |
+| `Nes::cycle`, `Nes::cycle_lines`, `Nes::hold_reset` | In a console that runs from power-on, once the PPU has warmed up, its NMI output is the vblank flag gated by its enable bit and nothing else, whatever the program does: the state's own bit `suppress_nmi` can't be seen in it. (On a PAL or Dendy console that is the enable bit as it has got to the output, a few dots after the write.) A state loaded from a file isn't covered ([`crates/nes/specs/SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt)) |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
+| `Ppu::write`, `Ppu::tick` | On an NTSC console the enable bit is that of `$2000` itself. On the others a write to `$2000` leaves the NMI output as it is, and the bit follows after one to three dots ([`crates/ppu/specs/LateBits.antt`](../crates/ppu/specs/LateBits.antt)) |
 
 What is not proved yet: that equal state keys give equal futures in `quick::run_frame` too.
 `Nes::cycle_lines` computes one written function of the console, its outputs, the input and the lines

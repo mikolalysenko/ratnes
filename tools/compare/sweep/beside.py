@@ -11,7 +11,8 @@ trace against ratnes's RAM after the frame's last CPU cycle and after the one be
 
 PLAN is a list of runs: id, rom (.nes, or a .zip with one), pad, trace (path without
 `.ramtrace.gz`), and optionally frames, region, and what a console leaves to chance: get_first,
-dot_offset and alignment (where the clocks stand at power-on; on PAL Mesen's place is alignment 3),
+dot_offset and alignment (where the clocks stand at power-on; on PAL Mesen's place is alignment 3 with dot_offset 1, if Mesen
+starts at 27/8/8/1016),
 reset_point, reset_half (0 or 1: which half of an APU cycle a reset falls in) and reset_dot_offset
 (which dot of a CPU cycle the PPU restarts at). Mesen 2.1.1 restarts both clocks from the same place
 at every reset, wherever they stood: beside its traces that is reset_dot_offset 1 and reset_half 0.
