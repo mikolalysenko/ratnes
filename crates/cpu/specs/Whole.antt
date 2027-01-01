@@ -1,0 +1,665 @@
+-- One cycle of the processor as one written function, for every state, every byte on the bus
+-- and every level of the lines.
+--
+-- `Cpu::clock` (`crates/cpu/src/lib.rt`) ensures in its clause `whole` that the processor after
+-- a cycle is `cpu_cycle` of the processor before it. Its other clauses say what a cycle does in
+-- the words of `CycleStep`, `Live` and `Unofficial`, each for some of the cases, and a few cases
+-- are in none of them: the cycle in which RESET comes, the cycles in which it stays, the first
+-- one after it, and a cycle of an unofficial opcode while an interrupt waits or a line is up.
+-- Here nothing is left out, so equal processors with the same byte and the same lines stay equal
+-- (`crates/nes/specs/EqualFutures.antt` needs just that).
+--
+-- There is one function here for each function of the source, with the same cases in the same
+-- order. What the source matches on is the first argument, so that a case can be picked by
+-- putting a number in its place. For what the cases mean, and where the facts about the
+-- hardware come from, see the source and the specifications above.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use none, some
+from Rattle.cpu.types use
+    Brk, Cpu, Exec, Fetch, Interrupt, Irq, Jammed, Lines, Nmi, Phase, Reset
+from Rattle.cpu.specs.CycleStep use
+    bus_write, core_pins, held_addr_hi, held_crossed, held_irq, held_p, held_pc, held_step,
+    held_vector, rel_target
+from Rattle.cpu.specs.Instructions use
+    decode_official, hi8, lo8, mode_tag, op_tag, pull_s, push_s, u16_of, wrap16_add
+from Rattle.cpu.specs.LiveFacts use abs_cpu
+from Rattle.cpu.specs.Ops use
+    FLAG_B, FLAG_I, FLAG_U, adc_p, adc_value, alr_a, alr_p, anc_a, anc_p, and_value, ane_a, ane_p,
+    arr_a, arr_p, asl_p, asl_value, bit_p, branch_cond, cmp_p, dcp_p, dcp_value, dec_value,
+    eor_value, flag_bit, flag_c, inc_value, isc_a, isc_p, isc_value, las_p, las_val, lax_p, lsr_p,
+    lsr_value, lxa_p, lxa_val, norm_p, ora_value, rla_a, rla_p, rla_value, rol_p, rol_value,
+    ror_p, ror_value, rra_a, rra_p, rra_value, sbc_p, sbc_value, sbx_p, sbx_x, set_nz_p, slo_a,
+    slo_p, slo_value, sre_a, sre_p, sre_value, with_flag
+from Rattle.cpu.specs.Unofficial use
+    clears_rdy_dropped, decode_extra, decode_unofficial, extra_mode_tag, extra_op_tag, jam_step,
+    unoff_mode_tag, unoff_op_tag
+
+-- ---------------------------------------------------------------------------
+-- `decode.rt`: the numbers that the tables have for an opcode
+-- ---------------------------------------------------------------------------
+
+unfoldable pub mode_of : ℕ → ℕ
+mode_of opcode = elim (decode_official opcode) [
+      | some i ↦ mode_tag i.mode i.op
+      | none ↦ elim (decode_unofficial opcode) [
+          | some i ↦ unoff_mode_tag i.mode i.op
+          | none ↦ elim (decode_extra opcode) [
+              | some i ↦ extra_mode_tag i.mode i.op
+              | none ↦ 0
+            ]
+        ]
+    ]
+
+unfoldable pub op_of : ℕ → ℕ
+op_of opcode = elim (decode_official opcode) [
+      | some i ↦ op_tag i.op
+      | none ↦ elim (decode_unofficial opcode) [
+          | some i ↦ unoff_op_tag i.op
+          | none ↦ elim (decode_extra opcode) [
+              | some i ↦ extra_op_tag i.op
+              | none ↦ 0
+            ]
+        ]
+    ]
+
+-- ---------------------------------------------------------------------------
+-- `interrupts.rt`: sampling, polling and the end of an instruction
+-- ---------------------------------------------------------------------------
+
+-- `sample_lines`
+abbrev pub sampled : Lines → Cpu → Cpu
+sampled lines c = record c {
+      nmi_pending = cond (lines.nmi && not c.nmi_prev) true c.nmi_pending;
+      nmi_prev = lines.nmi;
+      irq_line = lines.irq;
+    }
+
+-- `poll`
+abbrev pub polled : Cpu → Cpu
+polled c = record c {
+      run_nmi = c.nmi_pending;
+      run_irq = c.irq_line && not (flag_bit c.p FLAG_I);
+    }
+
+-- `poll_or`
+abbrev pub polled_too : Cpu → Cpu
+polled_too c = record c {
+      run_nmi = cond c.nmi_pending true c.run_nmi;
+      run_irq = cond (c.irq_line && not (flag_bit c.p FLAG_I)) true c.run_irq;
+    }
+
+-- `finish_instruction`
+unfoldable pub finished : Cpu → Cpu
+finished c =
+    let over = record c { run_nmi = false; run_irq = false; seq = record c.seq { step = 0 } } in
+    cond c.run_nmi
+        (record over { nmi_pending = false; phase = Interrupt; int_kind = Nmi; vec_nmi = true })
+        (cond c.run_irq
+            (record over { phase = Interrupt; int_kind = Irq; vec_nmi = false })
+            (record over { phase = Fetch }))
+
+-- ---------------------------------------------------------------------------
+-- `ops.rt`: the operations, by their numbers in `decode.rt`
+-- ---------------------------------------------------------------------------
+
+-- `exec_read_imm_unofficial`
+unfoldable pub imm_op : ℕ → ℕ → Cpu → Cpu
+imm_op op v c =
+    cond (eqb op 15) (record c { a = anc_a c.a v; p = anc_p c.p c.a v })
+    (cond (eqb op 16) (record c { a = alr_a c.a v; p = alr_p c.p c.a v })
+    (cond (eqb op 17)
+        (record c { a = arr_a c.a v (flag_c c.p); p = arr_p c.p c.a v (flag_c c.p) })
+    (cond (eqb op 18)
+        (record c { a = ane_a c.ane_const c.a c.x v; p = ane_p c.ane_const c.p c.a c.x v })
+    (cond (eqb op 19)
+        (record c {
+            a = lxa_val c.lxa_const c.a v;
+            x = lxa_val c.lxa_const c.a v;
+            p = lxa_p c.lxa_const c.p c.a v;
+          })
+    (cond (eqb op 20) (record c { x = sbx_x c.a c.x v; p = sbx_p c.p c.a c.x v })
+        c)))))
+
+-- `exec_read`
+unfoldable pub read_op : ℕ → ℕ → Cpu → Cpu
+read_op op v c =
+    cond (eqb op 0) c
+    (cond (eqb op 1) (record c { a = ora_value c.a v; p = set_nz_p c.p (ora_value c.a v) })
+    (cond (eqb op 2) (record c { a = and_value c.a v; p = set_nz_p c.p (and_value c.a v) })
+    (cond (eqb op 3) (record c { a = eor_value c.a v; p = set_nz_p c.p (eor_value c.a v) })
+    (cond (eqb op 4)
+        (record c { a = adc_value c.a v (flag_c c.p); p = adc_p c.p c.a v (flag_c c.p) })
+    (cond (eqb op 5)
+        (record c { a = sbc_value c.a v (flag_c c.p); p = sbc_p c.p c.a v (flag_c c.p) })
+    (cond (eqb op 6) (record c { p = cmp_p c.p c.a v })
+    (cond (eqb op 7) (record c { p = cmp_p c.p c.x v })
+    (cond (eqb op 8) (record c { p = cmp_p c.p c.y v })
+    (cond (eqb op 9) (record c { p = bit_p c.p c.a v })
+    (cond (eqb op 10) (record c { a = v; p = set_nz_p c.p v })
+    (cond (eqb op 11) (record c { x = v; p = set_nz_p c.p v })
+    (cond (eqb op 12) (record c { y = v; p = set_nz_p c.p v })
+    (cond (eqb op 13) (record c { a = v; x = v; p = lax_p c.p v })
+    (cond (eqb op 14)
+        (record c {
+            a = las_val c.s v;
+            x = las_val c.s v;
+            s = las_val c.s v;
+            p = las_p c.p c.s v;
+          })
+        (imm_op op v c)))))))))))))))
+
+-- `exec_rmw`: the processor, and the byte to write back.
+unfoldable pub rmw_op : ℕ → ℕ → Cpu → Cpu × ℕ
+rmw_op op v c =
+    cond (eqb op 21) (record c { p = asl_p c.p v }, asl_value v)
+    (cond (eqb op 22) (record c { p = rol_p c.p v (flag_c c.p) }, rol_value v (flag_c c.p))
+    (cond (eqb op 23) (record c { p = lsr_p c.p v }, lsr_value v)
+    (cond (eqb op 24) (record c { p = ror_p c.p v (flag_c c.p) }, ror_value v (flag_c c.p))
+    (cond (eqb op 25) (record c { p = set_nz_p c.p (dec_value v) }, dec_value v)
+    (cond (eqb op 26) (record c { p = set_nz_p c.p (inc_value v) }, inc_value v)
+    (cond (eqb op 27) (record c { a = slo_a c.a v; p = slo_p c.p c.a v }, slo_value v)
+    (cond (eqb op 28)
+        (record c { a = rla_a c.a v (flag_c c.p); p = rla_p c.p c.a v (flag_c c.p) },
+         rla_value v (flag_c c.p))
+    (cond (eqb op 29) (record c { a = sre_a c.a v; p = sre_p c.p c.a v }, sre_value v)
+    (cond (eqb op 30)
+        (record c { a = rra_a c.a v (flag_c c.p); p = rra_p c.p c.a v (flag_c c.p) },
+         rra_value v (flag_c c.p))
+    (cond (eqb op 31) (record c { p = dcp_p c.p c.a v }, dcp_value v)
+    (cond (eqb op 32)
+        (record c { a = isc_a c.a v (flag_c c.p); p = isc_p c.p c.a v (flag_c c.p) },
+         isc_value v)
+        (c, v))))))))))))
+
+-- `exec_imp`
+unfoldable pub implied_op : ℕ → Cpu → Cpu
+implied_op op c =
+    cond (eqb op 0) c
+    (cond (eqb op 21) (record c { a = asl_value c.a; p = asl_p c.p c.a })
+    (cond (eqb op 22)
+        (record c { a = rol_value c.a (flag_c c.p); p = rol_p c.p c.a (flag_c c.p) })
+    (cond (eqb op 23) (record c { a = lsr_value c.a; p = lsr_p c.p c.a })
+    (cond (eqb op 24)
+        (record c { a = ror_value c.a (flag_c c.p); p = ror_p c.p c.a (flag_c c.p) })
+    (cond (eqb op 41) (record c { x = dec_value c.x; p = set_nz_p c.p (dec_value c.x) })
+    (cond (eqb op 42) (record c { y = dec_value c.y; p = set_nz_p c.p (dec_value c.y) })
+    (cond (eqb op 43) (record c { x = inc_value c.x; p = set_nz_p c.p (inc_value c.x) })
+    (cond (eqb op 44) (record c { y = inc_value c.y; p = set_nz_p c.p (inc_value c.y) })
+    (cond (eqb op 45) (record c { x = c.a; p = set_nz_p c.p c.a })
+    (cond (eqb op 46) (record c { y = c.a; p = set_nz_p c.p c.a })
+    (cond (eqb op 47) (record c { x = c.s; p = set_nz_p c.p c.s })
+    (cond (eqb op 48) (record c { a = c.x; p = set_nz_p c.p c.x })
+    (cond (eqb op 49) (record c { s = c.x })
+    (cond (eqb op 50) (record c { a = c.y; p = set_nz_p c.p c.y })
+    (cond (eqb op 51) (record c { p = with_flag c.p 1 false })
+    (cond (eqb op 52) (record c { p = with_flag c.p 8 false })
+    (cond (eqb op 53) (record c { p = with_flag c.p 4 false })
+    (cond (eqb op 54) (record c { p = with_flag c.p 64 false })
+    (cond (eqb op 55) (record c { p = with_flag c.p 1 true })
+    (cond (eqb op 56) (record c { p = with_flag c.p 8 true })
+    (cond (eqb op 57) (record c { p = with_flag c.p 4 true })
+        c)))))))))))))))))))))
+
+-- `branch_taken`
+unfoldable pub branch_taken : ℕ → ℕ → Bool
+branch_taken op p = branch_cond op p
+
+-- `store_val`
+abbrev pub stored_byte : ℕ → Cpu → ℕ
+stored_byte op c =
+    cond (eqb op 33) c.a (cond (eqb op 34) c.x (cond (eqb op 35) c.y
+        (cond (eqb op 36) (bit_and c.a c.x) 0)))
+
+-- What the four unstable stores write, and the page that they write to: the value `v` of the
+-- registers, with the page above `hi` masked in unless RDY has kept it out.
+abbrev pub masked_store : ℕ → ℕ → Bool → Cpu → Cpu
+masked_store v hi crossed c =
+    let up = (hi + 1) % 256 in
+    let w = cond c.rdy_dropped v (bit_and v up) in
+    record c { rdy_dropped = false; «data» = w; addr_hi = cond crossed (bit_and w up) hi }
+
+-- `prepare_indexed_store`
+unfoldable pub store_op : ℕ → ℕ → Bool → Cpu → Cpu
+store_op op hi crossed c =
+    cond (eqb op 37) (masked_store (bit_and c.a c.x) hi crossed c)
+    (cond (eqb op 38) (masked_store c.y hi crossed c)
+    (cond (eqb op 39) (masked_store c.x hi crossed c)
+    (cond (eqb op 40)
+        (record (masked_store (bit_and c.a c.x) hi crossed c) { s = bit_and c.a c.x })
+        (record c {
+            rdy_dropped = false;
+            «data» = stored_byte op c;
+            addr_hi = cond crossed ((hi + 1) % 256) hi;
+          }))))
+
+-- ---------------------------------------------------------------------------
+-- `modes.rt`: the cycles of an instruction, by its addressing mode
+-- ---------------------------------------------------------------------------
+
+abbrev pub to_step : ℕ → Cpu → Cpu
+to_step n c = record c { seq = record c.seq { step = n } }
+
+-- The bytes that follow the opcode.
+abbrev pub took_low : ℕ → Cpu → Cpu
+took_low d c = to_step 2 (record c { addr_lo = d; pc = wrap16_add c.pc 1 })
+
+abbrev pub took_high : ℕ → Cpu → Cpu
+took_high d c = to_step 3 (record c { addr_hi = d; pc = wrap16_add c.pc 1 })
+
+abbrev pub took_pointer : ℕ → Cpu → Cpu
+took_pointer d c = to_step 2 (record c { ptr = d; pc = wrap16_add c.pc 1 })
+
+-- The low byte with an index on it, the high byte, and whether the sum runs into the next page.
+abbrev pub took_page : ℕ → ℕ → Cpu → Cpu
+took_page index d c = record c {
+      addr_lo = (c.addr_lo + index) % 256;
+      addr_hi = d;
+      crossed = ltb 255 (c.addr_lo + index);
+    }
+
+abbrev pub next_page : Cpu → Cpu
+next_page c = record c { addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi }
+
+-- A read-modify-write keeps the byte, then works on it.
+abbrev pub took_byte : ℕ → ℕ → Cpu → Cpu
+took_byte n d c = to_step n (record c { «data» = d })
+
+abbrev pub changed : ℕ → Cpu → Cpu
+changed n c =
+    let o = rmw_op c.seq.op c.data c in
+    to_step n (record o.0 { «data» = o.1 })
+
+-- The last cycle of most instructions.
+abbrev pub ended : Cpu → Cpu
+ended c = finished (polled c)
+
+abbrev pub ended_read : ℕ → Cpu → Cpu
+ended_read d c = finished (read_op c.seq.op d (polled c))
+
+unfoldable pub zp_r : ℕ → ℕ → Cpu → Cpu
+zp_r step d c = cond (eqb step 1) (took_low d c) (ended_read d c)
+
+unfoldable pub zp_w : ℕ → ℕ → Cpu → Cpu
+zp_w step d c = cond (eqb step 1) (took_low d c) (ended c)
+
+unfoldable pub zp_rmw : ℕ → ℕ → Cpu → Cpu
+zp_rmw step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_byte 3 d c)
+    (cond (eqb step 3) (changed 4 c)
+        (ended c)))
+
+-- `zpi_index`
+abbrev pub zpi_index : Cpu → ℕ
+zpi_index c = cond (eqb c.seq.mode 8 || eqb c.seq.mode 9) c.y c.x
+
+unfoldable pub zpi_r : ℕ → ℕ → Cpu → Cpu
+zpi_r step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (to_step 3 (record c { addr_lo = (c.addr_lo + zpi_index c) % 256 }))
+        (ended_read d c))
+
+unfoldable pub zpi_w : ℕ → ℕ → Cpu → Cpu
+zpi_w step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (to_step 3 (record c { addr_lo = (c.addr_lo + zpi_index c) % 256 }))
+        (ended c))
+
+unfoldable pub zpi_rmw : ℕ → ℕ → Cpu → Cpu
+zpi_rmw step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (to_step 3 (record c { addr_lo = (c.addr_lo + c.x) % 256 }))
+    (cond (eqb step 3) (took_byte 4 d c)
+    (cond (eqb step 4) (changed 5 c)
+        (ended c))))
+
+unfoldable pub abs_r : ℕ → ℕ → Cpu → Cpu
+abs_r step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_high d c)
+        (ended_read d c))
+
+unfoldable pub abs_w : ℕ → ℕ → Cpu → Cpu
+abs_w step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_high d c)
+        (ended c))
+
+unfoldable pub abs_rmw : ℕ → ℕ → Cpu → Cpu
+abs_rmw step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_high d c)
+    (cond (eqb step 3) (took_byte 4 d c)
+    (cond (eqb step 4) (changed 5 c)
+        (ended c))))
+
+-- `abi_index`
+abbrev pub abi_index : Cpu → ℕ
+abi_index c = cond (eqb c.seq.mode 16 || eqb c.seq.mode 17 || eqb c.seq.mode 18) c.y c.x
+
+abbrev pub took_indexed : ℕ → Cpu → Cpu
+took_indexed d c = to_step 3 (record (took_page (abi_index c) d c) { pc = wrap16_add c.pc 1 })
+
+unfoldable pub abi_r : ℕ → ℕ → Cpu → Cpu
+abi_r step d c =
+    cond (eqb step 0) (to_step 4 c)
+    (cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_indexed d c)
+    (cond (eqb step 3)
+        (cond c.crossed
+            (to_step 4 (record c { addr_hi = (c.addr_hi + 1) % 256 }))
+            (ended_read d c))
+        (ended_read d c))))
+
+unfoldable pub abi_w : ℕ → ℕ → Cpu → Cpu
+abi_w step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_indexed d c)
+    (cond (eqb step 3) (to_step 4 (store_op c.seq.op c.addr_hi c.crossed c))
+        (ended c)))
+
+unfoldable pub abi_rmw : ℕ → ℕ → Cpu → Cpu
+abi_rmw step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_indexed d c)
+    (cond (eqb step 3) (to_step 4 (next_page c))
+    (cond (eqb step 4) (took_byte 5 d c)
+    (cond (eqb step 5) (changed 6 c)
+        (ended c)))))
+
+abbrev pub indexed_pointer : Cpu → Cpu
+indexed_pointer c = to_step 3 (record c { ptr = (c.ptr + c.x) % 256 })
+
+unfoldable pub izx_r : ℕ → ℕ → Cpu → Cpu
+izx_r step d c =
+    cond (eqb step 1) (took_pointer d c)
+    (cond (eqb step 2) (indexed_pointer c)
+    (cond (eqb step 3) (to_step 4 (record c { addr_lo = d }))
+    (cond (eqb step 4) (to_step 5 (record c { addr_hi = d }))
+        (ended_read d c))))
+
+unfoldable pub izx_w : ℕ → ℕ → Cpu → Cpu
+izx_w step d c =
+    cond (eqb step 1) (took_pointer d c)
+    (cond (eqb step 2) (indexed_pointer c)
+    (cond (eqb step 3) (to_step 4 (record c { addr_lo = d }))
+    (cond (eqb step 4) (to_step 5 (record c { addr_hi = d }))
+        (ended c))))
+
+unfoldable pub izx_rmw : ℕ → ℕ → Cpu → Cpu
+izx_rmw step d c =
+    cond (eqb step 1) (took_pointer d c)
+    (cond (eqb step 2) (indexed_pointer c)
+    (cond (eqb step 3) (to_step 4 (record c { addr_lo = d }))
+    (cond (eqb step 4) (to_step 5 (record c { addr_hi = d }))
+    (cond (eqb step 5) (took_byte 6 d c)
+    (cond (eqb step 6) (changed 7 c)
+        (ended c))))))
+
+unfoldable pub izy_r : ℕ → ℕ → Cpu → Cpu
+izy_r step d c =
+    cond (eqb step 0) (to_step 5 c)
+    (cond (eqb step 1) (took_pointer d c)
+    (cond (eqb step 2) (to_step 3 (record c { addr_lo = d }))
+    (cond (eqb step 3) (to_step 4 (took_page c.y d c))
+    (cond (eqb step 4)
+        (cond c.crossed
+            (to_step 5 (record c { addr_hi = (c.addr_hi + 1) % 256 }))
+            (ended_read d c))
+        (ended_read d c)))))
+
+unfoldable pub izy_w : ℕ → ℕ → Cpu → Cpu
+izy_w step d c =
+    cond (eqb step 1) (took_pointer d c)
+    (cond (eqb step 2) (to_step 3 (record c { addr_lo = d }))
+    (cond (eqb step 3) (to_step 4 (took_page c.y d c))
+    (cond (eqb step 4) (to_step 5 (store_op c.seq.op c.addr_hi c.crossed c))
+        (ended c))))
+
+unfoldable pub izy_rmw : ℕ → ℕ → Cpu → Cpu
+izy_rmw step d c =
+    cond (eqb step 1) (took_pointer d c)
+    (cond (eqb step 2) (to_step 3 (record c { addr_lo = d }))
+    (cond (eqb step 3) (to_step 4 (took_page c.y d c))
+    (cond (eqb step 4) (to_step 5 (next_page c))
+    (cond (eqb step 5) (took_byte 6 d c)
+    (cond (eqb step 6) (changed 7 c)
+        (ended c))))))
+
+-- The target of a branch, first with the page of the next instruction.
+abbrev pub branched : Cpu → Cpu
+branched c =
+    let target = rel_target c.pc c.data in
+    let there = record c { addr_hi = hi8 target; pc = u16_of (lo8 target) (hi8 c.pc) } in
+    cond (eqb (hi8 target) (hi8 c.pc)) (finished there) (to_step 3 there)
+
+unfoldable pub rel_clock : ℕ → ℕ → Cpu → Cpu
+rel_clock step d c =
+    cond (eqb step 1)
+        (let next = record (polled c) { pc = wrap16_add c.pc 1 } in
+         cond (branch_taken c.seq.op c.p) (took_byte 2 d next) (finished next))
+    (cond (eqb step 2) (branched c)
+        (finished (record (polled_too c) { pc = u16_of (lo8 c.pc) c.addr_hi })))
+
+unfoldable pub jmp_clock : ℕ → ℕ → Cpu → Cpu
+jmp_clock step d c =
+    cond (eqb step 1) (took_low d c)
+        (finished (record (polled c) { pc = u16_of c.addr_lo d }))
+
+unfoldable pub jmp_ind_clock : ℕ → ℕ → Cpu → Cpu
+jmp_ind_clock step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (took_high d c)
+    (cond (eqb step 3) (took_byte 4 d (record c { addr_lo = (c.addr_lo + 1) % 256 }))
+        (finished (record (polled c) { pc = u16_of c.data d }))))
+
+unfoldable pub jsr_clock : ℕ → ℕ → Cpu → Cpu
+jsr_clock step d c =
+    cond (eqb step 1) (took_low d c)
+    (cond (eqb step 2) (to_step 3 c)
+    (cond (eqb step 3 || eqb step 4) (to_step (c.seq.step + 1) (record c { s = push_s c.s }))
+        (finished (record (polled c) { pc = u16_of c.addr_lo d }))))
+
+unfoldable pub rts_clock : ℕ → ℕ → Cpu → Cpu
+rts_clock step d c =
+    cond (eqb step 1) (to_step 2 c)
+    (cond (eqb step 2) (to_step 3 (record c { s = pull_s c.s }))
+    (cond (eqb step 3) (to_step 4 (record c { addr_lo = d; s = pull_s c.s }))
+    (cond (eqb step 4) (to_step 5 (record c { pc = u16_of c.addr_lo d }))
+        (finished (record (polled c) { pc = wrap16_add c.pc 1 })))))
+
+unfoldable pub rti_clock : ℕ → ℕ → Cpu → Cpu
+rti_clock step d c =
+    cond (eqb step 1) (to_step 2 c)
+    (cond (eqb step 2) (to_step 3 (record c { s = pull_s c.s }))
+    (cond (eqb step 3) (to_step 4 (record c { p = norm_p d; s = pull_s c.s }))
+    (cond (eqb step 4) (to_step 5 (record c { addr_lo = d; s = pull_s c.s }))
+        (finished (record (polled c) { pc = u16_of c.addr_lo d })))))
+
+unfoldable pub push_clock : ℕ → ℕ → Cpu → Cpu
+push_clock step d c =
+    cond (eqb step 1)
+        (to_step 2 (record c {
+            «data» = cond (eqb c.seq.op 59)
+              (with_flag (with_flag c.p FLAG_U true) FLAG_B true) c.a;
+          }))
+        (finished (record (polled c) { s = push_s c.s }))
+
+unfoldable pub pull_clock : ℕ → ℕ → Cpu → Cpu
+pull_clock step d c =
+    cond (eqb step 1) (to_step 2 c)
+    (cond (eqb step 2) (to_step 3 (record c { s = pull_s c.s }))
+        (finished (cond (eqb c.seq.op 61)
+            (record (polled c) { p = norm_p d })
+            (record (polled c) { a = d; p = set_nz_p c.p d }))))
+
+unfoldable pub special_clock : ℕ → ℕ → Cpu → Cpu
+special_clock mode d c =
+    cond (eqb mode 25) (rel_clock c.seq.step d c)
+    (cond (eqb mode 26) (jmp_clock c.seq.step d c)
+    (cond (eqb mode 27) (jmp_ind_clock c.seq.step d c)
+    (cond (eqb mode 28) (jsr_clock c.seq.step d c)
+    (cond (eqb mode 29) (rts_clock c.seq.step d c)
+    (cond (eqb mode 30) (rti_clock c.seq.step d c)
+    (cond (eqb mode 31) (push_clock c.seq.step d c)
+        (pull_clock c.seq.step d c)))))))
+
+-- `exec_clock`
+unfoldable pub exec_cycle : ℕ → ℕ → Cpu → Cpu
+exec_cycle mode d c =
+    cond (eqb mode 0) (finished (implied_op c.seq.op (polled c)))
+    (cond (eqb mode 1)
+        (finished (read_op c.seq.op d (record (polled c) { pc = wrap16_add c.pc 1 })))
+    (cond (eqb mode 2) (zp_r c.seq.step d c)
+    (cond (eqb mode 3) (zp_w c.seq.step d c)
+    (cond (eqb mode 4) (zp_rmw c.seq.step d c)
+    (cond (eqb mode 5 || eqb mode 8) (zpi_r c.seq.step d c)
+    (cond (eqb mode 6 || eqb mode 9) (zpi_w c.seq.step d c)
+    (cond (eqb mode 7) (zpi_rmw c.seq.step d c)
+    (cond (eqb mode 10) (abs_r c.seq.step d c)
+    (cond (eqb mode 11) (abs_w c.seq.step d c)
+    (cond (eqb mode 12) (abs_rmw c.seq.step d c)
+    (cond (eqb mode 13 || eqb mode 16) (abi_r c.seq.step d c)
+    (cond (eqb mode 14 || eqb mode 17) (abi_w c.seq.step d c)
+    (cond (eqb mode 15 || eqb mode 18) (abi_rmw c.seq.step d c)
+    (cond (eqb mode 19) (izx_r c.seq.step d c)
+    (cond (eqb mode 20) (izx_w c.seq.step d c)
+    (cond (eqb mode 21) (izx_rmw c.seq.step d c)
+    (cond (eqb mode 22) (izy_r c.seq.step d c)
+    (cond (eqb mode 23) (izy_w c.seq.step d c)
+    (cond (eqb mode 24) (izy_rmw c.seq.step d c)
+        (special_clock mode d c))))))))))))))))))))
+
+-- ---------------------------------------------------------------------------
+-- `interrupts.rt`: the cycles of BRK, IRQ, NMI and RESET, and of a jam
+-- ---------------------------------------------------------------------------
+
+abbrev pub pushed : Lines → Cpu → Cpu
+pushed lines c = sampled lines (record c { s = push_s c.s })
+
+-- `int_clock`
+unfoldable pub int_cycle : ℕ → ℕ → Lines → Cpu → Cpu
+int_cycle step d lines c =
+    cond (eqb step 0) (to_step 1 (sampled lines c))
+    (cond (eqb step 1)
+        (to_step 2 (sampled lines (record c {
+            pc = elim c.int_kind [ Brk ↦ wrap16_add c.pc 1 | _ ↦ c.pc ];
+          })))
+    (cond (eqb step 2) (to_step 3 (pushed lines c))
+    (cond (eqb step 3)
+        (to_step 4 (record (pushed lines c) {
+            vec_nmi = elim c.int_kind [
+              Reset ↦ c.vec_nmi
+            | _ ↦ cond (pushed lines c).nmi_pending true c.vec_nmi
+            ];
+            nmi_pending = false;
+          }))
+    (cond (eqb step 4) (to_step 5 (pushed lines c))
+    (cond (eqb step 5)
+        (to_step 6 (sampled lines (record c { addr_lo = d; p = with_flag c.p FLAG_I true })))
+        (finished (record (sampled lines (record c { pc = u16_of c.addr_lo d })) {
+            run_nmi = eqb step 7 && c.nmi_pending;
+            run_irq = false;
+          })))))))
+
+-- `jam_clock`
+abbrev pub jam_cycle : Lines → Cpu → Cpu
+jam_cycle lines c = to_step (jam_step c.seq.step) (sampled lines c)
+
+-- ---------------------------------------------------------------------------
+-- `hold.rt` and `hold_vector`: a read that RDY holds
+-- ---------------------------------------------------------------------------
+
+-- `hold_irq`, with `was` the request seen at the end of the cycle before.
+abbrev pub irq_held : Bool → Cpu → Cpu
+irq_held was c =
+    let m = c.seq.mode in
+    let s = c.seq.step in
+    record c {
+      p = held_p m c.seq.op s c.crossed c.p;
+      irq_line = held_irq m c.seq.op s c.crossed c.p was c.irq_line;
+    }
+
+-- `hold_exec`
+abbrev pub exec_held : Cpu → Cpu
+exec_held c =
+    let m = c.seq.mode in
+    let s = c.seq.step in
+    record c {
+      pc = held_pc m s c.data c.addr_hi c.pc;
+      seq = record c.seq { step = held_step m s c.crossed };
+      addr_hi = held_addr_hi m c.seq.op s c.a c.x c.y c.addr_hi c.crossed;
+      crossed = held_crossed m s c.crossed;
+      rdy_dropped = cond (clears_rdy_dropped m s) true c.rdy_dropped;
+    }
+
+-- `hold_vector`
+abbrev pub vector_held : Cpu → Cpu
+vector_held c = record c {
+      seq = record c.seq {
+        step = elim c.phase [ Interrupt ↦ held_vector c.seq.step | _ ↦ c.seq.step ];
+      };
+    }
+
+-- ---------------------------------------------------------------------------
+-- `Cpu::clock`
+-- ---------------------------------------------------------------------------
+
+-- RESET has come: the processor starts its sequence, whatever it was doing.
+abbrev pub restarted : Lines → Cpu → Cpu
+restarted lines c = sampled lines (record c {
+      phase = Interrupt;
+      int_kind = Reset;
+      vec_nmi = false;
+      seq = record c.seq { step = 0 };
+      run_nmi = false;
+      run_irq = false;
+      rdy_dropped = false;
+    })
+
+abbrev pub held_cycle : Phase → Lines → Cpu → Cpu
+held_cycle phase lines c = elim phase [
+      | Fetch ↦ vector_held (sampled lines c)
+      | Exec ↦ exec_held (irq_held c.irq_line (sampled lines c))
+      | Interrupt ↦ vector_held (sampled lines c)
+      | Jammed ↦ vector_held (sampled lines c)
+    ]
+
+-- The opcode is on the bus.
+abbrev pub fetched : ℕ → Cpu → Cpu
+fetched d c =
+    let next = record c {
+      opcode = d;
+      seq = record c.seq { mode = mode_of d; op = op_of d; step = 1 };
+      pc = wrap16_add c.pc 1;
+      rdy_dropped = false;
+    } in
+    cond (eqb (mode_of d) 33)
+        (record next { phase = Interrupt; int_kind = Brk; vec_nmi = false })
+        (cond (eqb (mode_of d) 34)
+            (record next { phase = Jammed })
+            (record next { phase = Exec }))
+
+abbrev pub granted_cycle : Phase → ℕ → Lines → Cpu → Cpu
+granted_cycle phase d lines c = elim phase [
+      | Fetch ↦ sampled lines (fetched d c)
+      | Exec ↦ sampled lines (exec_cycle c.seq.mode d c)
+      | Interrupt ↦ int_cycle c.seq.step d lines c
+      | Jammed ↦ jam_cycle lines c
+    ]
+
+-- A cycle in which RESET comes (`edge`), and otherwise one in which RDY holds a read (`halted`)
+-- or not.
+abbrev pub cycle_when : Bool → Bool → Cpu → ℕ → Lines → Cpu
+cycle_when edge halted c d lines =
+    let now = record c { reset_prev = lines.reset } in
+    cond edge (restarted lines now)
+        (cond halted (held_cycle c.phase lines now) (granted_cycle c.phase d lines now))
+
+unfoldable pub cpu_cycle : Cpu → ℕ → Lines → Cpu
+cpu_cycle c d lines =
+    cycle_when (lines.reset && not c.reset_prev)
+        (not lines.rdy && not (bus_write (core_pins (abs_cpu c)))) c d lines
