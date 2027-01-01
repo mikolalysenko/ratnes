@@ -3,10 +3,10 @@
 -- random number meanwhile. A round changes registers, flags, latches and memory
 -- as its instructions do one by one (`Went` in `BlockStage`).
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, set
-from std.Bool use cond, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Logic use ◌⊎◌
 from std.Option use some
@@ -15,7 +15,7 @@ from Rattle.cpu.types use block-Map as Map, block-Regs as Regs
 from Rattle.cpu.specs.Block use Env, calm, env
 from Rattle.cpu.specs.BlockStage use Fine, Went
 from Rattle.cpu.specs.CycleStep use is_official_opcode
-from Rattle.cpu.specs.Ops use adc_p, set_nz_p, with_flag
+from Rattle.cpu.specs.Ops use adc_carry, adc_p, adc_value, flag_c, set_nz_p, with_flag
 
 -- The 36 bytes of the program from `pc` on are in one page of ROM, from `at` on,
 -- and plain.
@@ -45,13 +45,19 @@ Stirred env stop r0 ram0 r1 ram1 =
     × (Fine r1 × (r1.code < 256))
     × (calm env.map.irq r1.p ≡ true)
     × (r0.t < r1.t → is_official_opcode r1.code ≡ true)
-    × (r1.changed ≡ false → (r1 ≡ r0) × (ram1 ≡ ram0))
+    × (r1.changed ≡ false → (r0.changed ≡ false) × (ram1 ≡ ram0))
 
 -- The same for a program that lies at `at` in `prg`, wherever the map has it.
 abbrev pub StirredAt : List ℕ → ℕ → ℕ → Regs → List ℕ → Regs → List ℕ → Type 0
 StirredAt prg at stop r0 ram0 r1 ram1 =
     (map : Map) → Lies (env prg map) r0.pc at → calm map.irq r0.p ≡ true
     → Stirred (env prg map) stop r0 ram0 r1 ram1
+
+-- The same for a loop that doesn't touch work RAM.
+abbrev pub StirredRegs : List ℕ → ℕ → ℕ → Regs → Regs → Type 0
+StirredRegs prg at stop r0 r1 =
+    (map : Map) (ram : List ℕ) → Lies (env prg map) r0.pc at → calm map.irq r0.p ≡ true
+    → Stirred (env prg map) stop r0 ram r1 ram
 
 -- ---------------------------------------------------------------------------
 -- A counter
@@ -231,3 +237,73 @@ Calling env stop r0 ram0 x k five v t =
       ⊎ ((r0.t < t) × (v ≡ (five + k) % 256)
         × ((wram : List ℕ)
           → Went env r0 ram0 wram (fived r0 five k t) (fived_ram ram0 r0.pc r0.s x v) wram 0)))
+
+-- ---------------------------------------------------------------------------
+-- A delay loop
+-- ---------------------------------------------------------------------------
+
+-- `dey; bne back` or `dex; bne back`, from `pc` on, in 5 cycles:
+--   88 D0 FD   or   CA D0 FD
+abbrev pub Delays : List ℕ → ℕ → ℕ → ℕ → Type 0
+Delays prg at pc first =
+    ((first ≡ 136) ⊎ (first ≡ 202))
+    × (get_elem? prg at ≡ some first)
+    × (get_elem? prg (at + 1) ≡ some 208)
+    × (get_elem? prg (at + 2) ≡ some 253)
+    × ((pc + 3) / 256 ≡ pc / 256)
+
+-- The registers after rounds of `delay`, in front of cycle `t`: the last
+-- decrement left `v` in Y (if `first` is 136) or X (otherwise).
+abbrev pub delayed : Regs → ℕ → ℕ → ℕ → Regs
+delayed r first v t = record r {
+  x = cond (eqb first 136) r.x v;
+  y = cond (eqb first 136) v r.y;
+  p = set_nz_p r.p v;
+  «data» = 253;
+  addr_hi = r.pc / 256;
+  code = 208;
+  last = r.pc + 3;
+  t = t;
+}
+
+-- ---------------------------------------------------------------------------
+-- An adding loop
+-- ---------------------------------------------------------------------------
+
+-- `lda y; adc x; sta x; jmp back`, from `pc` on, in 12 cycles:
+--   A5 y 65 x | 85 | x 4C lo hi
+abbrev pub Adds : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Adds prg at pc x y =
+    Four prg at 0 (6619301 + y * 256 + x * 16777216)
+    × (get_elem? prg (at + 4) ≡ some 133)
+    × Four prg at 5 (19456 + x + pc * 65536)
+
+-- The registers after rounds of `add`, in front of cycle `t`: the last `adc`
+-- added `v` and carry `c` to `by`.
+abbrev pub added : Regs → ℕ → ℕ → Bool → ℕ → Regs
+added r by v c t = record r {
+  a = adc_value by v c;
+  p = adc_p r.p by v c;
+  addr_lo = r.pc % 256;
+  code = 76;
+  t = t;
+  last = r.pc + 8;
+  changed = true;
+}
+
+-- What holds in front of each round in `add`: `i - 1` rounds have run, leaving
+-- `v` at `x` and carry `c`.
+abbrev pub Adding :
+    List ℕ → ℕ → Regs → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Adding prg at r0 ram0 x by rounds i v c =
+    (v < 256) × (c < 2) × (1 ≤ i) × (i ≤ rounds)
+    × (((i ≡ 1) × (get_elem? ram0 x ≡ some v) × (eqb c 1 ≡ flag_c r0.p))
+      ⊎ ((1 < i)
+        × (vp : ℕ) × (cp : Bool)
+        × (v ≡ adc_value by vp cp)
+        × (eqb c 1 ≡ adc_carry by vp cp)
+        × ((map : Map) (wram : List ℕ)
+          → Lies (env prg map) r0.pc at → calm map.irq r0.p ≡ true
+          → Went (env prg map) r0 ram0 wram
+              (added r0 by vp cp (r0.t + (i - 1) * 12))
+              (set ram0 x v) wram 0)))

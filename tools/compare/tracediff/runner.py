@@ -477,6 +477,8 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
                 ]
                 if job.get("reset_dot_offset") is not None:
                     cmd += ["--reset-dot-offset", str(job["reset_dot_offset"])]
+                if job.get("unexpected_dmc_reload") is not None:
+                    cmd += ["--power-on-unexpected-dmc-reload", str(job["unexpected_dmc_reload"])]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 buf = io.BytesIO()
                 err_txt = ""

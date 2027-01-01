@@ -549,14 +549,9 @@ class SearchAttackTests(unittest.TestCase):
     # 1. --hint edge cases and malformed hints
     # ------------------------------------------------------------------
 
-    # FINDING S1: At a tight --max-states cap on the final layer, --hint skips
-    # earlier siblings cur[0..i] and can turn StateLimit(2) (exit 2) into
-    # Found(D,R) (exit 0). The Found result itself is sound (layers < 2 are
-    # complete), but the cap refusal depends on the hint.
-    @unittest.expectedFailure
-    def test_hint_bypasses_max_states_cap_at_final_layer(self):
-        # Blind search hits StateLimit(2) while expanding cur[0] (R);
-        # --hint D,R skips cur[0] and returns Found(D,R) at the SAME limit.
+    # S1: with a cap below the number of moves the hint isn't used, so the search stops where it does
+    # without one.
+    def test_hint_is_not_used_with_less_room_than_moves(self):
         base = [
             self.cap_bypass, "--start-movie", self.start3,
             "--buttons", "R,D,L",
@@ -567,17 +562,13 @@ class SearchAttackTests(unittest.TestCase):
         hinted = self.search(*base, "--hint", "D,R")
         self.assertEqual(blind.returncode, 2, blind.stdout + blind.stderr)
         self.assertIn(b"stopped at depth 2: layer exceeds 2 states", blind.stdout)
-        # Promise: budgets with and without a hint give the same refusal at the same limit.
         self.assertEqual(hinted.returncode, blind.returncode, hinted.stdout + hinted.stderr)
+        self.assertEqual(hinted.stdout, blind.stdout)
 
-    # FINDING S2: Conversely, --hint can turn Found(R,R) (exit 0) into
-    # StateLimit(2) (exit 2) at the exact same --max-states limit: preferred()
-    # confirms (cur[1], U) wins, then expand() pushes earlier live columns R,D,L
-    # and trips the cap before reaching U.
-    @unittest.expectedFailure
-    def test_hint_triggers_max_states_cap_when_blind_wins(self):
-        # Blind search finds R,R on cur[0] immediately;
-        # --hint D,U jumps to cur[1] (D), expands R,D,L before U, and hits StateLimit(2).
+    # S2: a hint never turns a find into a refusal. Its parent's moves before the winning one would
+    # have reached the cap here.
+    def test_hint_never_stops_a_search_that_finds(self):
+        # The plain search finds R,R at once. D,U comes after three other moves of its parent.
         base = [
             self.cap_trigger, "--start-movie", self.start3,
             "--buttons", "R,D,L,U",
@@ -588,7 +579,6 @@ class SearchAttackTests(unittest.TestCase):
         hinted = self.search(*base, "--hint", "D,U")
         self.assertEqual(blind.returncode, 0, blind.stdout + blind.stderr)
         self.assertIn(b"found depth 2 moves R,R", blind.stdout)
-        # Promise: budgets with and without a hint give the same refusal at the same limit.
         self.assertEqual(hinted.returncode, blind.returncode, hinted.stdout + hinted.stderr)
 
     def test_hint_cannot_bypass_max_states_cap_at_earlier_layer(self):
@@ -603,16 +593,19 @@ class SearchAttackTests(unittest.TestCase):
         self.assertIn(b"stopped at depth 1: layer exceeds 1 states", p.stdout)
         self.assertNotIn(b"found depth", p.stdout)
 
-    def test_hint_cap_bypass_movie_still_replays(self):
-        # Even when S1 bypasses --max-states at depth 2, the returned movie is valid.
+    def test_a_hint_can_find_what_the_cap_hides(self):
+        # With room for one parent's moves the hint is used: R and L fill the last layer before the
+        # plain search comes to D, and the hint goes to D first.
         out = self.d / "s1_replay.rnm"
-        p = self.search(
+        base = [
             self.cap_bypass, "--start-movie", self.start3,
-            "--buttons", "R,D,L",
-            "--goal", "eq:0012:01", "--avoid", "eq:0014:01",
-            "--max-depth", 2, "--max-states", 2,
-            "--hint", "D,R", "--write-movie", out,
-        )
+            "--buttons", "R,L,D", "--goal", "eq:0012:01",
+            "--max-depth", 2, "--max-states", 3,
+        ]
+        blind = self.search(*base)
+        self.assertEqual(blind.returncode, 2, blind.stdout + blind.stderr)
+        self.assertIn(b"stopped at depth 2: layer exceeds 3 states", blind.stdout)
+        p = self.search(*base, "--hint", "D,R", "--write-movie", out)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn(b"found depth 2 moves D,R", p.stdout)
         rep = harness.ratnes("run", self.cap_bypass, "--movie", out, "--peek", "0012,0014")
@@ -714,10 +707,7 @@ class SearchAttackTests(unittest.TestCase):
         self.assertEqual(h.returncode, 1)
         self.assertEqual(h.stdout, b.stdout)
 
-    # FINDING S3: Malformed or repeated --hint is refused with exit 1, but
-    # stderr prints only the generic "ratnes: invalid search arguments" without
-    # naming --hint or explaining what was wrong.
-    @unittest.expectedFailure
+    # S3: the message names the option that is wrong.
     def test_malformed_hint_gives_clear_error_naming_hint(self):
         base = [
             self.grid, "--start-movie", self.start3,
@@ -796,10 +786,7 @@ class SearchAttackTests(unittest.TestCase):
     # 2. Repeated CLI flags
     # ------------------------------------------------------------------
 
-    # FINDING S4: Unlike --hint, repeated single-value flags (--max-depth,
-    # --max-states, --region, --start-frames, --board-revision) silently
-    # overwrite the earlier value (last-wins) instead of being refused.
-    @unittest.expectedFailure
+    # S4: an option with one value is refused when it comes twice.
     def test_repeated_single_value_flags_refused(self):
         base = [
             self.grid, "--start-movie", self.start3,
@@ -1102,13 +1089,9 @@ class SearchAttackTests(unittest.TestCase):
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertIn(b"peek 0010=03", good.stdout)
 
-    def test_ines_trailing_bytes_and_dirty_header_on_image_path(self):
+    def test_ines_dirty_header_on_image_path(self):
         base = self.grid.read_bytes()
-        # Trailing garbage after CHR: cart::parse accepts it; both paths must match.
-        trailing = self.d / "trailing.nes"
-        trailing.write_bytes(base + b"TRAILING_GARBAGE" * 4)
         args = ["--buttons", "-,R,D,U", "--goal", "eq:0010:03", "--max-depth", 3]
-        self._compare_boot_paths(trailing, self.start3, args, expect_rc=0, label="trailing")
 
         # Archaic/dirty iNES 1.0 header ("DiskDude!" in bytes 7..16).
         dirty = bytearray(base)
@@ -1149,12 +1132,7 @@ class SearchAttackTests(unittest.TestCase):
                 self.assertNotIn(b"found depth", p.stdout)
                 self.assertNotIn(b"none within", p.stdout)
 
-    # FINDING S5: exact::from_image delegates to cart::parse, which ignores
-    # trailing bytes beyond header + trainer + PRG + CHR rather than refusing a
-    # file whose length disagrees with its header (unlike liftcheck's strict
-    # wrapper). Not a soundness bug relative to cart::parse, since both search
-    # and run drop trailing bytes identically.
-    @unittest.expectedFailure
+    # S5: a file that goes on after its image is refused, as `liftcheck` does. `run` plays such a file.
     def test_ines_header_size_mismatch_with_trailing_bytes(self):
         # A ROM with extra trailing bytes (e.g. appended junk or wrong PRG count)
         # is accepted by exact::from_image via cart::parse.

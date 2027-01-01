@@ -499,6 +499,31 @@ class LiftcheckV3Tests(unittest.TestCase):
         self.assertEqual(fields["equal"], "true")
         self.assertEqual(fields["prg_sha256"], hashlib.sha256(image[16:16 + 16384]).hexdigest())
 
+    def test_bracket_with_a_v3_cert_and_a_movie_of_cycles(self):
+        """The same as above with the film as a movie. A press of a single cycle in the last idle frame then costs a
+        frame more, which the bracket has to show."""
+        step, target, bound = 0x40C0, 0x010000, 4
+        image, loop_pc = make_24bit_bracket_rom(0xC0, 0x40, target)
+        cert = build_24bit_bracket_cert(loop_pc, step, target, bound)
+        head = ["rnm 1", "region ntsc", "power-on.ram fill:00", "power-on.alignment 0",
+                "port0 gamepad", "port1 gamepad", "port2 none"]
+        plain = ["f . ........ ........"] * 4 + ["f . ....T... ........"] * 4
+        early = plain + ["e 100000 . ....T... ........", "e 100001 . ........ ........"]
+        for frames, upper in ((plain, 4), (early, 5)):
+            with self.subTest(upper=upper), tempfile.TemporaryDirectory() as td:
+                paths = []
+                for name, data in (("g.nes", image), ("c.rlft", cert), ("p.rnm", ("\n".join(head + frames) + "\n").encode())):
+                    paths.append(Path(td) / name)
+                    paths[-1].write_bytes(data)
+                p = subprocess.run([LIFTCHECK, "bracket", *map(str, paths), "3", "1", "4", "1", "--cycles"],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                header, replay = p.stdout.splitlines()
+                fields = dict(x.split("=") for x in header.split()[1:])
+                self.assertEqual((fields["lower"], fields["upper"], fields["equal"]),
+                                 (str(bound), str(upper), "true" if upper == bound else "false"))
+                self.assertIn("source=rnm-cycles", replay)
+
 
 if __name__ == "__main__":
     unittest.main()
