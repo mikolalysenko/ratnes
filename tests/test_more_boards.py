@@ -39,6 +39,27 @@ References:
 - https://www.nesdev.org/wiki/NES_2.0_Mapper_290
 - https://www.nesdev.org/wiki/RAMBO-1
 - https://www.nesdev.org/wiki/INES_Mapper_158
+- https://www.nesdev.org/wiki/MMC3
+- https://www.nesdev.org/wiki/INES_Mapper_044
+- https://www.nesdev.org/wiki/INES_Mapper_045
+- https://www.nesdev.org/wiki/INES_Mapper_049
+- https://www.nesdev.org/wiki/INES_Mapper_052
+- https://www.nesdev.org/wiki/INES_Mapper_074
+- https://www.nesdev.org/wiki/INES_Mapper_114
+- https://www.nesdev.org/wiki/INES_Mapper_115
+- https://www.nesdev.org/wiki/INES_Mapper_123
+- https://www.nesdev.org/wiki/INES_Mapper_187
+- https://www.nesdev.org/wiki/INES_Mapper_189
+- https://www.nesdev.org/wiki/INES_Mapper_191
+- https://www.nesdev.org/wiki/INES_Mapper_192
+- https://www.nesdev.org/wiki/INES_Mapper_194
+- https://www.nesdev.org/wiki/INES_Mapper_196
+- https://www.nesdev.org/wiki/INES_Mapper_197
+- https://www.nesdev.org/wiki/INES_Mapper_205
+- https://www.nesdev.org/wiki/INES_Mapper_245
+- https://www.nesdev.org/wiki/INES_Mapper_250
+- https://www.nesdev.org/wiki/INES_Mapper_254
+- https://www.nesdev.org/wiki/NES_2.0_Mapper_262
 """
 import os
 import random
@@ -788,6 +809,490 @@ def build_rambo_rom(mapper):
     return nes2(bytes(prg), bytes(chr_rom), mapper=mapper)
 
 
+MMC3X_IRQ_OFF = 0x1C80
+MMC3X_IRQ_ADDR = 0xE000 + MMC3X_IRQ_OFF  # $FC80
+
+
+def build_mmc3x_rom(
+    mapper,
+    writes,
+    *,
+    submapper=0,
+    prg_kib=128,
+    chr_kib=128,
+    prg_ram_shift=7,
+    chr_ram_shift=0,
+    irq_ack=0xE000,
+    probe_low=None,
+    chr_write_test=False,
+    seed=11,
+):
+    """Build a synthetic Mmc3x ROM with distinct 8 KiB PRG banks and 1 KiB CHR banks.
+
+    Every 8 KiB bank holds the shared runner at $FD00, the IRQ handler at $FC80, and
+    `BIT $FC80` ($2C $80 $FC) at $1FFD..$1FFF so both $FFFE-$FFFF is a valid IRQ vector
+    and `JSR $9FFD`/`$BFFD`/`$DFFD` walks directly across each 8 KiB border into the next
+    bank's stub at offset $0000.
+
+    `writes` is a list of `(addr, val)` register writes (up to 64 entries). Every frame applies
+    2 entries in VBlank and 2 entries mid-picture.
+    """
+    assert 2 <= len(writes) <= 64
+    rng = random.Random(seed ^ (mapper * 1009) ^ (submapper * 97))
+    code = bytearray()
+
+    def pc():
+        return RUNNER_ADDR + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_sta(addr, val):
+        emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def emit_branch_back(opcode, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel < 0, rel
+        emit(opcode, rel & 0xFF)
+
+    # ---- RESET ($FD00) ----
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)          # SEI; CLD; LDX #$FF; TXS
+    emit_sta(0x2000, 0x00)
+    emit_sta(0x2001, 0x00)
+    emit_sta(0x4017, 0x40)                      # disable APU frame IRQ
+    emit_sta(0x4015, 0x0F)                      # enable APU channels for WAV comparison
+    emit_sta(0x4000, 0xBF); emit_sta(0x4002, 0x42); emit_sta(0x4003, 0x08)
+
+    # Seed zero page state: $10 = checksum, $11 = table index, $12 = nmi_flag, $13 = irq_count.
+    emit(0xA9, 0x5A, 0x85, 0x10)
+    emit(0xA9, 0x00, 0x85, 0x11, 0x85, 0x12, 0x85, 0x13)
+
+    # Wait 2 VBLs for PPU warmup.
+    emit(0x2C, 0x02, 0x20)
+    v1 = pc()
+    emit(0x2C, 0x02, 0x20); emit_branch_back(0x10, v1)
+    v2 = pc()
+    emit(0x2C, 0x02, 0x20); emit_branch_back(0x10, v2)
+
+    # Fill 1 KiB of CHR RAM at $0000 and 1 KiB at $1000 (ignored on ROM slots) + 2 KiB nametables.
+    emit_sta(0x2006, 0x00); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x04, 0xA0, 0x00)                # 4 * 256 = 1 KiB CHR RAM ($0000-$03FF)
+    chr_loop0 = pc()
+    emit(0xB9, 0x00, 0x81, 0x8D, 0x07, 0x20, 0xC8)
+    emit_branch_back(0xD0, chr_loop0)
+    emit(0xCA)
+    emit_branch_back(0xD0, chr_loop0)
+
+    emit_sta(0x2006, 0x10); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x04, 0xA0, 0x00)                # 4 * 256 = 1 KiB CHR RAM ($1000-$13FF)
+    chr_loop1 = pc()
+    emit(0xB9, 0x00, 0x81, 0x8D, 0x07, 0x20, 0xC8)
+    emit_branch_back(0xD0, chr_loop1)
+    emit(0xCA)
+    emit_branch_back(0xD0, chr_loop1)
+
+    emit_sta(0x2006, 0x20); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x08, 0xA0, 0x00)                # 2 KiB nametables ($2000-$27FF)
+    nt_loop = pc()
+    emit(0xB9, 0x00, 0x82, 0x8D, 0x07, 0x20, 0xC8)
+    emit_branch_back(0xD0, nt_loop)
+    emit(0xCA)
+    emit_branch_back(0xD0, nt_loop)
+
+    # Palettes ($3F00-$3F1F).
+    emit_sta(0x2006, 0x3F); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x20)
+    pal_loop = pc()
+    emit(0xBD, 0x40, 0x81, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xCA)
+    emit_branch_back(0xD0, pal_loop)
+
+    # OAM ($0200) + DMA.
+    emit(0xA2, 0x00)
+    oam_loop = pc()
+    emit(0xBD, 0x00, 0x83, 0x9D, 0x00, 0x02, 0xE8)
+    emit_branch_back(0xD0, oam_loop)
+    emit_sta(0x4014, 0x02)
+
+    # Turn on NMI, sprites on $1000 / BG on $0000 (regular A12 rises for MMC3 IRQ), and CLI.
+    emit_sta(0x2005, 0x00); emit_sta(0x2005, 0x00)
+    emit_sta(0x2000, 0x88)
+    emit_sta(0x2001, 0x1E)
+    emit(0x58)                                  # CLI
+
+    # ---- Main per-frame loop ----
+    main_loop = pc()
+    wait_nmi = pc()
+    emit(0xA5, 0x12)
+    emit_branch_back(0xF0, wait_nmi)
+    emit(0xA9, 0x00, 0x85, 0x12)
+
+    # Apply 2 table writes in VBlank (e.g. bank select + bank data, or outer + inner).
+    jsr_step_pos = []
+    for _ in range(2):
+        jsr_step_pos.append(pc())
+        emit(0x20, 0x00, 0x00)                  # JSR apply_write
+
+    # Optionally write both CHR halves ($0010 and $1010) in VBlank to exercise CHR RAM slots.
+    if chr_write_test:
+        emit_sta(0x2006, 0x00); emit_sta(0x2006, 0x10)
+        emit(0xA5, 0x10, 0x8D, 0x07, 0x20)
+        emit_sta(0x2006, 0x10); emit_sta(0x2006, 0x10)
+        emit(0xA5, 0x10, 0x49, 0xA5, 0x8D, 0x07, 0x20)
+        emit_sta(0x2006, 0x00); emit_sta(0x2006, 0x00)
+
+    # Scroll depends on $10 and IRQ count $13.
+    emit(0xA5, 0x10, 0x45, 0x13, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+
+    # Delay ~4,500 cycles into the visible picture (~scanline 40..60).
+    emit(0xA2, 0x09)
+    d_outer = pc()
+    emit(0xA0, 0x60)
+    d_inner = pc()
+    emit(0x88)
+    emit_branch_back(0xD0, d_inner)
+    emit(0xCA)
+    emit_branch_back(0xD0, d_outer)
+
+    # Apply 2 table writes mid-picture!
+    for _ in range(2):
+        jsr_step_pos.append(pc())
+        emit(0x20, 0x00, 0x00)                  # JSR apply_write
+
+    # Cross all three 8 KiB borders ($9FFD->$A000, $BFFD->$C000, $DFFD->$E000 via
+    # $FD $80 $FC = `SBC $FC80,X` sharing the RESET high byte $FD and IRQ vector $FC80!).
+    emit(0xA2, 0x00)                            # LDX #0
+    emit(0x20, 0xFD, 0x9F)
+    emit(0x20, 0xFD, 0xBF)
+    emit(0x20, 0xFD, 0xDF)
+
+    # Sample bytes from all four 8 KiB PRG windows.
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+    emit(0x4D, 0x23, 0xA1)
+    emit(0x4D, 0x23, 0xC1)
+    emit(0x4D, 0x23, 0xE1, 0x85, 0x10)
+
+    if probe_low is not None:
+        lo_addr, do_write = probe_low
+        if do_write:
+            emit(0xA5, 0x10, 0x8D, lo_addr & 0xFF, (lo_addr >> 8) & 0xFF)
+        emit(0xAD, lo_addr & 0xFF, (lo_addr >> 8) & 0xFF, 0x45, 0x10, 0x85, 0x10)
+
+    # Feed checksum into scroll and APU pulse 1 timer low byte.
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0x09, 0x20, 0x8D, 0x02, 0x40)
+    emit(0x4C, main_loop & 0xFF, (main_loop >> 8) & 0xFF)
+
+    # ---- Subroutine: apply_write ----
+    apply_addr = pc()
+    for pos in jsr_step_pos:
+        code[pos - RUNNER_ADDR + 1] = apply_addr & 0xFF
+        code[pos - RUNNER_ADDR + 2] = (apply_addr >> 8) & 0xFF
+
+    emit(0xA6, 0x11)
+    emit(0xBD, TABLE_ADDR & 0xFF, (TABLE_ADDR >> 8) & 0xFF, 0x85, 0x00)
+    emit(0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, (TABLE_ADDR >> 8) & 0xFF, 0x85, 0x01)
+    emit(0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, (TABLE_ADDR >> 8) & 0xFF)
+    emit(0xA0, 0x00, 0x91, 0x00)
+    emit(0xE8, 0xE0, len(writes) * 3)
+    emit(0xD0, 0x02, 0xA2, 0x00)
+    emit(0x86, 0x11, 0x60)
+
+    # ---- NMI handler ----
+    nmi_addr = pc()
+    emit(0xE6, 0x12, 0x40)                      # INC $12; RTI
+
+    assert len(code) <= TABLE_OFF - RUNNER_OFF, f"mmc3x runner too large: {len(code)}"
+
+    # ---- IRQ handler at $FC80 ----
+    irq_code = bytes([
+        0x48,                                   # PHA
+        0x8D, irq_ack & 0xFF, irq_ack >> 8,     # STA irq_ack (ack & disable)
+        0xE6, 0x13,                             # INC $13
+        0xE6, 0x10,                             # INC $10
+        0x68, 0x40,                             # PLA; RTI
+    ])
+
+    table = bytearray()
+    for addr, val in writes:
+        table.extend((addr & 0xFF, (addr >> 8) & 0xFF, val & 0xFF))
+    assert len(table) <= 0xFA - (TABLE_OFF & 0xFF), f"mmc3x table too large: {len(table)}"
+
+    n_prg8 = prg_kib // 8
+    prg = bytearray()
+    for b in range(n_prg8):
+        bank = bytearray(rng.getrandbits(8) for _ in range(8192))
+        stub = _build_bank_stub(b)
+        bank[0:len(stub)] = stub
+        bank[MMC3X_IRQ_OFF:MMC3X_IRQ_OFF + len(irq_code)] = irq_code
+        bank[RUNNER_OFF:RUNNER_OFF + len(code)] = code
+        bank[TABLE_OFF:TABLE_OFF + len(table)] = table
+        bank[0x1FFA] = nmi_addr & 0xFF
+        bank[0x1FFB] = (nmi_addr >> 8) & 0xFF
+        bank[0x1FFC] = RUNNER_ADDR & 0xFF
+        bank[0x1FFD] = (RUNNER_ADDR >> 8) & 0xFF        # $FD = `SBC abs,X`
+        bank[0x1FFE] = MMC3X_IRQ_ADDR & 0xFF            # $80
+        bank[0x1FFF] = (MMC3X_IRQ_ADDR >> 8) & 0xFF     # $FC
+        prg.extend(bank)
+
+    chr_data = bytes(rng.getrandbits(8) for _ in range(chr_kib * 1024)) if chr_kib else b""
+    return nes2(
+        bytes(prg),
+        chr_data,
+        mapper=mapper,
+        submapper=submapper,
+        prg_ram_shift=prg_ram_shift,
+        chr_ram_shift=chr_ram_shift,
+    )
+
+
+# Standard MMC3 CHR/PRG/mirroring + scanline IRQ write block (12 writes = 3 frames).
+_STD_MMC3_WRITES = [
+    (0x8000, 0x00), (0x8001, 0x04),   # R0 = 4 (2 KiB CHR)
+    (0x8000, 0x02), (0x8001, 0x09),   # R2 = 9 (1 KiB CHR)
+    (0x8000, 0x86), (0x8001, 0x03),   # CHR invert + R6 = 3 (PRG)
+    (0xA000, 0x01), (0xC000, 0x24),   # horizontal mirroring + IRQ latch 36
+    (0xC001, 0x00), (0xE001, 0x00),   # IRQ reload + enable
+    (0x8000, 0x05), (0x8001, 0x17),   # normal CHR + R5 = 23
+]
+
+# Every newly-tabled Mmc3xKind variant (Group C).
+MMC3X_CASES = [
+    # Explicitly named in Group C: 115, 189, 250.
+    ("M115", dict(
+        mapper=115, prg_kib=256, chr_kib=256, probe_low=(0x6002, False),
+        writes=[
+            (0x6001, 0x01), (0x8000, 0x00), (0x8001, 0x06), (0x6000, 0x82),
+            (0xA000, 0x01), (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00),
+            (0x6001, 0x00), (0x6000, 0x00), (0x8000, 0x82), (0x8001, 0x15),
+        ],
+    )),
+    ("M189", dict(
+        mapper=189, prg_kib=128, chr_kib=128,
+        writes=[
+            (0x4120, 0x11), (0x8000, 0x00), (0x8001, 0x0A), (0x8000, 0x02),
+            (0x8001, 0x13), (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00),
+            (0x6000, 0x22), (0xA000, 0x01), (0x8000, 0x85), (0x8001, 0x21),
+        ],
+    )),
+    ("M250", dict(
+        mapper=250, prg_kib=128, chr_kib=128, irq_ack=0xE000,
+        writes=[
+            (0x8000, 0x00), (0x8406, 0x00), (0x8002, 0x00), (0x8411, 0x00),
+            (0xA001, 0x00), (0xC024, 0x00), (0xC400, 0x00), (0xE400, 0x00),
+            (0x8086, 0x00), (0x8403, 0x00), (0x8005, 0x00), (0x841D, 0x00),
+        ],
+    )),
+    # Outer bank & register-remapped MMC3x kinds.
+    ("M44", dict(
+        mapper=44, prg_kib=256, chr_kib=256,
+        writes=[(0xA001, 0x01), (0x8000, 0x00), (0x8001, 0x06), (0xA001, 0x06)] + _STD_MMC3_WRITES[:8],
+    )),
+    ("M45", dict(
+        mapper=45, prg_kib=256, chr_kib=256,
+        writes=[
+            (0x6000, 0x10), (0x6000, 0x04), (0x6000, 0x0F), (0x6000, 0x00),
+            (0x8000, 0x00), (0x8001, 0x08), (0xC000, 0x24), (0xC001, 0x00),
+            (0xE001, 0x00), (0x6001, 0x00), (0x8000, 0x82), (0x8001, 0x13),
+        ],
+    )),
+    ("M49", dict(
+        mapper=49, prg_kib=256, chr_kib=256,
+        writes=[
+            (0xA001, 0x80), (0x6000, 0x41), (0x8000, 0x00), (0x8001, 0x08),
+            (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00), (0x6000, 0x80),
+            (0x8000, 0x82), (0x8001, 0x15), (0x6000, 0xC1), (0xA000, 0x01),
+        ],
+    )),
+    ("M52", dict(
+        mapper=52, submapper=0, prg_kib=256, chr_kib=256,
+        writes=[(0xA001, 0x80), (0x6000, 0x22), (0x8000, 0x00), (0x8001, 0x0A),
+                (0x6000, 0x4A), (0x8000, 0x82), (0x8001, 0x13), (0xA000, 0x01)] + _STD_MMC3_WRITES[6:10],
+    )),
+    # Switchable plain 8 KiB CHR RAM kinds: M52Ram, M52Wide, M245, M262, M410.
+    ("M52Ram", dict(
+        mapper=52, submapper=13, prg_kib=256, chr_kib=128, chr_ram_shift=7, chr_write_test=True,
+        writes=[
+            (0xA001, 0x80), (0x6000, 0x03), (0x8000, 0x00), (0x8001, 0x04),
+            (0x6000, 0x01), (0x8000, 0x82), (0x8001, 0x09), (0xA000, 0x01),
+            (0x6000, 0x07), (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00),
+        ],
+    )),
+    ("M52Wide", dict(
+        mapper=52, submapper=14, prg_kib=256, chr_kib=128, chr_ram_shift=7, chr_write_test=True,
+        writes=[
+            (0xA001, 0x80), (0x6000, 0x20), (0x8000, 0x00), (0x8001, 0x04),
+            (0x6000, 0x02), (0x8000, 0x82), (0x8001, 0x0D), (0xA000, 0x01),
+            (0x6000, 0x24), (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00),
+        ],
+    )),
+    ("M245", dict(
+        mapper=245, prg_kib=256, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[
+            (0x8000, 0x00), (0x8001, 0x02), (0x8000, 0x06), (0x8001, 0x05),
+            (0xA000, 0x01), (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00),
+            (0x8000, 0x82), (0x8001, 0x00), (0x8000, 0x07), (0x8001, 0x03),
+        ],
+    )),
+    ("M245WithRom", dict(
+        mapper=245, prg_kib=128, chr_kib=16, chr_ram_shift=7, chr_write_test=True,
+        writes=_STD_MMC3_WRITES,
+    )),
+    ("M262", dict(
+        mapper=262, prg_kib=128, chr_kib=256, chr_ram_shift=7, chr_write_test=True,
+        probe_low=(0x4100, False),
+        writes=[
+            (0x4100, 0x40), (0x8000, 0x00), (0x8001, 0x04), (0x4100, 0x0F),
+            (0x8000, 0x02), (0x8001, 0x11), (0xC000, 0x24), (0xC001, 0x00),
+            (0xE001, 0x00), (0x4100, 0x05), (0x8000, 0x85), (0x8001, 0x23),
+        ],
+    )),
+    ("M410", dict(
+        mapper=410, prg_kib=256, chr_kib=128, chr_ram_shift=7, chr_write_test=True,
+        writes=[
+            (0x6000, 0x00), (0x6000, 0x04), (0x6000, 0x4F), (0x6000, 0x00),
+            (0x8000, 0x00), (0x8001, 0x06), (0x6001, 0x00), (0x8000, 0x82),
+            (0x8001, 0x15), (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00),
+        ],
+    )),
+    # Mixed banked CHR ROM + CHR RAM kinds: M74, M191, M191Outer, M192, M194.
+    ("M74", dict(
+        mapper=74, prg_kib=128, chr_kib=128, chr_ram_shift=5, chr_write_test=True,
+        writes=[
+            (0x8000, 0x00), (0x8001, 0x08), (0x8000, 0x02), (0x8001, 0x09),
+            (0x8000, 0x03), (0x8001, 0x12), (0xC000, 0x24), (0xC001, 0x00),
+            (0xE001, 0x00), (0x8000, 0x80), (0x8001, 0x04), (0xA000, 0x01),
+        ],
+    )),
+    ("M191", dict(
+        mapper=191, submapper=0, prg_kib=128, chr_kib=128, chr_ram_shift=5, chr_write_test=True,
+        writes=[
+            (0x8000, 0x00), (0x8001, 0x80), (0x8000, 0x02), (0x8001, 0x81),
+            (0x8000, 0x03), (0x8001, 0x14), (0xC000, 0x24), (0xC001, 0x00),
+            (0xE001, 0x00), (0x8000, 0x82), (0x8001, 0x05), (0xA000, 0x01),
+        ],
+    )),
+    ("M191Outer", dict(
+        mapper=191, submapper=1, prg_kib=128, chr_kib=256, chr_ram_shift=5, chr_write_test=True,
+        writes=[
+            (0x90AA, 0x03), (0x8000, 0x00), (0x8001, 0x80), (0x8000, 0x02),
+            (0x8001, 0x81), (0x90AA, 0x01), (0x8000, 0x83), (0x8001, 0x85),
+            (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00), (0xA000, 0x01),
+        ],
+    )),
+    ("M192", dict(
+        mapper=192, prg_kib=128, chr_kib=128, chr_ram_shift=6, chr_write_test=True,
+        writes=[
+            (0x8000, 0x00), (0x8001, 0x08), (0x8000, 0x02), (0x8001, 0x0A),
+            (0x8000, 0x03), (0x8001, 0x0B), (0x8000, 0x04), (0x8001, 0x18),
+            (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00), (0xA000, 0x01),
+        ],
+    )),
+    ("M194", dict(
+        mapper=194, prg_kib=128, chr_kib=128, chr_ram_shift=5, chr_write_test=True,
+        writes=[
+            (0x8000, 0x00), (0x8001, 0x00), (0x8000, 0x02), (0x8001, 0x01),
+            (0x8000, 0x03), (0x8001, 0x16), (0xC000, 0x24), (0xC001, 0x00),
+            (0xE001, 0x00), (0x8000, 0x80), (0x8001, 0x0A), (0xA000, 0x01),
+        ],
+    )),
+    # Remapped MMC3 registers & PRG/CHR overrides: M114, M114Other, M123, M187, M196*, M197*, M205, M254, M367, M472, M473.
+    ("M114", dict(
+        mapper=114, submapper=0, prg_kib=128, chr_kib=128, irq_ack=0xE000,
+        writes=[
+            (0xA000, 0x00), (0xC000, 0x06), (0xA000, 0x06), (0xC000, 0x13),
+            (0x6000, 0x82), (0x8001, 0x01), (0xA001, 0x24), (0xC001, 0x00),
+            (0xE001, 0x00), (0x6000, 0x00), (0xA000, 0x84), (0xC000, 0x03),
+        ],
+    )),
+    ("M114Other", dict(
+        mapper=114, submapper=1, prg_kib=128, chr_kib=128, irq_ack=0xE000,
+        writes=[
+            (0xA000, 0x00), (0x8001, 0x06), (0xA000, 0x05), (0x8001, 0x13),
+            (0x6000, 0x82), (0xC000, 0x01), (0xC001, 0x24), (0xA001, 0x00),
+            (0xE001, 0x00), (0x6000, 0x00), (0xA000, 0x84), (0x8001, 0x03),
+        ],
+    )),
+    ("M123", dict(
+        mapper=123, prg_kib=128, chr_kib=128,
+        writes=[
+            (0x5800, 0x42), (0x8000, 0x00), (0x8001, 0x08), (0x8000, 0x06),
+            (0x8001, 0x15), (0x5800, 0x00), (0xA000, 0x01), (0xC000, 0x24),
+            (0xC001, 0x00), (0xE001, 0x00), (0x8000, 0x82), (0x8001, 0x0D),
+        ],
+    )),
+    ("M187", dict(
+        mapper=187, prg_kib=128, chr_kib=256, probe_low=(0x5000, False),
+        writes=[
+            (0x5000, 0x82), (0x8000, 0x00), (0x8001, 0x06), (0x8000, 0x82),
+            (0x8001, 0x15), (0x5000, 0x00), (0xA000, 0x01), (0xC000, 0x24),
+            (0xC001, 0x00), (0xE001, 0x00), (0x8000, 0x05), (0x8001, 0x21),
+        ],
+    )),
+    ("M196", dict(
+        mapper=196, submapper=0, prg_kib=128, chr_kib=128,
+        writes=[
+            (0x8000, 0x00), (0x8002, 0x06), (0x8000, 0x82), (0x8002, 0x13),
+            (0xA000, 0x01), (0xC000, 0x24), (0xC002, 0x00), (0xE002, 0x00),
+            (0x6000, 0x11), (0x8000, 0x05), (0x8002, 0x1D), (0x6000, 0x22),
+        ],
+    )),
+    ("M196A1", dict(
+        mapper=196, submapper=1, prg_kib=128, chr_kib=128,
+        writes=[
+            (0x8000, 0x00), (0x8002, 0x08), (0x8000, 0x82), (0x8002, 0x17),
+            (0xA000, 0x01), (0xC000, 0x24), (0xC002, 0x00), (0xE002, 0x00),
+        ],
+    )),
+    ("M196A2", dict(
+        mapper=196, submapper=2, prg_kib=128, chr_kib=128,
+        writes=[
+            (0x8000, 0x00), (0x8004, 0x08), (0x8000, 0x82), (0x8004, 0x17),
+            (0xA000, 0x01), (0xC000, 0x24), (0xC004, 0x00), (0xE004, 0x00),
+        ],
+    )),
+    ("M196Bank", dict(
+        mapper=196, submapper=3, prg_kib=128, chr_kib=128,
+        writes=[
+            (0x6000, 0x11), (0x8000, 0x00), (0x8002, 0x06), (0x8000, 0x82),
+            (0x8002, 0x13), (0x6000, 0x22), (0xC000, 0x24), (0xC002, 0x00),
+            (0xE002, 0x00), (0xA000, 0x01), (0x8000, 0x05), (0x8002, 0x1D),
+        ],
+    )),
+    ("M197", dict(mapper=197, submapper=0, prg_kib=128, chr_kib=256, writes=_STD_MMC3_WRITES)),
+    ("M197High", dict(mapper=197, submapper=1, prg_kib=128, chr_kib=256, writes=_STD_MMC3_WRITES)),
+    ("M197Split", dict(mapper=197, submapper=2, prg_kib=128, chr_kib=256, writes=_STD_MMC3_WRITES)),
+    ("M197Outer", dict(
+        mapper=197, submapper=3, prg_kib=256, chr_kib=256,
+        writes=[(0xA001, 0x80), (0x6000, 0x09)] + _STD_MMC3_WRITES[:10],
+    )),
+    ("M205", dict(
+        mapper=205, prg_kib=256, chr_kib=256,
+        writes=[(0x6000, 0x01), (0x8000, 0x00), (0x8001, 0x06), (0x6000, 0x03)] + _STD_MMC3_WRITES[:8],
+    )),
+    ("M254", dict(
+        mapper=254, prg_kib=128, chr_kib=128, probe_low=(0x6123, True),
+        writes=[(0xA001, 0xA5), (0x8000, 0x00), (0x8001, 0x08), (0xA001, 0x80)] + _STD_MMC3_WRITES[4:],
+    )),
+    ("M367", dict(
+        mapper=367, prg_kib=256, chr_kib=256,
+        writes=[(0x6001, 0x00), (0x8000, 0x00), (0x8001, 0x06), (0x6003, 0x00)] + _STD_MMC3_WRITES[:8],
+    )),
+    ("M472", dict(
+        mapper=472, prg_kib=256, chr_kib=256,
+        writes=[(0x6001, 0x20), (0x8000, 0x00), (0x8001, 0x08), (0x6001, 0x36)] + _STD_MMC3_WRITES[:8],
+    )),
+    ("M473", dict(
+        mapper=473, prg_kib=256, chr_kib=256,
+        writes=[
+            (0x4803, 0x03), (0x4801, 0x02), (0x4800, 0x20), (0x4803, 0x07),
+            (0x4800, 0xA3), (0x8000, 0x00), (0x8001, 0x0A), (0x8000, 0x82),
+            (0x8001, 0x15), (0xC000, 0x24), (0xC001, 0x00), (0xE001, 0x00),
+        ],
+    )),
+]
+
+
 class MoreBoardsTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -839,6 +1344,18 @@ class MoreBoardsTests(unittest.TestCase):
             for region, frames in (("ntsc", 10), ("pal", 8)):
                 with self.subTest(kind=name, region=region):
                     self.check_both(rom, f"{name}_{region}", frames=frames, region=region)
+
+    def test_group_c_mmc3x(self):
+        """All newly-tabled Mmc3x kinds (115, 189, 250, outer/wired/mixed/plain-RAM): blocks match single cycles."""
+        for name, kwargs in MMC3X_CASES:
+            with self.subTest(kind=name):
+                rom = build_mmc3x_rom(**kwargs)
+                self.check_both(rom, name, frames=8)
+        for name in ("M115", "M189", "M250", "M52Ram", "M74", "M197Split", "M262", "M473"):
+            kwargs = dict(MMC3X_CASES)[name]
+            with self.subTest(kind=name, region="pal"):
+                rom = build_mmc3x_rom(**kwargs)
+                self.check_both(rom, name + "_pal", frames=8, region="pal")
 
 
 if __name__ == "__main__":
