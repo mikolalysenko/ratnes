@@ -1,8 +1,8 @@
 # Super Mario Bros. 1-2: the first eight sections underground
 
-Work in progress, 31 December 2026. This folder is about the lower bound for the part after
+Work in progress, 1 January 2027. This folder is about the lower bound for the part after
 [1-1](../smb-1-1/). Eight sections are checked so far, for every size of Mario: small, big and with
-fire. They are part of the [checked bound for the whole game](../../docs/optimality.md#the-2192-frame-check),
+fire. They are part of the [checked bound for the whole game](../../docs/optimality.md#the-2214-frame-check),
 and all of their 189 frames count there.
 
 ## In short
@@ -31,18 +31,17 @@ pixels a frame, that takes 189 frames.
 An early form counted only how far the game has drawn the level, which goes on at up to 4 pixels a frame.
 It gave 32 frames for the first two sections; they give 48 now.
 
-**What comes next.** The next stretch would lead to about x 640, 241 frames after the first moment of
-control. That is about 50 frames more. The proof has to know there where the first goombas of the level
+**What comes next.** The next stretch would lead to about x 640, at least 228 frames after the first moment
+of control. That is about 40 frames more. The proof has to know there where the first goombas of the level
 can be, whatever Mario does. So limits for them have to go through all the sections from the start of 1-2
 on. We are writing the sections again for this, with the time since control as the count: how far Mario
 and the goombas can have come follows from it.
 
-Seventeen sections are needed for it. The checker has accepted fourteen, each on its own, and every way out
-of one fits into the next (1 January). It has also accepted a trial of the whole proof with the first nine
-in it. But the last three need four facts more about the first goombas, and those have to hold from the
-start of 1-2 on. So the fourteen are being written a second time; the first nine are accepted again. The
-lives that can be lost on the way need a few small sections of their own. Until all of them are joined to
-the whole proof, the 189 frames above are what counts.
+Seventeen sections are needed for it. The checker has accepted fifteen, each on its own (1 January), with
+everything that the last two need to know about the first goombas. It has also accepted a trial of the
+whole proof with the first nine in it. The last two sections are still missing. The lives that can be lost
+on the way need a few small sections of their own, and not all of those are finished. Until all of them
+are joined to the whole proof, the 189 frames above are what counts.
 
 **What a frame is here.** For each picture the game does its work once: it reads the controllers,
 moves everything and prepares the next picture, about 60 times a second. We count these rounds of
@@ -98,7 +97,6 @@ third section that goomba walks between two pillars, and the books have to know 
 
 ## What is not proved yet
 
-- What follows after a lost life in 1-2, further than the black screen before the new start. The
-  proof doesn't use yet that the level then begins again. That way comes to about 2,240 frames and
-  is the next limit for a longer proof.
+- What follows after a lost life in 1-2, once the player controls Mario again, and a fall there that isn’t
+  over 254 frames after the hit. That way comes to 2,263 frames and would limit a longer proof.
 - Anything behind x 512.
