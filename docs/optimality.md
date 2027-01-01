@@ -65,6 +65,11 @@ Including one more picture reproduced the finish. The closing text
 marker occurred at picture 4,219. QuickNES and FCEUmm agreed on the
 Start, victory and text pictures at default power-on.
 
+On 1 January 2027 we replayed it with the
+[proof-checked build of that day](https://github.com/mikolalysenko/ratnes/actions/runs/53159992409):
+the same pictures and the same 1,211,113,620 master clocks. It also gave the same result from 26
+power-on states, the 24 clock phases and two other fillings of the memory.
+
 The movie is private. Its SHA-256 is
 `236912186e5cee7752f69a9ce4c98d16dba39f23a0730ff0f9d7223cbaf26d31`.
 To repeat the timing with the World cartridge image, set `MOVIE` to the
@@ -77,10 +82,10 @@ ratnes run smb.nes --movie "$MOVIE" --frames 5100 \
   --interval start..end --time
 ```
 
-This upper bound relies on replay at default power-on. The separate
+This upper bound relies on these replays. The separate
 reachability check returned `Unchecked`. The [downloadable 3,416-frame
-movie](../runs/README.md) finishes 27 frames later. Its Mesen comparison
-and 26 power-on tests apply to that recording alone.
+movie](../runs/README.md) finishes 27 frames later. Its comparison with Mesen
+applies to that recording alone.
 
 ## What the theorem trusts
 
@@ -1578,7 +1583,7 @@ establish a bound.
 | Part | State |
 |---|---|
 | Statement and defaults | This page; awaiting confirmation of the defaults |
-| Upper bound | [Elián’s replay](#the-3389-frame-replay) gives **3,389 frames** (`0:56.390`) for any finish at default power-on. For a finish at the axe of 8-4 `17,826` frames (`17,809` L-steps, `0:04:56.611`), by replaying TASVideos #1715; route `0000, 0001, 0300, 0301, 0700, 0701, 0702, 0703` (`1-1, 1-2, 4-1, 4-2, 8-1..8-4`) checked with `liftcheck witness --visits` (`R344`, run `50805908755`, `liftcheck` SHA-256 `c18772a9…`, `153.8 s`; property of this witness only) |
+| Upper bound | [Elián’s replay](#the-3389-frame-replay) gives **3,389 frames** (`0:56.390`) for any finish. For a finish at the axe of 8-4 `17,826` frames (`17,809` L-steps, `0:04:56.611`), by replaying TASVideos #1715; route `0000, 0001, 0300, 0301, 0700, 0701, 0702, 0703` (`1-1, 1-2, 4-1, 4-2, 8-1..8-4`) checked with `liftcheck witness --visits` (`R344`, run `50805908755`, `liftcheck` SHA-256 `c18772a9…`, `153.8 s`; property of this witness only) |
 | Component contracts for R1 | **All discharged on `main`** across `crates/{cpu,ppu,cart,nes}`: CPU instruction/bus/pin/polling/hijacking/stalled-run contracts and `CPU7/8` (`cpu_clock_eq_fn`, `Cpu::sync`), PPU `20+` timing/VBlank/NMI/warm-up/ROM-invariance theorem groups, `Cart::new` & NROM immutability, and `NES9` (`cycle_sem`, `exec_sem`, `ok_state`, `get_first`, `dot_offset`) |
 | R1 | **Discharged on `main`** in `crates/lift/proofs/R1Console.antt`: `R1Console.hardware : Chips cpu_clock_fn` discharges all seventeen component hypotheses from `crates/{cpu,ppu,cart,nes}`, so `R1Console.lower` and `R1Console.exact` carry no `Chips` premise (covering mid-instruction frame ends, delayed strobes, DMA stalls, and `2^64` counter rollover). `R1Choices.span` quantifies over every `Choice` (APU parity `get`, `alignment`, magic constants, DMC reload, open bus; CPU RAM `$00`) and `Picture` (initial `vblank`, `overflow`, CIRAM, OAM, palette, whole-dot lead `0..8`). `R1Seeded.lower` extends zero-root-mask V1 certificates to all 65,536 initial shift pairs. `R1Boundary`, `R1Interval.{checked,ordered,tight}`, and itineraries/deadline bands/necessary checkpoints (`R257`–`R333`) are all proved |
 | L, checker & books in Rattle | `crates/lift`: **L**, proved interpreter, bit-level abstract step, **RLFT v1/v2/v3** certificate checkers (`verify_certificate{,_v2,_v3}_claim` with 24-bit slots, `GridTrack`, `GF_FREEZE`, `KIND_ZERO` boundary cuts, `RBLK v2`, `--observe`), proved **book-of-contracts** + **`--joint`** multi-book rely-guarantee checker, and proved **gates** (`--gates`) that lead from one file of books into another, so that each section of a long run can have a table and a price of its own ([semantics-lift.md](semantics-lift.md)). Full checked milestone log below |
