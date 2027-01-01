@@ -2200,8 +2200,8 @@ and prints a line for each that is right. The line has the SHA-256 of the file a
 program, and the goals. It stops at the first wrong one. Several of these commands can run
 at once, on several machines.
 
-The second command leaves the rows of a file unread if there is a line for exactly that file,
-that program and those goals. Everything else is checked as always: what the file says
+The second command leaves the rows of a file unread if there is a line for a file with the same
+SHA-256, that program and those goals. (That no two different files have the same one is taken for granted.) Everything else is checked as always: what the file says
 about its entries and exits, the rows of the gates that it serves, and the prices. A file
 without a line that fits is read in full, and so is one of format 1, 2 or 3.
 
@@ -2215,20 +2215,23 @@ liftcheck ROM CERT ... --gates T GATES --gate-joint FILE ... --issue-members 1
 ```
 
 This is a run like any other. If it accepts, it prints one more line before its answer for each
-table with gates. The line has the SHA-256 of the table and of the program, how many members
+table with gates whose members it has looked at, so not for a table whose own line it has just used. The line has the SHA-256 of the table and of the program, how many members
 come before the exits, and the numbers of those that go on through a gate (`but=`). Add it to
 the file for `--receipts`. A later run uses it if all of this is the same. It still looks at the
 header of the table, at the members that go on through a gate, and at everything about the gates.
 
-**An answer that used receipts says so.** It starts with `if-receipts` and ends with the number
-of lines that it used and their SHA-256. What is proved of it has one more premise, that
+**An answer that used receipts says so.** It starts with `if-receipts` and ends with how many times
+it used a line (one line for two equal tables counts twice) and the SHA-256. What is proved of it has one more premise, that
 those files, or those members, are right (`Vouched` in [`Parts.antt`](../crates/lift/specs/Parts.antt)). So such an
 answer is for the way there. Before a bound is published, run the command once without
 `--receipts`: then nothing is left to believe, and the statement is the one from before.
 
-The digest can't protect against a line that somebody wrote by hand. The number after `form=`
-goes up when the check of books or members changes or a fault in it is repaired, and then all
-older lines are refused. Both kinds share it: a member can be right by the books of its table,
+The digest can't protect against a line that somebody wrote by hand. And no theorem covers a line
+that is printed: the proof speaks of the answer, and that the line says what the run has checked is
+ordinary code ([`receipts.rt`](../tools/liftcheck/src/receipts.rt)) with tests (`tests/test_liftcheck_round8.py`,
+`tests/test_liftcheck_round10.py`). The number after `form=`
+goes up when what the check of books or members means changes or a fault in it is repaired, and then all
+older lines are refused. It doesn't name the build that printed the line. Both kinds share it: a member can be right by the books of its table,
 so its line is only as good as the check of books was.
 
 #### Locating a failed check

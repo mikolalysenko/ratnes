@@ -67,6 +67,9 @@ MESEN_START = "24/8/8/1016"
 # Mesen has by itself, would put its sample channel's timer on the wrong half of the APU's cycle (docs/compare-sweep.md, Section 0.12).
 MESEN_PAL_START = "27/8/8/1016"
 MESEN_PAL = ["alignment 3", "dot-offset 1"]
+# On a Dendy ratnes's own start runs the same instructions as Mesen from this one.
+MESEN_DENDY_START = "25/8/8/1016"
+MESEN_STARTS = {"pal": MESEN_PAL_START, "dendy": MESEN_DENDY_START}
 CLASSES = ["same", "late", "parts", "differs", "blank", "error"]
 
 
@@ -121,7 +124,7 @@ def play_mesen(game, store, binary_path):
             image.write(data)
         env = dict(os.environ, RATNES_PIC_OUT=out, RATNES_PIC_FRAMES=",".join(map(str, SAMPLES)),
                    RATNES_PIC_PADS=",".join("%d-%d:%02X" % tuple(p) for p in PADS),
-                   RATNES_MESEN_START=MESEN_PAL_START if region(game) == "pal" else MESEN_START)
+                   RATNES_MESEN_START=MESEN_STARTS.get(region(game), MESEN_START))
         env.pop("RATNES_PIC_START", None)
         command = [binary, "--testrunner", "--timeout=240"]
         command += ["--%s=%s" % item for item in settings.items()]
