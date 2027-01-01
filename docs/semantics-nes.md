@@ -112,6 +112,10 @@ Hardware sources for console variants:
   `nes_cycle_post_to_step_core`, `run_frame_exec_matches_iter`,
   `console_preserves_nrom_board_direct`, and all R1 field lemmas so downstream crates
   (`crates/exact`, `crates/lift`) can import them directly.
+- [`crates/nes/specs/EqualFutures.antt`](../crates/nes/specs/EqualFutures.antt) and
+  [`EqualFrames.antt`](../crates/nes/specs/EqualFrames.antt): a cycle as one written function
+  (`nes_cycle_lines_fn`), and that equal state keys give equal futures; see
+  [Equal keys, equal futures](#equal-keys-equal-futures).
 - [`Picture.antt`](../crates/nes/specs/Picture.antt), [`Blocks.antt`](../crates/nes/specs/Blocks.antt)
   and [`Beam.antt`](../crates/nes/specs/Beam.antt) in `crates/nes/specs`: cycles whose dots the picture
   chip does later; see [Frames by blocks](#frames-by-blocks-cratesquick).
@@ -188,8 +192,8 @@ Only `$2000-$3FFF` (the PPU registers) remains parameterized (`PpuBusHooks`):
 ### `Nes::cycle` and `Nes::run_frame`
 
 `Nes::cycle` guarantees (with no precondition): `keeps_region`, `keeps_rom`, `ram_frame`,
-`cycle_sem` (`specs.nes_cycle_post`), `master_advances`, `cycles_advances`, `reset_held_is`,
-`wait_step`, and `progress`. After `perform_bus_access` and advancing the PPU to `lines_at`,
+`cycle_sem` (`specs.nes_cycle_post`), `whole` (`specs.nes_cycle_lines_fn`), `master_advances`,
+`cycles_advances`, `reset_held_is`, `wait_step`, and `progress`. After `perform_bus_access` and advancing the PPU to `lines_at`,
 on a `$2002` read (`is_ppu_status_read`, proved against `specs.is_ppu_status_read_for_spec`,
 which matches `is_ppu_status_read_spec` on NTSC/Dendy and returns `false` on PAL
 `BusOwner::HaltRepeat`) `Nes::cycle` calls `refresh_status_sprites` through `settle_read` to patch bits 6–5
@@ -227,7 +231,45 @@ Reference: https://www.nesdev.org/wiki/DMA#Register_conflicts.
 iterated `Nes::cycle` with the same `input` through the first cycle that changes
 `counters.vblanks`, with no earlier cycle changing it. `RunFrameExecMatchesIter` proves that
 for any deterministic single-cycle function agreeing with `step`, `RunFrameExec` equals
-`iter_cycle step_fn input k n0 o0` and no `j < k` changes `counters.vblanks`.
+`iter_cycle step_fn input k n0 o0` and no `j < k` changes `counters.vblanks`. Its clause `whole`
+(`specs.nes_run_frame_written`) is the same account with `nes_cycle_lines_fn` for the cycle.
+
+### Equal keys, equal futures
+
+`Nes::key` leaves out what no later cycle reads: the `counters`, `ports.polled`, and the PPU's `frame`,
+`vblanks` and four `power_on_*` fields. Two consoles that differ in nothing else (`NesKeyEq`) go on
+alike, as long as the host does the same with both.
+
+- **One function for a cycle.** By the clause `whole` of `Nes::cycle_lines`, the new console and the new
+  outputs are `nes_cycle_lines_fn old out input lines`; for `Nes::cycle` the lines are `no_lines`. This
+  function is `nes_cycle_lines_body` with the CPU in it. The CPU's part is `cpu_cycle`
+  ([`Whole.antt`](../crates/cpu/specs/Whole.antt)), which the clause `whole` of `Cpu::clock` promises for
+  every state, every byte and all levels of the lines, so for resets and unofficial opcodes too.
+- **Cycles** ([`EqualFutures.antt`](../crates/nes/specs/EqualFutures.antt)). A `HostCycle` is what a host does
+  with the console for one cycle: it runs it, with an input and with levels on the lines (`RunCycle`), or
+  it holds the reset line (`HoldReset`, for `Nes::hold_reset`). `equal_futures`: take two consoles in
+  `NesKeyEq` and any list of such cycles, the same for both. Afterwards they are in `NesKeyEq` again,
+  whatever is in their outputs, and outputs that were equal are equal. So both have done the same to an
+  output, to the picture and to the sound. `SameFuture` says it with equal keys at the end.
+- **Frames** ([`EqualFrames.antt`](../crates/nes/specs/EqualFrames.antt)). `Nes::run_frame` stops at the first
+  cycle that changes `counters.vblanks`, which the key leaves out. Two such consoles see each vertical
+  blank begin in the same cycle, so their frames take equally many cycles. `equal_frames` and `SameFrames`
+  say of any number of frames what the other two say of cycles. One premise comes with them,
+  `CountsFit`: the two counts of vertical blanks are numbers of 64 bits, as their types in the program say.
+
+The clauses `futures` and `frames` of `Nes::key` put this together with its clause `injective`, for two
+consoles with the same ROM and equal keys. They assume `Ordinary` of the one and `NesKeyValid` of the
+other. That is what the types of the fields say, and two things more: the two bits of the CPU's status
+byte that no flag owns stand as the CPU keeps them, and each of the cartridge's memories is under 4 GiB.
+This is assumed at the start only, not of the consoles after each cycle.
+
+The proof compares a console with `keyed_nes` of it, the same console with fixed values in the fields
+that the key leaves out. It goes through a cycle part by part, and each part makes the same of both, but
+for these fields ([`Keyed.antt`](../crates/ppu/specs/Keyed.antt) has the PPU's parts).
+
+`quick::run_frame` does not promise this yet. Its account of a frame is `nes_run_frame_post`, and what
+that says of the CPU (`CpuClockOf`) leaves some cycles open; see the end of
+[what is proved](properties.md#proved).
 
 ### `Counters::zero` and `Nes::power_on`
 
@@ -598,7 +640,9 @@ functional `ensures sem` contract:
 - `CpuHooks` selects the CPU pin and clock functions. The
   [CPU contracts](semantics-cpu.md#clock-agreement-and-instruction-boundaries)
   fix the pins unconditionally. They fix the clock on released RESET
-  when the CPU is holding a read or executing an admitted step.
+  when the CPU is holding a read or executing an admitted step. The clause
+  `whole` of `Cpu::clock` fixes it in every case, but `CpuClockOf` does not
+  have that clause yet.
 - **Strengthened `nes_cycle_post`**: keeps the original six conjuncts first and in the same
   order (`core_of new`, `out_new`, `master`, `cycles`, `frames`, `vblanks` mod `2^64`), and
   appends:
@@ -708,7 +752,9 @@ interrupt is asked for or pending, and what it does once a JAM has
 stopped it, if RDY is high and no reset is asked for. In general it
 stays open what such an opcode does while an interrupt is asked for or
 pending, or in a write with RDY low: `live` and `rdy_write` ask for an
-official one.
+official one. The clauses `whole` of `Nes::cycle` and `Nes::cycle_lines`
+leave none of this open; see
+[Equal keys, equal futures](#equal-keys-equal-futures).
 
 For the cycles of `cpu::block`, whose opcodes are all official,
 [`ClockHolds`](../crates/cpu/specs/ClockHolds.antt) proves these three

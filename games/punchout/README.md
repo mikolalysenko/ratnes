@@ -19,9 +19,9 @@ controllers may change in every cycle. The RAM is zero at power-on, and there is
 |---|---:|---|
 | The credits in [`runs/punchout-926.rnm`](../../runs/punchout-926.rnm) | 926 | all 24 ways for the clocks to stand at power-on, on `ratnes`; and on Mesen 2.1.1 |
 | Lower bound for the credits | 926 | every input, under the premises below |
-| The win in [`runs/punchout-5872.rnm`](../../runs/punchout-5872.rnm) | 5,872 | the same 24 ways, and Mesen |
-| `THE END` in the same run | 9,795 | the same |
-| Lower bound for the win | none yet | |
+| The win in [`runs/punchout-5856.rnm`](../../runs/punchout-5856.rnm) | 5,856 | the same 24 ways, and Mesen |
+| `THE END` in the same run | 9,779 | the same |
+| Lower bound for the win | none proved yet; 5,856 by computation | three knockdowns in round 1, see below |
 
 ### The credits
 
@@ -61,12 +61,28 @@ makes the run fast:
 - Up near the end of a dodge ends the dodge sooner, so the next punch does, too.
 - Start and Select do nothing in the fight, but the random numbers depend on them. The run presses them to choose his
   attacks.
-- The win falls on a frame that is divisible by 16, whenever the third knockdown comes before it. So the 5,872 stand for a
-  whole group of knockdowns, and the next better time would be 5,856.
+- The win falls on a frame that is divisible by 16, whenever the third knockdown comes before it. So the 5,856 stand for a
+  whole group of knockdowns, and the next better time would be 5,840.
 
-By a model of his attacks, 5,856 is out of reach for three knockdowns in round 1. That is a calculation, not a proof, and
-other ways to win aren't covered by it. In frame 5,872 the program notes the win; from there on, the run only presses
-Start.
+In frame 5,856 the program notes the win; from there on, the run only presses Start.
+
+**Is it the fastest?** By a computation, yes, for three knockdowns in round 1. It isn't proved. The computation follows the
+fight frame by frame, with any buttons and any random numbers, until no new state turns up (2.4 million states), and looks for
+the shortest ways through them:
+
+| | At the soonest, by the computation | In the run |
+|---|---:|---:|
+| First knockdown | 2,708 | 2,709 |
+| Second knockdown | 3,942 | 3,946 |
+| Third knockdown | 5,210 | 5,216 |
+| Win | 5,856 | 5,856 |
+
+For a win in 5,840, the third knockdown would have to come by frame 5,200. Every step of our runs up to the change of his
+attacks at 1:30 turns up among these states, as it must. What is missing for a proof: that the bell can't come sooner than
+in frame 1,603, that it doesn't help to be knocked down oneself, and a checker that is itself proved.
+
+An earlier version of this page gave 5,872 as the least. That came from a model with openings measured by hand, each of them
+a frame too long.
 
 ### Looked for and not found
 

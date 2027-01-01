@@ -1,0 +1,530 @@
+-- Equal state keys give equal frames.
+--
+-- `Nes::run_frame` runs cycles until the count of vertical blanks is another. The state key leaves that
+-- count out, and the PPU's own, so two consoles with equal keys may stand at different counts. They see
+-- the same vertical blanks all the same: one begins at a dot of the beam, whatever the count is. So a
+-- cycle adds as many to the one count as to the other (`onward`), two such consoles need equally many
+-- cycles for a frame (`frame-abreast`), and `EqualFutures.antt` says the rest (`equal_frames`).
+--
+-- The counts are numbers of 64 bits (`CountsFit`), and the one after the last is 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_dmc_request
+from Rattle.cart.types use Cart
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.cpu.types use Lines, Pins
+from Rattle.nes.specs.Clock use is_pal, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_for_spec, lines_moment
+from Rattle.nes.specs.Dma use dma_record_bus, dma_replaced, dma_step
+from Rattle.nes.specs.EqualFutures use
+    RunCycle, alike, body-unread, clocked, dma-read, ended, external-by, key_of_keyed_nes,
+    keyed_nes, keyed_of_same, nes_cycle_lines_fn, read-by, same-access, same-console, same-cycle,
+    same-run, same-sample, same-settle, same_of_keyed, seen_byte, seen_out, update-by, worked,
+    write-by
+from Rattle.nes.specs.Lines use
+    nes_cycle_lines_body, no_lines, perform_bus_access_lines_spec, read_cpu_lines,
+    read_dma_bus_lines, settle_read_lines, wired_register
+from Rattle.nes.specs.MemoryMap use
+    ApuReg, ApuStatus, CartSpace, JoyPort, OamDma, OpenBus, PpuReg, Ram, decode_cpu_read,
+    decode_cpu_write, decode_external, ppu_moment
+from Rattle.nes.specs.NesCycle use
+    RunFrameExec, opt_is_none, opt_is_some, read_cpu_spec, read_external_spec, rf_done, rf_more,
+    run_ppu_loop_spec, run_ppu_spec, sample_ppu, takes_again, update_dmc_after_apu_spec, write_spec
+from Rattle.nes.specs.StateCodec use NesKeyEq, encode_key
+from Rattle.nes.types use
+    Input, Nes, Output, Wires, clock-Timing as Timing, dma-BusOwner as BusOwner
+from Rattle.ppu.specs.Facts use reg_read_keeps_beam, reg_write_with_bus_keeps_beam, tick-flags
+from Rattle.ppu.specs.Keyed use keyed_video, tick_keyed
+from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_reset, ppu_restart, ppu_tick, ppu_vblank_ends_next
+from Rattle.ppu.specs.Registers use reg_store_late, reg_take_back
+from Rattle.ppu.specs.Timing use ppu_is_rendering, region_timing
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌≡◌,
+    ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Two PPUs beside each other ----
+
+-- `p` and `q` have counted equally many vertical blanks since they stood at `v` and at `w`.
+abbrev Abreast : (v w : ℕ) → (p q : Ppu) → Type 0
+Abreast v w p q = (n : ℕ) × (p.vblanks ≡ (v + n) % 2 ^ 64) × (q.vblanks ≡ (w + n) % 2 ^ 64)
+
+either :
+  {A : Type 0} (b : Bool) (P : A → A → Type 0) (x y u w : A) → P x u → P y w
+  → P (cond b x y) (cond b u w)
+either true _ _ _ _ _ h _ = h
+either false _ _ _ _ _ _ h = h
+
+abreast-kept :
+  (v w : ℕ) (p q r s : Ppu) → r.vblanks ≡ p.vblanks → s.vblanks ≡ q.vblanks → Abreast v w p q
+  → Abreast v w r s
+abreast-kept _ _ _ _ _ _ here there h = (h.0, here ∙ h.1, there ∙ h.2)
+
+one-more :
+  (b : Bool) (v n x y : ℕ) → x ≡ (v + n) % 2 ^ 64 → y ≡ cond b ((x + 1) % 2 ^ 64) x
+  → y ≡ (v + (n + cond b 1 0)) % 2 ^ 64
+one-more true v n x y h e =
+  let on : y ≡ (x + 1) % 2 ^ 64 = e in
+  let r : y ≡ (v + (n + 1)) % 2 ^ 64 = omega (h, on) in
+  r
+one-more false v n x y h e =
+  let on : y ≡ x = e in
+  let r : y ≡ (v + (n + 0)) % 2 ^ 64 = omega (h, on) in
+  r
+
+-- A dot begins a vertical blank in both or in neither.
+abreast-tick :
+  (v w : ℕ) (x y : Ppu × Cart × Video) → keyed_video x ≡ keyed_video y → Abreast v w x.0 y.0
+  → Abreast v w (ppu_tick x.0 x.1 x.2).0 (ppu_tick y.0 y.1 y.2).0
+abreast-tick v w x y e h =
+  let starts : Ppu → Bool =
+    λ p. eqb p.scanline (region_timing p.region).vblank_start_line && eqb p.dot 1 in
+  let same : starts y.0 ≡ starts x.0 = ap (λ (z : Ppu × Cart × Video). starts z.0) (sym e) in
+  let p = (ppu_tick x.0 x.1 x.2).0 in
+  let q = (ppu_tick y.0 y.1 y.2).0 in
+  let here : p.vblanks ≡ (v + (h.0 + cond (starts x.0) 1 0)) % 2 ^ 64 =
+    one-more (starts x.0) v h.0 x.0.vblanks p.vblanks h.1 (tick-flags x.0 x.1 x.2).5 in
+  let there : q.vblanks ≡ (w + (h.0 + cond (starts y.0) 1 0)) % 2 ^ 64 =
+    one-more (starts y.0) w h.0 y.0.vblanks q.vblanks h.2 (tick-flags y.0 y.1 y.2).5 in
+  ( h.0 + cond (starts x.0) 1 0
+  , here
+  , there ∙ ap (λ (b : Bool). (w + (h.0 + cond b 1 0)) % 2 ^ 64) same )
+
+abreast-dots :
+  (fuel wait step until v w : ℕ) (x y : Ppu × Cart × Video)
+  → keyed_video x ≡ keyed_video y → Abreast v w x.0 y.0
+  → Abreast v w (run_ppu_loop_spec x.0 x.1 x.2 wait step until fuel).0
+      (run_ppu_loop_spec y.0 y.1 y.2 wait step until fuel).0
+abreast-dots zero _ _ _ _ _ _ _ _ h = h
+abreast-dots (suc n) wait step until v w x y e h =
+  let tick : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ z. ppu_tick z.0 z.1 z.2 in
+  let on : (Ppu × Cart × Video) → (Ppu × Cart × Video × ℕ) =
+    λ z. run_ppu_loop_spec z.0 z.1 z.2 (wait + step) step until n in
+  let next : keyed_video (tick x) ≡ keyed_video (tick y) =
+    tick_keyed x.0 x.1 x.2
+    ∙ ap (λ (z : Ppu × Cart × Video). keyed_video (tick z)) e
+    ∙ sym (tick_keyed y.0 y.1 y.2) in
+  either (leb wait until) (λ (r s : Ppu × Cart × Video × ℕ). Abreast v w r.0 s.0)
+    (on (tick x)) (x.0, x.1, x.2, wait) (on (tick y)) (y.0, y.1, y.2, wait)
+    (abreast-dots n (wait + step) step until v w (tick x) (tick y) next (abreast-tick v w x y e h))
+    h
+
+-- ---- Two consoles beside each other ----
+
+abreast-run :
+  (until v w : ℕ) (a b : Nes) (o u : Output)
+  → keyed_nes a ≡ keyed_nes b → o ≡ u → Abreast v w a.ppu b.ppu
+  → Abreast v w (run_ppu_spec a until o).0.ppu (run_ppu_spec b until u).0.ppu
+abreast-run until v w a b o u e out h =
+  let p = (run_ppu_spec a until o).0.ppu in
+  let same : keyed_video (a.ppu, a.cart, o.video) ≡ keyed_video (b.ppu, b.cart, u.video) =
+    λ i. ((e i).ppu, (e i).cart, (out i).video) in
+  let far : Abreast v w p
+      (run_ppu_loop_spec b.ppu b.cart u.video a.clock.ppu_wait (ppu_div a.region) until 5).0 =
+    abreast-dots 5 a.clock.ppu_wait (ppu_div a.region) until v w
+      (a.ppu, a.cart, o.video) (b.ppu, b.cart, u.video) same h in
+  subst (λ (z : ℕ × ℕ). Abreast v w p (run_ppu_loop_spec b.ppu b.cart u.video z.0 z.1 until 5).0)
+    (ap {B = ℕ × ℕ} (λ (n : Nes). (n.clock.ppu_wait, ppu_div n.region)) e) far
+
+abreast-sample :
+  (t : Timing) (status : Bool) (at v w : ℕ) (a b : Nes) (o u : Output)
+  → keyed_nes a ≡ keyed_nes b → o ≡ u → Abreast v w a.ppu b.ppu
+  → Abreast v w (sample_ppu t status at a o).0.ppu (sample_ppu t status at b u).0.ppu
+abreast-sample t status at v w a b o u e out h =
+  let moment : Nes → ℕ = λ n. lines_moment t status (ppu_vblank_ends_next n.ppu) at in
+  subst (λ (until : ℕ).
+      Abreast v w (run_ppu_spec a (moment a) o).0.ppu (run_ppu_spec b until u).0.ppu)
+    (ap moment e) (abreast-run (moment a) v w a b o u e out h)
+
+-- ---- What leaves the count alone ----
+
+read-external-blanks :
+  (n : Nes) (addr : ℕ) → (read_external_spec n addr).0.ppu.vblanks ≡ n.ppu.vblanks
+read-external-blanks n addr =
+  elim (decode_external addr) as (λ t. (external-by t n addr).0.ppu.vblanks ≡ n.ppu.vblanks) [
+    Ram _ ↦ refl
+    | PpuReg reg ↦
+      (reg_read_keeps_beam (reg_take_back (dma_replaced n.dma) n.ppu) reg
+        (ppu_moment n.region n.clock) n.cart).4
+    | OamDma ↦ refl | JoyPort _ ↦ refl | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl
+    | CartSpace _ ↦ refl
+  ]
+
+read-cpu-blanks :
+  (n : Nes) (addr : ℕ) (input : Input) → (read_cpu_spec n addr input).0.ppu.vblanks ≡ n.ppu.vblanks
+read-cpu-blanks n addr input =
+  elim (decode_cpu_read addr) as (λ t. (read-by t n addr input.pads).0.ppu.vblanks ≡ n.ppu.vblanks) [
+    Ram _ ↦ refl
+    | PpuReg reg ↦
+      (reg_read_keeps_beam (reg_take_back (dma_replaced n.dma) n.ppu) reg
+        (ppu_moment n.region n.clock) n.cart).4
+    | OamDma ↦ refl | JoyPort _ ↦ refl | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl
+    | CartSpace _ ↦ refl
+  ]
+
+write-blanks :
+  (n : Nes) (addr byte : ℕ) (input : Input)
+  → (write_spec n addr byte input).ppu.vblanks ≡ n.ppu.vblanks
+write-blanks n addr byte _ =
+  let stored = dma_replaced n.dma in
+  elim (decode_cpu_write addr) as (λ t. (write-by t n addr byte).ppu.vblanks ≡ n.ppu.vblanks) [
+    Ram _ ↦ refl
+    | PpuReg reg ↦
+      (reg_write_with_bus_keeps_beam (reg_store_late stored byte (reg_take_back stored n.ppu)) reg
+        byte n.bus (ppu_moment n.region n.clock) n.cart).4
+    | OamDma ↦ refl | JoyPort _ ↦ refl | ApuStatus ↦ refl | ApuReg _ ↦ refl | CartSpace _ ↦ refl
+    | OpenBus ↦ refl
+  ]
+
+dma-read-blanks :
+  (status port is_dmc : Bool) (a : ℕ) (pads : List ℕ) (re : Nes × ℕ)
+  → (dma-read status port is_dmc a pads re).0.ppu.vblanks ≡ re.0.ppu.vblanks
+dma-read-blanks true _ true _ _ _ = refl
+dma-read-blanks true _ false _ _ _ = refl
+dma-read-blanks false true _ _ _ _ = refl
+dma-read-blanks false false _ _ _ _ = refl
+
+dma-lines-blanks :
+  (n : Nes) (a addr : ℕ) (input : Input) (is_dmc : Bool) (lines : Wires)
+  → (read_dma_bus_lines n a addr input is_dmc lines).0.ppu.vblanks ≡ n.ppu.vblanks
+dma-lines-blanks n a addr input is_dmc _ =
+  let apu_active = not (is_pal n.region) && leb 16384 addr && leb addr 16415 in
+  let reg = bit_and a 31 in
+  dma-read-blanks (apu_active && eqb reg 21) (apu_active && (eqb reg 22 || eqb reg 23)) is_dmc a
+    input.pads (read_external_spec n a)
+  ∙ read-external-blanks n a
+
+one-of :
+  (b : Bool) (x y : Nes × ℕ × ℕ) (k : ℕ) → x.0.ppu.vblanks ≡ k → y.0.ppu.vblanks ≡ k
+  → (cond b x y).0.ppu.vblanks ≡ k
+one-of true _ _ _ h _ = h
+one-of false _ _ _ _ h = h
+
+access-blanks :
+  (n : Nes) (owner : BusOwner) (addr byte : ℕ) (write : Bool) (input : Input) (lines : Wires)
+  → (perform_bus_access_lines_spec n owner addr byte write input lines).0.ppu.vblanks ≡ n.ppu.vblanks
+access-blanks n BusOwner.Cpu addr byte true input lines =
+  write-blanks n (wired_register addr lines.ppu) byte input
+access-blanks n BusOwner.Cpu addr _ false input _ = read-cpu-blanks n addr input
+access-blanks n BusOwner.HaltRepeat addr _ _ input lines =
+  let r = read_cpu_lines n addr input lines in
+  one-of (is_pal n.region && leb 8192 addr && ltb addr 16416)
+    (record n { dma = dma_record_bus n.dma addr false }, 0, n.bus)
+    (record r.0 { dma = dma_record_bus r.0.dma addr false }, r.2, r.1)
+    n.ppu.vblanks refl (read-cpu-blanks n addr input)
+access-blanks n (BusOwner.OamRead a) addr _ _ input lines = dma-lines-blanks n a addr input false lines
+access-blanks n (BusOwner.OamWrite b) _ _ _ _ _ =
+  (reg_write_with_bus_keeps_beam n.ppu 4 b n.bus (ppu_moment n.region n.clock) n.cart).4
+access-blanks n (BusOwner.DmcRead a) addr _ _ input lines = dma-lines-blanks n a addr input true lines
+
+settle-blanks :
+  (ppu : ℕ) (n : Nes) (owner : BusOwner) (byte : ℕ) (status again : Bool)
+  → (settle_read_lines ppu n owner byte status again).0.ppu.vblanks ≡ n.ppu.vblanks
+settle-blanks _ _ _ _ true _ = refl
+settle-blanks _ _ _ _ false true = refl
+settle-blanks _ _ _ _ false false = refl
+
+update-by-ppu :
+  (before now : Option ℕ) (late off last empty again : Bool) (n : Nes)
+  → (update-by before now late off last empty again n).ppu ≡ n.ppu
+update-by-ppu None (Some _) true _ _ _ _ _ = refl
+update-by-ppu None (Some _) false _ _ _ _ _ = refl
+update-by-ppu None None _ true true _ _ _ = refl
+update-by-ppu None None _ true false _ _ _ = refl
+update-by-ppu None None _ false _ true _ _ = refl
+update-by-ppu None None _ false _ false _ _ = refl
+update-by-ppu (Some _) (Some _) _ _ _ _ true _ = refl
+update-by-ppu (Some _) (Some _) _ _ _ _ false _ = refl
+update-by-ppu (Some _) None _ _ _ _ true _ = refl
+update-by-ppu (Some _) None _ _ _ _ false _ = refl
+
+update-ppu :
+  (n : Nes) (before : Option ℕ) (full : Bool) (bits : ℕ)
+  → (update_dmc_after_apu_spec n before full bits).ppu ≡ n.ppu
+update-ppu n before full bits =
+  let empty = full && opt_is_none n.apu.dmc.sample_buffer in
+  let reloaded = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+  update-by-ppu before (apu_dmc_request n.apu)
+    (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+    (empty && not (eqb n.dma.dmc_disable_delay 0))
+    (eqb n.dma.dmc_disable_delay 1)
+    empty
+    (reloaded && not n.dma.unexpected_dmc_reload)
+    n
+
+reset-blanks : (edge : Bool) (p : Ppu) → (cond edge (ppu_reset p) p).vblanks ≡ p.vblanks
+reset-blanks true p =
+  elim p.reset_wired as (λ (b : Bool). (cond b (ppu_restart p) p).vblanks ≡ p.vblanks) [
+    true ↦ refl
+    | false ↦ refl
+  ]
+reset-blanks false _ = refl
+
+end-blanks :
+  (t : Timing) (input : Input) (lines : Wires) (n : Nes)
+  → (ended input (worked t input lines n)).ppu.vblanks ≡ n.ppu.vblanks
+end-blanks t input lines n =
+  let m = worked t input lines n in
+  let same : m.ppu ≡ n.ppu =
+    update-ppu (clocked t input lines n)
+      (apu_dmc_request n.apu) (opt_is_some n.apu.dmc.sample_buffer) n.apu.dmc.bits_remaining in
+  reset-blanks (input.reset && not m.reset_held) m.ppu ∙ ap (λ (p : Ppu). p.vblanks) same
+
+-- ---- A cycle ----
+
+-- In a cycle a console and the same console `keyed_nes` see equally many vertical blanks begin.
+abreast-cycle :
+  (n : Nes) (pins : Pins) (write : Bool) (input : Input) (lines : Wires) (out : Output)
+  → n.ppu.vblanks < 2 ^ 64
+  → Abreast n.ppu.vblanks 0
+      (nes_cycle_lines_body n pins write input lines out).0.ppu
+      (nes_cycle_lines_body (keyed_nes n) pins write input lines out).0.ppu
+abreast-cycle n pins write input lines out small =
+  let v = n.ppu.vblanks in
+  let t = timing_spec n.region in
+  let d = dma_step n.dma pins.write n.apu.odd_cycle in
+  let owner = d.1 in
+  let addr = pins.addr in
+  let byte = pins.«data» in
+  let status = is_ppu_status_read_for_spec n.region owner pins.write addr in
+  let at = access_at t owner pins.write addr (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu) in
+  let a = record n { dma = d.0 } in
+  let b = record (keyed_nes n) { dma = d.0 } in
+  let r1 = run_ppu_spec a at out in
+  let s1 = run_ppu_spec b at out in
+  let e1 : seen_out r1 ≡ seen_out s1 = same-run at a b out out refl refl in
+  let n1 : keyed_nes r1.0 ≡ keyed_nes s1.0 = ap (λ (x : Nes × Output). x.0) e1 in
+  let o1 : r1.1 ≡ s1.1 = ap (λ (x : Nes × Output). x.1) e1 in
+  let h1 : Abreast v 0 r1.0.ppu s1.0.ppu =
+    abreast-run at v 0 a b out out refl refl (0, omega (small), refl) in
+  let r2 = perform_bus_access_lines_spec r1.0 owner addr byte write input lines in
+  let s2 = perform_bus_access_lines_spec s1.0 owner addr byte write input lines in
+  let e2 : seen_byte r2 ≡ seen_byte s2 =
+    same-access owner addr byte write input lines r1.0 s1.0 n1 in
+  let n2 : keyed_nes r2.0 ≡ keyed_nes s2.0 = ap (λ (x : Nes × ℕ). x.0) e2 in
+  let h2 : Abreast v 0 r2.0.ppu s2.0.ppu =
+    abreast-kept v 0 r1.0.ppu s1.0.ppu r2.0.ppu s2.0.ppu
+      (access-blanks r1.0 owner addr byte write input lines)
+      (access-blanks s1.0 owner addr byte write input lines) h1 in
+  let r3 = sample_ppu t status at r2.0 r1.1 in
+  let s3 = sample_ppu t status at s2.0 s1.1 in
+  let e3 : seen_out r3 ≡ seen_out s3 = same-sample t status at r2.0 s2.0 r1.1 s1.1 n2 o1 in
+  let n3 : keyed_nes r3.0 ≡ keyed_nes s3.0 = ap (λ (x : Nes × Output). x.0) e3 in
+  let h3 : Abreast v 0 r3.0.ppu s3.0.ppu =
+    abreast-sample t status at v 0 r2.0 s2.0 r1.1 s1.1 n2 o1 h2 in
+  let g = takes_again t owner pins.write addr r2.0 in
+  let k = takes_again t owner pins.write addr s2.0 in
+  let r4 : Nes × ℕ = settle_read_lines lines.ppu r3.0 owner r2.1 status g in
+  let s4 : Nes × ℕ = settle_read_lines lines.ppu s3.0 owner s2.1 status k in
+  let e4 : seen_byte r4 ≡ seen_byte s4 =
+    same-settle lines.ppu owner status r3.0 s3.0 r2.1 s2.1 g k n3
+      (ap (λ (x : Nes × ℕ). x.1) e2)
+      (ap (λ (x : Nes). takes_again t owner pins.write addr x) n2) in
+  let h4 : Abreast v 0 r4.0.ppu s4.0.ppu =
+    abreast-kept v 0 r3.0.ppu s3.0.ppu r4.0.ppu s4.0.ppu
+      (settle-blanks lines.ppu r3.0 owner r2.1 status g)
+      (settle-blanks lines.ppu s3.0 owner s2.1 status k) h3 in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let s5 = run_ppu_spec s4.0 t.cpu_div s3.1 in
+  let h5 : Abreast v 0 r5.0.ppu s5.0.ppu =
+    abreast-run t.cpu_div v 0 r4.0 s4.0 r3.1 s3.1
+      (ap (λ (x : Nes × ℕ). x.0) e4) (ap (λ (x : Nes × Output). x.1) e3) h4 in
+  abreast-kept v 0 r5.0.ppu s5.0.ppu
+    (ended input (worked t input lines r5.0)).ppu (ended input (worked t input lines s5.0)).ppu
+    (end-blanks t input lines r5.0) (end-blanks t input lines s5.0) h5
+
+-- Both counts are numbers of 64 bits.
+abbrev pub CountsFit : Nes → Type 0
+CountsFit n = (n.counters.vblanks < 2 ^ 64) × (n.ppu.vblanks < 2 ^ 64)
+
+-- How many vertical blanks begin in a cycle from `n`, if that is a console `keyed_nes`: its PPU has
+-- counted none before.
+abbrev blanks : Input → (lines : Wires) → Output → Nes → ℕ
+blanks input lines out n =
+  let pins = cpu_pins_fn n.cpu in
+  (nes_cycle_lines_body n pins pins.write input lines out).0.ppu.vblanks
+
+-- As many for two consoles of one `keyed_nes`, whatever is in the outputs.
+same-blanks :
+  (input : Input) (lines : Wires) (a b : Nes) (o u : Output) → keyed_nes a ≡ keyed_nes b
+  → blanks input lines o (keyed_nes a) ≡ blanks input lines u (keyed_nes b)
+same-blanks input lines a b o u e =
+  let pins = cpu_pins_fn b.cpu in
+  ap (blanks input lines o) e
+  ∙ ap (λ (z : Nes × ℕ × Lines × ℕ × ℕ). z.0.ppu.vblanks)
+      (body-unread (keyed_nes b) pins pins.write input lines o u)
+
+-- `x` is `n` with `m` more blanks.
+abbrev Onward : (m : ℕ) → (n x : Nes) → Type 0
+Onward m n x = (x.counters.vblanks ≡ (n.counters.vblanks + m) % 2 ^ 64) × (x.ppu.vblanks < 2 ^ 64)
+
+counts-on :
+  (c v n x y : ℕ) → v < 2 ^ 64 → x ≡ (v + n) % 2 ^ 64 → y ≡ (0 + n) % 2 ^ 64
+  → ((c + (x + 2 ^ 64 - v) % 2 ^ 64) % 2 ^ 64 ≡ (c + y) % 2 ^ 64) × (x < 2 ^ 64)
+counts-on c v n x y small h k = (omega (small, h, k), omega (h))
+
+onward :
+  (n : Nes) (input : Input) (lines : Wires) (out : Output) → n.ppu.vblanks < 2 ^ 64
+  → Onward (blanks input lines out (keyed_nes n)) n (nes_cycle_lines_fn n out input lines).0
+unfolding nes_cycle_lines_fn
+onward n input lines out small =
+  let pins = cpu_pins_fn n.cpu in
+  let x = (nes_cycle_lines_body n pins pins.write input lines out).0.ppu in
+  let y = (nes_cycle_lines_body (keyed_nes n) pins pins.write input lines out).0.ppu in
+  let h : Abreast n.ppu.vblanks 0 x y = abreast-cycle n pins pins.write input lines out small in
+  counts-on n.counters.vblanks n.ppu.vblanks h.0 x.vblanks y.vblanks small h.1 h.2
+
+-- ---- A frame ----
+
+-- One cycle of `Nes::cycle`, as its clause `whole` states it.
+abbrev pub nes_cycle_written : Nes → Output → Input → Nes → Output → Type 0
+nes_cycle_written old out input new out_new = (new, out_new) ≡ nes_cycle_lines_fn old out input no_lines
+
+-- `Nes::run_frame`: such cycles up to the first that changes the count of vertical blanks.
+abbrev pub nes_run_frame_written : Nes → Nes → Output → Output → Input → Type 0
+nes_run_frame_written old new out out_new input =
+  (k : ℕ) × (1 ≤ k)
+  × RunFrameExec nes_cycle_written old.counters.vblanks input k old out new out_new
+
+cycled :
+  (input : Input) (n x : Nes) (out w : Output) → n.ppu.vblanks < 2 ^ 64
+  → nes_cycle_written n out input x w → Onward (blanks input no_lines out (keyed_nes n)) n x
+cycled input n x out w small s =
+  subst (λ (z : Nes × Output). Onward (blanks input no_lines out (keyed_nes n)) n z.0) (sym s)
+    (onward n input no_lines out small)
+
+-- `x` and `y` differ in nothing but what the key leaves out, and the outputs `p` and `q` are equal if
+-- `o` and `u` were.
+abbrev Beside : (o u : Output) → (x y : Nes) → (p q : Output) → Type 0
+Beside o u x y p q = (keyed_nes x ≡ keyed_nes y) × (o ≡ u → p ≡ q)
+
+cycled-alike :
+  (input : Input) (a b x y : Nes) (o u p q : Output) → keyed_nes a ≡ keyed_nes b
+  → nes_cycle_written a o input x p → nes_cycle_written b u input y q
+  → Beside o u x y p q
+cycled-alike input a b x y o u p q e s t =
+  let c = RunCycle input no_lines in
+  ( ap (λ (z : Nes × Output). keyed_nes z.0) s
+    ∙ same-console c a b o u e
+    ∙ sym (ap (λ (z : Nes × Output). keyed_nes z.0) t)
+  , λ out.
+      let both : seen_out (a, o) ≡ seen_out (b, u) = λ i. (e i, out i) in
+      ap (λ (z : Nes × Output). z.1) s
+      ∙ ap (λ (z : Nes × Output). z.1) (same-cycle c (a, o) (b, u) both)
+      ∙ sym (ap (λ (z : Nes × Output). z.1) t) )
+
+-- If the second count stays where it was, so does the first.
+stays :
+  (v w m n c d x y : ℕ) → v < 2 ^ 64 → m ≡ n → c ≡ v → d ≡ w
+  → x ≡ (c + m) % 2 ^ 64 → y ≡ (d + n) % 2 ^ 64 → y ≡ w → x ≡ v
+stays v w m n c d x y small same here there hx hy h = omega (small, same, here, there, hx, hy, h)
+
+remainder-fits : (c x : ℕ) → x ≡ c % 2 ^ 64 → x < 2 ^ 64
+remainder-fits c x h = omega (h)
+
+-- Two such consoles are at the end of a frame after equally many cycles.
+frame-abreast :
+  (input : Input) (v w : ℕ) → v < 2 ^ 64 → w < 2 ^ 64
+  → (k j : ℕ) (a b x y : Nes) (o u p q : Output)
+  → keyed_nes a ≡ keyed_nes b
+  → a.ppu.vblanks < 2 ^ 64 → b.ppu.vblanks < 2 ^ 64
+  → a.counters.vblanks ≡ v → b.counters.vblanks ≡ w
+  → RunFrameExec nes_cycle_written v input k a o x p
+  → RunFrameExec nes_cycle_written w input j b u y q
+  → Beside o u x y p q
+frame-abreast input _ _ _ _ _ _ a b x y o u p q e _ _ _ _ (rf_done s _) (rf_done t _) =
+  cycled-alike input a b x y o u p q e s t
+frame-abreast input v w hv _ _ _ a b x _ o u p _ e ha hb ca cb
+    (rf_done s ends) (rf_more {n1 = y1} {o1 = q1} t goes _) =
+  let m = blanks input no_lines o (keyed_nes a) in
+  let n = blanks input no_lines u (keyed_nes b) in
+  let same : m ≡ n = same-blanks input no_lines a b o u e in
+  let one = cycled input a x o p ha s in
+  let two = cycled input b y1 u q1 hb t in
+  absurd (ends (stays v w m n a.counters.vblanks b.counters.vblanks x.counters.vblanks
+    y1.counters.vblanks hv same ca cb one.0 two.0 goes))
+frame-abreast input v w _ hw _ _ a b _ y o u _ q e ha hb ca cb
+    (rf_more {n1 = x1} {o1 = p1} s goes _) (rf_done t ends) =
+  let m = blanks input no_lines o (keyed_nes a) in
+  let n = blanks input no_lines u (keyed_nes b) in
+  let same : n ≡ m = sym (same-blanks input no_lines a b o u e) in
+  let one = cycled input a x1 o p1 ha s in
+  let two = cycled input b y u q hb t in
+  absurd (ends (stays w v n m b.counters.vblanks a.counters.vblanks y.counters.vblanks
+    x1.counters.vblanks hw same cb ca two.0 one.0 goes))
+frame-abreast input v w hv hw _ _ a b x y o u p q e ha hb _ _
+    (rf_more {k = k} {n1 = x1} {o1 = p1} s here rest)
+    (rf_more {k = j} {n1 = y1} {o1 = q1} t there last) =
+  let one : Beside o u x1 y1 p1 q1 = cycled-alike input a b x1 y1 o u p1 q1 e s t in
+  let more : Beside p1 q1 x y p q =
+    frame-abreast input v w hv hw k j x1 y1 x y p1 q1 p q one.0
+      (cycled input a x1 o p1 ha s).1 (cycled input b y1 u q1 hb t).1
+      here there rest last in
+  (more.0, λ out. more.1 (one.1 out))
+
+frame-counted :
+  (input : Input) (v k : ℕ) (a x : Nes) (o p : Output) → a.ppu.vblanks < 2 ^ 64
+  → RunFrameExec nes_cycle_written v input k a o x p → CountsFit x
+frame-counted input _ _ a x o p ha (rf_done s _) =
+  let one = cycled input a x o p ha s in
+  let m = blanks input no_lines o (keyed_nes a) in
+  (remainder-fits (a.counters.vblanks + m) x.counters.vblanks one.0, one.1)
+frame-counted input v _ a x o p ha (rf_more {k = k} {n1 = x1} {o1 = p1} s _ rest) =
+  frame-counted input v k x1 x p1 p (cycled input a x1 o p1 ha s).1 rest
+
+-- ---- Any number of frames ----
+
+-- A frame for each input of a list, the first one first: from `old` and `out` to `new` and `out_new`.
+abbrev pub RunFrames : List Input → Nes → Output → Nes → Output → Type 0
+RunFrames [] old out new out_new = (new ≡ old) × (out_new ≡ out)
+RunFrames (input ∷ rest) old out new out_new =
+  (n : Nes) × (w : Output) × nes_run_frame_written old n out w input × RunFrames rest n w new out_new
+
+frames-abreast :
+  (inputs : List Input) (a b x y : Nes) (o u p q : Output)
+  → keyed_nes a ≡ keyed_nes b → CountsFit a → CountsFit b
+  → RunFrames inputs a o x p → RunFrames inputs b u y q
+  → Beside o u x y p q
+frames-abreast [] _ _ _ _ _ _ _ _ e _ _ s t =
+  (ap keyed_nes s.0 ∙ e ∙ sym (ap keyed_nes t.0), λ out. s.1 ∙ out ∙ sym t.1)
+frames-abreast (input ∷ rest) a b x y o u p q e ca cb s t =
+  let v = a.counters.vblanks in
+  let w = b.counters.vblanks in
+  let one : Beside o u s.0 t.0 s.1 t.1 =
+    frame-abreast input v w ca.0 cb.0 s.2.0 t.2.0 a b s.0 t.0 o u s.1 t.1 e ca.1 cb.1 refl refl
+      s.2.2 t.2.2 in
+  let more : Beside s.1 t.1 x y p q =
+    frames-abreast rest s.0 t.0 x y s.1 t.1 p q one.0
+      (frame-counted input v s.2.0 a s.0 o s.1 ca.1 s.2.2)
+      (frame-counted input w t.2.0 b t.0 u t.1 cb.1 t.2.2)
+      s.3 t.3 in
+  (more.0, λ out. more.1 (one.1 out))
+
+-- Two consoles that differ in nothing but what the key leaves out, and frames with the same inputs for
+-- both: afterwards they still differ in nothing else, whatever is in their outputs, and outputs that
+-- were equal are equal.
+pub equal_frames :
+  (inputs : List Input) (a b x y : Nes) (o u p q : Output)
+  → NesKeyEq a b → CountsFit a → CountsFit b
+  → RunFrames inputs a o x p → RunFrames inputs b u y q
+  → NesKeyEq x y × (o ≡ u → p ≡ q)
+equal_frames inputs a b x y o u p q same ca cb s t =
+  let both : Beside o u x y p q =
+    frames-abreast inputs a b x y o u p q (keyed_of_same a b same) ca cb s t in
+  (same_of_keyed x y both.0, both.1)
+
+-- Whatever inputs a host gives for the frames from now on, `a` and `b` have equal keys after each
+-- frame, and have given the same picture and the same sound.
+abbrev pub SameFrames : Nes → Nes → Type 0
+SameFrames a b =
+  (inputs : List Input) (x y : Nes) (o u p q : Output)
+  → CountsFit a → CountsFit b
+  → RunFrames inputs a o x p → RunFrames inputs b u y q
+  → (encode_key x ≡ encode_key y) × (o ≡ u → p ≡ q)
+
+pub same_frames : (a b : Nes) → NesKeyEq a b → SameFrames a b
+same_frames a b same inputs x y o u p q ca cb s t =
+  let e = equal_frames inputs a b x y o u p q same ca cb s t in
+  (alike keyed_nes encode_key key_of_keyed_nes x y (keyed_of_same x y e.0), e.1)

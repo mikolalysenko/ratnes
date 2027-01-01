@@ -42,4 +42,4 @@ def credits(im):
 
 
 def fight(im):
-    return phases(im, "punchout-5872.rnm", 9900, {"ends": "eq:0000:FC,eq:0001:0D", "text": "eq:0001:0E,eq:04B0:F5"})
+    return phases(im, "punchout-5856.rnm", 9900, {"ends": "eq:0000:FC,eq:0001:0D", "text": "eq:0001:0E,eq:04B0:F5"})

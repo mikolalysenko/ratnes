@@ -1,0 +1,106 @@
+//! Fast rendering paths for Oeka Kids (mapper 96).
+//!
+//! Mapper 96 latches PPU A9 and A8 (`(addr >> 8) & 3`) into the 4 KiB lower pattern bank
+//! (`$0000-$0FFF`) on each transition of the address bus from outside `$2000-$2FFF` into
+//! `$2000-$2FFF`, while `$1000-$1FFF` always maps to bank 3 of the selected 16 KiB outer block.
+//! Across any run of whole visible scanlines whose vertical scroll stays within one nametable
+//! quarter (constant `(v >> 8) & 3`, including dot 257's vertical increment on the last line of
+//! the run), every nametable fetch latches the same quarter `q`, attribute fetches see `aux >= 4`
+//! and do not re-latch, and pattern fetches clear bit 2 without altering `aux % 4`. All reads in
+//! the run therefore agree with `aux = 4 + q`, and the board ends in that state.
+//!
+//! https://www.nesdev.org/wiki/INES_Mapper_096
+//! https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use ppu::many;
+use ppu::{Ppu, Video};
+use crate::jump;
+use crate::line;
+use crate::look::{self, Look};
+
+/// How many consecutive whole visible scanlines starting from `v` stay entirely inside the
+/// current vertical nametable quarter (`(v >> 8) & 3`), including each line's dot-257 Y
+/// increment and prefetch. Returns 0 on the final scanline of a quarter (which crosses into the
+/// next quarter at dot 256 and is left to `reads::plain`).
+/// https://www.nesdev.org/wiki/INES_Mapper_096
+/// https://www.nesdev.org/wiki/PPU_scrolling#Y_increment
+fn quarter_room(v: u16) -> u16
+    ensures sem { result ≡ specs.quarter_room_spec v }
+{
+    let cy = (v >> 5) & 31;
+    let fy = (v >> 12) & 7;
+    let last_row: u16 = if cy < 24 {
+        (cy / 8) * 8 + 7
+    } else if cy <= 29 {
+        29
+    } else {
+        31
+    };
+    (last_row - cy) * 8 + (7 - fy)
+}
+
+/// Sets mapper 96's latched quarter register `aux`.
+/// https://www.nesdev.org/wiki/INES_Mapper_096
+fn set_aux(cart: &mut Cart, aux: u8)
+    requires m96 { specs.IsM96 cart.old }
+    ensures sem { cart.new ≡ specs.cart96_with cart.old aux }
+{
+    match &mut cart.board {
+        Board::Latch(b) => b.aux = aux,
+        _ => {}
+    }
+}
+
+/// Draws `1..=qroom` whole visible scanlines inside the current nametable quarter, without
+/// register-latch decay. `cart` is already at `aux = 4 + quarter(ppu.v)`.
+/// https://www.nesdev.org/wiki/INES_Mapper_096
+fn draw_quarter(
+    ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video, left: u64, qroom: u16,
+) -> u32
+    requires sees { specs.Sees look.now cart.now }
+    requires starts { specs.Starts ppu.old }
+    requires dot { ppu.old.dot ≡ 0 }
+    requires room { 341 ≤ left }
+    requires qsome { 0 < qroom }
+    requires qis { qroom ≡ specs.quarter_room_spec ppu.old.v }
+    ensures moves { 0 < result }
+    ensures within { result ≤ left }
+    ensures sem { specs.M96Done result ppu.old cart.now video.old ppu.new video.new }
+{
+    let room = jump::room(ppu, left);
+    let cap = qroom - 1;
+    let more = if room < cap { room } else { cap };
+    if more > 0 {
+        jump::drawn(ppu, cart, look, video, more);
+        return (more as u32 + 1) * 341;
+    }
+    line::front(ppu, cart, look, video);
+    line::after(ppu, cart, look, video);
+    341
+}
+
+/// Fast path for Oeka Kids (mapper 96): draws up to a whole nametable quarter of visible
+/// scanlines in one step (`jump::drawn` for multi-line runs, `line::front` + `line::after` for a
+/// single line). Returns how many dots were taken, or 0 to fall back (e.g. quarter-boundary lines).
+/// https://www.nesdev.org/wiki/INES_Mapper_096
+pub fn step(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    if left < 341 || ppu.dot != 0 || !look::m96_covers(cart) || !line::starts(ppu) {
+        return 0;
+    }
+    let qroom = quarter_room(ppu.v);
+    if qroom == 0 {
+        return 0;
+    }
+    let q = ((ppu.v >> 8) & 3) as u8;
+    set_aux(cart, 4 + q);
+    let look = look::m96_find(cart);
+    let count = draw_quarter(ppu, cart, &look, video, left, qroom);
+    many::decay(ppu, count);
+    let taken = count as u64;
+    taken
+}
