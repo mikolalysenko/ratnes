@@ -35,6 +35,7 @@ References:
 - https://www.nesdev.org/wiki/INES_Mapper_229
 - https://www.nesdev.org/wiki/INES_Mapper_230
 - https://www.nesdev.org/wiki/INES_Mapper_231
+- https://www.nesdev.org/wiki/INES_Mapper_234
 - https://www.nesdev.org/wiki/INES_Mapper_242
 - https://www.nesdev.org/wiki/NES_2.0_Mapper_290
 - https://www.nesdev.org/wiki/RAMBO-1
@@ -2338,6 +2339,210 @@ LONE_CASES = [
 ]
 
 
+# ============================================================================
+# Group F: Mapper 234 (read-triggered latches at $FF80-$FF9F and $FFE8-$FFF7)
+# ============================================================================
+
+def build_m234_rom(variant="mode1", seed=234):
+    """Build a synthetic mapper 234 ROM exercising read/write latches above `rom_top = $FF80`.
+
+    - `variant == "mode1"` (256 KiB PRG, 128 KiB CHR): toggles mirroring via reads of $FF80/$FF81
+      while unlocked, cycles $FFE8-$FFEF in Mode 0, locks into Mode 1 via read of $FF82 (`0x42`),
+      verifies $FF83 (`0xC4`) is ignored once locked, then cycles PRG/CHR via reads and bus-conflict
+      writes to $FFE8-$FFEF in VBlank and mid-picture while crossing all three 8 KiB borders.
+    - `variant == "chip2"` (576 KiB PRG > 512 KiB, 128 KiB CHR): locks into chip 2 via $FF82 (`0x62`,
+      bit 5 = 1, bit 4 = 0, len > 524288 -> ROM present on chip 2) and cycles $FFE8-$FFEF.
+    - `variant == "absent"` (64 KiB PRG <= 512 KiB, 64 KiB CHR): runs fast for 3 frames, then jumps
+      into a RAM routine at $0400, reads $FF82 (`0x20` -> absent chip -> NONE pages), reads open bus
+      at $8123, and drives scroll/APU from RAM for the remaining frames.
+    """
+    assert variant in ("mode1", "chip2", "absent")
+    rng = random.Random(seed ^ {"mode1": 1, "chip2": 2, "absent": 3}[variant])
+    prg_kib = {"mode1": 256, "chip2": 576, "absent": 64}[variant]
+    chr_kib = {"mode1": 128, "chip2": 128, "absent": 64}[variant]
+    lock_byte = {"mode1": 0x42, "chip2": 0x62, "absent": 0x20}[variant]
+
+    # Small RAM loop copied to $0400 for the "absent" variant (once chip 2 is absent, ROM is open bus).
+    ram_origin = 0x0400
+    ram_code = bytearray()
+    if variant == "absent":
+        def rpc():
+            return ram_origin + len(ram_code)
+
+        def remit(*bs):
+            ram_code.extend(bs)
+
+        def rbranch_back(op, target):
+            rel = target - (rpc() + 2)
+            assert -128 <= rel < 0, rel
+            remit(op, rel & 0xFF)
+
+        # Disable NMI (vectors in ROM will become open bus once absent!), trigger absent latch $FF82.
+        remit(0xA9, 0x00, 0x8D, 0x00, 0x20)     # STA $2000 (NMI off)
+        remit(0xAD, 0x82, 0xFF)                 # LDA $FF82 -> latches 0x20 (absent!)
+        remit(0xAD, 0x81, 0xFF)                 # LDA $FF81 -> ignored (locked!)
+        # Loop polling VBlank ($2002) from RAM, probing open bus at $8123 & updating scroll/APU.
+        rloop = rpc()
+        wv = rpc()
+        remit(0x2C, 0x02, 0x20)                 # BIT $2002
+        rbranch_back(0x10, wv)                  # BPL wv
+        remit(0xAD, 0x23, 0x81, 0x45, 0x10, 0x85, 0x10)  # LDA $8123 (open bus); EOR $10; STA $10
+        remit(0xE6, 0x10)                       # INC $10
+        remit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+        remit(0xA5, 0x10, 0x09, 0x20, 0x8D, 0x02, 0x40)
+        remit(0x4C, rloop & 0xFF, rloop >> 8)   # JMP rloop
+        assert len(ram_code) <= 0x60
+
+    code = bytearray()
+
+    def pc():
+        return MISC_RUNNER_ADDR + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_sta(addr, val):
+        emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def emit_branch_back(op, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel < 0, rel
+        emit(op, rel & 0xFF)
+
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)
+    emit_sta(0x2000, 0x00)
+    emit_sta(0x2001, 0x00)
+    emit_sta(0x4017, 0x40)
+    emit_sta(0x4015, 0x0F)
+    emit_sta(0x4000, 0xBF); emit_sta(0x4002, 0x46); emit_sta(0x4003, 0x08)
+    emit(0xA9, 0x41, 0x85, 0x10, 0xA9, 0x00, 0x85, 0x11, 0x85, 0x12, 0x85, 0x13)
+    emit(0x2C, 0x02, 0x20)
+    for _ in range(2):
+        w = pc()
+        emit(0x2C, 0x02, 0x20)
+        emit_branch_back(0x10, w)
+
+    # Copy RAM routine for "absent" variant.
+    if ram_code:
+        for i, b in enumerate(ram_code):
+            emit_sta(ram_origin + i, b)
+
+    # Nametables + palettes + OAM.
+    emit_sta(0x2006, 0x20); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x10, 0xA0, 0x00)
+    nl = pc()
+    emit(0xB9, 0x00, 0x82, 0x8D, 0x07, 0x20, 0xC8)
+    emit_branch_back(0xD0, nl)
+    emit(0xCA)
+    emit_branch_back(0xD0, nl)
+    emit_sta(0x2006, 0x3F); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x20)
+    pl = pc()
+    emit(0xBD, 0x40, 0x81, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xCA)
+    emit_branch_back(0xD0, pl)
+    emit(0xA2, 0x00)
+    ol = pc()
+    emit(0xBD, 0x00, 0x83, 0x9D, 0x00, 0x02, 0xE8)
+    emit_branch_back(0xD0, ol)
+    emit_sta(0x4014, 0x02)
+    emit_sta(0x2005, 0x00); emit_sta(0x2005, 0x00)
+    emit_sta(0x2000, 0x80); emit_sta(0x2001, 0x1E)
+
+    # Main loop.
+    main_loop = pc()
+    wn = pc()
+    emit(0xA5, 0x12)
+    emit_branch_back(0xF0, wn)
+    emit(0xA9, 0x00, 0x85, 0x12)
+    emit(0xE6, 0x13)                            # INC frame ($13)
+
+    # VBlank: read $FFE8,X to latch reg 3 (CHR + Mode 1 PRG bit 0).
+    emit(0xA6, 0x11, 0xBD, 0xE8, 0xFF, 0x45, 0x10, 0x85, 0x10)
+    emit(0xE8, 0x8A, 0x29, 0x07, 0x85, 0x11)
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+
+    # Delay into visible picture (~4500 cycles).
+    emit(0xA2, 0x09)
+    d_out = pc()
+    emit(0xA0, 0x60)
+    d_in = pc()
+    emit(0x88)
+    emit_branch_back(0xD0, d_in)
+    emit(0xCA)
+    emit_branch_back(0xD0, d_out)
+
+    # Mid-picture latch progression by frame counter $13:
+    # - Frame 1: read $FF80 (0x80 -> Horiz, still unlocked)
+    # - Frame 2: read $FF81 (0x00 -> Vert, still unlocked)
+    # - Frame 3: lock via $FF82 (or jump to RAM for "absent")
+    # - Frame 4+: read $FF83 (0xC4, ignored since locked) + bus-conflict write STA $FFE8,X!
+    emit(0xA5, 0x13, 0xC9, 0x01, 0xD0, 0x03, 0xAD, 0x80, 0xFF)   # if frame==1: LDA $FF80
+    emit(0xA5, 0x13, 0xC9, 0x02, 0xD0, 0x03, 0xAD, 0x81, 0xFF)   # if frame==2: LDA $FF81
+    if variant == "absent":
+        emit(0xA5, 0x13, 0xC9, 0x03, 0xD0, 0x03, 0x4C, ram_origin & 0xFF, ram_origin >> 8)
+    else:
+        emit(0xA5, 0x13, 0xC9, 0x03, 0xD0, 0x03, 0xAD, 0x82, 0xFF)  # if frame==3: LDA $FF82 (lock!)
+        emit(0xA5, 0x13, 0xC9, 0x04)                             # if frame>=4:
+        bcc_pos = pc()
+        emit(0x90, 0x00)                                         #   BCC skip_locked
+        emit(0xAD, 0x83, 0xFF)                                   #   LDA $FF83 (ignored once locked)
+        emit(0xA6, 0x11, 0xA9, 0x7F, 0x9D, 0xE8, 0xFF)           #   STA $FFE8,X (bus conflict write!)
+        code[bcc_pos + 1 - MISC_RUNNER_ADDR] = (pc() - (bcc_pos + 2)) & 0xFF
+
+    # Mid-picture read latch $FFE8,X (switches CHR and, in Mode 1, 32 KiB PRG!).
+    emit(0xA6, 0x11, 0xBD, 0xE8, 0xFF, 0x45, 0x10, 0x85, 0x10)
+    emit(0xE8, 0x8A, 0x29, 0x07, 0x85, 0x11)
+
+    # Probe just below rom_top ($FF78 subroutine + $FF7F read) and non-latching above rom_top ($FFA0).
+    emit(0x20, 0x78, 0xFF)                      # JSR $FF78 (ends at $FF7D, just below $FF80)
+    emit(0x4D, 0x7F, 0xFF, 0x4D, 0xA0, 0xFF, 0x85, 0x10)
+
+    # Cross all three 8 KiB borders and sample all four 8 KiB windows.
+    emit(0x20, 0xFE, 0x9F)
+    emit(0x20, 0xFE, 0xBF)
+    emit(0x20, 0xFE, 0xDF)
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+    emit(0x4D, 0x23, 0xA1, 0x4D, 0x23, 0xC1, 0x4D, 0x23, 0xE1)
+    emit(0x85, 0x10)
+
+    emit(0x09, 0x20, 0x8D, 0x02, 0x40)
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20)
+    emit(0x4C, main_loop & 0xFF, main_loop >> 8)
+
+    nmi_addr = pc()
+    emit(0xE6, 0x12, 0x40)
+    assert len(code) <= 0x1F78 - MISC_RUNNER_OFF, f"m234 runner too large: {len(code)}"
+
+    reg3_vals = bytes([0x00, 0x11, 0x20, 0x31, 0x40, 0x51, 0x60, 0x71])
+    n_prg8 = prg_kib // 8
+    prg = bytearray()
+    for b in range(n_prg8):
+        bank = bytearray(rng.getrandbits(8) for _ in range(8192))
+        stub = _build_bank_stub(b)
+        bank[0:len(stub)] = stub
+        bank[MISC_RUNNER_OFF:MISC_RUNNER_OFF + len(code)] = code
+        # $FF78..$FF7D: EOR $10; CLC; ADC #tag; RTS (runs right up to rom_top = $FF80).
+        bank[0x1F78:0x1F7E] = bytes([0x45, 0x10, 0x18, 0x69, (b * 11 + 3) & 0xFF, 0x60])
+        bank[0x1F7F] = ((b * 19) ^ 0x5C) & 0xFF
+        # $FF80-$FF83: latch values for reg 2!
+        bank[0x1F80] = 0x80                     # Horiz mirroring, unlocked
+        bank[0x1F81] = 0x00                     # Vert mirroring, unlocked
+        bank[0x1F82] = lock_byte                # Lock into mode1 / chip2 / absent
+        bank[0x1F83] = 0xC4                     # Attempted relatch (ignored once locked)
+        bank[0x1FA0] = ((b * 23) ^ 0xA3) & 0xFF
+        # $FFE8-$FFEF: latch values for reg 3 (CHR bits 6..4 and PRG bit 0).
+        bank[0x1FE8:0x1FF0] = reg3_vals
+        bank[0x1FFA] = nmi_addr & 0xFF
+        bank[0x1FFB] = nmi_addr >> 8
+        bank[0x1FFC] = MISC_RUNNER_ADDR & 0xFF
+        bank[0x1FFD] = MISC_RUNNER_ADDR >> 8
+        bank[0x1FFE] = 0xEA
+        bank[0x1FFF] = 0xEA
+        prg.extend(bank)
+    chr_data = bytes(rng.getrandbits(8) for _ in range(chr_kib * 1024))
+    return nes2(bytes(prg), chr_data, mapper=234)
+
+
 class MoreBoardsTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -2430,6 +2635,14 @@ class MoreBoardsTests(unittest.TestCase):
             for region, n in (("ntsc", frames), ("pal", 8)):
                 with self.subTest(kind=name, region=region):
                     self.check_both(rom, f"{name}_{region}", frames=n, region=region)
+
+    def test_group_f_m234(self):
+        """Mapper 234 (read/write latches above rom_top = 0xFF80): blocks match single cycles."""
+        for variant, frames in (("mode1", 8), ("chip2", 8), ("absent", 7)):
+            rom = build_m234_rom(variant)
+            for region, n in (("ntsc", frames), ("pal", 7)):
+                with self.subTest(variant=variant, region=region):
+                    self.check_both(rom, f"M234_{variant}_{region}", frames=n, region=region)
 
 
 if __name__ == "__main__":
