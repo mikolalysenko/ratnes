@@ -1,0 +1,145 @@
+//! Trial, not proved: writes to the scroll in the last dots of a line, which nothing uses before the next one.
+//!
+//! The picture chip stays where it is. When it catches up it draws the line to its end at once, and then the
+//! registers take the bytes, with the latch as old as if they had come in their own dots.
+//! https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
+#![dialect(Rust)]
+
+use cart::many::mixes;
+use nes::dma::BusOwner;
+use nes::{clock, Input, Nes, Output};
+use ppu::many::settled;
+use crate::{dots, lag, line, Quick, Wiring};
+
+/// A write that the picture chip hasn't had yet: `at` cycles of those that it is behind come before it, and
+/// `rest` dots of its line after it.
+#[derive(Clone, Copy)]
+pub struct Set {
+    pub at: u32,
+    pub reg: u8,
+    pub data: u8,
+    pub before: u8,
+    pub rest: u8,
+    pub early: bool,
+}
+
+pub const MOST: usize = 6;
+
+pub fn no_set() -> Set {
+    Set { at: 0, reg: 0, data: 0, before: 0, rest: 0, early: false }
+}
+
+/// Takes the next cycle if it is such a write. False if it isn't, and then the picture chip may have gone on a
+/// little, but nothing else has happened.
+pub fn write(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, out: &mut Output) -> bool {
+    let pins = nes.cpu.pins();
+    if !pins.write || quick.polled != 0 || !suits(nes, quick, (pins.addr & 7) as u8, pins.data) {
+        return false;
+    }
+    if quick.later == 0 && quick.owed > 4 && !settled(&nes.ppu) {
+        lag::picture(nes, 4, out);
+        quick.owed -= 4;
+    }
+    let mut place = where_is(nes, quick.owed);
+    if quick.later != 0 && place.0 != quick.later_line as u32 {
+        finish(nes, quick, out);
+        place = where_is(nes, quick.owed);
+    }
+    if place.0 >= 240 || place.1 < 262 || quick.later as usize >= MOST || !calm(nes) {
+        return false;
+    }
+    let lines = wiring.at(nes);
+    if lines.ppu != 0 {
+        return false;
+    }
+    let t = clock::timing(nes.region);
+    let early = clock::moment(t, place.2);
+    quick.sets[quick.later as usize] = Set {
+        at: quick.owed,
+        reg: (pins.addr & 7) as u8,
+        data: pins.data,
+        before: nes.bus,
+        rest: (341 - place.1) as u8,
+        early: early.starts > early.middles,
+    };
+    quick.later += 1;
+    quick.later_w += if pins.addr & 7 == 0 { 0 } else { 1 };
+    quick.later_line = place.0 as u16;
+    let odd = nes.apu.odd_cycle != (quick.behind % 2 == 1);
+    nes::apart::aside(nes, pins, input, lines, odd, quick.map.irq);
+    true
+}
+
+/// Whether the write changes nothing but where the next line begins.
+fn suits(nes: &Nes, quick: &Quick, reg: u8, data: u8) -> bool {
+    match reg {
+        5 => true,
+        6 => nes.ppu.w == (quick.later_w % 2 == 1),
+        0 => (data ^ nes.ppu.ctrl) & 0xFC == 0,
+        _ => false,
+    }
+}
+
+/// Whether the chip draws and has nothing in hand.
+fn calm(nes: &Nes) -> bool {
+    let p = &nes.ppu;
+    p.rendering_active && p.scanline < 240 && !p.warming_up && settled(p) && p.ctrl_out == p.ctrl
+        && p.v < 0x8000 && !mixes(&nes.cart) && !line::counts(&nes.cart.board)
+}
+
+/// The line and the dot before which a write comes after `owed` more cycles, and the clocks to that dot.
+fn where_is(nes: &Nes, owed: u32) -> (u32, u32, u64) {
+    let t = clock::timing(nes.region);
+    let at = nes::access_at(t, BusOwner::Cpu, true, 0x2005, false, true);
+    let clocks = owed as u64 * t.cpu_div;
+    let n = lag::dots_in(clocks + at, nes.clock.ppu_wait, t.ppu_div);
+    let all = nes.ppu.scanline as u32 * 341 + nes.ppu.dot as u32 + n as u32;
+    (all / 341, all % 341, nes.clock.ppu_wait + n * t.ppu_div - clocks)
+}
+
+/// The picture chip ends the line of the writes, which is over within the cycles that it is behind, and takes them.
+fn finish(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
+    let t = clock::timing(nes.region);
+    let n = (quick.later_line as u32 + 1) * 341 - (nes.ppu.scanline as u32 * 341 + nes.ppu.dot as u32);
+    dots::ticks(&mut nes.ppu, &mut nes.cart, &mut out.video, n as u64);
+    let next = nes.clock.ppu_wait + n as u64 * t.ppu_div;
+    let over = (next - 1) / t.cpu_div;
+    nes.clock.ppu_wait = next - over * t.cpu_div;
+    quick.owed -= over as u32;
+    let mut i: usize = 0;
+    while i < quick.later as usize {
+        let s = quick.sets[i];
+        ppu::registers::take_late(&mut nes.ppu, s.reg, s.data, s.rest as u32, s.early);
+        i += 1;
+    }
+    quick.later = 0;
+    quick.later_w = 0;
+}
+
+/// All the writes that the picture chip hasn't had. Some of the cycles that it is behind may be over afterwards.
+pub fn take(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
+    if quick.later == 0 {
+        return;
+    }
+    let t = clock::timing(nes.region);
+    let n = (quick.later_line as u32 + 1) * 341 - (nes.ppu.scanline as u32 * 341 + nes.ppu.dot as u32);
+    if lag::dots_in(quick.owed as u64 * t.cpu_div, nes.clock.ppu_wait, t.ppu_div) >= n as u64 {
+        finish(nes, quick, out);
+        return;
+    }
+    let mut done: u32 = 0;
+    let mut i: usize = 0;
+    while i < quick.later as usize {
+        let s = quick.sets[i];
+        lag::picture(nes, s.at - done, out);
+        done = s.at;
+        let at = nes::access_at(t, BusOwner::Cpu, true, 0x2000 | s.reg as u16, nes.ppu.blank_line(), nes.ppu.renders());
+        lag::partway(nes, at, out);
+        let moment = clock::moment(t, nes.clock.ppu_wait);
+        nes.ppu.write_with_bus(s.reg as u16, s.data, s.before, moment, &mut nes.cart);
+        i += 1;
+    }
+    quick.owed -= done;
+    quick.later = 0;
+    quick.later_w = 0;
+}
