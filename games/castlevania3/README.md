@@ -12,11 +12,12 @@ the game in its staff credits, `$0D` in the byte `$0018`? Both frames count. The
 
 | Result | Frames | Holds for |
 |---|---:|---|
-| The run in [`runs/castlevania3-15889.rnm`](../../runs/castlevania3-15889.rnm) | 15,889 | a jump from the Clock Tower to the staff credits; replayed on `ratnes`; it works in 4 of 24 power-on phases |
+| The run in [`runs/castlevania3-13758.rnm`](../../runs/castlevania3-13758.rnm) | 13,758 | a jump from the Clock Tower to the staff credits; replayed on `ratnes`; it works in 1 of 24 power-on phases |
+| The run in [`runs/castlevania3-15889.rnm`](../../runs/castlevania3-15889.rnm) | 15,889 | the same jump, with the clock instead of hearts; it works in 4 of 24 power-on phases |
 | Lower bound | none yet | |
 
 **Nothing here is proved.** The run is a replay, and it can be shorter: most of it is a climb through rooms that the
-game never made, and 3,600 frames are a wait for the clock.
+game never made, and 1,700 frames are a wait for the music.
 
 ## What the run uses
 
@@ -40,9 +41,10 @@ game never made, and 3,600 frames are a wait for the clock.
    another one the hearts.
 6. Behind the buttons the program runs on through the sound driver's bytes at `$0100`. It has to find a `RTS` or something
    that works as one. That depends on the notes that are playing, and it is rare: most moments end in a crash.
-7. The clock at `$007E` goes down in the frames in which `$001A` is a multiple of 64. A pause over such a frame skips that
-   step, while the music stands still only for the length of the pause. With four short pauses the run brings a clock
-   that ends in `09` together with a moment of the music that returns.
+7. Hearts last through the whole climb. Four candles in the first room bring them from 5 to 13; the throw costs 4, and `$08`
+   holds 9 in one frame of four. The run then waits for a note whose count at `$0101` is `$60`, the code of `RTS`.
+   With the clock instead, a pause helps: it goes down in the frames in which `$001A` is a multiple of 64, and a pause over
+   such a frame skips that step, while the music stands still only for the length of the pause.
 
 The credits and the stage select have both been reached on `ratnes` with buttons alone, and the program went on from there
 as usual. From the stage select, play was started in the last stage, block E-0. The state `$0C` has not been reached with
