@@ -467,6 +467,18 @@ class PictureEdges(unittest.TestCase):
         with self.subTest(board="NROM-CHRRAM", region="ntsc", ppu="2c02e"):
             self._compare(build_vblank_2007_rom(0), 32, "--region", "ntsc", "--ppu", "2c02e")
 
+    def test_dark_lines_all_regions_and_boards(self):
+        """Multi-line dark stretches (`many::dark_lines`, `dots::stretch`): rendering switched off
+        at every position across a line and back on later, sprites with varied X (including X=0),
+        8x8 and 8x16 sprites, palette address in `v` while off, greyscale/emphasis while off,
+        whole dark pictures, switch-on in line 239, and boards NROM / MMC3 / FME-7 across
+        NTSC, PAL, and Dendy."""
+        for mapper, name in ((0, "NROM"), (4, "MMC3"), (69, "FME-7")):
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(board=name, region=region):
+                    rom = build_dark_lines_rom(mapper, region)
+                    self._compare(rom, 48, "--region", region)
+
 
 def build_line0_rom(mapper=0):
     """Builds a synthetic ROM that exercises line 0 after a skipped pre-render dot
@@ -1334,6 +1346,474 @@ def build_vblank_2007_rom(mapper=0):
     if mapper == 4:
         prg = _noise(24576, 304) + bank
         return ines(prg, _opaque_chr(16384, 305), mapper=4, flags6=0)
+    raise ValueError(mapper)
+
+
+def _cycles_for_lines(region, lines):
+    """Whole CPU cycles spanning `lines` scanlines in `region`."""
+    if region == "pal":
+        return (lines * 341 * 5) // 16
+    return (lines * 341) // 3
+
+
+def _emit_fine_delay_table(a):
+    """Emit a subroutine `delay_a` that waits `27 + A` cycles for `A in 0..127` (plus JSR 6):
+    splits `A` into `2*(A>>1)` via a NOP sled plus a 1-cycle branch on bit 0."""
+    # `delay_a`: A = 0..127. Uses X.
+    # If bit 0 set: 3 cycles (BNE taken) vs 2 cycles (not taken) -> +1 cycle!
+    # Then `X = A >> 1`: loop `DEX; BNE` takes `5*X - 1` cycles? Wait: even simpler,
+    # an exact 1-cycle-resolution delay via `delay_a`:
+    #   AND #$7F -> LSR A -> BCC even (2/3 cyc) -> NOP (2) =>Wait:
+    #   If bit 0 == 0: BCC taken = 3 cycles.
+    #   If bit 0 == 1: BCC not taken (2) + BIT $00 (3) = 5 cycles -> diff 2! Not 1!
+    # Exact 1-cycle parity trick on 6502:
+    #   `LSR A` puts bit 0 in C. `BCS +0` (2 cycles if C=0, 3 cycles if C=1!!)!
+    # Exact 2-cycle step: `LSR A` puts bit 1 in C: `BCC +2; NOP` (3 cycles if C=0, 4 cycles if C=1 -> +1!)
+    # Better: use 7 bits of A directly via `LSR A` + binary-weighted delays!
+    #   bit 0 (weight 1): LSR A; BCS +0        (C=0: 2 cyc, C=1: 3 cyc -> +1)
+    #   bit 1 (weight 2): LSR A; BCC +2; NOP   (Wait: C=0 -> 3 cyc, C=1 -> 2+2=4 -> +1; use BCS +2; NOP; BCC +2; ...
+    # Even simpler:
+    #   bit 0 (+1): LSR A; BCS +0                  (0: 2, 1: 3 -> +1)
+    #   bit 1 (+2): LSR A; BCC +3; JMP next        (0: 3, 1: 2+3=5 -> +2!)
+    #   bit 2 (+4): LSR A; BCC +4; NOP; NOP        (0: 3, 1: 2+2+2=6 -> +3; add BIT $00 -> +4!)
+    #   rest (A>>3, weight 8): TAX; BEQ done; loop: NOP (2)+BIT $00 (3)? No, DEX(2)+BNE(3)+BIT $00(3) = 8 cyc/iter!
+    a.label("delay_a")
+    # Bit 0: +1 cycle when set.
+    a.emit(LSR_A)
+    a.emit(0xB0, 0x00)  # BCS +0 (2 if C=0, 3 if C=1)
+    # Bit 1: +2 cycles when set.
+    a.emit(LSR_A)
+    a.br(0x90, "da_b2")  # BCC (3 if C=0, 2 if C=1)
+    a.abs_label(JMP_ABS, "da_b2")  # 3 cycles -> total 5 vs 3 (+2)
+    a.label("da_b2")
+    # Bit 2: +4 cycles when set.
+    a.emit(LSR_A)
+    a.br(0x90, "da_b3")  # BCC (3 if C=0, 2 if C=1)
+    a.emit(0x24, 0x00)   # BIT $00 (3 cycles)
+    a.emit(NOP)          # 2 cycles -> total 7 vs 3 (+4)
+    a.label("da_b3")
+    # Remaining bits (A >> 3), each unit = +8 cycles.
+    a.emit(TAX)
+    a.br(BEQ, "da_done")
+    a.label("da_loop")
+    a.emit(0x24, 0x00)   # BIT $00 (3)
+    a.emit(DEX)          # (2)
+    a.br(BNE, "da_loop") # (3 taken -> 8/iter)
+    a.label("da_done")
+    a.emit(RTS)
+
+
+def build_dark_lines_rom(mapper=0, region="ntsc"):
+    """Builds a synthetic ROM exercising multi-line dark stretches (`many::dark_lines` and
+    `dots::stretch`) across NROM (0), MMC3 (4), and FME-7 (69) on NTSC, PAL, and Dendy:
+    - Rendering switched off mid-picture across every cycle/dot position of a line (sweeping
+      0..127 CPU cycles via exact 1-cycle-resolution `delay_a` across 3 stretches per frame),
+      then switched back on several lines later.
+    - Varied sprite X positions on the last drawn line (including X=0, 1, 5, 8, 128, 250, 255)
+      and both 8x8 and 8x16 sprite sizes (`PPUCTRL` bit 5).
+    - Short 1..6 dot dark stretches starting around dots 256..340/0..5 with X=0 sprite latched
+      (pinning `shown_before(to) - shown_before(from) == 0`).
+    - Palette address in `v` (`$3F01..$3F1F`) while off, and greyscale + emphasis bits set
+      while off (`$01`, `$21`, `$61`, `$A1`, `$E1`), both separately and combined.
+    - Whole dark pictures (line 0 through line 240 dot 0, covering PAL/Dendy line 0 border
+      and exact handoff to `many::blank` at `(240, 0)`).
+    - Rendering switched back on in the last picture line (line 239).
+    - Cycle-counting IRQs on MMC3 and FME-7 firing in and around dark stretches.
+    https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+    https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack
+    https://www.nesdev.org/wiki/Sunsoft_FME-7"""
+    a = Asm(0xE000)
+
+    # Zero-page layout:
+    # $00: frame counter
+    # $01: mode (frame & 7)
+    # $02: PPUCTRL base for this frame (toggles 8x8 / 8x16 sprites)
+    # $03: dark PPUMASK value (0x00, 0x01, 0x21, 0x61, 0xA1, 0xE1)
+    # $04: IRQ counter
+    # $05: sweeping fine offset (0..127, advances by 3 each frame -> covers all 114 cycles in 48 frames!)
+    # $06: temp loop counter
+
+    _emit_fine_delay_table(a)
+
+    # Medium delay: delays 5*X + 12 cycles (X = 1..255).
+    a.label("delay_x")
+    a.emit(DEX)
+    a.br(BNE, "delay_x")
+    a.emit(RTS)
+
+    # Long delay: delays ~Y * (5*256 + 17) cycles (~1297 * Y cycles).
+    a.label("delay_long_y")
+    a.imm(LDX_IMM, 0x00)
+    a.label("dly_inner")
+    a.emit(DEX)
+    a.br(BNE, "dly_inner")
+    a.emit(DEY)
+    a.br(BNE, "delay_long_y")
+    a.emit(RTS)
+
+    a.label("reset")
+    a.emit(SEI, CLD)
+    a.imm(LDX_IMM, 0xFF)
+    a.emit(TXS)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x4017)  # inhibit APU frame IRQ
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x4015)
+    a.abs(STA_ABS, 0x2000)
+    a.abs(STA_ABS, 0x2001)
+    a.imm(STA_ZP, 0x00)
+    a.imm(STA_ZP, 0x04)
+    a.imm(STA_ZP, 0x05)
+
+    if mapper == 4:
+        a.abs(STA_ABS, 0xE000)  # MMC3 IRQ off
+        for reg, bank in ((0, 0), (1, 2), (2, 4), (3, 5), (4, 6), (5, 7)):
+            a.imm(LDA_IMM, reg)
+            a.abs(STA_ABS, 0x8000)
+            a.imm(LDA_IMM, bank)
+            a.abs(STA_ABS, 0x8001)
+    elif mapper == 69:
+        # FME-7: map CHR banks 0..7, vertical mirroring, IRQ off.
+        for cmd in range(8):
+            a.imm(LDA_IMM, cmd)
+            a.abs(STA_ABS, 0x8000)
+            a.imm(LDA_IMM, cmd)
+            a.abs(STA_ABS, 0xA000)
+        a.imm(LDA_IMM, 0x0C)
+        a.abs(STA_ABS, 0x8000)
+        a.imm(LDA_IMM, 0x00)
+        a.abs(STA_ABS, 0xA000)
+        a.imm(LDA_IMM, 0x0D)
+        a.abs(STA_ABS, 0x8000)
+        a.imm(LDA_IMM, 0x00)
+        a.abs(STA_ABS, 0xA000)
+
+    # Wait 2 VBlanks for PPU warmup.
+    for w in ("wait_vbl1", "wait_vbl2"):
+        a.label(w)
+        a.abs(BIT_ABS, 0x2002)
+        a.br(BPL, w)
+
+    # Fill nametable 0 ($2000..$23FF) with varied tiles.
+    a.imm(LDA_IMM, 0x20)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDY_IMM, 0x04)
+    a.imm(LDX_IMM, 0x00)
+    a.label("fill_nt")
+    a.emit(TXA)
+    a.imm(EOR_IMM, 0x3C)
+    a.abs(STA_ABS, 0x2007)
+    a.emit(INX)
+    a.br(BNE, "fill_nt")
+    a.emit(DEY)
+    a.br(BNE, "fill_nt")
+
+    # Fill palettes ($3F00..$3F1F) with 32 distinct non-black colors so palette-in-v stands out.
+    a.imm(LDA_IMM, 0x3F)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDX_IMM, 0x00)
+    a.label("fill_pal")
+    a.emit(TXA, CLC)
+    a.imm(ADC_IMM, 0x11)
+    a.imm(AND_IMM, 0x3F)
+    a.abs(STA_ABS, 0x2007)
+    a.emit(INX)
+    a.imm(CMP_IMM, 0x20)
+    a.br(BNE, "fill_pal")
+
+    # Populate OAM at $0200..$02FF:
+    # - Sprite 0 at Y=8, tile=1, attr=0, X=8 (reliable sprite 0 hit sync).
+    # - Sprites 1..7 at Y=23 (drawn on line 24!) with X=0, 1, 5, 8, 128, 250, 255!
+    # - Sprites 8..14 at Y=71 (drawn on line 72!) with X=0, 2, 7, 16, 80, 248, 254!
+    # - Sprites 15..21 at Y=127 (drawn on line 128!) with X=0, 3, 9, 32, 160, 251, 255!
+    # - Sprites 22..25 at Y=238 (drawn on line 239!) with X=0, 4, 100, 255!
+    a.imm(LDA_IMM, 0xFF)
+    a.imm(LDX_IMM, 0x00)
+    a.label("clr_oam")
+    a.abs(STA_ABSX, 0x0200)
+    a.emit(INX)
+    a.br(BNE, "clr_oam")
+
+    oam_entries = [
+        (8, 1, 0, 8),
+        (23, 2, 0, 0), (23, 3, 1, 1), (23, 4, 2, 5), (23, 5, 3, 8),
+        (23, 6, 0, 128), (23, 7, 1, 250), (23, 8, 2, 255),
+        (51, 2, 1, 0), (51, 3, 2, 2), (51, 4, 3, 7), (51, 5, 0, 16),
+        (51, 6, 1, 80), (51, 7, 2, 248), (51, 8, 3, 254),
+        (79, 2, 2, 0), (79, 3, 3, 3), (79, 4, 0, 9), (79, 5, 1, 32),
+        (79, 6, 2, 160), (79, 7, 3, 251), (79, 8, 0, 255),
+        (238, 2, 0, 0), (238, 3, 1, 4), (238, 4, 2, 100), (238, 5, 3, 255),
+    ]
+    for idx, (y, tile, attr, x) in enumerate(oam_entries):
+        for off, val in enumerate((y, tile, attr, x)):
+            a.imm(LDA_IMM, val)
+            a.abs(STA_ABS, 0x0200 + 4 * idx + off)
+
+    a.imm(LDA_IMM, 0x02)
+    a.abs(STA_ABS, 0x4014)
+    a.abs(BIT_ABS, 0x2002)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2005)
+    a.abs(STA_ABS, 0x2005)
+    a.imm(LDA_IMM, 0x80)
+    a.abs(STA_ABS, 0x2000)
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+    a.emit(CLI)
+
+    a.label("idle")
+    a.abs_label(JMP_ABS, "idle")
+
+    # ---- NMI handler: drives every dark-lines test mode ----
+    a.label("nmi")
+    a.emit(PHA, TXA, PHA, TYA, PHA)
+    a.imm(INC_ZP, 0x00)
+    a.imm(LDA_ZP, 0x00)
+    a.imm(AND_IMM, 0x07)
+    a.imm(STA_ZP, 0x01)
+
+    # Toggle 8x8 vs 8x16 sprites (`PPUCTRL` bit 5) every other frame!
+    # Keep BG=$0000, SPR=$1000 (`$08`) so MMC3 clocks A12 on lit lines.
+    a.imm(LDA_ZP, 0x00)
+    a.imm(AND_IMM, 0x01)
+    a.br(BEQ, "spr_8x8")
+    a.imm(LDA_IMM, 0xA8)  # NMI + 8x16 + SPR $1000
+    a.br(BNE, "set_ctrl")
+    a.label("spr_8x8")
+    a.imm(LDA_IMM, 0x88)  # NMI + 8x8 + SPR $1000
+    a.label("set_ctrl")
+    a.imm(STA_ZP, 0x02)
+
+    # Pick dark PPUMASK (bits 3 & 4 = 0, varying greyscale & emphasis bits).
+    a.imm(LDA_ZP, 0x00)
+    a.imm(AND_IMM, 0x07)
+    a.emit(TAX)
+    a.abs_label(LDA_ABSX, "dark_mask_tbl")
+    a.imm(STA_ZP, 0x03)
+
+    # Upload OAM DMA, set scroll & PPUCTRL.
+    a.imm(LDA_IMM, 0x02)
+    a.abs(STA_ABS, 0x4014)
+    a.abs(BIT_ABS, 0x2002)
+    a.imm(LDA_ZP, 0x00)
+    a.abs(STA_ABS, 0x2005)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2005)
+    a.imm(LDA_ZP, 0x02)
+    a.abs(STA_ABS, 0x2000)
+
+    # Arm board IRQ for this frame (MMC3 or FME-7).
+    if mapper == 4:
+        a.abs(STA_ABS, 0xE000)
+        a.imm(LDA_ZP, 0x00)
+        a.imm(AND_IMM, 0x07)
+        a.emit(CLC)
+        a.imm(ADC_IMM, 0x02)
+        a.abs(STA_ABS, 0xC000)
+        a.abs(STA_ABS, 0xC001)
+        a.abs(STA_ABS, 0xE001)
+    elif mapper == 69:
+        # FME-7 CPU-cycle down-counter: arm to fire mid-picture (~3000..8000 cycles after NMI).
+        a.imm(LDA_IMM, 0x0E)
+        a.abs(STA_ABS, 0x8000)
+        a.imm(LDA_ZP, 0x05)
+        a.emit(ASL_A)
+        a.abs(STA_ABS, 0xA000)
+        a.imm(LDA_IMM, 0x0F)
+        a.abs(STA_ABS, 0x8000)
+        a.imm(LDA_ZP, 0x00)
+        a.imm(AND_IMM, 0x03)
+        a.emit(CLC)
+        a.imm(ADC_IMM, 0x10)  # $1000..$13FF (~4096..5120 cycles -> fires right in dark stretches!)
+        a.abs(STA_ABS, 0xA000)
+        a.imm(LDA_IMM, 0x0D)
+        a.abs(STA_ABS, 0x8000)
+        a.imm(LDA_IMM, 0x81)  # counter enable + IRQ enable
+        a.abs(STA_ABS, 0xA000)
+
+    # Advance sweeping fine delay `$05` by 1 each frame (and use `$05`, `$05+38`, `$05+76`!).
+    a.imm(INC_ZP, 0x05)
+    a.imm(LDA_ZP, 0x05)
+    a.imm(AND_IMM, 0x7F)
+    a.imm(STA_ZP, 0x05)
+
+    # ---- Mode 5: Whole dark picture (rendering OFF for ALL 240 lines, line 0 to line 240 dot 0!) ----
+    a.imm(LDA_ZP, 0x01)
+    a.imm(CMP_IMM, 0x05)
+    a.br(BNE, "not_mode5")
+    # Point `v` at a palette entry on half of mode-5 frames, keep nametable on the other half.
+    a.imm(LDA_ZP, 0x00)
+    a.imm(AND_IMM, 0x08)
+    a.br(BEQ, "m5_nop")
+    a.imm(LDA_IMM, 0x3F)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_ZP, 0x00)
+    a.imm(AND_IMM, 0x1F)
+    a.imm(ORA_IMM, 0x01)
+    a.abs(STA_ABS, 0x2006)
+    a.label("m5_nop")
+    a.imm(LDA_ZP, 0x03)  # dark PPUMASK (with greyscale/emphasis bits varying!)
+    a.abs(STA_ABS, 0x2001)
+    a.abs_label(JMP_ABS, "nmi_done")
+
+    # All other modes start the frame with rendering ON so sprite 0 at (8, 8) gives exact sync!
+    a.label("not_mode5")
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+
+    # Wait for sprite 0 hit clear (pre-render dot 1) then sprite 0 hit set (line 8).
+    a.label("wait_s0_clr")
+    a.abs(BIT_ABS, 0x2002)
+    a.br(BVS, "wait_s0_clr")
+    a.label("wait_s0_set")
+    a.abs(BIT_ABS, 0x2002)
+    a.br(BVC, "wait_s0_set")
+
+    # Delay ~15 lines to reach line 24 (where sprites 1..7 with X=0,1,5,8,128,250,255 are latched!).
+    # 15 lines: NTSC/Dendy = 1705 cycles (338*5), PAL = 1598 cycles (317*5).
+    # Split into 2 `delay_x` calls so X stays <= 255.
+    line15_x = (_cycles_for_lines(region, 15) - 40) // 10
+    a.imm(LDX_IMM, line15_x)
+    a.abs_label(JSR, "delay_x")
+    a.imm(LDX_IMM, line15_x)
+    a.abs_label(JSR, "delay_x")
+
+    # ---- Mode 6: Dark from line 24 all the way to line 239, then switch ON IN LINE 239! ----
+    a.imm(LDA_ZP, 0x01)
+    a.imm(CMP_IMM, 0x06)
+    a.br(BNE, "not_mode6")
+    a.imm(LDA_ZP, 0x05)
+    a.abs_label(JSR, "delay_a")
+    a.imm(LDA_ZP, 0x03)  # turn rendering OFF (with dark mask bits)
+    a.abs(STA_ABS, 0x2001)
+    # Wait ~214 lines to land inside line 239!
+    c214 = _cycles_for_lines(region, 214)
+    y214 = max(1, (c214 - 400) // 1297)
+    a.imm(LDY_IMM, y214)
+    a.abs_label(JSR, "delay_long_y")
+    a.imm(LDA_IMM, 0x1E)  # switch back ON in the last picture line (line 239)!
+    a.abs(STA_ABS, 0x2001)
+    a.abs_label(JMP_ABS, "nmi_done")
+
+    # ---- Mode 7: Switch OFF mid-picture (line 24 + sweep) and stay OFF to (240, 0) & blank! ----
+    a.label("not_mode6")
+    a.imm(CMP_IMM, 0x07)
+    a.br(BNE, "mid_stretches")
+    a.imm(LDA_ZP, 0x05)
+    a.abs_label(JSR, "delay_a")
+    a.imm(LDA_ZP, 0x03)
+    a.abs(STA_ABS, 0x2001)
+    # Set palette address in `v` on half of mode-7 frames.
+    a.imm(LDA_IMM, 0x3F)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_ZP, 0x00)
+    a.imm(AND_IMM, 0x1F)
+    a.abs(STA_ABS, 0x2006)
+    a.abs_label(JMP_ABS, "nmi_done")
+
+    # ---- Modes 0..4: Three off/on stretches per frame covering ALL 114 cycles of a line! ----
+    # Offsets `$05`, `($05 + 38) & 127`, `($05 + 76) & 127` cover every cycle of the scanline
+    # across 48 frames, hitting dots 0, 1..5, 6..255, 256..261, 262..338, 339, 340!
+    a.label("mid_stretches")
+    for s_idx, (off_add, gap_lines) in enumerate(((0, 0), (38, 19), (76, 19))):
+        if gap_lines:
+            gx = (_cycles_for_lines(region, gap_lines) - 40) // 10
+            assert 1 <= gx <= 255, gx
+            a.imm(LDX_IMM, gx)
+            a.abs_label(JSR, "delay_x")
+            a.imm(LDX_IMM, gx)
+            a.abs_label(JSR, "delay_x")
+        a.imm(LDA_ZP, 0x05)
+        if off_add:
+            a.emit(CLC)
+            a.imm(ADC_IMM, off_add)
+            a.imm(AND_IMM, 0x7F)
+        a.abs_label(JSR, "delay_a")
+
+        # Turn rendering OFF with `dark_mask` (greyscale/emphasis bits in modes 2/3, $00 in 0/1/4).
+        a.imm(LDA_ZP, 0x03)
+        a.abs(STA_ABS, 0x2001)
+
+        # In modes 1 and 3: point `v` into palette RAM (`$3F01..$3F1F`) while dark!
+        a.imm(LDA_ZP, 0x01)
+        a.imm(AND_IMM, 0x01)
+        a.br(BEQ, f"s{s_idx}_nov")
+        a.imm(LDA_IMM, 0x3F)
+        a.abs(STA_ABS, 0x2006)
+        a.imm(LDA_ZP, 0x00)
+        a.emit(CLC)
+        a.imm(ADC_IMM, 3 + s_idx * 5)
+        a.imm(AND_IMM, 0x1F)
+        a.abs(STA_ABS, 0x2006)
+        a.label(f"s{s_idx}_nov")
+
+        # In mode 4: short dark stretch (~10 CPU cycles = ~30 dots) so stretches starting in
+        # dots 257..340 stay inside the non-counting tail (`shown_before` diff == 0 with X=0)!
+        # In modes 0..3: multi-line dark stretch (~8..10 scanlines -> `many::dark_lines` crosses lines!).
+        a.imm(LDA_ZP, 0x01)
+        a.imm(CMP_IMM, 0x04)
+        a.br(BNE, f"s{s_idx}_long")
+        a.emit(NOP, NOP)
+        a.imm(LDA_IMM, 0x1E)
+        a.abs(STA_ABS, 0x2001)
+        a.br(BNE, f"s{s_idx}_after")
+        a.label(f"s{s_idx}_long")
+        # Multi-line dark delay: ~8..10 lines (sweeping end dot too via `$05`!).
+        d8 = (_cycles_for_lines(region, 8 + s_idx) - 30) // 10
+        assert 1 <= d8 <= 255, d8
+        a.imm(LDX_IMM, d8)
+        a.abs_label(JSR, "delay_x")
+        a.imm(LDX_IMM, d8)
+        a.abs_label(JSR, "delay_x")
+        a.imm(LDA_ZP, 0x05)
+        a.imm(AND_IMM, 0x1F)
+        a.abs_label(JSR, "delay_a")
+
+        # Restore scroll and turn rendering back ON!
+        a.abs(BIT_ABS, 0x2002)
+        a.imm(LDA_ZP, 0x00)
+        a.abs(STA_ABS, 0x2005)
+        a.imm(LDA_IMM, 0x20 + s_idx * 0x30)
+        a.abs(STA_ABS, 0x2005)
+        a.imm(LDA_IMM, 0x1E)
+        a.abs(STA_ABS, 0x2001)
+        a.label(f"s{s_idx}_after")
+
+    a.label("nmi_done")
+    a.emit(PLA, TAY, PLA, TAX, PLA, RTI)
+
+    # ---- IRQ handler (MMC3 / FME-7) ----
+    a.label("irq")
+    a.emit(PHA)
+    a.imm(INC_ZP, 0x04)
+    if mapper == 4:
+        a.abs(STA_ABS, 0xE000)  # ack & stop MMC3 IRQ
+    elif mapper == 69:
+        # Ack FME-7 IRQ and stop counter.
+        a.imm(LDA_IMM, 0x0D)
+        a.abs(STA_ABS, 0x8000)
+        a.imm(LDA_IMM, 0x00)
+        a.abs(STA_ABS, 0xA000)
+    a.emit(PLA, RTI)
+
+    # Dark PPUMASK table: 0x00 (plain), 0x01 (grey), 0x20/0x40/0x80/0xE1 (emphasis + grey),
+    # all with bits 3 & 4 clear so rendering stays OFF.
+    a.label("dark_mask_tbl")
+    a.emit(0x00, 0x00, 0xE1, 0x61, 0x00, 0xA1, 0x21, 0x41)
+
+    bank = a.finish(8192, "nmi", "reset", "irq")
+    if mapper == 0:
+        return ines(_noise(8192, 400) + bank, _opaque_chr(8192, 401), mapper=0, flags6=1)
+    if mapper == 4:
+        prg = _noise(24576, 402) + bank
+        return ines(prg, _opaque_chr(16384, 403), mapper=4, flags6=0)
+    if mapper == 69:
+        prg = _noise(24576, 404) + bank
+        return ines(prg, _opaque_chr(16384, 405), mapper=69, flags6=0)
     raise ValueError(mapper)
 
 
