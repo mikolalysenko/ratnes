@@ -1,0 +1,1289 @@
+-- The pre-render line on an MMC5 (`src/rises.rt`, `mmc5_before`).
+--
+-- Across dots `0..=339` of the pre-render scanline while rendering is on and settled, every 8-dot group
+-- performs at most two nametable/attribute reads followed by two pattern-table reads (`< 8192`) that reset
+-- `nt_match_count` to `0`, and dot 0 does not touch the cartridge. With `nt_match_count < 3` and either
+-- `last_nt_addr == 0` (as left by the vertical blank) or `nt_match_count <= cap dot`, `nt_match_count`
+-- stays strictly below `3` before and after every PPU read and CPU clock, so no MMC5 scanline starts and
+-- `VRAM_IRQ_PENDING` stays clear through dot 339 regardless of `VRAM_IN_FRAME` or odd-frame dot-340 skip.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+-- - https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte, mmc5_vram_flag
+from Rattle.cart.specs.Cart use cart_irq, cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use if_false, if_true, iterate_keeps
+from Rattle.cart.specs.LineMmc5 use
+    Holding, Unasked, address_waits, names_small, unasked_beside, unasked_irq, unasked_own
+from Rattle.cart.specs.ManyMmc5 use
+    clocked, flagged, left_by, mmc5_clocks, mmc5_clocks_is, mmc5_own_clock, own_is
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.ManySound use put_is_set
+from Rattle.cart.specs.Mmc5 use
+    mmc5_count_read, mmc5_end_line, mmc5_end_read, mmc5_exram_byte, mmc5_fetch_now, mmc5_idle,
+    mmc5_keep_ext, mmc5_match_read, mmc5_ppu_read_step_board, mmc5_ppu_read_step_vram, mmc5_rendering,
+    mmc5_split_address, mmc5_split_now, mmc5_start_line, mmc5_started_vram, mmc5_starting
+from Rattle.cart.specs.Range use ByteList, byte_list_set
+from Rattle.cart.specs.Sound use mmc5_sound_irq
+from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region, board-mmc5-Mmc5 as Mmc5
+from Rattle.nes.specs.Along use holds_through, hushed_along
+from Rattle.nes.specs.Dots use Counts
+from Rattle.nes.specs.Hushed use Hushed
+from Rattle.nes.specs.Woven use between, due, given
+from Rattle.nes.types use Nes
+from Rattle.ppu.specs.Background use
+    at_addr, bg_ale_body, bg_bus_ale, bg_bus_read, bg_fetch_body, bg_fetch_step, bg_land_on_step,
+    bg_load_shifters, bg_names_ale, bg_names_ale_body, bg_names_read, bg_read_body, bg_shift,
+    bg_step_access, bg_stepped_v, bg_tile_palette, bg_unused_body, bg_unused_nt_fetch, bus_only,
+    nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use
+    and_false, below_eight, cond_holds, cond_off, cond_on, elim_bool, eqb_no, eqb_yes, leb_no, leb_yes,
+    ltb_no
+from Rattle.ppu.specs.Columns use at_addr_small, fits_bus, nt_addr_small
+from Rattle.ppu.specs.Commute use settled_is_idle
+from Rattle.ppu.specs.Hears use
+    Placed, attributes-above, name-above, patterned, sprite-low, tile-high-low, tile-low
+from Rattle.ppu.specs.Levels use latched_small, sprite_in_row
+from Rattle.ppu.specs.Many use advance_in_line, decay_dots_zero, end_from, ppu_dot, settled
+from Rattle.ppu.specs.Pixel use pixel_own_address
+from Rattle.ppu.specs.Ppu use
+    dot_only, ppu_clear_flags, ppu_line_body, ppu_open_bus, ppu_pre_render_body, ppu_prefetch_body,
+    ppu_reload_v, ppu_sprite_fetch_body, ppu_sprite_latch_body, ppu_tick_line, ppu_tick_pre_render,
+    ppu_tick_prefetch, ppu_tick_sprite_fetch, ppu_tick_sprite_latch
+from Rattle.ppu.specs.Sprites use
+    fetch_only, reverse_bits, spr_apply_counting_reset, spr_copy_row, spr_copy_step, spr_fetch_body,
+    spr_fetch_oam, spr_fetch_oam_body, spr_fetch_pattern, spr_fetch_step, spr_inc_oam2_addr,
+    spr_latch_row, spr_only, spr_pattern_addr, spr_pattern_body, spr_pre_render_body,
+    spr_pre_render_step, spr_restart_secondary, spr_secondary_byte, spr_show_secondary, spr_turn_rows
+from Rattle.ppu.specs.Timing use advance_dot_ppu, advance_dot_video, region_timing, skip_last_dot
+from Rattle.ppu.specs.Units use bus_still, chip, chip_settled, pre_is_late, raise, settled_is_chip, visible_is
+from Rattle.ppu.specs.Woven use woven_dot, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.QuietMmc5 use Fits5
+from Rattle.quick.specs.QuietMmc5One use cap
+from RattleGenerated.Prelude use Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_run, mul-two-pow-bit_or
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, set
+from std.Bool use beq, true≢false
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Cap and latched-address placement helpers
+-- ============================================================================
+
+cap-le2 : (d : ℕ) → cap d ≤ 2
+cap-le2 d =
+  cond_holds (λ x. x ≤ 2) (ltb ((d - 1) % 8) 2) 0 (cond (ltb ((d - 1) % 8) 4) 1 2) omega
+    (cond_holds (λ x. x ≤ 2) (ltb ((d - 1) % 8) 4) 1 2 omega omega)
+
+cap-odd : (d : ℕ) → 1 ≤ d → d % 2 ≡ 1 → cap d ≡ cap (suc d)
+cap-odd d h1 odd =
+  let s = (d - 1) % 8 in
+  let sn : (suc d - 1) % 8 ≡ s + 1 = omega (h1, odd) in
+  let even_s : s % 2 ≡ 0 = omega (h1, odd) in
+  elim_bool (ltb s 2)
+    (λ e.
+      let s0 : s ≡ 0 = omega ((ltb-eq-true_iff s 2).0 e, even_s) in
+      let b1 : ltb ((suc d - 1) % 8) 2 ≡ true = (ltb-eq-true_iff _ 2).1 (omega (sn, s0)) in
+      cond_on (ltb s 2) 0 _ e ∙ sym (cond_on (ltb ((suc d - 1) % 8) 2) 0 _ b1))
+    (λ e.
+      let ge2 : 2 ≤ s = (ltb-eq-false_iff s 2).0 e in
+      let b1 : ltb ((suc d - 1) % 8) 2 ≡ false = (ltb-eq-false_iff _ 2).1 (omega (sn, ge2)) in
+      cond_off (ltb s 2) 0 _ e
+      ∙ elim_bool (ltb s 4)
+          (λ e2.
+            let s2 : s ≡ 2 = omega (ge2, (ltb-eq-true_iff s 4).0 e2, even_s) in
+            let b2 : ltb ((suc d - 1) % 8) 4 ≡ true = (ltb-eq-true_iff _ 4).1 (omega (sn, s2)) in
+            cond_on (ltb s 4) 1 2 e2
+            ∙ sym (cond_off (ltb ((suc d - 1) % 8) 2) 0 _ b1 ∙ cond_on (ltb ((suc d - 1) % 8) 4) 1 2 b2))
+          (λ e2.
+            let ge4 : 4 ≤ s = (ltb-eq-false_iff s 4).0 e2 in
+            let b2 : ltb ((suc d - 1) % 8) 4 ≡ false = (ltb-eq-false_iff _ 4).1 (omega (sn, ge4)) in
+            cond_off (ltb s 4) 1 2 e2
+            ∙ sym (cond_off (ltb ((suc d - 1) % 8) 2) 0 _ b1 ∙ cond_off (ltb ((suc d - 1) % 8) 4) 1 2 b2)))
+
+cap-even-low : (d : ℕ) → 1 ≤ d → d % 2 ≡ 0 → (d - 1) % 8 < 4 → cap d + 1 ≡ cap (suc d)
+cap-even-low d h1 even low =
+  let s = (d - 1) % 8 in
+  let sn : (suc d - 1) % 8 ≡ s + 1 = omega (h1, even, low) in
+  let odd_s : s % 2 ≡ 1 = omega (h1, even) in
+  elim_bool (ltb s 2)
+    (λ e.
+      let s1 : s ≡ 1 = omega ((ltb-eq-true_iff s 2).0 e, odd_s) in
+      let b1 : ltb ((suc d - 1) % 8) 2 ≡ false = (ltb-eq-false_iff _ 2).1 (omega (sn, s1)) in
+      let b2 : ltb ((suc d - 1) % 8) 4 ≡ true = (ltb-eq-true_iff _ 4).1 (omega (sn, s1)) in
+      ap (λ x. x + 1) (cond_on (ltb s 2) 0 _ e)
+      ∙ sym (cond_off (ltb ((suc d - 1) % 8) 2) 0 _ b1 ∙ cond_on (ltb ((suc d - 1) % 8) 4) 1 2 b2))
+    (λ e.
+      let s3 : s ≡ 3 = omega ((ltb-eq-false_iff s 2).0 e, low, odd_s) in
+      let b1 : ltb ((suc d - 1) % 8) 2 ≡ false = (ltb-eq-false_iff _ 2).1 (omega (sn, s3)) in
+      let b2 : ltb ((suc d - 1) % 8) 4 ≡ false = (ltb-eq-false_iff _ 4).1 (omega (sn, s3)) in
+      ap (λ x. x + 1) (cond_off (ltb s 2) 0 _ e ∙ cond_on (ltb s 4) 1 2 ((ltb-eq-true_iff s 4).1 low))
+      ∙ sym (cond_off (ltb ((suc d - 1) % 8) 2) 0 _ b1 ∙ cond_off (ltb ((suc d - 1) % 8) 4) 1 2 b2))
+
+latched-is : (a low : ℕ) → low < 256 → a < 16384 → bit_or (bit_and a 16128) low ≡ a / 256 * 256 + low
+latched-is a low h ha =
+  let high : bit_and a 16128 ≡ a % 16384 / 256 * 256 = omega (bit_and_run a 16128, bit_and-zero a) in
+  let sum : bit_or (bit_and a 16128) low ≡ a % 16384 / 256 * 256 + low =
+    ap (λ x. bit_or x low) high ∙ mul-two-pow-bit_or 8 (a % 16384 / 256) low h in
+  omega (sum, ha)
+
+latched-placed :
+  (d a low : ℕ) → low < 256 → a < 16384 → Placed d a → Placed d (bit_or (bit_and a 16128) low)
+latched-placed d a low h ha place =
+  let sum = latched-is a low h ha in
+  ((λ e. omega (sum, h, place.0 e)), (λ e. omega (sum, h, place.1 e)))
+
+-- ============================================================================
+-- 2. MMC5 zero-line invariant (`CalmPre`) across CPU clocks and PPU accesses
+-- ============================================================================
+
+-- Before dot `d` of the pre-render line: MMC5 with no scanline IRQ pending, sound IRQ equal to `line`,
+-- valid byte registers/ExRAM, `nt_match_count < 3`, and either `last_nt_addr ≡ 0` or `nt_match_count ≤ cap d`.
+abbrev pub CalmPre : Bool → ℕ → Cart → Type 0
+CalmPre line d c =
+  (b : Mmc5) × (c.board ≡ Board.Mmc5 b)
+  × (mmc5_vram_flag c.vram 1024 ≡ false)
+  × (mmc5_sound_irq c.vram ≡ line)
+  × Holding b c.vram
+  × (b.nt_match_count < 3)
+  × ((b.last_nt_addr ≡ 0) ⊎ (b.nt_match_count ≤ cap d))
+
+calm-pre-unasked : (line : Bool) (d : ℕ) (c : Cart) → CalmPre line d c → Unasked line c
+calm-pre-unasked _ _ _ h = (h.0, h.1, h.2, h.3)
+
+converter-same :
+  (x v : List ℕ) →
+  mmc5_vram_byte x 1050 ≡ mmc5_vram_byte v 1050 → mmc5_vram_byte x 1051 ≡ mmc5_vram_byte v 1051 →
+  mmc5_sound_irq x ≡ mmc5_sound_irq v
+converter-same x v mode raised = λ i. not (eqb (raised i) 0) && not (eqb (bit_and (mode i) 128) 0)
+
+byte-put-other :
+  (v : List ℕ) (i j : ℕ) → i ≢ j → mmc5_vram_byte (mmc5_set_vram_flag v i 0) j ≡ mmc5_vram_byte v j
+byte-put-other v i j other =
+  ap (λ (u : List ℕ). get_or u j 0) (put_is_set v i 0) ∙ get_or-set-ne v i j 0 0 other
+
+flag-put-other :
+  (v : List ℕ) (i j : ℕ) → i ≢ j → mmc5_vram_flag (mmc5_set_vram_flag v i 0) j ≡ mmc5_vram_flag v j
+flag-put-other v i j other = ap (λ (x : ℕ). not (eqb x 0)) (byte-put-other v i j other)
+
+-- ---- CPU clocks (`cart_beside`) ----
+
+abbrev CalmPair : List ℕ → ℕ → Mmc5 × List ℕ → Type 0
+CalmPair v0 d s =
+  (mmc5_vram_flag s.1 1024 ≡ false)
+  × (mmc5_vram_byte s.1 1050 ≡ mmc5_vram_byte v0 1050)
+  × (mmc5_vram_byte s.1 1051 ≡ mmc5_vram_byte v0 1051)
+  × Holding s.0 s.1
+  × (s.0.nt_match_count < 3)
+  × ((s.0.last_nt_addr ≡ 0) ⊎ (s.0.nt_match_count ≤ cap d))
+
+one-calm : (v0 : List ℕ) (d : ℕ) (s : Mmc5 × List ℕ) → CalmPair v0 d s → CalmPair v0 d (mmc5_own_clock s)
+one-calm v0 d s h =
+  let b = s.0 in
+  let u = s.1 in
+  let over = leb 3 (mmc5_idle b) in
+  let frame = mmc5_vram_flag u 1027 in
+  let on = mmc5_vram_flag u 1026 in
+  let still : mmc5_starting b ≡ false = eqb_no b.nt_match_count 3 (λ e. omega (e, h.4)) in
+  let b1 = clocked b (mmc5_idle b) over (cond over false frame) on in
+  let v1 = flagged u over frame (mmc5_starting b) in
+  let same-vram : v1 ≡ left_by u over =
+    ap (flagged u over frame) still
+    ∙ (λ i. cond (and_false (not (cond over false frame)) i) (mmc5_set_vram_flag (left_by u over) 1024 0) (left_by u over)) in
+  let VramOk : List ℕ → Type 0 = λ w.
+    (mmc5_vram_flag w 1024 ≡ false)
+    × (mmc5_vram_byte w 1050 ≡ mmc5_vram_byte v0 1050)
+    × (mmc5_vram_byte w 1051 ≡ mmc5_vram_byte v0 1051)
+    × ByteList w in
+  let left-ok : VramOk (left_by u over) =
+    cond_holds VramOk over (mmc5_set_vram_flag u 1027 0) u
+      ( flag-put-other u 1027 1024 (λ e. omega (e)) ∙ h.0
+      , byte-put-other u 1027 1050 (λ e. omega (e)) ∙ h.1
+      , byte-put-other u 1027 1051 (λ e. omega (e)) ∙ h.2
+      , subst ByteList (sym (put_is_set u 1027 0)) (byte_list_set u 1027 0 h.3.3 omega)
+      )
+      (h.0, h.1, h.2, h.3.3) in
+  let v-ok : VramOk v1 = subst VramOk (sym same-vram) left-ok in
+  let BoardOk : Mmc5 → Type 0 = λ x.
+    (x.ext < 256) × (x.fill_tile < 256) × (x.fill_color ≤ 3)
+    × (x.nt_match_count < 3) × ((x.last_nt_addr ≡ 0) ⊎ (x.nt_match_count ≤ cap d)) in
+  let bound-next : (cond over 0 b.last_nt_addr ≡ 0) ⊎ (b.nt_match_count ≤ cap d) =
+    elim h.5 [
+      inl z ↦ inl (cond_holds (λ x. x ≡ 0) over 0 b.last_nt_addr refl z)
+      | inr le ↦ inr le
+    ] in
+  let b-ok : BoardOk b1 =
+    cond_holds BoardOk (cond over false frame && on) _ _
+      (h.3.0, h.3.1, h.3.2, h.4, bound-next)
+      (h.3.0, h.3.1, h.3.2, h.4, bound-next) in
+  let step : CalmPair v0 d (b1, v1) =
+    (v-ok.0, v-ok.1, v-ok.2, (b-ok.0, b-ok.1, b-ok.2, v-ok.3), b-ok.3, b-ok.4) in
+  subst (CalmPair v0 d) (sym (own_is b u)) step
+
+calm-pre-beside : (n : ℕ) (line : Bool) (d : ℕ) (c : Cart) → CalmPre line d c → CalmPre line d (cart_beside n c)
+calm-pre-beside n line d c h =
+  let b = h.0 in
+  let s = mmc5_clocks n (b, c.vram) in
+  let k : CalmPair c.vram d s =
+    subst (CalmPair c.vram d) (sym (mmc5_clocks_is n (b, c.vram)))
+      (iterate_keeps mmc5_own_clock (CalmPair c.vram d) (one-calm c.vram d) n (b, c.vram)
+        (h.2, refl, refl, h.4, h.5, h.6)) in
+  let after : CalmPre line d (cart_beside n (record c { board = Board.Mmc5 b })) =
+    (s.0, refl, k.0, converter-same s.1 c.vram k.1 k.2 ∙ h.3, k.3, k.4, k.5) in
+  subst (λ (x : Board). CalmPre line d (cart_beside n (record c { board = x }))) (sym h.1) after
+
+-- ---- PPU address dot (`cart_ppu_addr`) ----
+
+calm-pre-addr :
+  (line : Bool) (d a : ℕ) (c : Cart) → 1 ≤ d → d % 2 ≡ 1 → CalmPre line d c →
+  CalmPre line (suc d) (cart_ppu_addr c a)
+calm-pre-addr line d a c h1 odd h =
+  let b = h.0 in
+  let is : c ≡ record c { board = Board.Mmc5 b } = λ i. record c { board = h.1 i } in
+  let still : cart_ppu_addr c a ≡ c =
+    ap (λ (x : Cart). cart_ppu_addr x a) is ∙ address_waits c b a ∙ sym is in
+  let same-cap : cap d ≡ cap (suc d) = cap-odd d h1 odd in
+  let next : CalmPre line (suc d) c =
+    (b, h.1, h.2, h.3, h.4, h.5, subst (λ u. (b.last_nt_addr ≡ 0) ⊎ (b.nt_match_count ≤ u)) same-cap h.6) in
+  subst (CalmPre line (suc d)) (sym still) next
+
+-- ---- PPU read dot (`cart_ppu_read_state`) ----
+
+abbrev KeepF : Mmc5 → (ℕ × ℕ × ℕ × ℕ × ℕ)
+KeepF b = (b.nt_match_count, b.last_nt_addr, b.ext, b.fill_tile, b.fill_color)
+
+keep-counted : (b : Mmc5) (rendering : Bool) → KeepF (mmc5_count_read b rendering) ≡ KeepF b
+keep-counted b rendering =
+  let b1 = record b {
+    fetch = (b.fetch + 1) % 256;
+    counting = cond (eqb b.fetch 9) false b.counting;
+  } in
+  let shows_b = record b1 { background = false } in
+  let inside = cond (eqb (bit_and b.fetch 151) 135) shows_b b1 in
+  cond_holds (λ (x : Mmc5). KeepF x ≡ KeepF b) (eqb (bit_and b.fetch 167) 167)
+    (mmc5_end_line b1 rendering) inside refl
+    (cond_holds (λ (x : Mmc5). KeepF x ≡ KeepF b) (eqb (bit_and b.fetch 151) 135) shows_b b1 refl refl)
+
+keep-ended : (b : Mmc5) (rendering split : Bool) → KeepF (mmc5_end_read b rendering split) ≡ KeepF b
+keep-ended b rendering split =
+  let b1 = record b {
+    shown = cond rendering (bit_and b.shown 3 * 2 + cond b.background 1 0) 0;
+    split_pipe = cond rendering (bit_and b.split_pipe 1 * 2 + cond split 1 0) 0;
+    split_reached = cond (eqb (b.fetch / 4) (bit_and b.split_mode 31)) true b.split_reached;
+  } in
+  cond_holds (λ (x : Mmc5). KeepF x ≡ KeepF b) b.counting (mmc5_count_read b1 rendering) b1
+    (keep-counted b1 rendering) refl
+
+abbrev pre-match : Mmc5 → ℕ → List ℕ → Mmc5
+pre-match b addr v =
+  let b1 = mmc5_keep_ext b addr v in
+  let b2 = cond (mmc5_starting b) (mmc5_start_line b1 v) b1 in
+  cond (mmc5_vram_flag (mmc5_started_vram b v) 1027)
+    (mmc5_end_read b2 (mmc5_rendering b v) (mmc5_split_now b v)) b2
+
+keep-pre :
+  (b : Mmc5) (addr : ℕ) (v : List ℕ) → mmc5_starting b ≡ false →
+  KeepF (pre-match b addr v) ≡ (b.nt_match_count, b.last_nt_addr, (mmc5_keep_ext b addr v).ext, b.fill_tile, b.fill_color)
+keep-pre b addr v quiet =
+  let b1 = mmc5_keep_ext b addr v in
+  let b2 = cond (mmc5_starting b) (mmc5_start_line b1 v) b1 in
+  let h2 : b2 ≡ b1 = if_false (mmc5_start_line b1 v) b1 quiet in
+  cond_holds (λ (x : Mmc5). KeepF x ≡ KeepF b1) (mmc5_vram_flag (mmc5_started_vram b v) 1027)
+    (mmc5_end_read b2 (mmc5_rendering b v) (mmc5_split_now b v)) b2
+    (keep-ended b2 (mmc5_rendering b v) (mmc5_split_now b v) ∙ ap KeepF h2)
+    (ap KeepF h2)
+
+exram-small : (b : Mmc5) (v : List ℕ) (addr : ℕ) (split : Bool) → ByteList v → mmc5_exram_byte b v addr split < 256
+exram-small b v addr split bytes =
+  let at = mmc5_split_address b (mmc5_fetch_now b) in
+  let there = bit_and addr 1023 in
+  cond_holds (λ x. x < 256) (leb 2 b.exram_mode) 0 _ omega
+    (cond_holds (λ x. x < 256) split (mmc5_vram_byte v at) (mmc5_vram_byte v there) (bytes at) (bytes there))
+
+ext-small : (b : Mmc5) (addr : ℕ) (v : List ℕ) → Holding b v → (mmc5_keep_ext b addr v).ext < 256
+ext-small b addr v h =
+  cond_holds (λ x. x < 256) (eqb (bit_and (mmc5_fetch_now b) 3) 2 && leb 8192 addr)
+    (mmc5_exram_byte b v addr (mmc5_split_now b v)) b.ext
+    (exram-small b v addr (mmc5_split_now b v) h.3) h.0
+
+abbrev KeepH : Mmc5 → (ℕ × ℕ × ℕ)
+KeepH b = (b.ext, b.fill_tile, b.fill_color)
+
+match-keeps-hold :
+  (e : Mmc5) (a : ℕ) → KeepH (mmc5_match_read e a) ≡ KeepH e
+match-keeps-hold e a =
+  let P : Mmc5 → Type 0 = λ x. KeepH x ≡ KeepH e in
+  let other = eqb e.nt_match_count 0 || not (eqb a e.last_nt_addr) in
+  cond_holds P (ltb a 8192 || leb 12288 a) _ _ refl
+    (cond_holds P other _ _ refl
+      (cond_holds P (ltb e.nt_match_count 3) _ _ refl refl))
+
+match-pattern : (e : Mmc5) (a : ℕ) → a < 8192 → (mmc5_match_read e a).nt_match_count ≡ 0
+match-pattern e a low =
+  let below : ltb a 8192 ≡ true = (ltb-eq-true_iff a 8192).1 low in
+  ap (λ (t : Bool). (cond (t || leb 12288 a) (record e { nt_match_count = 0; last_nt_addr = 0 })
+      (cond (eqb e.nt_match_count 0 || not (eqb a e.last_nt_addr))
+        (record e { nt_match_count = 1; last_nt_addr = a })
+        (cond (ltb e.nt_match_count 3) (record e { nt_match_count = e.nt_match_count + 1 }) e))).nt_match_count)
+    below
+
+match-named : (e : Mmc5) (a m : ℕ) → e.nt_match_count ≤ m → (mmc5_match_read e a).nt_match_count ≤ m + 1
+match-named e a m h =
+  let P : Mmc5 → Type 0 = λ x. x.nt_match_count ≤ m + 1 in
+  let more = cond (ltb e.nt_match_count 3) (record e { nt_match_count = e.nt_match_count + 1 }) e in
+  let other = eqb e.nt_match_count 0 || not (eqb a e.last_nt_addr) in
+  cond_holds P (ltb a 8192 || leb 12288 a) _ _ omega
+    (cond_holds P other _ _ omega
+      (cond_holds P (ltb e.nt_match_count 3) _ _ (omega (h)) (omega (h))))
+
+match-zero-last : (e : Mmc5) (a : ℕ) → 8192 ≤ a → e.last_nt_addr ≡ 0 → (mmc5_match_read e a).nt_match_count ≤ 1
+match-zero-last e a hi z =
+  let lo_f : ltb a 8192 ≡ false = (ltb-eq-false_iff a 8192).1 hi in
+  let ne : a ≢ e.last_nt_addr = λ eq. omega (eq, z, hi) in
+  let ne_b : not (eqb a e.last_nt_addr) ≡ true = ap not (eqb_no a e.last_nt_addr ne) in
+  let or_t : (t : Bool) → (t || true) ≡ true = λ t. elim_bool t (λ e0. λ i. e0 i || true) (λ e0. λ i. e0 i || true) in
+  let other_t : (eqb e.nt_match_count 0 || not (eqb a e.last_nt_addr)) ≡ true =
+    (λ i. eqb e.nt_match_count 0 || ne_b i) ∙ or_t (eqb e.nt_match_count 0) in
+  elim_bool (leb 12288 a)
+    (λ ge.
+      let out_t : (ltb a 8192 || leb 12288 a) ≡ true = λ i. lo_f i || ge i in
+      let step : mmc5_match_read e a ≡ record e { nt_match_count = 0; last_nt_addr = 0 } = if_true _ _ out_t in
+      omega (ap (λ (x : Mmc5). x.nt_match_count) step))
+    (λ lt.
+      let out_f : (ltb a 8192 || leb 12288 a) ≡ false = λ i. lo_f i || lt i in
+      let step : mmc5_match_read e a ≡ record e { nt_match_count = 1; last_nt_addr = a } =
+        if_false _ _ out_f ∙ if_true _ _ other_t in
+      omega (ap (λ (x : Mmc5). x.nt_match_count) step))
+
+calm-pre-read :
+  (line : Bool) (d a : ℕ) (c : Cart) → 1 ≤ d → d % 2 ≡ 0 → Placed d a → a < 16384 →
+  CalmPre line d c → CalmPre line (suc d) (cart_ppu_read_state c a)
+calm-pre-read line d a c h1 even place ha h =
+  let b = h.0 in
+  let c0 = record c { board = Board.Mmc5 b } in
+  let is : c ≡ c0 = λ i. record c { board = h.1 i } in
+  let quiet : mmc5_starting b ≡ false = eqb_no b.nt_match_count 3 (λ e. omega (e, h.5)) in
+  let e = pre-match b a c.vram in
+  let b1 = mmc5_ppu_read_step_board b a c.vram in
+  let v1 = mmc5_ppu_read_step_vram b a c.vram in
+  let kf = keep-pre b a c.vram quiet in
+  let mh = match-keeps-hold e a in
+  let e_cnt : e.nt_match_count ≡ b.nt_match_count = λ i. (kf i).0 in
+  let e_last : e.last_nt_addr ≡ b.last_nt_addr = λ i. (kf i).1 in
+  let b1_cap : b1.nt_match_count ≤ cap (suc d) =
+    elim_bool (ltb ((d - 1) % 8) 4)
+      (λ lt4.
+        let low = (ltb-eq-true_iff ((d - 1) % 8) 4).0 lt4 in
+        let pat_f : patterned d ≡ false = (leb-eq-false_iff 4 ((d - 1) % 8)).1 low in
+        let hi : 8192 ≤ a = place.1 pat_f in
+        let step_cap : cap d + 1 ≡ cap (suc d) = cap-even-low d h1 even low in
+        elim h.6 [
+          inl z ↦
+            let one : b1.nt_match_count ≤ 1 = match-zero-last e a hi (e_last ∙ z) in
+            omega (one, step_cap)
+          | inr le ↦
+            let up : b1.nt_match_count ≤ cap d + 1 = match-named e a (cap d) (omega (e_cnt, le)) in
+            omega (up, step_cap)
+        ])
+      (λ ge4.
+        let pat_t : patterned d ≡ true =
+          (leb-eq-true_iff 4 ((d - 1) % 8)).1 ((ltb-eq-false_iff ((d - 1) % 8) 4).0 ge4) in
+        let z0 : b1.nt_match_count ≡ 0 = match-pattern e a (place.0 pat_t) in
+        omega (z0)) in
+  let b1_lt3 : b1.nt_match_count < 3 = omega (b1_cap, cap-le2 (suc d)) in
+  let quiet1 : mmc5_starting b1 ≡ false = eqb_no b1.nt_match_count 3 (λ eq. omega (eq, b1_lt3)) in
+  let started_eq : mmc5_started_vram b c.vram ≡ c.vram = if_false _ c.vram quiet in
+  let v1_eq : v1 ≡ c.vram =
+    (λ i. cond (not (mmc5_vram_flag (started_eq i) 1027) && quiet1 i)
+        (mmc5_set_vram_flag (started_eq i) 1024 0) (started_eq i))
+    ∙ (λ i. cond (and_false (not (mmc5_vram_flag c.vram 1027)) i) (mmc5_set_vram_flag c.vram 1024 0) c.vram) in
+  let hold1 : Holding b1 v1 =
+    ( subst (λ x. x < 256) (sym ((λ i. (mh i).0) ∙ (λ i. (kf i).2))) (ext-small b a c.vram h.4)
+    , subst (λ x. x < 256) (sym ((λ i. (mh i).1) ∙ (λ i. (kf i).3))) h.4.1
+    , subst (λ x. x ≤ 3) (sym ((λ i. (mh i).2) ∙ (λ i. (kf i).4))) h.4.2
+    , subst ByteList (sym v1_eq) h.4.3
+    ) in
+  let after : CalmPre line (suc d) (cart_ppu_read_state c0 a) =
+    ( b1, refl
+    , ap (λ w. mmc5_vram_flag w 1024) v1_eq ∙ h.2
+    , ap mmc5_sound_irq v1_eq ∙ h.3
+    , hold1, b1_lt3, inr b1_cap
+    ) in
+  subst (λ (x : Cart). CalmPre line (suc d) (cart_ppu_read_state x a)) (sym is) after
+
+-- ============================================================================
+-- 3. Single-dot PPU invariant (`PrePpu`) on the pre-render line (`0..=339`)
+-- ============================================================================
+
+abbrev SmallFields : Ppu → Type 0
+SmallFields p =
+  ByteList p.ciram
+  × (p.addr_latch < 256)
+  × (p.bg.latch_nt < 256)
+  × (p.spr.fetch_tile < 256)
+  × (p.spr.oam_read_latch < 256)
+  × ByteList p.spr.secondary_oam
+
+abbrev PrePpu : ℕ → Ppu → Type 0
+PrePpu d p =
+  (settled p ≡ true)
+  × (p.rendering_active ≡ true)
+  × (p.scanline ≡ (region_timing p.region).pre_render_line)
+  × (p.dot ≡ d)
+  × SmallFields p
+
+-- ---- Bus ALE and RD on a settled rendering chip ----
+
+ale-eq :
+  (q : Ppu) (d a : ℕ) (c : Cart) →
+  let x = chip q d q q q in
+  let a0 = bit_and a 16383 in
+  bg_bus_ale x a c
+    ≡ (record x { addr_latch = bit_and a0 255; bg = record x.bg { addr_high = (a0 / 256) % 256 } },
+       cart_ppu_addr c a0)
+unfolding bg_ale_body
+ale-eq _ _ _ _ = refl
+
+names-ale-eq :
+  (q : Ppu) (d : ℕ) (c : Cart) →
+  let x = chip q d q q q in
+  let a0 = bit_and (nt_addr q.v) 16383 in
+  bg_names_ale x c
+    ≡ (record x { addr_latch = bit_and a0 255; bg = record x.bg { addr_high = (a0 / 256) % 256 } },
+       cart_ppu_addr c a0)
+unfolding bg_names_ale_body bg_ale_body
+names-ale-eq _ _ _ = refl
+
+read-eq :
+  (q : Ppu) (d a : ℕ) (c : Cart) →
+  let x = chip q d q q q in
+  let at = bit_or (bit_and a 16128) q.addr_latch in
+  let val = cart_ppu_read_val c at q.ciram in
+  bg_bus_read x a c
+    ≡ (record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } },
+       cart_ppu_read_state c (bit_and at 16383),
+       val)
+unfolding bg_read_body
+read-eq _ _ _ _ = refl
+
+names-read-eq :
+  (q : Ppu) (d : ℕ) (c : Cart) →
+  let x = chip q d q q q in
+  let at = bit_or (bit_and (nt_addr q.v) 16128) q.addr_latch in
+  let val = cart_ppu_read_val c at q.ciram in
+  bg_names_read x c
+    ≡ (record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } },
+       cart_ppu_read_state c (bit_and at 16383),
+       val)
+unfolding bg_read_body
+names-read-eq _ _ _ = refl
+
+read-calm :
+  (line : Bool) (d a low : ℕ) (c : Cart) → 1 ≤ d → d % 2 ≡ 0 →
+  low < 256 → a < 16384 → Placed d a → CalmPre line d c →
+  CalmPre line (suc d) (cart_ppu_read_state c (bit_and (bit_or (bit_and a 16128) low) 16383))
+read-calm line d a low c h1 even hlow ha place hc =
+  let at = bit_or (bit_and a 16128) low in
+  let small : at < 16384 = latched_small a low hlow in
+  let fits : bit_and at 16383 ≡ at = fits_bus at small in
+  subst (λ u. CalmPre line (suc d) (cart_ppu_read_state c u)) (sym fits)
+    (calm-pre-read line d at c h1 even (latched-placed d a low hlow ha place) small hc)
+
+read-val-byte :
+  (line : Bool) (d a low : ℕ) (c : Cart) (ciram : List ℕ) →
+  low < 256 → a < 16384 → 8192 ≤ a → ByteList ciram → CalmPre line d c →
+  cart_ppu_read_val c (bit_or (bit_and a 16128) low) ciram < 256
+read-val-byte line d a low c ciram hlow ha hi ram hc =
+  let at = bit_or (bit_and a 16128) low in
+  let small : at < 16384 = latched_small a low hlow in
+  let fits : bit_and at 16383 ≡ at = fits_bus at small in
+  let sum = latched-is a low hlow ha in
+  let at_hi : 8192 ≤ bit_and at 16383 = omega (fits, sum, hi, hlow) in
+  let is : c ≡ record c { board = Board.Mmc5 hc.0 } = λ i. record c { board = hc.1 i } in
+  subst (λ (x : Cart). cart_ppu_read_val x at ciram < 256) (sym is) (names_small c hc.0 at ciram at_hi hc.4 ram)
+
+-- ---- Sprite-unit preservation helpers ----
+
+settled-spr :
+  (q s : Ppu) → settled q ≡ true → s.spr.addr_held ≡ q.spr.addr_held →
+  settled (record q { spr = s.spr }) ≡ true
+settled-spr q s h ah =
+  ap (λ k. eqb q.ppudata_read_pending 0 && eqb q.bg.next_access 0 && eqb q.v_copy_delay 0
+      && eqb q.latch_follows 0 && eqb q.mask_delay 0 && eqb q.out_wait 0 && eqb k 0
+      && beq q.bg.was_on q.rendering_active && eqb q.pixel.fine_x q.fine_x && eqb q.pixel.mask q.mask) ah ∙ h
+
+settled-spr-only :
+  (q s : Ppu) → settled q ≡ true → s.spr.addr_held ≡ q.spr.addr_held →
+  settled (spr_only q s) ≡ true
+settled-spr-only q s h ah =
+  ap (λ k. eqb q.ppudata_read_pending 0 && eqb q.bg.next_access 0 && eqb q.v_copy_delay 0
+      && eqb q.latch_follows 0 && eqb q.mask_delay 0 && eqb q.out_wait 0 && eqb k 0
+      && beq q.bg.was_on q.rendering_active && eqb q.pixel.fine_x q.fine_x && eqb q.pixel.mask q.mask) ah ∙ h
+
+spr-pre-render-keeps :
+  (q : Ppu) (d : ℕ) → ByteList q.spr.secondary_oam →
+  let q1 = spr_pre_render_step q d in
+  (q1.spr.addr_held ≡ q.spr.addr_held)
+  × (q1.spr.fetch_tile ≡ q.spr.fetch_tile)
+  × (q1.spr.secondary_oam ≡ q.spr.secondary_oam)
+  × (q1.spr.oam_read_latch < 256)
+unfolding spr_pre_render_body
+spr-pre-render-keeps q d bytes =
+  let P : Ppu → Type 0 = λ x.
+    (x.spr.addr_held ≡ q.spr.addr_held)
+    × (x.spr.fetch_tile ≡ q.spr.fetch_tile)
+    × (x.spr.secondary_oam ≡ q.spr.secondary_oam) in
+  let p1 = cond (ltb d 64 && eqb (bit_and d 1) 0) (spr_inc_oam2_addr q) q in
+  let h1 : P p1 = cond_holds P (ltb d 64 && eqb (bit_and d 1) 0) (spr_inc_oam2_addr q) q (refl, refl, refl) (refl, refl, refl) in
+  let p2 = cond (leb d 64) (record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } }) p1 in
+  let h2 : P p2 = cond_holds P (leb d 64) _ p1 h1 h1 in
+  let latch_ok : cond (leb d 64) 255 (spr_secondary_byte p2) < 256 =
+    cond_holds (λ x. x < 256) (leb d 64) 255 (spr_secondary_byte p2) omega
+      (subst (λ l. get_or l (bit_and p2.spr.oam2_addr 31) 0 < 256) (sym h2.2) (bytes (bit_and p2.spr.oam2_addr 31))) in
+  let p3 = record p2 { spr = record p2.spr { oam_read_latch = cond (leb d 64) 255 (spr_secondary_byte p2) } } in
+  let Q : Ppu → Type 0 = λ x. P x × (x.spr.oam_read_latch < 256) in
+  let h3 : Q p3 = (h2, latch_ok) in
+  let h4 : Q (cond (eqb d 64 || eqb d 256) (spr_restart_secondary p3) p3) =
+    cond_holds Q (eqb d 64 || eqb d 256) (spr_restart_secondary p3) p3 h3 h3 in
+  (h4.0.0, h4.0.1, h4.0.2, h4.1)
+
+spr-fetch-oam-keeps :
+  (q : Ppu) (d : ℕ) → ByteList q.spr.secondary_oam →
+  let q1 = spr_fetch_oam q d in
+  (q1.spr.addr_held ≡ q.spr.addr_held)
+  × (q1.spr.fetch_tile ≡ q.spr.fetch_tile)
+  × (q1.spr.secondary_oam ≡ q.spr.secondary_oam)
+  × (q1.spr.oam_read_latch < 256)
+unfolding spr_fetch_oam_body
+spr-fetch-oam-keeps q d bytes =
+  let step = bit_and (d - 1) 7 in
+  let byte = spr_secondary_byte q in
+  let b_ok : byte < 256 = bytes (bit_and q.spr.oam2_addr 31) in
+  let p1 = record q { spr = record q.spr { oam_read_latch = byte } } in
+  let Q : Ppu → Type 0 = λ x.
+    (x.spr.addr_held ≡ q.spr.addr_held)
+    × (x.spr.fetch_tile ≡ q.spr.fetch_tile)
+    × (x.spr.secondary_oam ≡ q.spr.secondary_oam)
+    × (x.spr.oam_read_latch < 256) in
+  let h1 : Q p1 = (refl, refl, refl, b_ok) in
+  cond_holds Q (not (eqb q.spr.eval_copy_step 0) && eqb (bit_and d 1) 0) (spr_copy_step p1) _ h1
+    (cond_holds Q (ltb step 3 || eqb step 7) (spr_inc_oam2_addr p1) p1 h1 h1)
+
+-- ---- Branch 1: dot 0 of pre-render ----
+
+dot0-step :
+  (q : Ppu) (d : ℕ) → SmallFields q →
+  let x = chip q d q q q in
+  let y = bg_step_access (spr_show_secondary (spr_turn_rows x x.oam_addr false)) in
+  (settled y ≡ true) × (y.rendering_active ≡ true) × (y.scanline ≡ q.scanline) × (y.region ≡ q.region)
+  × (y.dot ≡ d) × SmallFields y
+dot0-step q d sf =
+  let x = chip q d q q q in
+  let P : Ppu → Type 0 = λ z.
+    let y = bg_step_access (spr_show_secondary z) in
+    (settled y ≡ true) × (y.rendering_active ≡ true) × (y.scanline ≡ q.scanline) × (y.region ≡ q.region)
+    × (y.dot ≡ d) × SmallFields y in
+  let copied = spr_copy_row x (x.oam_addr / 8) x.spr.oam2_addr in
+  let sec_copied : ByteList copied.spr.secondary_oam =
+    byte_list_set q.spr.secondary_oam (bit_and q.spr.oam2_addr 31)
+      (get_or q.spr.secondary_oam (bit_and (q.oam_addr / 8) 31) 0) sf.5
+      (sf.5 (bit_and (q.oam_addr / 8) 31)) in
+  let h_copy : P copied =
+    ( chip_settled q d q q q, refl, refl, refl, refl
+    , (sf.0, sf.1, sf.2, sf.3, sec_copied (bit_and q.spr.oam2_addr 31), sec_copied)
+    ) in
+  let h_keep : P x =
+    ( chip_settled q d q q q, refl, refl, refl, refl
+    , (sf.0, sf.1, sf.2, sf.3, sf.5 (bit_and q.spr.oam2_addr 31), sf.5)
+    ) in
+  cond_holds P x.oam_prerender_copy copied x h_copy h_keep
+
+-- ---- Shared background fetch step (`1..=256` and `321..=336`) ----
+
+abbrev StepOk : Bool → Ppu → ℕ → (Ppu × Cart) → Type 0
+StepOk line q d r =
+  (settled r.0 ≡ true) × (r.0.rendering_active ≡ true) × (r.0.scanline ≡ q.scanline) × (r.0.region ≡ q.region)
+  × (r.0.dot ≡ d) × SmallFields r.0 × CalmPre line (suc d) r.1
+
+bg-fetch-ok :
+  (line : Bool) (q : Ppu) (d : ℕ) (c : Cart) → 1 ≤ d → SmallFields q → CalmPre line d c →
+  StepOk line q d (bg_fetch_step (bg_shift (chip q d q q q)) d c)
+unfolding bg_fetch_body
+bg-fetch-ok line q d c h1 sf hc =
+  let q0 = bg_shift q in
+  let x = chip q0 d q0 q0 q0 in
+  let step = bit_and d 7 in
+  let few : step < 8 = omega (bit_and-le_right d 7) in
+  let dmod : step ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let Goal : ℕ → Type 0 = λ s.
+    step ≡ s →
+    let body : Ppu × Cart =
+      cond (eqb s 1) (bg_names_ale x c)
+      (cond (eqb s 2) (let r = bg_names_read x c in (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+      (cond (eqb s 3) (bg_bus_ale x (at_addr x.v) c)
+      (cond (eqb s 4) (let r = bg_bus_read x (at_addr x.v) c in (record r.0 { bg = record r.0.bg { latch_at = r.2 } }, r.1))
+      (cond (eqb s 5) (bg_bus_ale x (pt_addr x) c)
+      (cond (eqb s 6) (let r = bg_bus_read x (pt_addr x) c in (record r.0 { bg = record r.0.bg { latch_lo = r.2 } }, r.1))
+      (cond (eqb s 7) (bg_bus_ale x (bit_and ((pt_addr x + 8) % 65536) 16383) c)
+        (let r = bg_bus_read x (bit_and ((pt_addr x + 8) % 65536) 16383) c in
+         let p1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+         let p2 = cond (eqb p1.v_copy_delay 1) (bg_land_on_step p1 d)
+           (record p1 { v = cond (not (eqb x.ppudata_read_pending 1 || eqb x.ppudata_read_pending 7))
+               (bg_stepped_v p1 d) p1.v }) in
+         (bg_load_shifters p2 (bg_tile_palette p2 x.v), r.1)))))))) in
+    StepOk line q d (bus_only x body.0, body.1) in
+  let do-ale : (a : ℕ) → d % 2 ≡ 1 → StepOk line q d (bg_bus_ale x a c) = λ a odd.
+    let a0 = bit_and a 16383 in
+    let res : StepOk line q d
+        (record x { addr_latch = bit_and a0 255; bg = record x.bg { addr_high = (a0 / 256) % 256 } },
+         cart_ppu_addr c a0) =
+      ( chip_settled q0 d q0 q0 q0, refl, refl, refl, refl
+      , (sf.0, omega (bit_and-le_right a0 255), sf.2, sf.3, sf.4, sf.5)
+      , calm-pre-addr line d a0 c h1 odd hc
+      ) in
+    subst (StepOk line q d) (sym (ale-eq q0 d a c)) res in
+  let do-names-ale : d % 2 ≡ 1 → StepOk line q d (bg_names_ale x c) = λ odd.
+    let a0 = bit_and (nt_addr q0.v) 16383 in
+    let res : StepOk line q d
+        (record x { addr_latch = bit_and a0 255; bg = record x.bg { addr_high = (a0 / 256) % 256 } },
+         cart_ppu_addr c a0) =
+      ( chip_settled q0 d q0 q0 q0, refl, refl, refl, refl
+      , (sf.0, omega (bit_and-le_right a0 255), sf.2, sf.3, sf.4, sf.5)
+      , calm-pre-addr line d a0 c h1 odd hc
+      ) in
+    subst (StepOk line q d) (sym (names-ale-eq q0 d c)) res in
+  let cases : Goal step =
+    below_eight Goal
+      -- step 0: pattern high read
+      (λ hs.
+        let even : d % 2 ≡ 0 = omega (dmod, hs) in
+        let a = bit_and ((pt_addr x + 8) % 65536) 16383 in
+        let low : a < 8192 = tile-high-low x q.bg.latch_nt sf.2 in
+        let place : Placed d a =
+          ((λ _. low), (λ pf. absurd (omega ((leb-eq-false_iff 4 ((d - 1) % 8)).0 pf, dmod, hs, h1)))) in
+        let at = bit_or (bit_and a 16128) q.addr_latch in
+        let val = cart_ppu_read_val c at q.ciram in
+        let r0 = record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } } in
+        let c1 = cart_ppu_read_state c (bit_and at 16383) in
+        let p1 = record r0 { bg = record r0.bg { latch_hi = val } } in
+        let p2 = record p1 { v = bg_stepped_v p1 d } in
+        let out : Ppu × Cart = (bus_only x (bg_load_shifters p2 (bg_tile_palette p2 x.v)), c1) in
+        let res : StepOk line q d out =
+          ( chip_settled q0 d q0 q0 q0, refl, refl, refl, refl
+          , sf
+          , read-calm line d a q.addr_latch c h1 even sf.1 (omega (low)) place hc
+          ) in
+        subst (λ (r : Ppu × Cart × ℕ).
+            let q1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+            let q2 = cond (eqb q1.v_copy_delay 1) (bg_land_on_step q1 d)
+              (record q1 { v = cond (not (eqb x.ppudata_read_pending 1 || eqb x.ppudata_read_pending 7))
+                  (bg_stepped_v q1 d) q1.v }) in
+            StepOk line q d (bus_only x (bg_load_shifters q2 (bg_tile_palette q2 x.v)), r.1))
+          (sym (read-eq q0 d a c)) res)
+      -- step 1: NT ALE
+      (λ hs. do-names-ale (omega (dmod, hs)))
+      -- step 2: NT read
+      (λ hs.
+        let even : d % 2 ≡ 0 = omega (dmod, hs) in
+        let a = nt_addr q.v in
+        let hi : 8192 ≤ a = name-above q.v in
+        let ha : a < 16384 = nt_addr_small q.v in
+        let place : Placed d a =
+          ((λ pt. absurd (omega ((leb-eq-true_iff 4 ((d - 1) % 8)).0 pt, dmod, hs, h1))), (λ _. hi)) in
+        let at = bit_or (bit_and a 16128) q.addr_latch in
+        let val = cart_ppu_read_val c at q.ciram in
+        let r0 = record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } } in
+        let c1 = cart_ppu_read_state c (bit_and at 16383) in
+        let res : StepOk line q d (bus_only x (record r0 { bg = record r0.bg { latch_nt = val } }), c1) =
+          ( chip_settled q0 d q0 q0 q0, refl, refl, refl, refl
+          , (sf.0, sf.1, read-val-byte line d a q.addr_latch c q.ciram sf.1 ha hi sf.0 hc, sf.3, sf.4, sf.5)
+          , read-calm line d a q.addr_latch c h1 even sf.1 ha place hc
+          ) in
+        subst (λ (r : Ppu × Cart × ℕ).
+            StepOk line q d (bus_only x (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }), r.1))
+          (sym (names-read-eq q0 d c)) res)
+      -- step 3: AT ALE
+      (λ hs. do-ale (at_addr x.v) (omega (dmod, hs)))
+      -- step 4: AT read
+      (λ hs.
+        let even : d % 2 ≡ 0 = omega (dmod, hs) in
+        let a = at_addr q.v in
+        let hi : 8192 ≤ a = attributes-above q.v in
+        let ha : a < 16384 = at_addr_small q.v in
+        let place : Placed d a =
+          ((λ pt. absurd (omega ((leb-eq-true_iff 4 ((d - 1) % 8)).0 pt, dmod, hs, h1))), (λ _. hi)) in
+        let at = bit_or (bit_and a 16128) q.addr_latch in
+        let val = cart_ppu_read_val c at q.ciram in
+        let r0 = record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } } in
+        let c1 = cart_ppu_read_state c (bit_and at 16383) in
+        let res : StepOk line q d (bus_only x (record r0 { bg = record r0.bg { latch_at = val } }), c1) =
+          ( chip_settled q0 d q0 q0 q0, refl, refl, refl, refl
+          , sf
+          , read-calm line d a q.addr_latch c h1 even sf.1 ha place hc
+          ) in
+        subst (λ (r : Ppu × Cart × ℕ).
+            StepOk line q d (bus_only x (record r.0 { bg = record r.0.bg { latch_at = r.2 } }), r.1))
+          (sym (read-eq q0 d a c)) res)
+      -- step 5: pattern low ALE
+      (λ hs. do-ale (pt_addr x) (omega (dmod, hs)))
+      -- step 6: pattern low read
+      (λ hs.
+        let even : d % 2 ≡ 0 = omega (dmod, hs) in
+        let a = pt_addr x in
+        let low : a < 8192 = tile-low x q.bg.latch_nt sf.2 in
+        let place : Placed d a =
+          ((λ _. low), (λ pf. absurd (omega ((leb-eq-false_iff 4 ((d - 1) % 8)).0 pf, dmod, hs, h1)))) in
+        let at = bit_or (bit_and a 16128) q.addr_latch in
+        let val = cart_ppu_read_val c at q.ciram in
+        let r0 = record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } } in
+        let c1 = cart_ppu_read_state c (bit_and at 16383) in
+        let res : StepOk line q d (bus_only x (record r0 { bg = record r0.bg { latch_lo = val } }), c1) =
+          ( chip_settled q0 d q0 q0 q0, refl, refl, refl, refl
+          , sf
+          , read-calm line d a q.addr_latch c h1 even sf.1 (omega (low)) place hc
+          ) in
+        subst (λ (r : Ppu × Cart × ℕ).
+            StepOk line q d (bus_only x (record r.0 { bg = record r.0.bg { latch_lo = r.2 } }), r.1))
+          (sym (read-eq q0 d a c)) res)
+      -- step 7: pattern high ALE
+      (λ hs. do-ale (bit_and ((pt_addr x + 8) % 65536) 16383) (omega (dmod, hs)))
+      step few in
+  cases refl
+
+-- ---- Branch 3: sprite fetches (`257..=320`) ----
+
+spr-pattern-ok :
+  (line : Bool) (q : Ppu) (d : ℕ) (c : Cart) → 1 ≤ d → 4 ≤ (d - 1) % 8 →
+  SmallFields q → CalmPre line d c →
+  StepOk line q d (spr_fetch_pattern (chip q d q q q) d c)
+unfolding spr_pattern_body
+spr-pattern-ok line q d c h1 ge4 sf hc =
+  let x = chip q d q q q in
+  let slot = bit_and ((d - 1) / 8) 7 in
+  let step = bit_and (d - 1) 7 in
+  let smod : step ≡ (d - 1) % 8 = bit_and-two-pow-sub-one 3 (d - 1) in
+  let low = spr_pattern_addr x in
+  let a = cond (ltb step 6) low (low + 8) in
+  let a_low : a < 8192 =
+    let l0 : low < 8192 = sprite-low q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr sf.3 in
+    let row = sprite_in_row q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr in
+    cond_holds (λ u. u < 8192) (ltb step 6) low (low + 8) l0 (omega (l0, row)) in
+  let par : bit_and step 1 ≡ step % 2 = bit_and-two-pow-sub-one 1 step in
+  elim_bool (eqb (bit_and step 1) 0)
+    (λ ev_s.
+      let odd_d : d % 2 ≡ 1 = omega ((eqb-eq-true_iff (bit_and step 1) 0).0 ev_s, par, smod, h1) in
+      let a0 = bit_and a 16383 in
+      let ale = ale-eq q d a c in
+      let res : StepOk line q d
+          (fetch_only x (record x { addr_latch = bit_and a0 255; bg = record x.bg { addr_high = (a0 / 256) % 256 } }),
+           cart_ppu_addr c a0) =
+        ( chip_settled q d q q q, refl, refl, refl, refl
+        , (sf.0, omega (bit_and-le_right a0 255), sf.2, sf.3, sf.4, sf.5)
+        , calm-pre-addr line d a0 c h1 odd_d hc
+        ) in
+      let step_eq : spr_fetch_pattern x d c ≡ (fetch_only x (bg_bus_ale x a c).0, (bg_bus_ale x a c).1) =
+        ap (λ (r : Ppu × Cart). (fetch_only x r.0, r.1)) (cond_on (eqb (bit_and step 1) 0) _ _ ev_s) in
+      subst (StepOk line q d) (sym (step_eq ∙ ap (λ (r : Ppu × Cart). (fetch_only x r.0, r.1)) ale)) res)
+    (λ od_s.
+      let even_d : d % 2 ≡ 0 = omega ((eqb-eq-false_iff (bit_and step 1) 0).0 od_s, par, smod, h1) in
+      let place : Placed d a =
+        ((λ _. a_low), (λ pf. absurd (omega ((leb-eq-false_iff 4 ((d - 1) % 8)).0 pf, ge4)))) in
+      let at = bit_or (bit_and a 16128) q.addr_latch in
+      let val = cart_ppu_read_val c at q.ciram in
+      let r0 = record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } } in
+      let c1 = cart_ppu_read_state c (bit_and at 16383) in
+      let rd = read-eq q d a c in
+      let step_eq : spr_fetch_pattern x d c
+          ≡ (let r = bg_bus_read x a c in
+             let bits = cond (leb 16 r.0.spr.fetch_row) 0
+               (cond (not (eqb (bit_and r.0.spr.fetch_attr 64) 0)) (reverse_bits r.2) r.2) in
+             (fetch_only x (record r.0 { spr = record r.0.spr {
+               pat_lo = cond (eqb step 5) (set r.0.spr.pat_lo slot bits) r.0.spr.pat_lo;
+               pat_hi = cond (eqb step 5) r.0.spr.pat_hi (set r.0.spr.pat_hi slot bits);
+             } }), r.1)) =
+        ap (λ (r : Ppu × Cart). (fetch_only x r.0, r.1)) (cond_off (eqb (bit_and step 1) 0) _ _ od_s) in
+      let res : StepOk line q d
+          (let bits = cond (leb 16 r0.spr.fetch_row) 0
+             (cond (not (eqb (bit_and r0.spr.fetch_attr 64) 0)) (reverse_bits val) val) in
+           (fetch_only x (record r0 { spr = record r0.spr {
+             pat_lo = cond (eqb step 5) (set r0.spr.pat_lo slot bits) r0.spr.pat_lo;
+             pat_hi = cond (eqb step 5) r0.spr.pat_hi (set r0.spr.pat_hi slot bits);
+           } }), c1)) =
+        ( chip_settled q d q q q, refl, refl, refl, refl
+        , sf
+        , read-calm line d a q.addr_latch c h1 even_d sf.1 (omega (a_low)) place hc
+        ) in
+      subst (StepOk line q d)
+        (sym (step_eq ∙ ap (λ (r : Ppu × Cart × ℕ).
+            let bits = cond (leb 16 r.0.spr.fetch_row) 0
+              (cond (not (eqb (bit_and r.0.spr.fetch_attr 64) 0)) (reverse_bits r.2) r.2) in
+            (fetch_only x (record r.0 { spr = record r.0.spr {
+              pat_lo = cond (eqb step 5) (set r.0.spr.pat_lo slot bits) r.0.spr.pat_lo;
+              pat_hi = cond (eqb step 5) r.0.spr.pat_hi (set r.0.spr.pat_hi slot bits);
+            } }), r.1)) rd))
+        res)
+
+spr-fetch-ok :
+  (line : Bool) (q : Ppu) (d : ℕ) (c : Cart) → 1 ≤ d → SmallFields q → CalmPre line d c →
+  StepOk line q d (spr_fetch_step (record (chip q d q q q) { oam_addr = 0 }) d c)
+unfolding spr_fetch_body
+spr-fetch-ok line q d c h1 sf hc =
+  let x0 = record (chip q d q q q) { oam_addr = 0 } in
+  let p1 = spr_fetch_oam x0 d in
+  let k1 = spr-fetch-oam-keeps x0 d sf.5 in
+  let p2 = record p1 { spr = record p1.spr {
+    is_zero = cond (eqb d 257) (set p1.spr.is_zero 0 p1.spr.sprite0_in_next) p1.spr.is_zero;
+  } } in
+  let settled2 : settled p2 ≡ true = settled-spr x0 p2 (chip_settled q d q q q) k1.0 in
+  let p2_is : p2 ≡ chip p2 d p2 p2 p2 = settled_is_chip p2 settled2 refl in
+  let sf2 : SmallFields p2 =
+    ( sf.0, sf.1, sf.2
+    , subst (λ u. u < 256) (sym k1.1) sf.3
+    , k1.3
+    , subst ByteList (sym k1.2) sf.5
+    ) in
+  let y = chip p2 d p2 p2 p2 in
+  let step = bit_and (d - 1) 7 in
+  let smod : step ≡ (d - 1) % 8 = bit_and-two-pow-sub-one 3 (d - 1) in
+  let few : step < 8 = omega (bit_and-le_right (d - 1) 7) in
+  let do-names-ale : d % 2 ≡ 1 → StepOk line q d (fetch_only x0 (bg_names_ale y c).0, (bg_names_ale y c).1) = λ odd.
+    let a0 = bit_and (nt_addr p2.v) 16383 in
+    let res : StepOk line q d
+        (fetch_only x0 (record y { addr_latch = bit_and a0 255; bg = record y.bg { addr_high = (a0 / 256) % 256 } }),
+         cart_ppu_addr c a0) =
+      ( chip_settled q d q q q, refl, refl, refl, refl
+      , (sf2.0, omega (bit_and-le_right a0 255), sf2.2, sf2.3, sf2.4, sf2.5)
+      , calm-pre-addr line d a0 c h1 odd hc
+      ) in
+    subst (λ (r : Ppu × Cart). StepOk line q d (fetch_only x0 r.0, r.1)) (sym (names-ale-eq p2 d c)) res in
+  let Goal : ℕ → Type 0 = λ s.
+    step ≡ s →
+    let n = bg_names_ale y c in
+    let body : Ppu × Cart =
+      cond (eqb s 0)
+        (record n.0 {
+           t = cond (eqb d 257 && false) (bit_or (bit_and n.0.t 31712) (bit_and (bit_and n.0.v n.0.t) 1055)) n.0.t;
+         }, n.1)
+      (cond (eqb s 2) n
+      (cond (eqb s 1) (let r = bg_names_read y c in (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+      (cond (eqb s 3) (let r = bg_names_read y c in (r.0, r.1))
+        (spr_fetch_pattern y d c)))) in
+    StepOk line q d (fetch_only x0 body.0, body.1) in
+  let do-pat : (s : ℕ) → 4 ≤ s → step ≡ s → StepOk line q d (fetch_only x0 (spr_fetch_pattern y d c).0, (spr_fetch_pattern y d c).1) =
+    λ s hs eqs.
+      let r = spr-pattern-ok line p2 d c h1 (omega (smod, eqs, hs)) sf2 hc in
+      let rp = spr_fetch_pattern y d c in
+      let f_settled : settled (fetch_only x0 rp.0) ≡ true =
+        let e1 : rp.0.ppudata_read_pending ≡ 0 = grind only (r.0) in
+        let e2 : rp.0.bg.next_access ≡ 0 = grind only (r.0) in
+        let e3 : rp.0.v_copy_delay ≡ 0 = grind only (r.0) in
+        let e4 : rp.0.spr.addr_held ≡ 0 = grind only (r.0) in
+        let e5 : rp.0.bg.was_on ≡ true = grind only (r.0, r.1) in
+        let fx : eqb q.fine_x q.fine_x ≡ true = eqb_yes q.fine_x q.fine_x refl in
+        let mk : eqb q.mask q.mask ≡ true = eqb_yes q.mask q.mask refl in
+        λ i. eqb (e1 i) 0 && eqb (e2 i) 0 && eqb (e3 i) 0 && true && true && true && eqb (e4 i) 0
+             && beq (e5 i) true && fx i && mk i in
+      (f_settled, refl, refl, refl, refl, r.5, r.6) in
+  let cases : Goal step =
+    below_eight Goal
+      -- step 0: NT ALE (+ meets at dot 257, false since access_lands = false)
+      (λ hs.
+        let odd : d % 2 ≡ 1 = omega (smod, hs, h1) in
+        let a0 = bit_and (nt_addr p2.v) 16383 in
+        let m_f : (eqb d 257 && false) ≡ false = and_false (eqb d 257) in
+        let res : StepOk line q d
+            (fetch_only x0 (record (bg_names_ale y c).0 {
+              t = cond (eqb d 257 && false)
+                    (bit_or (bit_and (bg_names_ale y c).0.t 31712) (bit_and (bit_and (bg_names_ale y c).0.v (bg_names_ale y c).0.t) 1055))
+                    (bg_names_ale y c).0.t;
+            }), (bg_names_ale y c).1) =
+          subst (λ b. StepOk line q d
+            (fetch_only x0 (record (bg_names_ale y c).0 {
+              t = cond b
+                    (bit_or (bit_and (bg_names_ale y c).0.t 31712) (bit_and (bit_and (bg_names_ale y c).0.v (bg_names_ale y c).0.t) 1055))
+                    (bg_names_ale y c).0.t;
+            }), (bg_names_ale y c).1)) (sym m_f) (do-names-ale odd) in
+        res)
+      -- step 1: NT read (loads latch_nt)
+      (λ hs.
+        let even : d % 2 ≡ 0 = omega (smod, hs, h1) in
+        let a = nt_addr p2.v in
+        let hi : 8192 ≤ a = name-above p2.v in
+        let ha : a < 16384 = nt_addr_small p2.v in
+        let place : Placed d a =
+          ((λ pt. absurd (omega ((leb-eq-true_iff 4 ((d - 1) % 8)).0 pt, smod, hs))), (λ _. hi)) in
+        let at = bit_or (bit_and a 16128) p2.addr_latch in
+        let val = cart_ppu_read_val c at p2.ciram in
+        let r0 = record y { bus_data = val; bg = record y.bg { addr_high = (at / 256) % 256 } } in
+        let c1 = cart_ppu_read_state c (bit_and at 16383) in
+        let res : StepOk line q d (fetch_only x0 (record r0 { bg = record r0.bg { latch_nt = val } }), c1) =
+          ( chip_settled q d q q q, refl, refl, refl, refl
+          , (sf2.0, sf2.1, read-val-byte line d a p2.addr_latch c p2.ciram sf2.1 ha hi sf2.0 hc, sf2.3, sf2.4, sf2.5)
+          , read-calm line d a p2.addr_latch c h1 even sf2.1 ha place hc
+          ) in
+        subst (λ (r : Ppu × Cart × ℕ).
+            StepOk line q d (fetch_only x0 (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }), r.1))
+          (sym (names-read-eq p2 d c)) res)
+      -- step 2: NT ALE
+      (λ hs. do-names-ale (omega (smod, hs, h1)))
+      -- step 3: NT read
+      (λ hs.
+        let even : d % 2 ≡ 0 = omega (smod, hs, h1) in
+        let a = nt_addr p2.v in
+        let hi : 8192 ≤ a = name-above p2.v in
+        let ha : a < 16384 = nt_addr_small p2.v in
+        let place : Placed d a =
+          ((λ pt. absurd (omega ((leb-eq-true_iff 4 ((d - 1) % 8)).0 pt, smod, hs))), (λ _. hi)) in
+        let at = bit_or (bit_and a 16128) p2.addr_latch in
+        let val = cart_ppu_read_val c at p2.ciram in
+        let r0 = record y { bus_data = val; bg = record y.bg { addr_high = (at / 256) % 256 } } in
+        let c1 = cart_ppu_read_state c (bit_and at 16383) in
+        let res : StepOk line q d (fetch_only x0 r0, c1) =
+          ( chip_settled q d q q q, refl, refl, refl, refl
+          , sf2
+          , read-calm line d a p2.addr_latch c h1 even sf2.1 ha place hc
+          ) in
+        subst (λ (r : Ppu × Cart × ℕ). StepOk line q d (fetch_only x0 r.0, r.1))
+          (sym (names-read-eq p2 d c)) res)
+      -- steps 4..7: sprite pattern fetches
+      (λ hs. do-pat 4 omega hs)
+      (λ hs. do-pat 5 omega hs)
+      (λ hs. do-pat 6 omega hs)
+      (λ hs. do-pat 7 omega hs)
+      step few in
+  subst (λ z.
+    let n = bg_names_ale z c in
+    let body : Ppu × Cart =
+      cond (eqb step 0)
+        (record n.0 {
+           t = cond (eqb d 257 && (eqb z.ppudata_read_pending 1 || eqb z.ppudata_read_pending 7))
+                 (bit_or (bit_and n.0.t 31712) (bit_and (bit_and n.0.v n.0.t) 1055)) n.0.t;
+         }, n.1)
+      (cond (eqb step 2) n
+      (cond (eqb step 1) (let r = bg_names_read z c in (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+      (cond (eqb step 3) (let r = bg_names_read z c in (r.0, r.1))
+        (spr_fetch_pattern z d c)))) in
+    StepOk line q d (fetch_only x0 body.0, body.1))
+    (sym p2_is) (cases refl)
+
+-- ---- Branch 4b: unused nametable fetches (`337..=339`) ----
+
+unused-nt-ok :
+  (line : Bool) (q : Ppu) (d : ℕ) (c : Cart) → 337 ≤ d → d < 340 → SmallFields q → CalmPre line d c →
+  StepOk line q d (bg_unused_nt_fetch (chip q d q q q) d c)
+unfolding bg_unused_body
+unused-nt-ok line q d c h1 h2 sf hc =
+  let x = chip q d q q q in
+  let par : bit_and d 1 ≡ d % 2 = bit_and-two-pow-sub-one 1 d in
+  elim_bool (eqb (bit_and d 1) 1)
+    (λ odd_b.
+      let odd : d % 2 ≡ 1 = omega ((eqb-eq-true_iff (bit_and d 1) 1).0 odd_b, par) in
+      let a0 = bit_and (nt_addr q.v) 16383 in
+      let res : StepOk line q d
+          (bus_only x (record x { addr_latch = bit_and a0 255; bg = record x.bg { addr_high = (a0 / 256) % 256 } }),
+           cart_ppu_addr c a0) =
+        ( chip_settled q d q q q, refl, refl, refl, refl
+        , (sf.0, omega (bit_and-le_right a0 255), sf.2, sf.3, sf.4, sf.5)
+        , calm-pre-addr line d a0 c (omega (h1)) odd hc
+        ) in
+      let eq1 : bg_unused_nt_fetch x d c ≡ (bus_only x (bg_names_ale x c).0, (bg_names_ale x c).1) =
+        ap (λ (r : Ppu × Cart). (bus_only x r.0, r.1)) (cond_on (eqb (bit_and d 1) 1) _ _ odd_b) in
+      subst (StepOk line q d)
+        (sym (eq1 ∙ ap (λ (r : Ppu × Cart). (bus_only x r.0, r.1)) (names-ale-eq q d c))) res)
+    (λ ev_b.
+      let even : d % 2 ≡ 0 = omega ((eqb-eq-false_iff (bit_and d 1) 1).0 ev_b, par) in
+      let a = nt_addr q.v in
+      let hi : 8192 ≤ a = name-above q.v in
+      let ha : a < 16384 = nt_addr_small q.v in
+      let place : Placed d a =
+        ((λ pt. absurd (omega ((leb-eq-true_iff 4 ((d - 1) % 8)).0 pt, h1, h2))), (λ _. hi)) in
+      let at = bit_or (bit_and a 16128) q.addr_latch in
+      let val = cart_ppu_read_val c at q.ciram in
+      let r0 = record x { bus_data = val; bg = record x.bg { addr_high = (at / 256) % 256 } } in
+      let c1 = cart_ppu_read_state c (bit_and at 16383) in
+      let val_lt : val < 256 = read-val-byte line d a q.addr_latch c q.ciram sf.1 ha hi sf.0 hc in
+      let nt_lt : cond (eqb d 338) val r0.bg.latch_nt < 256 =
+        cond_holds (λ u. u < 256) (eqb d 338) val r0.bg.latch_nt val_lt sf.2 in
+      let res : StepOk line q d
+          (bus_only x (record r0 { bg = record r0.bg { latch_nt = cond (eqb d 338) val r0.bg.latch_nt } }), c1) =
+        ( chip_settled q d q q q, refl, refl, refl, refl
+        , (sf.0, sf.1, nt_lt, sf.3, sf.4, sf.5)
+        , read-calm line d a q.addr_latch c (omega (h1)) even sf.1 ha place hc
+        ) in
+      let eq1 : bg_unused_nt_fetch x d c
+          ≡ (let r = bg_names_read x c in
+             (bus_only x (record r.0 { bg = record r.0.bg { latch_nt = cond (eqb d 338) r.2 r.0.bg.latch_nt } }), r.1)) =
+        ap (λ (r : Ppu × Cart). (bus_only x r.0, r.1)) (cond_off (eqb (bit_and d 1) 1) _ _ ev_b) in
+      subst (StepOk line q d)
+        (sym (eq1 ∙ ap (λ (r : Ppu × Cart × ℕ).
+            (bus_only x (record r.0 { bg = record r.0.bg { latch_nt = cond (eqb d 338) r.2 r.0.bg.latch_nt } }), r.1))
+          (names-read-eq q d c))) res)
+
+-- ---- Combining all four branches of `ppu_tick_pre_render` ----
+
+fetch-only-step :
+  (line : Bool) (q : Ppu) (d : ℕ) (r : Ppu × Cart) →
+  StepOk line q d r → StepOk line q d (fetch_only (chip q d q q q) r.0, r.1)
+fetch-only-step line q d r h =
+  let e1 : r.0.ppudata_read_pending ≡ 0 = grind only (h.0) in
+  let e2 : r.0.bg.next_access ≡ 0 = grind only (h.0) in
+  let e3 : r.0.v_copy_delay ≡ 0 = grind only (h.0) in
+  let e4 : r.0.spr.addr_held ≡ 0 = grind only (h.0) in
+  let e5 : r.0.bg.was_on ≡ true = grind only (h.0, h.1) in
+  let fx : eqb q.fine_x q.fine_x ≡ true = eqb_yes q.fine_x q.fine_x refl in
+  let mk : eqb q.mask q.mask ≡ true = eqb_yes q.mask q.mask refl in
+  let st : settled (fetch_only (chip q d q q q) r.0) ≡ true =
+    λ i. eqb (e1 i) 0 && eqb (e2 i) 0 && eqb (e3 i) 0 && true && true && true && eqb (e4 i) 0
+         && beq (e5 i) true && fx i && mk i in
+  (st, refl, refl, refl, refl, h.5, h.6)
+
+pre-render-step-ok :
+  (line : Bool) (q : Ppu) (d : ℕ) (c : Cart) → d < 340 → SmallFields q → CalmPre line d c →
+  StepOk line q d (ppu_tick_pre_render (chip q d q q q) d c)
+unfolding ppu_pre_render_body ppu_sprite_fetch_body ppu_prefetch_body
+pre-render-step-ok line q d c hd sf hc =
+  let x = chip q d q q q in
+  let x0 = ppu_clear_flags x d in
+  let x0_is : x0 ≡ chip x0 d x0 x0 x0 = refl in
+  fetch-only-step line x0 d (ppu_pre_render_body x0 d c)
+    (elim_bool (eqb d 0)
+      (λ e0.
+        let d0 : d ≡ 0 = (eqb-eq-true_iff d 0).0 e0 in
+        let body = dot0-step x0 d sf in
+        let hc1 : CalmPre line (suc d) c =
+          subst (λ k. CalmPre line (suc k) c) (sym d0)
+            (subst (λ k. CalmPre line k c) d0 hc) in
+        subst (StepOk line x0 d) (sym (cond_on (eqb d 0) _ _ e0))
+          (body.0, body.1, body.2, body.3, body.4, body.5, hc1))
+      (λ ne0.
+        let h1 : 1 ≤ d = omega ((eqb-eq-false_iff d 0).0 ne0) in
+        subst (StepOk line x0 d) (sym (cond_off (eqb d 0) _ _ ne0))
+          (elim_bool (leb d 256)
+            (λ le256.
+              let f = bg_fetch_step (bg_shift x0) d c in
+              let hf = bg-fetch-ok line x0 d c h1 sf hc in
+              let ks = spr-pre-render-keeps f.0 d hf.5.5 in
+              let st : settled (spr_pre_render_step f.0 d) ≡ true = settled-spr f.0 (spr_pre_render_step f.0 d) hf.0 ks.0 in
+              let sf1 : SmallFields (spr_pre_render_step f.0 d) =
+                ( hf.5.0, hf.5.1, hf.5.2
+                , subst (λ u. u < 256) (sym ks.1) hf.5.3
+                , ks.3
+                , subst ByteList (sym ks.2) hf.5.5
+                ) in
+              subst (StepOk line x0 d) (sym (cond_on (leb d 256) _ _ le256))
+                (st, hf.1, hf.2, hf.3, hf.4, sf1, hf.6))
+            (λ gt256.
+              subst (StepOk line x0 d) (sym (cond_off (leb d 256) _ _ gt256))
+                (elim_bool (leb d 320)
+                  (λ le320.
+                    subst (StepOk line x0 d) (sym (cond_on (leb d 320) _ _ le320))
+                      (fetch-only-step line x0 d (spr_fetch_step (record x0 { oam_addr = 0 }) d c)
+                        (spr-fetch-ok line x0 d c h1 sf hc)))
+                  (λ gt320.
+                    let f_ok : StepOk line x0 d
+                        (cond (leb d 336) (bg_fetch_step (bg_shift x0) d c) (bg_unused_nt_fetch x0 d c)) =
+                      elim_bool (leb d 336)
+                        (λ le336. subst (StepOk line x0 d) (sym (cond_on (leb d 336) _ _ le336))
+                          (bg-fetch-ok line x0 d c h1 sf hc))
+                        (λ gt336.
+                          let ge337 : 337 ≤ d = omega ((leb-eq-false_iff d 336).0 gt336) in
+                          subst (StepOk line x0 d) (sym (cond_off (leb d 336) _ _ gt336))
+                            (unused-nt-ok line x0 d c ge337 hd sf hc)) in
+                    let f = cond (leb d 336) (bg_fetch_step (bg_shift x0) d c) (bg_unused_nt_fetch x0 d c) in
+                    let latch_lt : spr_secondary_byte f.0 < 256 = f_ok.5.5 (bit_and f.0.spr.oam2_addr 31) in
+                    let pref : Ppu × Cart =
+                      (record f.0 { spr = record f.0.spr { oam_read_latch = spr_secondary_byte f.0 } }, f.1) in
+                    let pref_ok : StepOk line x0 d pref =
+                      ( f_ok.0, f_ok.1, f_ok.2, f_ok.3, f_ok.4
+                      , (f_ok.5.0, f_ok.5.1, f_ok.5.2, f_ok.5.3, latch_lt, f_ok.5.5)
+                      , f_ok.6
+                      ) in
+                    subst (StepOk line x0 d) (sym (cond_off (leb d 320) _ _ gt320))
+                      (fetch-only-step line x0 d pref pref_ok)))))))
+
+-- ---- Full single dot (`ppu_dot`) on the pre-render line ----
+
+before-last : (r : Region) (d : ℕ) → d < 339 → eqb d ((region_timing r).dots_per_line - 2) ≡ false
+before-last Ntsc d h = eqb_no d 339 (λ e. omega (e, h))
+before-last Pal d h = eqb_no d 339 (λ e. omega (e, h))
+before-last Dendy d h = eqb_no d 339 (λ e. omega (e, h))
+
+not-skipped-before :
+  (p : Ppu) (d : ℕ) → p.dot ≡ d → d < 339 → skip_last_dot (region_timing p.region) p ≡ false
+not-skipped-before p d hd h =
+  let t = region_timing p.region in
+  let a = t.odd_frame_skip && p.odd_frame && eqb p.scanline t.pre_render_line in
+  let b = p.rendering_active && p.skips_dot in
+  let no : eqb p.dot (t.dots_per_line - 2) ≡ false =
+    ap (λ k. eqb k (t.dots_per_line - 2)) hd ∙ before-last p.region d h in
+  (λ i. a && no i && b) ∙ (λ i. and_false a i && b)
+
+sprite-latch-ok :
+  (q : Ppu) (d shown : ℕ) (copying : Bool) (addr ptr : ℕ) → d < 340 → SmallFields q →
+  let y = ppu_tick_sprite_latch (chip q d q q q) d shown copying addr ptr in
+  (settled y ≡ true) × (y.rendering_active ≡ true) × (y.scanline ≡ q.scanline) × (y.region ≡ q.region)
+  × (y.dot ≡ d) × SmallFields y
+unfolding ppu_sprite_latch_body
+sprite-latch-ok q d shown copying addr ptr hd sf =
+  let x = chip q d q q q in
+  let P : Ppu → Type 0 = λ z.
+    let y = spr_only x z in
+    (settled y ≡ true) × (y.rendering_active ≡ true) × (y.scanline ≡ q.scanline) × (y.region ≡ q.region)
+    × (y.dot ≡ d) × SmallFields y in
+  let p1 = cond (eqb (bit_and d 7) 2) (spr_latch_row x shown copying) x in
+  let h1 : P p1 =
+    cond_holds P (eqb (bit_and d 7) 2) (spr_latch_row x shown copying) x
+      (chip_settled q d q q q, refl, refl, refl, refl, (sf.0, sf.1, sf.2, sf.4, sf.4, sf.5))
+      (chip_settled q d q q q, refl, refl, refl, refl, sf) in
+  let not340 : eqb d 340 ≡ false = eqb_no d 340 (λ e. omega (e, hd)) in
+  let h2 : P (cond (eqb d 339) (record p1 { spr = record p1.spr { counting_reset_pending = true } })
+      (cond (eqb d 340 && p1.spr.counting_reset_pending) (spr_apply_counting_reset p1) p1)) =
+    cond_holds P (eqb d 339)
+      (record p1 { spr = record p1.spr { counting_reset_pending = true } })
+      (cond (eqb d 340 && p1.spr.counting_reset_pending) (spr_apply_counting_reset p1) p1)
+      h1
+      (subst (λ b. P (cond (b && p1.spr.counting_reset_pending) (spr_apply_counting_reset p1) p1)) (sym not340) h1) in
+  h2
+
+pre-dot-step :
+  (line : Bool) (d : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  d < 340 → PrePpu d p → CalmPre line d c →
+  let r = ppu_dot p c vid in
+  (d < 339 → PrePpu (suc d) r.0) × CalmPre line (suc d) r.1
+unfolding ppu_dot ppu_line_body
+pre-dot-step line d p c vid hd hp hc =
+  let x = chip p d p p p in
+  let p_is : p ≡ x = settled_is_chip p hp.0 hp.1 ∙ (λ i. chip p (hp.3 i) p p p) in
+  let x1 = chip p d (raise p) p p in
+  let t = region_timing p.region in
+  let not_vis : ltb p.scanline t.visible_lines ≡ false =
+    ap (ltb p.scanline) (visible_is p.region) ∙ ltb_no p.scanline 240 (omega (hp.2, pre_is_late p.region)) in
+  let is_pre : eqb p.scanline t.pre_render_line ≡ true = eqb_yes p.scanline t.pre_render_line hp.2 in
+  let pre = ppu_tick_pre_render x1 d c in
+  let hpre : StepOk line x1 d pre = pre-render-step-ok line x1 d c hd hp.4 hc in
+  let q = pre.0 in
+  let c1 = pre.1 in
+  let q_is : q ≡ chip q d q q q = settled_is_chip q hpre.0 hpre.1 ∙ (λ i. chip q (hpre.4 i) q q q) in
+  let rel = ppu_reload_v (chip q d q q q) d true false in
+  let rel_is : rel ≡ chip rel d rel rel rel = refl in
+  let copying = not (eqb x1.spr.eval_copy_step 0) in
+  let lat = ppu_tick_sprite_latch rel d x1.spr.oam_read_latch copying x1.oam_addr x1.spr.oam2_addr in
+  let hlat = sprite-latch-ok rel d x1.spr.oam_read_latch copying x1.oam_addr x1.spr.oam2_addr hd hpre.5 in
+  let lat_mask : lat.mask_delay ≡ 0 = grind only (hlat.0) in
+  let bus_eq : ppu_open_bus lat d c1 ≡ (lat, c1) = bus_still lat d c1 lat_mask in
+  let d0 = dot_only x1 lat in
+  let d0_settled : settled d0 ≡ true =
+    let e1 : lat.ppudata_read_pending ≡ 0 = grind only (hlat.0) in
+    let e2 : lat.bg.next_access ≡ 0 = grind only (hlat.0) in
+    let e3 : lat.v_copy_delay ≡ 0 = grind only (hlat.0) in
+    let e4 : lat.spr.addr_held ≡ 0 = grind only (hlat.0) in
+    let e5 : lat.bg.was_on ≡ true = grind only (hlat.0, hlat.1) in
+    let e6 : lat.pixel.fine_x ≡ lat.fine_x = grind only (hlat.0) in
+    let e7 : lat.pixel.mask ≡ lat.mask = grind only (hlat.0) in
+    let fx : eqb lat.pixel.fine_x p.fine_x ≡ true =
+      subst (λ u. eqb u p.fine_x ≡ true) (sym e6) (eqb_yes p.fine_x p.fine_x refl) in
+    let mk : eqb lat.pixel.mask p.mask ≡ true =
+      subst (λ u. eqb u p.mask ≡ true) (sym e7) (eqb_yes p.mask p.mask refl) in
+    λ i. eqb (e1 i) 0 && eqb (e2 i) 0 && eqb (e3 i) 0 && true && true && true && eqb (e4 i) 0
+         && beq (e5 i) true && fx i && mk i in
+  let d0_is : d0 ≡ chip d0 d d0 d0 d0 = settled_is_chip d0 d0_settled refl in
+  let line_eq : ppu_tick_line x1 p.scanline d t c vid ≡ (d0, c1, vid) =
+    let after : Ppu → (Ppu × Cart × Video) = λ z.
+      let f = ppu_tick_sprite_latch (ppu_reload_v z d true false) d
+        x1.spr.oam_read_latch copying x1.oam_addr x1.spr.oam2_addr in
+      let o = ppu_open_bus f d c1 in
+      (dot_only x1 o.0, o.1, vid) in
+    ap (λ (r : Ppu × Cart × Video). (dot_only x1 r.0, r.1, r.2))
+      (cond_off (ltb p.scanline t.visible_lines) _ _ not_vis
+       ∙ cond_on (eqb p.scanline t.pre_render_line) _ _ is_pre)
+    ∙ ap after q_is
+    ∙ (λ i. (dot_only x1 (bus_eq i).0, (bus_eq i).1, vid)) in
+  let d0_c = chip d0 d d0 d0 d0 in
+  let end_eq : end_from p.region p.oam_addr (pixel_own_address x) (d0_c, c1, vid)
+      ≡ (advance_dot_ppu (record d0_c { pixel = record d0_c.pixel { own = pixel_own_address x } }) t,
+         c1,
+         advance_dot_video (record d0_c { pixel = record d0_c.pixel { own = pixel_own_address x } }) t vid) =
+    refl in
+  let m0 = record d0_c { pixel = record d0_c.pixel { own = pixel_own_address x } } in
+  let whole_eq : ppu_dot p c vid ≡ (advance_dot_ppu m0 t, c1, advance_dot_video m0 t vid) =
+    ap (λ y. ppu_dot y c vid) p_is
+    ∙ ap (end_from p.region p.oam_addr (pixel_own_address x))
+        (line_eq ∙ (λ i. (d0_is i, c1, vid)))
+    ∙ end_eq in
+  let next_ppu : d < 339 → PrePpu (suc d) (advance_dot_ppu m0 t) = λ lt339.
+    let adv = advance_in_line p.region m0 vid (not-skipped-before m0 d refl lt339) (omega (lt339)) in
+    let res : PrePpu (suc d) (record m0 { dot = d + 1 }) =
+      (chip_settled d0 d d0 d0 d0, refl, hp.2, omega, hlat.5) in
+    subst (PrePpu (suc d)) (sym adv.0) res in
+  ( (λ lt339. subst (PrePpu (suc d)) (λ i. (sym whole_eq i).0) (next_ppu lt339))
+  , subst (CalmPre line (suc d)) (λ i. (sym whole_eq i).1) hpre.6
+  )
+
+-- ============================================================================
+-- 4. Multi-dot induction and `mmc5_before_hushed`
+-- ============================================================================
+
+pre-walk :
+  (own : ℕ → Cart → Cart) →
+  ((j : ℕ) (line : Bool) (d : ℕ) (c : Cart) → CalmPre line d c → CalmPre line d (own j c)) →
+  (line : Bool) (n d : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  d + n ≤ 340 → PrePpu d p → CalmPre line d c →
+  Unasked line (woven_dot own n p c vid).1
+unfolding woven_dot
+pre-walk own steps line zero d p c vid _ _ hc = calm-pre-unasked line d c hc
+pre-walk own steps line (suc zero) d p c vid hn hp hc =
+  let c0 = own 0 c in
+  let step = pre-dot-step line d p c0 vid (omega (hn)) hp (steps 0 line d c hc) in
+  calm-pre-unasked line (suc d) (ppu_dot p c0 vid).1 step.1
+pre-walk own steps line (suc (suc n)) d p c vid hn hp hc =
+  let c0 = own 0 c in
+  let step = pre-dot-step line d p c0 vid (omega (hn)) hp (steps 0 line d c hc) in
+  let r = ppu_dot p c0 vid in
+  pre-walk (λ k. own (suc k)) (λ j. steps (suc j)) line (suc n) (suc d) r.0 r.1 r.2
+    (omega (hn)) (step.0 (omega (hn))) step.1
+
+-- On the pre-render line with rendering on and settled, `nt_match_count < 3`, and either `last_nt_addr ≡ 0`
+-- or `nt_match_count ≤ cap dot`, no scanline starts before dot 340, so the MMC5's IRQ line stays quiet.
+pub mmc5_before_hushed :
+  (dots cycles : ℕ) (b : Mmc5) (nes : Nes) →
+  Fits5 b nes →
+  settled nes.ppu ≡ true → nes.ppu.rendering_active ≡ true →
+  nes.ppu.scanline ≡ (region_timing nes.ppu.region).pre_render_line →
+  nes.ppu.dot + dots ≤ 340 →
+  b.nt_match_count < 3 →
+  ((b.last_nt_addr ≡ 0) ⊎ (b.nt_match_count ≤ cap nes.ppu.dot)) →
+  Holding b nes.cart.vram →
+  ByteList nes.ppu.ciram → nes.ppu.addr_latch < 256 → nes.ppu.bg.latch_nt < 256 →
+  nes.ppu.spr.fetch_tile < 256 → nes.ppu.spr.oam_read_latch < 256 →
+  ByteList nes.ppu.spr.secondary_oam →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  cycles ≤ due nes.region nes.clock.ppu_wait dots →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+mmc5_before_hushed dots cycles b nes fits hs on hl hdots lt3 bound hold ciram latch nt tile oam_latch oam2 f_ppu f_cnt few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let r = nes.region in
+  let wait = nes.clock.ppu_wait in
+  let line = cart_irq c in
+  let own : ℕ → Cart → Cart = between r wait in
+  let says : mmc5_sound_irq c.vram ≡ line =
+    sym (unasked_irq (mmc5_sound_irq c.vram) c (b, fits.0, fits.2, refl)) in
+  let hc : CalmPre line p.dot c = (b, fits.0, fits.2, says, hold, lt3, bound) in
+  let hp : PrePpu p.dot p = (hs, on, hl, refl, (ciram, latch, nt, tile, oam_latch, oam2)) in
+  let steps : (j : ℕ) (ln : Bool) (d : ℕ) (k : Cart) → CalmPre ln d k → CalmPre ln d (own j k) =
+    λ j ln d k h. calm-pre-beside (due r wait j - given r wait j) ln d k h in
+  let ticks : (vid : Video) (n : ℕ) → n ≤ dots → Unasked line (woven_tick own n p c vid).1 = λ vid n hn.
+    let one : (woven_tick own n p c vid).1 ≡ (woven_dot own n p c vid).1 =
+      ap (λ (q : Ppu). (woven_tick own n q c vid).1) (sym (decay_dots_zero p))
+      ∙ ap (λ (y : Ppu × Cart × Video). y.1)
+          (woven_ticks_are_dots own n 0 p c vid (settled_is_idle p hs)) in
+    subst (Unasked line) (sym one) (pre-walk own steps line n p.dot p c vid (omega (hdots, hn)) hp hc) in
+  hushed_along (Unasked line) cycles cycles line nes fits.1 (unasked_irq line) (unasked_own line)
+    (calm-pre-unasked line p.dot c hc)
+    (holds_through (Unasked line) dots cycles nes (λ j. unasked_beside j line) f_ppu f_cnt fits.3 fits.4 few ticks)
