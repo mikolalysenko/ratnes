@@ -55,6 +55,29 @@ def sold_with_a_keyboard(image):
     return bytes(image)
 
 
+def hurried():
+    """Writes to $4016 and reads of $4017 as close to each other as they can be, in get and in put cycles, with a tone
+    on. What was read goes to $0300 on, over and over."""
+    def keep(read):
+        return read + bytes([0x29, 0x1E, 0x9D, 0x00, 0x03, 0xE8])                       # AND #$1E; STA $0300,X; INX
+    take = bytes([0xAD, 0x17, 0x40])                                                    # LDA $4017
+    code = bytes([0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x0F, 0x8D, 0x15, 0x40, 0xA9, 0xBF, 0x8D, 0x00, 0x40,
+                  0xA9, 0x40, 0x8D, 0x02, 0x40, 0xA9, 0x08, 0x8D, 0x03, 0x40, 0xA2, 0x00])
+    start = len(code)
+    for value in (5, 4, 6, 4, 6, 7, 4, 0, 6, 4, 2, 6, 4):
+        code += bytes([0xA9, value, 0x8D, 0x16, 0x40]) + keep(take)                     # LDA #value; STA $4016
+        code += bytes([0x24, 0x00])                                                     # BIT $00: the other half
+        code += bytes([0xA9, value ^ 2, 0xA0, value, 0x8D, 0x16, 0x40, 0x8C, 0x16, 0x40]) + keep(take + take)
+    code += bytes([0xA9, 4, 0x8D, 0x16, 0x40])
+    for _ in range(5):
+        code += bytes([0xEE, 0x16, 0x40]) + keep(take) + bytes([0xCE, 0x16, 0x40]) + keep(take) + bytes([0x24, 0x00])
+    code += bytes([0xE6, 0x10, 0xA5, 0x10, 0x8D, 0x02, 0x40])                           # INC $10; another pitch
+    code += bytes([0x4C, start & 0xFF, 0x80 | start >> 8])
+    prg = bytearray(code + b"\xEA" * (32768 - len(code)))
+    prg[0x7FFA:0x8000] = bytes([0x00, 0x80] * 3)
+    return ines(bytes(prg))
+
+
 class Keyboard(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -114,6 +137,31 @@ class Keyboard(unittest.TestCase):
             res = subprocess.run([RATNES, "pipe", self.rom], input=asked, capture_output=True, timeout=120)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("".join("%02X" % b for b in want).encode(), res.stdout.upper().replace(b" ", b""))
+
+    def run_whole(self, *args):
+        """What the program has read, the hash of every picture, and the sound."""
+        sound = self.rom + ".wav"
+        peek = ",".join("%04X" % at for at in range(0x300, 0x400))
+        res = ratnes("run", self.rom, "--peek", peek, "--wav", sound, *args)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = res.stdout + ratnes("run", self.rom, "--hash-every", 1, *args).stdout
+        with open(sound, "rb") as f:
+            return res, f.read()
+
+    def test_blocks_are_as_single_cycles(self):
+        """`--coverage` goes cycle by cycle, and without it a frame is run by blocks of instructions."""
+        turns = "1=RETURN,2=F8+KANA,3=none,4=Q+ESC+SPACE,6=LSHIFT+1"
+        for name, image in (("scan", scanner()), ("hurried", hurried())):
+            self.save(image)
+            for region in ("ntsc", "pal", "dendy"):
+                for frames in (3, 8):
+                    with self.subTest(program=name, region=region, frames=frames):
+                        args = ["--keyboard", turns, "--frames", frames, "--region", region]
+                        blocks = self.run_whole(*args)
+                        single = self.run_whole(*args, "--coverage", self.rom + ".coverage")
+                        self.assertEqual(blocks[0], single[0])
+                        self.assertEqual(blocks[1], single[1])
+                        self.assertGreater(len(blocks[1]), 1000)
 
     def test_what_is_refused(self):
         for args in (["--keyboard", "Q+"], ["--keyboard", "QQ"], ["--keyboard", "5=Q,5=W"],
