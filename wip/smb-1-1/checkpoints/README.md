@@ -122,7 +122,7 @@ less than 9 GB, for 1,965 1,634.1 and 2,223.8 seconds and less than 14 GB, on a
 machine that had other work as well. For 2,020 it was 1,861.2 and 1,828.7 seconds with
 12 threads on a small server, and less than 12 GB.
 
-2,239, 2,214, 2,192 and 2,115 work the same way with the newest checker, the one of
+2,239, 2,214, 2,192 and 2,115 work the same way with a newer checker, the one of
 [this run](https://github.com/mikolalysenko/ratnes/actions/runs/52926439037). It looks at all prices before it opens the
 books. Here **more** raises the promise of the first book as well (`more.rlg`), so it is refused within
 seconds. For 2,239 the claim took 2,777.8 seconds and **more** 1.8, with 6 threads on a small server
@@ -140,8 +140,8 @@ than 12 GB, with about a third of the older one’s processor time.
 
 ## The statement about World 1-1
 
-[`unfinished/5839.json`](unfinished/5839.json) is the record of another statement: in the first 5,839
-frames no ending comes as long as the game hasn’t counted 1-1 as finished. What it says and why it
+[`unfinished/5839.json`](unfinished/5839.json) is the record of another statement: before
+frame 5,839 no ending comes as long as the game hasn’t counted 1-1 as finished. What it says and why it
 holds for the real game is in the [proof notes](../../../docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames).
 Its files are in the [release](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839).
 

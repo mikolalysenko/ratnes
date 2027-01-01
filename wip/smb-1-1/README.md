@@ -3,6 +3,10 @@
 The question: how many frames after the first Start press does *Super Mario Bros.* (World, NTSC)
 need at least until it shows its ending, whatever both players press in every CPU cycle?
 
+As the ending counts the moment when the game enters its final mode in world 8 (`$0770 = 02` together with
+`$075F = 07`), on any level. The closing text comes later. The console starts with cleared memory, has standard
+controllers and is never reset ([the exact statement](../../docs/optimality.md#the-statement)).
+
 State of 1 January 2027:
 
 - **Checked: at least 2,239 frames** ([what was checked](../../docs/optimality.md#the-2239-frame-check)).
@@ -13,7 +17,7 @@ State of 1 January 2027:
   of 1-1, in the bonus room and behind the pipe for those who take it, and again in 1-2.
 - **Fastest known finish: 3,389 frames**, [Elián’s replay](../../docs/optimality.md#the-3389-frame-replay).
   That leaves 1,150 frames between the two.
-- **Checked: no ending in the first 5,839 frames unless 1-1 was finished before**
+- **Checked: no ending before frame 5,839 unless 1-1 was finished before**
   ([what was checked](../../docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames)).
   So a shortcut out of 1-1, known or not, can't beat the fastest known finish. This was checked on a
   copy of the game in which 1-1 can't be finished; a short argument carries it over to the real game.
@@ -40,7 +44,7 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 10 | x 512 in 1-2 | the same, with Mario’s position until x 1,088 on the ground | 2,239 | **accepted** |
 | 11 | x 512 in 1-2 | the same, and his position on the whole way over the ground | up to about 110 more | in work; see below |
 | 11 | x 512 in 1-2 | the same, and that Mario starts from rest in 1-1 | about 12 more | in work; see below |
-| 11 | about x 640 in 1-2 | the same, with the time since control as the count in 1-2 | about 40 more | in work; see below |
+| 11 | about x 608 in 1-2 | the same, with the time since control as the count in 1-2 | about 40 more | in work; see below |
 
 Only the first ten numbers are proved. The others are calculated from the books that exist or are
 planned, and can still change.
@@ -90,8 +94,9 @@ accepted. Two are missing, and they also have to show that he can’t get past t
 ## How the proof is put together
 
 **The pieces.** One table that is true for the whole level would say too little about any single
-moment. So the way is cut into pieces. In front stands a list of 112,347 situations: from power-on
-through the title to the first moment of play, and the black screens after a lost life. Behind it
+moment. So the way is cut into pieces. In front stand two lists of situations:
+161,186 from power-on until the level begins, 152 frames after the first Start press, and 112,347 for
+the title screen, the start of the level and the black screens after a lost life. Behind them
 come 105 **books of contracts** with 56 million rows. A book says for every instruction that the
 game can reach in its stretch which values each byte can have, whatever is pressed on the two
 controllers.
@@ -139,11 +144,12 @@ table", "Sums" and "Gates".
 **False versions.** A mistake in making the books can only lead to a refusal. But a file could still
 claim something other than we think. So the checker also gets copies with one deliberate mistake
 each, and has to refuse them at the place of the mistake. For the joined file of 2,214 frames
-these were 49: the whole claim one frame higher, 20 books that promise one frame too many, 21 wrong bytes
+there were 49: the whole claim one frame higher, 20 books that promise one frame too many, 21 wrong bytes
 in start rows, four games with one changed instruction, one of them three times with other books in front,
-and a situation behind the title screen that assumes too much. The file of 2,239 frames has one new book,
-and nine more were made for it. The checker refused every one of them, 53 at the place that we had
-predicted and five at another place of the same kind. Most books had such tests of their own before they were joined, from 2 to 57.
+and a situation behind the title screen that assumes too much. For the file of 2,239 frames nine more were
+made: the whole claim one frame higher, a changed starting fact, and seven for the new book and its borders.
+The checker refused all 58, 53 of them at the place that we had predicted and five at another place of the
+same kind. Most books had such tests of their own before they were joined, from 2 to 57.
 
 ## Where the 2,239 frames come from
 
@@ -203,25 +209,26 @@ can’t happen.
 
 ## Checking
 
-You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, PRG SHA-256
+You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, an iNES file. Its program part, the
+32,768 bytes behind the header of 16 bytes, has the SHA-256
 `5374abb64cfb9b5d961856c60166cedc55859164cf2b8867730e144fa2bdd594`. No ROM data is in this folder
 or in the releases.
 
 The [record of the 2,239-frame check](checkpoints/2239.json) has the names, sizes and SHA-256 of all
 files, the commands and the results. The files themselves are in the release
 [`smb-proof-2239`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2239), together with
-the proved checker. On Linux on x86-64 with Python 3.9, `zstd` and 7 GB of memory for the checker (with 6 threads; more need more):
+the proved checker. Load both archives into one folder; unpacked they take about 6 GB. On Linux on x86-64 with Python 3.9, `zstd` and 7 GB of memory for the checker (with 6 threads; more need more):
 
 ```sh
-tar --zstd -xf checker-2239.tar.zst; tar --zstd -xf proof-2239.tar.zst
+tar --zstd -xf checker-2239.tar.zst && tar --zstd -xf proof-2239.tar.zst
 cd checker-2239
-python3 -B replay.py 2239 --packet ../proof-2239 --checker ./liftcheck --image /path/to/your.nes
+python3 -B replay.py 2239 --packet ../proof-2239 --checker ./liftcheck --image /path/to/your.nes --threads 6
 ```
 
 This compares every file with the record. Then it checks the claim, the claim one frame higher and
 a changed starting fact; the last two have to be refused. The first took 46 minutes and the second 2 seconds,
-with 6 threads on a small server. The tool uses all cores, at most 14; with `--threads N` you can set
-a smaller number, which needs less memory and more time.
+with 6 threads on a small server. At the end stands `Claim and both controls matched`. Without `--threads` the
+tool uses all cores, at most 14; that is faster and needs more memory.
 
 The statement about 1-1 has its own [record](checkpoints/unfinished/5839.json) and its own release,
 [`smb-proof-1-1-5839`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839). It is checked in the same way, with `5839 --unfinished` in place of
@@ -251,7 +258,7 @@ liftcheck smb.nes p152/p152-meta.rlft --blocks p152/p152-pages.rblk --jobs 1 \
 ```
 
 The goal in these checks is game mode 2 (`0770`) in world 8 (`075F` = 7), at any level. So the
-bound holds for every kind of finish.
+bound holds for a finish on any level, and not only for one in 8-4.
 
 ## What is in the folder
 
