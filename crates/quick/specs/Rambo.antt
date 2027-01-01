@@ -1,0 +1,1919 @@
+-- Fast rendering paths for Tengen's RAMBO-1 (mapper 64) and mapper 158 (`src/rambo.rt`).
+--
+-- RAMBO-1 samples PPU A12 on every fall of M2 (`cart_beside`): in CPU-cycle mode it clocks every
+-- 4 CPU cycles, and in PPU-A12 mode it clocks on a rise of A12 after 16 low CPU cycles (`regs[10]`).
+-- Across any 4 consecutive PPU dots (`d+1..d+4`) on NTSC (4/12), PAL (5/16), and Dendy (5/15),
+-- between 1 and 2 CPU cycles elapse (`past-fast`, `past-slow`). Thus between two upper-half tiles
+-- or sprites the 4 low dots raise `regs[10]` to at most 2 (< 16, never triggering a rise) and the
+-- 4 high dots (including `own (x+8)` before the next fall) contain at least 1 CPU cycle that resets
+-- `regs[10]` to 0 (`rambo-short-clocks`), leaving RAMBO-1 bit-for-bit identical to single dots in
+-- both clock modes and every IRQ state.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/RAMBO-1
+-- - https://www.nesdev.org/wiki/INES_Mapper_158
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use
+    mmc3_is_mcacc, paged_clock_rambo, paged_count_rambo, paged_ppu_addr, paged_ppu_read_step, paged_reg,
+    paged_set, paged_tick_rambo
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_append, iterate_first, iterate_none, iterate_same,
+    iterate_step
+from Rattle.cart.specs.ManyParts use cart_beside, cart_beside_append
+from Rattle.cart.specs.ManyRambo use paged_rambo, rambo_clocks, rambo_clocks_is, rambo_clocks_none, rambo_kinds
+from Rattle.cart.specs.Sides use board_mmc3, cart_beside_none, mmc3_hosted
+from Rattle.cart.types use
+    Board, Cart, Dendy, Ntsc, Pal, Region, board-paged-Paged as Paged, board-paged-PagedKind as PagedKind
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use Counts, after_dots, counted-none, counted_on
+from Rattle.nes.specs.Picture use picture
+from Rattle.nes.specs.Woven use between, due, given, woven_skips
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Choice use
+    and_false, cond_holds, cond_off, cond_on, elim_bool, eqb_no, leb_no, leb_yes
+from Rattle.ppu.specs.Columns use Column
+from Rattle.ppu.specs.Commute use settled_is_idle
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Ends use skips_last
+from Rattle.ppu.specs.Evaluation use evaluated, evaluated_by
+from Rattle.ppu.specs.Forget use crossed, found_by
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Given use GivenPicture, Takes
+from Rattle.ppu.specs.Jump use Starting, lines_and_one, on_row, start_going
+from Rattle.ppu.specs.Levels use Answers
+from Rattle.ppu.specs.Line use picture_done, start_is_ready
+from Rattle.ppu.specs.LineBetween use
+    early_between, early_between_from_start, line_between, line_between_from_start, rest_between
+from Rattle.ppu.specs.Loads use last_pixels
+from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, ppu_dot, settled
+from Rattle.ppu.specs.ManyLines use TakesMany
+from Rattle.ppu.specs.Shown use early_shown, line_shown
+from Rattle.ppu.specs.Tiles use Bytes, Row, Wide, line_value, settled_shows
+from Rattle.ppu.specs.Timing use finish_frame_video
+from Rattle.ppu.specs.Units use shots_of
+from Rattle.ppu.specs.Watch use
+    OnWay, Watches, a12, arrive, column_turns, dot_levels, dot_levels_add, dot_levels_suc,
+    dot_levels_zero, joined_sprites, joined_sprites_suc, joined_sprites_zero, line_joined,
+    line_level, next-step, pulse, rest_joined, rest_joined_from_low, see, see_stays, sprite_high,
+    tiles_high, turn
+from Rattle.ppu.specs.Whole use drawn_line
+from Rattle.ppu.specs.Woven use
+    clocked, clocked_steps, own_steps, own_steps_add, own_steps_suc, own_steps_zero, woven_dot,
+    woven_dot_add, woven_dot_suc, woven_dot_zero, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.specs.WovenLine use answers-here
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Clocks use
+    LateBeat, Regular, before, begun, early_over, late_over, late_past_is, late_past_next,
+    late_past_slow, line_over, line_over_low, mmc3_early_over, mmc3_late_over, mmc3_line_over,
+    mmc3_line_over_low, past, past_is, past_next, past_slow, steps, steps_between
+from Rattle.quick.specs.CountedLines use
+    StateAt, between-shift-suc, begun-zero, count_lines, count_lines_suc, count_lines_zero,
+    decay-keeps-counts, done-at-bounds, done_at, done_at_zero, due-at-line, line_beat,
+    line_beat_regular, line_cycles, lines-state-suc, lines_and_one_alike, lines_state,
+    state-at-next, steps-zero-id, tail-cycles-eq, wait_at, woven-one-line
+from Rattle.quick.specs.Counting use after_early, after_late, after_line
+from Rattle.quick.specs.Draw use Painted, Part
+from Rattle.quick.specs.Line use Fetched, LateStarts, Scene, Starts
+from Rattle.quick.specs.LineZero use
+    DeferredStarts, begun-one-low, begun-zero-low, deferred-woven-dots, hit_zero, line-same,
+    pixel_zero, set_pixel0, shift_deferred
+from Rattle.quick.specs.Look use Sees
+from Rattle.quick.specs.McAcc use cart_is_mcacc, mcacc_cart, mcacc_early_cart, mcacc_late_cart
+from Rattle.quick.specs.PreRender use PreRun, PreStarts, pre_render_plain
+from Rattle.quick.specs.PreRenderCounted use
+    PreBeat, after_pre_render, line-same-from, mmc3_pre_line_over, pre_line_over, pre_past_is,
+    pre_past_next, pre_past_slow, woven-frame-from
+from Rattle.quick.specs.RamboPlain use
+    IsRambo, RamboHere, is_rambo_here, rambo_addr_kept, rambo_banks, rambo_banks_addr,
+    rambo_banks_clocks, rambo_beside_here, rambo_clocks_kept, rambo_here, rambo_is_plain,
+    rambo_read_step_id, sees_rambo
+from Rattle.quick.types use clocks-Beat as Beat, look-Look as Look
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length-set, set, set-get_or,
+    set-set, set_comm
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Section 1: `Watches` and algebraic clock lemmas for RAMBO-1
+-- ============================================================================
+
+rambo-not-mcacc : (c : Cart) → IsRambo c → cart_is_mcacc c ≡ false
+rambo-not-mcacc c hr =
+  let not_host : mmc3_hosted c.board ≡ false = ap mmc3_hosted hr.1 in
+  λ i. not_host i && mmc3_is_mcacc (board_mmc3 c.board)
+
+a12-cond : (high : Bool) → a12 (cond high 4096 0) ≡ high
+a12-cond true = refl
+a12-cond false = refl
+
+rambo-addr-is : (u : Paged) (a : ℕ) → paged_rambo u ≡ true → paged_ppu_addr u a ≡ record u { a12_last = a12 a }
+rambo-addr-is u a hr =
+  rambo_kinds (λ x. paged_ppu_addr x a ≡ record x { a12_last = a12 a }) u refl refl hr
+
+rambo-see-is :
+  (c : Cart) (b : Paged) (high : Bool) (k : Cart) (hk : RamboHere c b k) →
+  see high k ≡ record c { board = Board.Paged (record hk.0 { a12_last = high }) }
+rambo-see-is c b high k hk =
+  ap (see high) hk.1
+  ∙ ap (λ (x : Paged). record c { board = Board.Paged x })
+      (rambo-addr-is hk.0 (cond high 4096 0) hk.2
+       ∙ ap (λ (t : Bool). record hk.0 { a12_last = t }) (a12-cond high))
+
+rambo-see-to-a12 :
+  (c : Cart) (b : Paged) (high : Bool) (k : Cart) (hk : RamboHere c b k) →
+  see high k ≡ k → hk.0.a12_last ≡ high
+rambo-see-to-a12 c b high k hk h =
+  let proj : Cart → Bool = λ x. elim x.board [ Board.Paged u ↦ u.a12_last | _ ↦ false ] in
+  sym (ap proj (sym (rambo-see-is c b high k hk) ∙ h ∙ hk.1))
+
+rambo-a12-to-see :
+  (c : Cart) (b : Paged) (high : Bool) (k : Cart) (hk : RamboHere c b k) →
+  hk.0.a12_last ≡ high → see high k ≡ k
+rambo-a12-to-see c b high k hk h =
+  rambo-see-is c b high k hk
+  ∙ (λ i. record c { board = Board.Paged (record hk.0 { a12_last = sym h i }) })
+  ∙ sym hk.1
+
+-- One clock of RAMBO-1 leaves `a12_last` untouched.
+clock-a12 : (p : Paged) → (paged_clock_rambo p).a12_last ≡ p.a12_last
+clock-a12 p =
+  let fired = not (eqb (bit_and p.irq_ctl 8) 0) && not (eqb (bit_and p.irq_ctl 2) 0) in
+  let r : Paged = record p {
+    irq_pending = cond fired true p.irq_pending;
+    irq_ctl = bit_and p.irq_ctl 7;
+  } in
+  let cycling = not (eqb (bit_and r.irq_ctl 1) 0) in
+  let wait = paged_reg r 11 in
+  let rise = p.a12_last && eqb (paged_reg p 10) 16 in
+  let cyc_branch : Paged = cond (leb wait 1) (paged_count_rambo (paged_set r 11 4)) (paged_set r 11 (wait - 1)) in
+  let a12_branch : Paged = cond rise (paged_count_rambo r) r in
+  let h_cyc : cyc_branch.a12_last ≡ p.a12_last =
+    cond_holds (λ (x : Paged). x.a12_last ≡ p.a12_last) (leb wait 1)
+      (paged_count_rambo (paged_set r 11 4)) (paged_set r 11 (wait - 1)) refl refl in
+  let h_a12 : a12_branch.a12_last ≡ p.a12_last =
+    cond_holds (λ (x : Paged). x.a12_last ≡ p.a12_last) rise (paged_count_rambo r) r refl refl in
+  cond_holds (λ (x : Paged). x.a12_last ≡ p.a12_last) cycling cyc_branch a12_branch h_cyc h_a12
+
+rambo-clocks-a12 : (n : ℕ) (p : Paged) → (rambo_clocks n p).a12_last ≡ p.a12_last
+rambo-clocks-a12 n p =
+  ap (λ (x : Paged). x.a12_last) (rambo_clocks_is n p)
+  ∙ iterate_same paged_clock_rambo (λ (x : Paged). x.a12_last) clock-a12 n p
+
+rambo-beside-is :
+  (c : Cart) (b : Paged) (n : ℕ) (k : Cart) (hk : RamboHere c b k) →
+  cart_beside n k ≡ record c { board = Board.Paged (rambo_clocks n hk.0) }
+rambo-beside-is c b n k hk =
+  ap (cart_beside n) hk.1
+  ∙ ap (λ (t : Bool). record c { board = Board.Paged (cond t (rambo_clocks n hk.0) hk.0) }) hk.2
+
+pub rambo_watches : (c : Cart) (b : Paged) (m : ℕ → ℕ) → Watches (RamboHere c b) (clocked m)
+rambo_watches c b m =
+  let plain = rambo_is_plain c b in
+  ( plain
+  , λ k a _ hk.
+      ap (λ (x : Cart). cart_ppu_addr x a) hk.1
+      ∙ ap (λ (x : Paged). record c { board = Board.Paged x }) (rambo-addr-is hk.0 a hk.2)
+      ∙ sym (rambo-see-is c b (a12 a) k hk)
+  , λ k a _ hk.
+      let u1 = paged_ppu_addr hk.0 a in
+      let h1 : paged_rambo u1 ≡ true = rambo_addr_kept hk.0 a ∙ hk.2 in
+      ap (λ (x : Cart). cart_ppu_read_state x a) hk.1
+      ∙ ap (λ (x : Paged). record c { board = Board.Paged x }) (rambo_read_step_id u1 a h1 ∙ rambo-addr-is hk.0 a hk.2)
+      ∙ sym (rambo-see-is c b (a12 a) k hk)
+  , λ k d hk. rambo_beside_here c b k (m (suc d) - m d) hk
+  , λ k high hk.
+      let hk1 : RamboHere c b (see high k) =
+        ( record hk.0 { a12_last = high }
+        , rambo-see-is c b high k hk
+        , hk.2
+        , hk.3
+        ) in
+      rambo-a12-to-see c b high (see high k) hk1 refl
+  , λ k high d hk stands.
+      let ha : hk.0.a12_last ≡ high = rambo-see-to-a12 c b high k hk stands in
+      let hk1 : RamboHere c b (clocked m d k) = rambo_beside_here c b k (m (suc d) - m d) hk in
+      rambo-a12-to-see c b high (clocked m d k) hk1 (rambo-clocks-a12 (m (suc d) - m d) hk.0 ∙ ha)
+  )
+
+-- ---- Algebraic short-low cancellation (`rambo-short-clocks`) ----
+
+abbrev clear10 : Paged → Paged
+clear10 p = record p { regs = set p.regs 10 0; a12_last = false }
+
+abbrev SameBody : Paged → Paged → Type 0
+SameBody p q = clear10 p ≡ clear10 q
+
+same-body-eq :
+  (p q : Paged) → SameBody p q → p.a12_last ≡ q.a12_last → paged_reg p 10 ≡ paged_reg q 10 → p ≡ q
+same-body-eq p q hb ha hf =
+  let hr : p.regs ≡ q.regs =
+    sym (set-get_or p.regs 10 0)
+    ∙ sym (set-set p.regs 10 0 (paged_reg p 10))
+    ∙ (λ i. set (ap (λ (x : Paged). x.regs) hb i) 10 (hf i))
+    ∙ set-set q.regs 10 0 (paged_reg q 10)
+    ∙ set-get_or q.regs 10 0 in
+  λ i. record (hb i) { regs = hr i; a12_last = ha i }
+
+get-set-cond : (xs : List ℕ) (i v : ℕ) → get_or (set xs i v) i 0 ≡ cond (ltb i (length xs)) v 0
+get-set-cond xs i v =
+  elim (either (ltb i (length xs))) [
+    inl lt ↦
+      get_or-set_same xs i v 0 ((ltb-eq-true_iff i (length xs)).0 lt)
+      ∙ sym (cond_on (ltb i (length xs)) v 0 lt)
+    | inr ge ↦
+      get_or-eq_default (set xs i v) 0 {n = i} (omega (length-set xs i v, (ltb-eq-false_iff i (length xs)).0 ge))
+      ∙ sym (cond_off (ltb i (length xs)) v 0 ge)
+  ]
+
+get-set-0 : (xs : List ℕ) (i : ℕ) → get_or (set xs i 0) i 0 ≡ 0
+get-set-0 xs i =
+  get-set-cond xs i 0 ∙ cond_holds (λ n. n ≡ 0) (ltb i (length xs)) 0 0 refl refl
+
+get-set-le : (xs : List ℕ) (i v : ℕ) → get_or (set xs i v) i 0 ≤ v
+get-set-le xs i v =
+  subst (λ n. n ≤ v) (sym (get-set-cond xs i v))
+    (cond_holds (λ n. n ≤ v) (ltb i (length xs)) v 0 omega omega)
+
+clock-filter-high : (p : Paged) → p.a12_last ≡ true → paged_reg (paged_clock_rambo p) 10 ≡ 0
+clock-filter-high p ha =
+  let f = paged_reg p 10 in
+  let t = paged_tick_rambo
+    (record p {
+      irq_pending = cond (not (eqb (bit_and p.irq_ctl 8) 0) && not (eqb (bit_and p.irq_ctl 2) 0)) true p.irq_pending;
+      irq_ctl = bit_and p.irq_ctl 7;
+    }) (p.a12_last && eqb f 16) in
+  ap (λ (b : Bool). get_or (set t.regs 10 (cond b 0 (cond (ltb f 16) (f + 1) f))) 10 0) ha
+  ∙ get-set-0 t.regs 10
+
+clock-filter-low :
+  (p : Paged) → p.a12_last ≡ false → paged_reg p 10 < 16 →
+  paged_reg (paged_clock_rambo p) 10 ≤ paged_reg p 10 + 1
+clock-filter-low p ha hf =
+  let f = paged_reg p 10 in
+  let t = paged_tick_rambo
+    (record p {
+      irq_pending = cond (not (eqb (bit_and p.irq_ctl 8) 0) && not (eqb (bit_and p.irq_ctl 2) 0)) true p.irq_pending;
+      irq_ctl = bit_and p.irq_ctl 7;
+    }) (p.a12_last && eqb f 16) in
+  let small : ltb f 16 ≡ true = (ltb-eq-true_iff f 16).1 hf in
+  let nv : cond p.a12_last 0 (cond (ltb f 16) (f + 1) f) ≡ f + 1 =
+    ap (λ (b : Bool). cond b 0 (cond (ltb f 16) (f + 1) f)) ha ∙ cond_on (ltb f 16) (f + 1) f small in
+  subst (λ n. get_or (set t.regs 10 n) 10 0 ≤ f + 1) (sym nv) (get-set-le t.regs 10 (f + 1))
+
+rambo-clocks-high-filter :
+  (n : ℕ) (p : Paged) → 0 < n → p.a12_last ≡ true → paged_reg (rambo_clocks n p) 10 ≡ 0
+rambo-clocks-high-filter zero _ h _ = absurd (omega (h))
+rambo-clocks-high-filter (suc m) p _ ha =
+  let prev = rambo_clocks m p in
+  let step : rambo_clocks (suc m) p ≡ paged_clock_rambo prev =
+    rambo_clocks_is (suc m) p ∙ iterate_step paged_clock_rambo m p ∙ ap paged_clock_rambo (sym (rambo_clocks_is m p)) in
+  ap (λ (x : Paged). paged_reg x 10) step
+  ∙ clock-filter-high prev (rambo-clocks-a12 m p ∙ ha)
+
+rambo-clocks-high-zero :
+  (n : ℕ) (p : Paged) → p.a12_last ≡ true → paged_reg p 10 ≡ 0 → paged_reg (rambo_clocks n p) 10 ≡ 0
+rambo-clocks-high-zero zero p _ hf = ap (λ (x : Paged). paged_reg x 10) (rambo_clocks_none p) ∙ hf
+rambo-clocks-high-zero (suc m) p ha _ = rambo-clocks-high-filter (suc m) p omega ha
+
+rambo-clocks-low-filter :
+  (n : ℕ) (p : Paged) → p.a12_last ≡ false → paged_reg p 10 + n < 16 →
+  paged_reg (rambo_clocks n p) 10 ≤ paged_reg p 10 + n
+rambo-clocks-low-filter zero p _ _ =
+  omega (ap (λ (x : Paged). paged_reg x 10) (rambo_clocks_none p))
+rambo-clocks-low-filter (suc m) p ha hlt =
+  let prev = rambo_clocks m p in
+  let ih : paged_reg prev 10 ≤ paged_reg p 10 + m = rambo-clocks-low-filter m p ha (omega (hlt)) in
+  let step : rambo_clocks (suc m) p ≡ paged_clock_rambo prev =
+    rambo_clocks_is (suc m) p ∙ iterate_step paged_clock_rambo m p ∙ ap paged_clock_rambo (sym (rambo_clocks_is m p)) in
+  let one : paged_reg (paged_clock_rambo prev) 10 ≤ paged_reg prev 10 + 1 =
+    clock-filter-low prev (rambo-clocks-a12 m p ∙ ha) (omega (ih, hlt)) in
+  omega (ap (λ (x : Paged). paged_reg x 10) step, one, ih)
+
+abbrev ready-of : Paged → Paged
+ready-of p = record p {
+  irq_pending = cond (not (eqb (bit_and p.irq_ctl 8) 0) && not (eqb (bit_and p.irq_ctl 2) 0)) true p.irq_pending;
+  irq_ctl = bit_and p.irq_ctl 7;
+}
+
+clock-body-is :
+  (p : Paged) → paged_reg p 10 < 16 →
+  clear10 (paged_clock_rambo p) ≡ clear10 (paged_tick_rambo (ready-of (clear10 p)) false)
+clock-body-is p hf =
+  let r = ready-of p in
+  let rc = ready-of (clear10 p) in
+  let f = paged_reg p 10 in
+  let no_rise : (p.a12_last && eqb f 16) ≡ false =
+    ap (λ (b : Bool). p.a12_last && b) (eqb_no f 16 (λ e. omega (e, hf))) ∙ and_false p.a12_last in
+  let drop_outer : (t : Paged) (v : ℕ) → clear10 (paged_set t 10 v) ≡ clear10 t =
+    λ t v. ap (λ (xs : List ℕ). record t { regs = xs; a12_last = false }) (set-set t.regs 10 v 0) in
+  let ne : 10 ≢ 11 = λ e. omega (e) in
+  let ne_rev : 11 ≢ 10 = λ e. omega (e) in
+  let r11 : paged_reg r 11 ≡ paged_reg rc 11 = sym (get_or-set-ne p.regs 10 11 0 0 ne) in
+  let comm11 : (v : ℕ) → set (set p.regs 11 v) 10 0 ≡ set (set (set p.regs 10 0) 11 v) 10 0 = λ v.
+    set_comm p.regs 11 10 v 0 ne_rev
+    ∙ ap (λ (xs : List ℕ). set xs 11 v) (sym (set-set p.regs 10 0 0))
+    ∙ sym (set_comm (set p.regs 10 0) 11 10 v 0 ne_rev) in
+  let cyc = not (eqb (bit_and r.irq_ctl 1) 0) in
+  let w = paged_reg r 11 in
+  let r_c : Paged = cond (leb w 1) (paged_count_rambo (paged_set r 11 4)) (paged_set r 11 (w - 1)) in
+  let rc_c : Paged =
+    cond (leb (paged_reg rc 11) 1) (paged_count_rambo (paged_set rc 11 4)) (paged_set rc 11 (paged_reg rc 11 - 1)) in
+  let tick_eq : clear10 (paged_tick_rambo r false) ≡ clear10 (paged_tick_rambo rc false) =
+    elim_bool cyc
+      (λ hcyc.
+        ap clear10 (cond_on cyc r_c r hcyc)
+        ∙ elim_bool (leb w 1)
+            (λ hle.
+              ap clear10 (cond_on (leb w 1) (paged_count_rambo (paged_set r 11 4)) (paged_set r 11 (w - 1)) hle)
+              ∙ ap (λ (xs : List ℕ). record (paged_count_rambo r) { regs = xs; a12_last = false }) (comm11 4)
+              ∙ sym (ap clear10 (cond_on (leb (paged_reg rc 11) 1)
+                  (paged_count_rambo (paged_set rc 11 4)) (paged_set rc 11 (paged_reg rc 11 - 1))
+                  (ap (λ n. leb n 1) (sym r11) ∙ hle))))
+            (λ hle.
+              ap clear10 (cond_off (leb w 1) (paged_count_rambo (paged_set r 11 4)) (paged_set r 11 (w - 1)) hle)
+              ∙ ap (λ (xs : List ℕ). record r { regs = xs; a12_last = false })
+                  (comm11 (w - 1) ∙ ap (λ n. set (set (set p.regs 10 0) 11 (n - 1)) 10 0) r11)
+              ∙ sym (ap clear10 (cond_off (leb (paged_reg rc 11) 1)
+                  (paged_count_rambo (paged_set rc 11 4)) (paged_set rc 11 (paged_reg rc 11 - 1))
+                  (ap (λ n. leb n 1) (sym r11) ∙ hle))))
+        ∙ sym (ap clear10 (cond_on cyc rc_c rc hcyc)))
+      (λ hcyc.
+        ap clear10 (cond_off cyc r_c r hcyc)
+        ∙ ap (λ (xs : List ℕ). record r { regs = xs; a12_last = false }) (sym (set-set p.regs 10 0 0))
+        ∙ sym (ap clear10 (cond_off cyc rc_c rc hcyc))) in
+  drop_outer (paged_tick_rambo r (p.a12_last && eqb f 16)) (cond p.a12_last 0 (cond (ltb f 16) (f + 1) f))
+  ∙ ap (λ (b : Bool). clear10 (paged_tick_rambo r b)) no_rise
+  ∙ tick_eq
+
+clock-flat-body :
+  (p q : Paged) → SameBody p q → paged_reg p 10 < 16 → paged_reg q 10 < 16 →
+  SameBody (paged_clock_rambo p) (paged_clock_rambo q)
+clock-flat-body p q hb hp hq =
+  clock-body-is p hp
+  ∙ ap (λ (x : Paged). clear10 (paged_tick_rambo (ready-of x) false)) hb
+  ∙ sym (clock-body-is q hq)
+
+rambo-clocks-low-vs-high :
+  (n : ℕ) (p q : Paged) → SameBody p q → p.a12_last ≡ false → q.a12_last ≡ true →
+  paged_reg p 10 + n < 16 → paged_reg q 10 ≡ 0 →
+  SameBody (rambo_clocks n p) (rambo_clocks n q)
+rambo-clocks-low-vs-high zero p q hb _ _ _ _ =
+  ap clear10 (rambo_clocks_none p) ∙ hb ∙ sym (ap clear10 (rambo_clocks_none q))
+rambo-clocks-low-vs-high (suc m) p q hb hpa hqa hpf hqf =
+  let pm = rambo_clocks m p in
+  let qm = rambo_clocks m q in
+  let ih : SameBody pm qm = rambo-clocks-low-vs-high m p q hb hpa hqa (omega (hpf)) hqf in
+  let hpm : paged_reg pm 10 < 16 = omega (rambo-clocks-low-filter m p hpa (omega (hpf)), hpf) in
+  let hqm : paged_reg qm 10 < 16 = omega (rambo-clocks-high-zero m q hqa hqf) in
+  let sp : rambo_clocks (suc m) p ≡ paged_clock_rambo pm =
+    rambo_clocks_is (suc m) p ∙ iterate_step paged_clock_rambo m p ∙ ap paged_clock_rambo (sym (rambo_clocks_is m p)) in
+  let sq : rambo_clocks (suc m) q ≡ paged_clock_rambo qm =
+    rambo_clocks_is (suc m) q ∙ iterate_step paged_clock_rambo m q ∙ ap paged_clock_rambo (sym (rambo_clocks_is m q)) in
+  ap clear10 sp ∙ clock-flat-body pm qm ih hpm hqm ∙ sym (ap clear10 sq)
+
+rambo-short-clocks :
+  (p : Paged) (n_low n_high : ℕ) → p.a12_last ≡ true → paged_reg p 10 ≡ 0 →
+  n_low ≤ 2 → 1 ≤ n_high →
+  rambo_clocks n_high (record (rambo_clocks n_low (record p { a12_last = false })) { a12_last = true })
+    ≡ rambo_clocks (n_low + n_high) p
+rambo-short-clocks p n_low n_high ha hf hlow hhigh =
+  let p0 : Paged = record p { a12_last = false } in
+  let p1 = rambo_clocks n_low p0 in
+  let q1 = rambo_clocks n_low p in
+  let hb1 : SameBody p1 q1 = rambo-clocks-low-vs-high n_low p0 p refl refl ha (omega (hf, hlow)) hf in
+  let hpf1 : paged_reg p1 10 < 16 = omega (rambo-clocks-low-filter n_low p0 refl (omega (hf, hlow)), hf, hlow) in
+  let hqf1 : paged_reg q1 10 ≡ 0 = rambo-clocks-high-zero n_low p ha hf in
+  let hqa1 : q1.a12_last ≡ true = rambo-clocks-a12 n_low p ∙ ha in
+  let p1' : Paged = record p1 { a12_last = true } in
+  let step1 : paged_clock_rambo p1' ≡ paged_clock_rambo q1 =
+    same-body-eq (paged_clock_rambo p1') (paged_clock_rambo q1)
+      (clock-flat-body p1' q1 hb1 hpf1 (omega (hqf1)))
+      (clock-a12 p1' ∙ sym (clock-a12 q1 ∙ hqa1))
+      (clock-filter-high p1' refl ∙ sym (clock-filter-high q1 hqa1)) in
+  let m = n_high - 1 in
+  let split_h : n_high ≡ suc m = omega (hhigh) in
+  let peel : (x : Paged) → rambo_clocks n_high x ≡ iterate paged_clock_rambo m (paged_clock_rambo x) = λ x.
+    ap (λ k. rambo_clocks k x) split_h ∙ rambo_clocks_is (suc m) x ∙ iterate_first paged_clock_rambo m x in
+  peel p1'
+  ∙ ap (iterate paged_clock_rambo m) step1
+  ∙ sym (peel q1)
+  ∙ rambo_clocks_is n_high q1
+  ∙ ap (iterate paged_clock_rambo n_high) (rambo_clocks_is n_low p)
+  ∙ sym (iterate_append paged_clock_rambo n_low n_high p)
+  ∙ sym (rambo_clocks_is (n_low + n_high) p)
+
+-- ============================================================================
+-- Section 2: Four-dot cycle bounds for NTSC, PAL, and Dendy
+-- ============================================================================
+
+abbrev BeatTiming : Beat → Type 0
+BeatTiming b =
+  (r : Region) × (b.step ≡ ppu_div r) × (b.length ≡ (timing_spec r).cpu_div) × (0 < b.wait) × (b.wait ≤ b.length)
+
+reg-timing : (b : Beat) → Regular b → BeatTiming b
+reg-timing _ h = (h.0, h.1, h.2, h.3, h.4)
+
+late-timing : (b : Beat) → LateBeat b → BeatTiming b
+late-timing _ h = (h.0, h.1, h.2, h.3, h.4)
+
+pre-timing : (b : Beat) → PreBeat b → BeatTiming b
+pre-timing _ h = (h.0, h.1, h.2, h.3, h.4)
+
+abbrev gone-b : Beat → ℕ → ℕ
+gone-b b zero = 0
+gone-b b (suc n) = before b n
+
+gone-b-is : (b : Beat) (h : BeatTiming b) (n : ℕ) → gone-b b n ≡ given h.0 b.wait n
+gone-b-is _ _ zero = refl
+gone-b-is b h (suc n) = λ i. (b.wait + n * h.1 i - 1) / h.2 i
+
+past-timing-is : (b : Beat) (h : BeatTiming b) (d : ℕ) → past b d ≡ given h.0 b.wait (d - b.from)
+past-timing-is b h d = gone-b-is b h (d - b.from)
+
+due-fast : (r : Region) (w m : ℕ) → 0 < w → given r w (suc m) + 1 ≤ due r w (suc m + 3)
+due-fast Ntsc w m h = omega (h)
+due-fast Pal w m h = omega (h)
+due-fast Dendy w m h = omega (h)
+
+past-fast : (b : Beat) (h : BeatTiming b) (d : ℕ) → b.from ≤ d → past b (d + 1) + 1 ≤ past b (d + 5)
+past-fast b h d hfrom =
+  let m = d - b.from in
+  let e1 : d + 1 - b.from ≡ suc m = omega (hfrom) in
+  let e5 : d + 5 - b.from ≡ suc (suc m + 3) = omega (hfrom) in
+  let p1 : past b (d + 1) ≡ given h.0 b.wait (suc m) =
+    past-timing-is b h (d + 1) ∙ ap (given h.0 b.wait) e1 in
+  let p5 : past b (d + 5) ≡ due h.0 b.wait (suc m + 3) =
+    past-timing-is b h (d + 5) ∙ ap (given h.0 b.wait) e5 in
+  omega (p1, p5, due-fast h.0 b.wait m h.3)
+
+given-next-t : (r : Region) (w n : ℕ) → given r w n ≤ given r w (suc n)
+given-next-t _ _ zero = omega
+given-next-t Ntsc _ (suc _) = omega
+given-next-t Pal _ (suc _) = omega
+given-next-t Dendy _ (suc _) = omega
+
+past-next-t : (b : Beat) → BeatTiming b → (d : ℕ) → past b d ≤ past b (suc d)
+past-next-t b h d =
+  elim (either (ltb d b.from)) [
+    inl early ↦
+      let lt : d < b.from = (ltb-eq-true_iff d b.from).0 early in
+      let z1 : d - b.from ≡ 0 = omega (lt) in
+      let z2 : suc d - b.from ≡ 0 = omega (lt) in
+      omega (past-timing-is b h d ∙ ap (given h.0 b.wait) z1, past-timing-is b h (suc d) ∙ ap (given h.0 b.wait) z2)
+    | inr late ↦
+      let ge : b.from ≤ d = (ltb-eq-false_iff d b.from).0 late in
+      let nxt : suc d - b.from ≡ suc (d - b.from) = omega (ge) in
+      omega (past-timing-is b h d, past-timing-is b h (suc d), ap (given h.0 b.wait) nxt, given-next-t h.0 b.wait (d - b.from))
+  ]
+
+past-further-t : (b : Beat) → BeatTiming b → (n d : ℕ) → past b d ≤ past b (d + n)
+past-further-t b _ zero d =
+  let e : d ≡ d + 0 = omega in
+  omega (ap (past b) e)
+past-further-t b h (suc n) d =
+  let nxt : suc (d + n) ≡ d + suc n = omega in
+  omega (past-further-t b h n d, past-next-t b h (d + n), ap (past b) nxt)
+
+past-grows-t : (b : Beat) → BeatTiming b → (d e : ℕ) → d ≤ e → past b d ≤ past b e
+past-grows-t b h d e hle =
+  let there : d + (e - d) ≡ e = omega (hle) in
+  subst (λ x. past b d ≤ past b x) there (past-further-t b h (e - d) d)
+
+given-early-slow : (r : Region) (w k : ℕ) → w ≤ (timing_spec r).cpu_div → k ≤ 4 → given r w k ≤ 2
+given-early-slow _ _ zero _ _ = omega
+given-early-slow Ntsc _ (suc _) hw hk = omega (hw, hk)
+given-early-slow Pal _ (suc _) hw hk = omega (hw, hk)
+given-early-slow Dendy _ (suc _) hw hk = omega (hw, hk)
+
+given-late-slow : (r : Region) (w n : ℕ) → w ≤ (timing_spec r).cpu_div → due r w (n + 3) ≤ given r w n + 2
+given-late-slow Ntsc _ zero hw = omega (hw)
+given-late-slow Pal _ zero hw = omega (hw)
+given-late-slow Dendy _ zero hw = omega (hw)
+given-late-slow Ntsc _ (suc _) _ = omega
+given-late-slow Pal _ (suc _) _ = omega
+given-late-slow Dendy _ (suc _) _ = omega
+
+past-slow-t : (b : Beat) → BeatTiming b → (d : ℕ) → past b (d + 5) ≤ past b (d + 1) + 2
+past-slow-t b h d =
+  let small : b.wait ≤ (timing_spec h.0).cpu_div = subst (λ x. b.wait ≤ x) h.2 h.4 in
+  elim (either (ltb (d + 1) b.from)) [
+    inl early ↦
+      let lt : d + 1 < b.from = (ltb-eq-true_iff (d + 1) b.from).0 early in
+      omega (past-timing-is b h (d + 5), given-early-slow h.0 b.wait (d + 5 - b.from) small (omega (lt)))
+    | inr late ↦
+      let ge : b.from ≤ d + 1 = (ltb-eq-false_iff (d + 1) b.from).0 late in
+      let n = d + 1 - b.from in
+      let there : d + 5 - b.from ≡ suc (n + 3) = omega (ge) in
+      omega (past-timing-is b h (d + 5), ap (given h.0 b.wait) there, past-timing-is b h (d + 1), given-late-slow h.0 b.wait n small)
+  ]
+
+-- For `rambo::early_half`: `next <= left * length + step` forces `reached <= left`, so `over = past b 258`.
+pub early_reached_eq :
+  (r : Region) (w from left over : ℕ) → 0 < w → w ≤ (timing_spec r).cpu_div → from ≤ 1 →
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let next = w + (257 - from) * step in
+  let reached = (next - 1) / d in
+  next ≤ left * d + step →
+  (((reached < left) × (over ≡ reached)) ⊎ ((left ≤ reached) × (over ≡ left))) →
+  let b : Beat = record { wait = w; step = step; length = d; from = from } in
+  past b 258 ≤ over
+early_reached_eq r w from left over hw hw_le hfrom fits branch =
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let next = w + (257 - from) * step in
+  let reached = (next - 1) / d in
+  let b : Beat = record { wait = w; step = step; length = d; from = from } in
+  let le_left : reached ≤ left = go r w from left fits in
+  let ov_eq : over ≡ reached =
+    elim branch [
+      inl way ↦ way.1
+      | inr way ↦ omega (way.0, way.1, le_left)
+    ] in
+  let e258 : 258 - from ≡ suc (257 - from) = omega (hfrom) in
+  let p_eq : past b 258 ≡ reached = ap (gone-b b) e258 in
+  omega (ov_eq, p_eq)
+  where
+    go : (r : Region) (w from left : ℕ) →
+      w + (257 - from) * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r →
+      (w + (257 - from) * ppu_div r - 1) / (timing_spec r).cpu_div ≤ left
+    go Ntsc w from left fits = omega (fits)
+    go Pal w from left fits = omega (fits)
+    go Dendy w from left fits = omega (fits)
+
+-- ============================================================================
+-- Section 3: Shifted `RamboStands` invariant and line reductions
+-- ============================================================================
+
+-- A RAMBO-1 cartridge in `RamboHere c0 b0` whose A12 is `high` and, when `high = true`,
+-- whose A12 filter `regs[10]` has already been cleared to 0.
+abbrev RamboAt : Cart → Paged → Bool → Cart → Type 0
+RamboAt c0 b0 high k =
+  (hk : RamboHere c0 b0 k)
+  × (hk.0.a12_last ≡ high)
+  × (high ≡ true → paged_reg hk.0 10 ≡ 0)
+
+rambo-at-see : (c0 : Cart) (b0 : Paged) (high : Bool) (k : Cart) → RamboAt c0 b0 high k → see high k ≡ k
+rambo-at-see c0 b0 high k at = rambo-a12-to-see c0 b0 high k at.0 at.1
+
+rambo-at-clocks :
+  (c0 : Cart) (b0 : Paged) (high : Bool) (n : ℕ) (k : Cart) →
+  RamboAt c0 b0 high k → RamboAt c0 b0 high (cart_beside n k)
+rambo-at-clocks c0 b0 high n k at =
+  let hk1 : RamboHere c0 b0 (cart_beside n k) = rambo_beside_here c0 b0 k n at.0 in
+  ( hk1
+  , rambo-clocks-a12 n at.0.0 ∙ at.1
+  , λ ht. rambo-clocks-high-zero n at.0.0 (at.1 ∙ ht) (at.2 ht)
+  )
+
+rambo-flat :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) →
+  (level : ℕ → Bool) (high : Bool) (n x : ℕ) (c : Cart) →
+  RamboHere c0 b0 c → see high c ≡ c →
+  ((d : ℕ) → x ≤ d → d < x + n → level d ≡ high) →
+  let own = steps beat in
+  let a = own_steps own x n c in
+  (dot_levels own level x n c ≡ a) × (see high a ≡ a) × RamboHere c0 b0 a
+unfolding dot_levels own_steps
+rambo-flat _ _ _ _ _ zero _ c hc stands _ = (refl, stands, hc)
+rambo-flat c0 b0 beat level high (suc n) x c hc stands same =
+  let own = steps beat in
+  let ok = rambo_watches c0 b0 (past beat) in
+  let c1 = own x c in
+  let h1 : RamboHere c0 b0 c1 = ok.3 c x hc in
+  let s1 : see high c1 ≡ c1 = ok.5 c high x hc stands in
+  let one : see (level x) c1 ≡ c1 = ap (λ b. see b c1) (same x omega omega) ∙ s1 in
+  let rest = rambo-flat c0 b0 beat level high n (suc x) c1 h1 s1 (λ d a b. same d (omega (a)) (omega (b))) in
+  (ap (dot_levels own level (suc x) n) one ∙ rest.0, rest.1, rest.2)
+
+rambo-further :
+  (own : ℕ → Cart → Cart) (x n : ℕ) (w : OnWay) → w.0 ≤ x →
+  arrive own (x + n) w ≡ own_steps own x n (arrive own x w)
+rambo-further own x n w h =
+  let e1 : x + n - w.0 ≡ x - w.0 + n = omega (h) in
+  let e2 : w.0 + (x - w.0) ≡ x = omega (h) in
+  ap (λ k. own_steps own w.0 k w.1) e1
+  ∙ own_steps_add own w.0 (x - w.0) n w.1
+  ∙ (λ i. own_steps own (e2 i) n (arrive own x w))
+
+rambo-later :
+  (own : ℕ → Cart → Cart) (level : ℕ → Bool) (first x y : ℕ) (c : Cart) → first ≤ x → x ≤ y →
+  dot_levels own level first (y - first) c
+    ≡ dot_levels own level x (y - x) (dot_levels own level first (x - first) c)
+rambo-later own level first x y c h1 h2 =
+  let e1 : y - first ≡ x - first + (y - x) = omega (h1, h2) in
+  let e2 : first + (x - first) ≡ x = omega (h1) in
+  ap (λ k. dot_levels own level first k c) e1
+  ∙ dot_levels_add own level first (x - first) (y - x) c
+  ∙ (λ i. dot_levels own level (e2 i) (y - x) (dot_levels own level first (x - first) c))
+
+-- `w` matches the real dot sequence right AFTER `own x` (before `see (level x)`), with A12 at `high`
+-- (and `regs[10] = 0` when `high = true`).
+abbrev RamboStands :
+  Cart → Paged → Beat → (ℕ → Bool) → ℕ → Cart → Bool → ℕ → OnWay → Type 0
+RamboStands c0 b0 beat level first c high x w =
+  let own = steps beat in
+  (first ≤ x)
+  × (w.0 ≤ suc x)
+  × RamboAt c0 b0 high (arrive own (suc x) w)
+  × (arrive own (suc x) w ≡ own x (dot_levels own level first (x - first) c))
+
+-- Finish a low dot `x`: applying `see false` advances `dot_levels` to `suc x` while leaving `arrive` fixed.
+rambo-finish :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (level : ℕ → Bool) (first : ℕ) (c : Cart) (x : ℕ) (w : OnWay) →
+  level x ≡ false →
+  RamboStands c0 b0 beat level first c false x w →
+  dot_levels (steps beat) level first (suc x - first) c ≡ arrive (steps beat) (suc x) w
+rambo-finish c0 b0 beat level first c x w hlow s =
+  let own = steps beat in
+  let d_x = dot_levels own level first (x - first) c in
+  let a = arrive own (suc x) w in
+  let one_d : suc x - x ≡ 1 = omega in
+  let step : dot_levels own level first (suc x - first) c ≡ see (level x) (own x d_x) =
+    rambo-later own level first x (suc x) c s.0 omega
+    ∙ ap (λ m. dot_levels own level x m d_x) one_d
+    ∙ dot_levels_suc own level x 0 d_x
+    ∙ dot_levels_zero own level (suc x) (see (level x) (own x d_x)) in
+  step
+  ∙ ap (λ b. see b (own x d_x)) hlow
+  ∙ ap (see false) (sym s.3)
+  ∙ rambo-at-see c0 b0 false a s.2
+
+-- Stay low from `x` to `y` (`x ≤ y`) with no turn.
+rambo-waits-low :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (level : ℕ → Bool) (first : ℕ) (c : Cart) (x y : ℕ) (w : OnWay) →
+  x ≤ y → ((d : ℕ) → x ≤ d → d < y → level d ≡ false) →
+  RamboStands c0 b0 beat level first c false x w →
+  RamboStands c0 b0 beat level first c false y w
+rambo-waits-low c0 b0 beat ht level first c x y w hy same s =
+  let own = steps beat in
+  let a = arrive own (suc x) w in
+  elim (either (eqb x y)) [
+    inl eq ↦
+      let e : x ≡ y = (eqb-eq-true_iff x y).0 eq in
+      subst (λ z. RamboStands c0 b0 beat level first c false z w) e s
+    | inr neq ↦
+      let lt : x < y = omega (hy, (eqb-eq-false_iff x y).0 neq) in
+      let m = y - suc x in
+      let d_x = dot_levels own level first (x - first) c in
+      let sa : see false a ≡ a = rambo-at-see c0 b0 false a s.2 in
+      let fl = rambo-flat c0 b0 beat level false m (suc x) a s.2.0 sa
+        (λ d h1 h2. same d (omega (h1)) (omega (h2, lt))) in
+      let n_step : y - x ≡ suc m = omega (lt) in
+      let at_y : suc x + m ≡ y = omega (lt) in
+      let dot_x : see (level x) (own x d_x) ≡ a =
+        ap (λ b. see b (own x d_x)) (same x omega lt) ∙ ap (see false) (sym s.3) ∙ sa in
+      let dots_y : dot_levels own level first (y - first) c ≡ own_steps own (suc x) m a =
+        rambo-later own level first x y c s.0 hy
+        ∙ ap (λ k. dot_levels own level x k d_x) n_step
+        ∙ dot_levels_suc own level x m d_x
+        ∙ ap (dot_levels own level (suc x) m) dot_x
+        ∙ fl.0 in
+      let suc_add : suc x + suc m ≡ suc y = omega (lt) in
+      let arr_eq : arrive own (suc y) w ≡ own_steps own (suc x) (suc m) a =
+        ap (λ k. arrive own k w) (sym suc_add) ∙ rambo-further own (suc x) (suc m) w s.1 in
+      let m_plus : suc m ≡ m + 1 = omega in
+      let step_y : own_steps own (suc x) (suc m) a ≡ own y (own_steps own (suc x) m a) =
+        ap (λ k. own_steps own (suc x) k a) m_plus
+        ∙ own_steps_add own (suc x) m 1 a
+        ∙ ap (λ z. own_steps own z 1 (own_steps own (suc x) m a)) at_y
+        ∙ own_steps_suc own y 0 (own_steps own (suc x) m a)
+        ∙ own_steps_zero own (suc y) (own y (own_steps own (suc x) m a)) in
+      let cl_eq : own_steps own (suc x) (suc m) a ≡ cart_beside (past beat (suc y) - past beat (suc x)) a =
+        clocked_steps (past beat) (past-next-t beat ht) (suc m) (suc x) a
+        ∙ ap (λ z. cart_beside (past beat z - past beat (suc x)) a) suc_add in
+      let at_end : RamboAt c0 b0 false (arrive own (suc y) w) =
+        subst (RamboAt c0 b0 false) (sym (arr_eq ∙ cl_eq))
+          (rambo-at-clocks c0 b0 false (past beat (suc y) - past beat (suc x)) a s.2) in
+      (omega (s.0, hy), omega (s.1, hy), at_end, arr_eq ∙ step_y ∙ ap (own y) (sym dots_y))
+  ]
+
+-- Turn low at dot `x` (`x < y`), staying low through `y - 1`.
+rambo-turns-low :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (level : ℕ → Bool) (first : ℕ) (c : Cart) (high : Bool) (x y : ℕ) (w : OnWay) →
+  x < y → ((d : ℕ) → x ≤ d → d < y → level d ≡ false) →
+  RamboStands c0 b0 beat level first c high x w →
+  RamboStands c0 b0 beat level first c false y (turn (steps beat) x false w)
+rambo-turns-low c0 b0 beat ht level first c _ x y w hy same s =
+  let own = steps beat in
+  let a = arrive own (suc x) w in
+  let a_low = see false a in
+  let w1 = turn own x false w in
+  let m = y - suc x in
+  let at_y : suc x + m ≡ y = omega (hy) in
+  let suc_add : suc x + suc m ≡ suc y = omega (hy) in
+  let n_step : y - x ≡ suc m = omega (hy) in
+  let ha_low : RamboAt c0 b0 false a_low =
+    ( (record s.2.0.0 { a12_last = false }, rambo-see-is c0 b0 false a s.2.0, s.2.0.2, s.2.0.3)
+    , refl
+    , λ bad. absurd (true≢false (sym bad))
+    ) in
+  let fl = rambo-flat c0 b0 beat level false m (suc x) a_low ha_low.0 (rambo-at-see c0 b0 false a_low ha_low)
+    (λ d h1 h2. same d (omega (h1)) (omega (h2, hy))) in
+  let d_x = dot_levels own level first (x - first) c in
+  let dot_x : see (level x) (own x d_x) ≡ a_low =
+    ap (λ b. see b (own x d_x)) (same x omega hy) ∙ ap (see false) (sym s.3) in
+  let dots_y : dot_levels own level first (y - first) c ≡ own_steps own (suc x) m a_low =
+    rambo-later own level first x y c s.0 (omega (hy))
+    ∙ ap (λ k. dot_levels own level x k d_x) n_step
+    ∙ dot_levels_suc own level x m d_x
+    ∙ ap (dot_levels own level (suc x) m) dot_x
+    ∙ fl.0 in
+  let diff_eq : suc y - suc x ≡ suc m = omega (hy) in
+  let arr_eq : arrive own (suc y) w1 ≡ own_steps own (suc x) (suc m) a_low =
+    ap (λ k. own_steps own (suc x) k a_low) diff_eq in
+  let m_plus : suc m ≡ m + 1 = omega in
+  let step_y : own_steps own (suc x) (suc m) a_low ≡ own y (own_steps own (suc x) m a_low) =
+    ap (λ k. own_steps own (suc x) k a_low) m_plus
+    ∙ own_steps_add own (suc x) m 1 a_low
+    ∙ ap (λ z. own_steps own z 1 (own_steps own (suc x) m a_low)) at_y
+    ∙ own_steps_suc own y 0 (own_steps own (suc x) m a_low)
+    ∙ own_steps_zero own (suc y) (own y (own_steps own (suc x) m a_low)) in
+  let cl_eq : own_steps own (suc x) (suc m) a_low ≡ cart_beside (past beat (suc y) - past beat (suc x)) a_low =
+    clocked_steps (past beat) (past-next-t beat ht) (suc m) (suc x) a_low
+    ∙ ap (λ z. cart_beside (past beat z - past beat (suc x)) a_low) suc_add in
+  let at_end : RamboAt c0 b0 false (arrive own (suc y) w1) =
+    subst (RamboAt c0 b0 false) (sym (arr_eq ∙ cl_eq))
+      (rambo-at-clocks c0 b0 false (past beat (suc y) - past beat (suc x)) a_low ha_low) in
+  (omega (s.0, hy), omega (hy), at_end, arr_eq ∙ step_y ∙ ap (own y) (sym dots_y))
+
+-- Turn high at dot `x` (`beat.from ≤ x`), staying high for 4 dots (`x..x+3`), leaving `regs[10] = 0` after `own (x+4)`.
+rambo-turns-high :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (level : ℕ → Bool) (first : ℕ) (c : Cart) (high : Bool) (x : ℕ) (w : OnWay) →
+  beat.from ≤ x → ((d : ℕ) → x ≤ d → d < x + 4 → level d ≡ true) →
+  RamboStands c0 b0 beat level first c high x w →
+  RamboStands c0 b0 beat level first c true (x + 4) (turn (steps beat) x true w)
+rambo-turns-high c0 b0 beat ht level first c _ x w hfrom same s =
+  let own = steps beat in
+  let a = arrive own (suc x) w in
+  let a_hi = see true a in
+  let w1 = turn own x true w in
+  let hk_hi : RamboHere c0 b0 a_hi =
+    (record s.2.0.0 { a12_last = true }, rambo-see-is c0 b0 true a s.2.0, s.2.0.2, s.2.0.3) in
+  let s_hi : see true a_hi ≡ a_hi = rambo-a12-to-see c0 b0 true a_hi hk_hi refl in
+  let fl = rambo-flat c0 b0 beat level true 3 (suc x) a_hi hk_hi s_hi
+    (λ d h1 h2. same d (omega (h1)) (omega (h2))) in
+  let d_x = dot_levels own level first (x - first) c in
+  let dot_x : see (level x) (own x d_x) ≡ a_hi =
+    ap (λ b. see b (own x d_x)) (same x omega omega) ∙ ap (see true) (sym s.3) in
+  let four_d : x + 4 - x ≡ 4 = omega in
+  let dots_4 : dot_levels own level first (x + 4 - first) c ≡ own_steps own (suc x) 3 a_hi =
+    rambo-later own level first x (x + 4) c s.0 omega
+    ∙ ap (λ k. dot_levels own level x k d_x) four_d
+    ∙ dot_levels_suc own level x 3 d_x
+    ∙ ap (dot_levels own level (suc x) 3) dot_x
+    ∙ fl.0 in
+  let diff_4 : suc (x + 4) - suc x ≡ 4 = omega in
+  let arr_eq : arrive own (suc (x + 4)) w1 ≡ own_steps own (suc x) 4 a_hi =
+    ap (λ k. own_steps own (suc x) k a_hi) diff_4 in
+  let at_x4 : suc x + 3 ≡ x + 4 = omega in
+  let step_4 : own_steps own (suc x) 4 a_hi ≡ own (x + 4) (own_steps own (suc x) 3 a_hi) =
+    own_steps_add own (suc x) 3 1 a_hi
+    ∙ ap (λ z. own_steps own z 1 (own_steps own (suc x) 3 a_hi)) at_x4
+    ∙ own_steps_suc own (x + 4) 0 (own_steps own (suc x) 3 a_hi)
+    ∙ own_steps_zero own (suc (x + 4)) (own (x + 4) (own_steps own (suc x) 3 a_hi)) in
+  let n_cl = past beat (x + 5) - past beat (x + 1) in
+  let n_pos : 0 < n_cl = omega (past-fast beat ht x hfrom) in
+  let sx4 : suc x + 4 ≡ x + 5 = omega in
+  let sx1 : suc x ≡ x + 1 = omega in
+  let cl_eq : own_steps own (suc x) 4 a_hi ≡ cart_beside n_cl a_hi =
+    clocked_steps (past beat) (past-next-t beat ht) 4 (suc x) a_hi
+    ∙ (λ i. cart_beside (past beat (sx4 i) - past beat (sx1 i)) a_hi) in
+  let hk_end : RamboHere c0 b0 (cart_beside n_cl a_hi) = rambo_beside_here c0 b0 a_hi n_cl hk_hi in
+  let at_cl : RamboAt c0 b0 true (cart_beside n_cl a_hi) =
+    ( hk_end
+    , rambo-clocks-a12 n_cl hk_hi.0
+    , λ _. rambo-clocks-high-filter n_cl hk_hi.0 n_pos refl
+    ) in
+  let at_end : RamboAt c0 b0 true (arrive own (suc (x + 4)) w1) =
+    subst (RamboAt c0 b0 true) (sym (arr_eq ∙ cl_eq)) at_cl in
+  (omega (s.0), omega, at_end, arr_eq ∙ step_4 ∙ ap (own (x + 4)) (sym dots_4))
+
+-- Four low dots followed by four high dots go unnoticed by RAMBO-1 (`rambo-short-clocks`).
+rambo-short :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (level : ℕ → Bool) (first : ℕ) (c : Cart) (x : ℕ) (w : OnWay) →
+  beat.from ≤ x + 4 →
+  ((d : ℕ) → x ≤ d → d < x + 4 → level d ≡ false) →
+  ((d : ℕ) → x + 4 ≤ d → d < x + 8 → level d ≡ true) →
+  RamboStands c0 b0 beat level first c true x w →
+  RamboStands c0 b0 beat level first c true (x + 8) w
+rambo-short c0 b0 beat ht level first c x w hfrom low high s =
+  let own = steps beat in
+  let a = arrive own (suc x) w in
+  let fall = turn own x false w in
+  let s1 = rambo-turns-low c0 b0 beat ht level first c true x (x + 4) w omega low s in
+  let s2 = rambo-turns-high c0 b0 beat ht level first c false (x + 4) fall hfrom
+    (λ d h1 h2. high d h1 (omega (h2))) s1 in
+  let n_low = past beat (x + 5) - past beat (x + 1) in
+  let n_high = past beat (x + 9) - past beat (x + 5) in
+  let h_low : n_low ≤ 2 = omega (past-slow-t beat ht x) in
+  let x41 : (x + 4) + 1 ≡ x + 5 = omega in
+  let x45 : (x + 4) + 5 ≡ x + 9 = omega in
+  let h_high : 1 ≤ n_high =
+    omega (past-fast beat ht (x + 4) hfrom, ap (past beat) x41, ap (past beat) x45) in
+  let sum_n : n_low + n_high ≡ past beat (x + 9) - past beat (x + 1) =
+    omega (past-grows-t beat ht (x + 1) (x + 5) omega, past-grows-t beat ht (x + 5) (x + 9) omega) in
+  let a_low = see false a in
+  let hk_low : RamboHere c0 b0 a_low =
+    (record s.2.0.0 { a12_last = false }, rambo-see-is c0 b0 false a s.2.0, s.2.0.2, s.2.0.3) in
+  let d4a : suc (x + 4) - suc x ≡ 4 = omega in
+  let sx4 : suc x + 4 ≡ x + 5 = omega in
+  let sx1 : suc x ≡ x + 1 = omega in
+  let mid_eq : arrive own (suc (x + 4)) fall ≡ cart_beside n_low a_low =
+    ap (λ k. own_steps own (suc x) k a_low) d4a
+    ∙ clocked_steps (past beat) (past-next-t beat ht) 4 (suc x) a_low
+    ∙ (λ i. cart_beside (past beat (sx4 i) - past beat (sx1 i)) a_low) in
+  let mid_p = rambo_clocks n_low (record s.2.0.0 { a12_last = false }) in
+  let mid_cart : cart_beside n_low a_low ≡ record c0 { board = Board.Paged mid_p } =
+    rambo-beside-is c0 b0 n_low a_low hk_low in
+  let hk_mid : RamboHere c0 b0 (arrive own (suc (x + 4)) fall) =
+    (mid_p, mid_eq ∙ mid_cart, rambo_clocks_kept n_low hk_low.0 ∙ s.2.0.2, rambo_banks_clocks n_low hk_low.0 ∙ s.2.0.3) in
+  let hi_p = record mid_p { a12_last = true } in
+  let hi_eq : see true (arrive own (suc (x + 4)) fall) ≡ record c0 { board = Board.Paged hi_p } =
+    rambo-see-is c0 b0 true (arrive own (suc (x + 4)) fall) hk_mid in
+  let hk_hi : RamboHere c0 b0 (see true (arrive own (suc (x + 4)) fall)) =
+    (hi_p, hi_eq, hk_mid.2, hk_mid.3) in
+  let d4b : suc (x + 8) - suc (x + 4) ≡ 4 = omega in
+  let sx9 : suc (x + 4) + 4 ≡ x + 9 = omega in
+  let sx5 : suc (x + 4) ≡ x + 5 = omega in
+  let lhs_eq : arrive own (suc (x + 8)) (turn own (x + 4) true fall)
+      ≡ record c0 { board = Board.Paged (rambo_clocks n_high hi_p) } =
+    ap (λ k. own_steps own (suc (x + 4)) k (see true (arrive own (suc (x + 4)) fall))) d4b
+    ∙ clocked_steps (past beat) (past-next-t beat ht) 4 (suc (x + 4)) (see true (arrive own (suc (x + 4)) fall))
+    ∙ (λ i. cart_beside (past beat (sx9 i) - past beat (sx5 i))
+        (see true (arrive own (suc (x + 4)) fall)))
+    ∙ rambo-beside-is c0 b0 n_high (see true (arrive own (suc (x + 4)) fall)) hk_hi in
+  let sx8_eq : suc (x + 8) ≡ suc x + 8 = omega in
+  let sx8_9 : suc x + 8 ≡ x + 9 = omega in
+  let rhs_eq : arrive own (suc (x + 8)) w
+      ≡ record c0 { board = Board.Paged (rambo_clocks (n_low + n_high) s.2.0.0) } =
+    ap (λ k. arrive own k w) sx8_eq
+    ∙ rambo-further own (suc x) 8 w s.1
+    ∙ clocked_steps (past beat) (past-next-t beat ht) 8 (suc x) a
+    ∙ (λ i. cart_beside (past beat (sx8_9 i) - past beat (sx1 i)) a)
+    ∙ ap (λ n. cart_beside n a) (sym sum_n)
+    ∙ rambo-beside-is c0 b0 (n_low + n_high) a s.2.0 in
+  let same : arrive own (suc (x + 8)) (turn own (x + 4) true fall) ≡ arrive own (suc (x + 8)) w =
+    lhs_eq
+    ∙ ap (λ (u : Paged). record c0 { board = Board.Paged u })
+        (rambo-short-clocks s.2.0.0 n_low n_high s.2.1 (s.2.2 refl) h_low h_high)
+    ∙ sym rhs_eq in
+  let x44 : x + 4 + 4 ≡ x + 8 = omega in
+  let s2_at : RamboStands c0 b0 beat level first c true (x + 8) (turn own (x + 4) true fall) =
+    subst (λ z. RamboStands c0 b0 beat level first c true z (turn own (x + 4) true fall)) x44 s2 in
+  ( omega (s.0)
+  , omega (s.1)
+  , subst (RamboAt c0 b0 true) same s2_at.2
+  , sym same ∙ s2_at.3
+  )
+
+-- ---- Line-level helpers (mirroring `Watch.antt`) ----
+
+r-level-low :
+  (tiles : Bool) (sprites : ℕ → Bool) (k d : ℕ) → 8 * k + 1 ≤ d → d < 8 * k + 5 →
+  line_level tiles sprites d ≡ false
+r-level-low tiles sprites k d h1 h2 =
+  let e : leb 4 ((d - 1) % 8) ≡ false = leb_no 4 ((d - 1) % 8) (omega (h1, h2)) in
+  λ i. e i && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+
+r-level-high :
+  (tiles : Bool) (sprites : ℕ → Bool) (k d : ℕ) → 8 * k + 5 ≤ d → d < 8 * k + 9 →
+  line_level tiles sprites d ≡ cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+r-level-high tiles sprites k d h1 h2 =
+  let e : leb 4 ((d - 1) % 8) ≡ true = leb_yes 4 ((d - 1) % 8) (omega (h1, h2)) in
+  λ i. e i && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+
+r-level-tile :
+  (tiles : Bool) (sprites : ℕ → Bool) (k d : ℕ) → 8 * k + 5 ≤ d → d < 8 * k + 9 → (k < 32) ⊎ (40 ≤ k) →
+  line_level tiles sprites d ≡ tiles
+r-level-tile tiles sprites k d h1 h2 hk =
+  let out : (leb 257 d && leb d 320) ≡ false =
+    elim hk [
+      inl before ↦ λ i. leb_no 257 d (omega (h2, before)) i && leb d 320
+      | inr after ↦ (λ i. leb 257 d && leb_no d 320 (omega (h1, after)) i) ∙ and_false (leb 257 d)
+    ] in
+  r-level-high tiles sprites k d h1 h2 ∙ cond_off (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles out
+
+r-level-sprite :
+  (tiles : Bool) (sprites : ℕ → Bool) (i d : ℕ) → i < 8 → 8 * i + 261 ≤ d → d < 8 * i + 265 →
+  line_level tiles sprites d ≡ sprites i
+r-level-sprite tiles sprites i d hi h1 h2 =
+  let e1 : leb 257 d ≡ true = leb_yes 257 d (omega (h1)) in
+  let e2 : leb d 320 ≡ true = leb_yes d 320 (omega (h2, hi)) in
+  let e3 : (d - 257) / 8 ≡ i = omega (h1, h2) in
+  r-level-high tiles sprites (i + 32) d (omega (h1)) (omega (h2))
+  ∙ (λ j. cond (e1 j && e2 j) (sprites (e3 j)) tiles)
+
+-- Starting from `first` (`1 ≤ first < 5`, `w.0 ≤ first`, `arrive own first w ≡ c`), turn low to dot 5.
+rambo-first-low :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) →
+  1 ≤ first → first < 5 → w.0 ≤ first → RamboHere c0 b0 c → arrive (steps beat) first w ≡ c →
+  RamboStands c0 b0 beat (line_level tiles sprites) first c false 5 (turn (steps beat) first false w)
+rambo-first-low c0 b0 beat ht tiles sprites first c w h1 h2 hw hc e =
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let a0 = arrive own (suc first) w in
+  let a0_eq : a0 ≡ own first c = next-step own first w hw ∙ ap (own first) e in
+  let a_low = see false a0 in
+  let w1 = turn own first false w in
+  let hk0 : RamboHere c0 b0 a0 = subst (RamboHere c0 b0) (sym a0_eq) ((rambo_watches c0 b0 (past beat)).3 c first hc) in
+  let ha_low : RamboAt c0 b0 false a_low =
+    ((record hk0.0 { a12_last = false }, rambo-see-is c0 b0 false a0 hk0, hk0.2, hk0.3), refl,
+     λ bad. absurd (true≢false (sym bad))) in
+  let m = 5 - suc first in
+  let fl = rambo-flat c0 b0 beat level false m (suc first) a_low ha_low.0 (rambo-at-see c0 b0 false a_low ha_low)
+    (λ d a b. r-level-low tiles sprites 0 d (omega (h1, a)) (omega (b, h2))) in
+  let n_step : 5 - first ≡ suc m = omega (h2) in
+  let at_5 : suc first + m ≡ 5 = omega (h2) in
+  let suc_add : suc first + suc m ≡ 6 = omega (h2) in
+  let dot_first : see (level first) (own first c) ≡ a_low =
+    ap (λ b. see b (own first c)) (r-level-low tiles sprites 0 first h1 h2) ∙ ap (see false) (sym a0_eq) in
+  let dots_5 : dot_levels own level first (5 - first) c ≡ own_steps own (suc first) m a_low =
+    ap (λ k. dot_levels own level first k c) n_step
+    ∙ dot_levels_suc own level first m c
+    ∙ ap (dot_levels own level (suc first) m) dot_first
+    ∙ fl.0 in
+  let d6 : 6 - suc first ≡ suc m = omega (h2) in
+  let arr_eq : arrive own 6 w1 ≡ own_steps own (suc first) (suc m) a_low =
+    ap (λ k. own_steps own (suc first) k a_low) d6 in
+  let m_plus : suc m ≡ m + 1 = omega in
+  let step_5 : own_steps own (suc first) (suc m) a_low ≡ own 5 (own_steps own (suc first) m a_low) =
+    ap (λ k. own_steps own (suc first) k a_low) m_plus
+    ∙ own_steps_add own (suc first) m 1 a_low
+    ∙ ap (λ z. own_steps own z 1 (own_steps own (suc first) m a_low)) at_5
+    ∙ own_steps_suc own 5 0 (own_steps own (suc first) m a_low)
+    ∙ own_steps_zero own 6 (own 5 (own_steps own (suc first) m a_low)) in
+  let cl_eq : own_steps own (suc first) (suc m) a_low ≡ cart_beside (past beat 6 - past beat (suc first)) a_low =
+    clocked_steps (past beat) (past-next-t beat ht) (suc m) (suc first) a_low
+    ∙ ap (λ z. cart_beside (past beat z - past beat (suc first)) a_low) suc_add in
+  let at_end : RamboAt c0 b0 false (arrive own 6 w1) =
+    subst (RamboAt c0 b0 false) (sym (arr_eq ∙ cl_eq))
+      (rambo-at-clocks c0 b0 false (past beat 6 - past beat (suc first)) a_low ha_low) in
+  (omega (h2), omega (h2), at_end, arr_eq ∙ step_5 ∙ ap (own 5) (sym dots_5))
+
+rambo-columns-wait :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) →
+  beat.from ≤ 5 → tiles ≡ true → (n k : ℕ) → k + n ≡ 32 →
+  RamboStands c0 b0 beat (line_level tiles sprites) first c true (8 * k + 1) w →
+  RamboStands c0 b0 beat (line_level tiles sprites) first c true 257 w
+rambo-columns-wait c0 b0 beat _ tiles sprites first c w _ _ zero k e s =
+  let at257 : 8 * k + 1 ≡ 257 = omega (e) in
+  subst (λ x. RamboStands c0 b0 beat (line_level tiles sprites) first c true x w) at257 s
+rambo-columns-wait c0 b0 beat ht tiles sprites first c w hfrom on (suc n) k e s =
+  let level = line_level tiles sprites in
+  let x = 8 * k + 1 in
+  let one = rambo-short c0 b0 beat ht level first c x w (omega (hfrom))
+    (λ d h1 h2. r-level-low tiles sprites k d h1 (omega (h2)))
+    (λ d h1 h2. r-level-tile tiles sprites k d (omega (h1)) (omega (h2)) (inl (omega (e))) ∙ on) s in
+  let nxt : x + 8 ≡ 8 * suc k + 1 = omega in
+  rambo-columns-wait c0 b0 beat ht tiles sprites first c w hfrom on n (suc k) (omega (e))
+    (subst (λ y. RamboStands c0 b0 beat level first c true y w) nxt one)
+
+rambo-columns-high :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) →
+  beat.from ≤ 5 → tiles ≡ true →
+  RamboStands c0 b0 beat (line_level tiles sprites) first c false 5 w →
+  RamboStands c0 b0 beat (line_level tiles sprites) first c true 257 (turn (steps beat) 5 true w)
+rambo-columns-high c0 b0 beat ht tiles sprites first c w hfrom on s =
+  let level = line_level tiles sprites in
+  let s1 = rambo-turns-high c0 b0 beat ht level first c false 5 w hfrom
+    (λ d a b. r-level-tile tiles sprites 0 d a b (inl omega) ∙ on) s in
+  rambo-columns-wait c0 b0 beat ht tiles sprites first c (turn (steps beat) 5 true w) hfrom on 31 1 refl s1
+
+rambo-columns-low :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) (y : ℕ) →
+  tiles ≡ false → 5 ≤ y → y ≤ 257 →
+  RamboStands c0 b0 beat (line_level tiles sprites) first c false 5 w →
+  RamboStands c0 b0 beat (line_level tiles sprites) first c false y w
+rambo-columns-low c0 b0 beat ht tiles sprites first c w y off h1 h2 s =
+  let level = line_level tiles sprites in
+  rambo-waits-low c0 b0 beat ht level first c 5 y w h1
+    (λ d a b.
+      let k = (d - 1) / 8 in
+      elim_bool (leb 4 ((d - 1) % 8))
+        (λ h.
+          let half : 4 ≤ (d - 1) % 8 = (leb-eq-true_iff 4 ((d - 1) % 8)).0 h in
+          let l1 : 8 * k + 5 ≤ d = omega (half, a) in
+          let l2 : d < 8 * k + 9 = omega (a) in
+          r-level-tile tiles sprites k d l1 l2 (inl (omega (l1, b, h2))) ∙ off)
+        (λ h. λ i. h i && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles))
+    s
+
+rambo-one-joined :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (i : ℕ) (up : Bool) (w : OnWay) →
+  beat.from ≤ 257 → i < 8 →
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let x = 8 * i + 257 in
+  let y = 8 * i + 261 in
+  RamboStands c0 b0 beat level first c up x w →
+  RamboStands c0 b0 beat level first c (sprites i) (x + 8)
+    (cond (sprites i) (cond up w (turn own y true w)) (cond up (turn own x false w) w))
+rambo-one-joined c0 b0 beat ht tiles sprites first c i up w hfrom hi s =
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let x = 8 * i + 257 in
+  let y = 8 * i + 261 in
+  let z = x + 8 in
+  let rises = turn own y true w in
+  let falls = turn own x false w in
+  let At : Bool → OnWay → Type 0 = λ high. RamboStands c0 b0 beat level first c high z in
+  let low : (d : ℕ) → x ≤ d → d < y → level d ≡ false =
+    λ d a b. r-level-low tiles sprites (i + 32) d (omega (a)) (omega (b)) in
+  let mine : (d : ℕ) → y ≤ d → d < z → level d ≡ sprites i =
+    λ d a b. r-level-sprite tiles sprites i d hi a (omega (b)) in
+  elim_bool (sprites i)
+    (λ h.
+      let there : At true (cond up w rises) =
+        elim_bool up
+          (λ e.
+            let s1 = subst (λ b. RamboStands c0 b0 beat level first c b x w) e s in
+            let s2 = rambo-short c0 b0 beat ht level first c x w (omega (hfrom))
+              (λ d a b. low d a (omega (b))) (λ d a b. mine d (omega (a)) b ∙ h) s1 in
+            subst (At true) (sym (cond_on up w rises e)) s2)
+          (λ e.
+            let s1 = subst (λ b. RamboStands c0 b0 beat level first c b x w) e s in
+            let s2 = rambo-waits-low c0 b0 beat ht level first c x y w omega low s1 in
+            let s3 = rambo-turns-high c0 b0 beat ht level first c false y w (omega (hfrom))
+              (λ d a b. mine d a (omega (b)) ∙ h) s2 in
+            let y4 : y + 4 ≡ z = omega in
+            subst (At true) (sym (cond_off up w rises e))
+              (subst (λ q. RamboStands c0 b0 beat level first c true q rises) y4 s3)) in
+      subst (λ (b : Bool). At b (cond b (cond up w rises) (cond up falls w))) (sym h) there)
+    (λ h.
+      let there : At false (cond up falls w) =
+        elim_bool up
+          (λ e.
+            let s1 = rambo-turns-low c0 b0 beat ht level first c up x y w omega low s in
+            let s2 = rambo-waits-low c0 b0 beat ht level first c y z falls omega (λ d a b. mine d a b ∙ h) s1 in
+            subst (At false) (sym (cond_on up falls w e)) s2)
+          (λ e.
+            let s1 = subst (λ b. RamboStands c0 b0 beat level first c b x w) e s in
+            let s2 = rambo-waits-low c0 b0 beat ht level first c x y w omega low s1 in
+            let s3 = rambo-waits-low c0 b0 beat ht level first c y z w omega (λ d a b. mine d a b ∙ h) s2 in
+            subst (At false) (sym (cond_off up falls w e)) s3) in
+      subst (λ (b : Bool). At b (cond b (cond up w rises) (cond up falls w))) (sym h) there)
+
+rambo-all-joined :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (n i : ℕ) (up : Bool) (w : OnWay) →
+  beat.from ≤ 257 → i + n ≡ 8 →
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  RamboStands c0 b0 beat level first c up (8 * i + 257) w →
+  RamboStands c0 b0 beat level first c false 325 (joined_sprites own sprites n i up w)
+unfolding joined_sprites
+rambo-all-joined c0 b0 beat ht tiles sprites first c zero i up w _ e s =
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let x = 8 * i + 257 in
+  let falls = turn own x false w in
+  let At : OnWay → Type 0 = RamboStands c0 b0 beat level first c false 325 in
+  let low : (d : ℕ) → x ≤ d → d < 325 → level d ≡ false =
+    λ d a b. r-level-low tiles sprites 40 d (omega (a, e)) (omega (b)) in
+  let near : x < 325 = omega (e) in
+  elim_bool up
+    (λ h.
+      let s1 = rambo-turns-low c0 b0 beat ht level first c up x 325 w near low s in
+      subst At (sym (cond_on up falls w h)) s1)
+    (λ h.
+      let s1 = subst (λ b. RamboStands c0 b0 beat level first c b x w) h s in
+      let s2 = rambo-waits-low c0 b0 beat ht level first c x 325 w (omega (near)) low s1 in
+      subst At (sym (cond_off up falls w h)) s2)
+rambo-all-joined c0 b0 beat ht tiles sprites first c (suc n) i up w hfrom e s =
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let x = 8 * i + 257 in
+  let w1 =
+    cond (sprites i) (cond up w (turn own (8 * i + 261) true w)) (cond up (turn own x false w) w) in
+  let one = rambo-one-joined c0 b0 beat ht tiles sprites first c i up w hfrom (omega (e)) s in
+  let nxt : x + 8 ≡ 8 * suc i + 257 = omega in
+  rambo-all-joined c0 b0 beat ht tiles sprites first c n (suc i) (sprites i) w1 hfrom (omega (e))
+    (subst (λ y. RamboStands c0 b0 beat level first c (sprites i) y w1) nxt one)
+
+-- Dots 325..end_dot (`end_dot ∈ {339, 340}`), finishing at `suc end_dot ∈ {340, 341}`.
+rambo-ahead-finish :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (end_dot : ℕ) (u : OnWay) →
+  beat.from ≤ 257 → 339 ≤ end_dot → end_dot ≤ 340 →
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  RamboStands c0 b0 beat level first c false 325 u →
+  dot_levels own level first (suc end_dot - first) c
+    ≡ arrive own (suc end_dot) (cond tiles (pulse own 325 337 u) u)
+rambo-ahead-finish c0 b0 beat ht tiles sprites first c end_dot u hfrom hlo hhi s1 =
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let up = pulse own 325 337 u in
+  let tile : (k d : ℕ) → 40 ≤ k → 8 * k + 5 ≤ d → d < 8 * k + 9 → level d ≡ tiles =
+    λ k d hk h1 h2. r-level-tile tiles sprites k d h1 h2 (inr hk) in
+  let low1 : (d : ℕ) → 329 ≤ d → d < 333 → level d ≡ false =
+    λ d h1 h2. r-level-low tiles sprites 41 d h1 h2 in
+  let low2 : (d : ℕ) → 337 ≤ d → d < 341 → level d ≡ false =
+    λ d h1 h2. r-level-low tiles sprites 42 d h1 h2 in
+  let end_low : level end_dot ≡ false = low2 end_dot (omega (hlo)) (omega (hhi)) in
+  elim_bool tiles
+    (λ h.
+      let s2 = rambo-turns-high c0 b0 beat ht level first c false 325 u (omega (hfrom))
+        (λ d h1 h2. tile 40 d omega h1 h2 ∙ h) s1 in
+      let s3 = rambo-short c0 b0 beat ht level first c 329 (turn own 325 true u) (omega (hfrom)) low1
+        (λ d h1 h2. tile 41 d omega h1 h2 ∙ h) s2 in
+      let s4 = rambo-turns-low c0 b0 beat ht level first c true 337 end_dot (turn own 325 true u) (omega (hlo))
+        (λ d h1 h2. low2 d h1 (omega (h2, hhi))) s3 in
+      rambo-finish c0 b0 beat level first c end_dot up end_low s4
+      ∙ ap (arrive own (suc end_dot)) (sym (cond_on tiles up u h)))
+    (λ h.
+      let s2 = rambo-waits-low c0 b0 beat ht level first c 325 329 u omega
+        (λ d h1 h2. tile 40 d omega h1 h2 ∙ h) s1 in
+      let s3 = rambo-waits-low c0 b0 beat ht level first c 329 333 u omega low1 s2 in
+      let s4 = rambo-waits-low c0 b0 beat ht level first c 333 337 u omega
+        (λ d h1 h2. tile 41 d omega h1 h2 ∙ h) s3 in
+      let s5 = rambo-waits-low c0 b0 beat ht level first c 337 end_dot u (omega (hlo))
+        (λ d h1 h2. low2 d h1 (omega (h2, hhi))) s4 in
+      rambo-finish c0 b0 beat level first c end_dot u end_low s5
+      ∙ ap (arrive own (suc end_dot)) (sym (cond_off tiles up u h)))
+
+-- Core theorem 1: whole line / normal pre-render (`end_dot = 340`) and short pre-render (`end_dot = 339`)
+-- from any `first ∈ {1..4}`.
+pub rambo_line_in_joined :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (ht : BeatTiming beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (first end_dot : ℕ) (c : Cart) (w : OnWay) →
+  beat.from ≤ 5 → 1 ≤ first → first < 5 → 339 ≤ end_dot → end_dot ≤ 340 →
+  w.0 ≤ first → RamboHere c0 b0 c → arrive (steps beat) first w ≡ c →
+  dot_levels (steps beat) (line_level tiles sprites) first (suc end_dot - first) c
+    ≡ arrive (steps beat) (suc end_dot) (line_joined (steps beat) first tiles sprites w)
+rambo_line_in_joined c0 b0 beat ht tiles sprites first end_dot c w hfrom h1 h2 hlo hhi hw hc e =
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let a = turn own first false w in
+  let s0 = rambo-first-low c0 b0 beat ht tiles sprites first c w h1 h2 hw hc e in
+  let s257 : RamboStands c0 b0 beat level first c tiles 257 (column_turns own first tiles w) =
+    elim_bool tiles
+      (λ h.
+        let s_hi = rambo-columns-high c0 b0 beat ht tiles sprites first c a hfrom h s0 in
+        subst (λ (x : Bool × OnWay). RamboStands c0 b0 beat level first c x.0 257 x.1)
+          (λ i. (sym h i, sym (cond_on tiles (turn own 5 true a) a h) i)) s_hi)
+      (λ h.
+        let s_lo = rambo-columns-low c0 b0 beat ht tiles sprites first c a 257 h omega omega s0 in
+        subst (λ (x : Bool × OnWay). RamboStands c0 b0 beat level first c x.0 257 x.1)
+          (λ i. (sym h i, sym (cond_off tiles (turn own 5 true a) a h) i)) s_lo) in
+  let s325 = rambo-all-joined c0 b0 beat ht tiles sprites first c 8 0 tiles (column_turns own first tiles w)
+    (omega (hfrom)) refl s257 in
+  rambo-ahead-finish c0 b0 beat ht tiles sprites first c end_dot
+    (joined_sprites own sprites 8 0 tiles (column_turns own first tiles w)) (omega (hfrom)) hlo hhi s325
+
+-- Core theorem 2: late half (dots 257..340) from `LateBeat` (`beat.from = 257`).
+pub rambo_rest_in_joined_from_low :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (hb : LateBeat beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (c : Cart) →
+  RamboHere c0 b0 c →
+  dot_levels (steps beat) (line_level tiles sprites) 257 84 c
+    ≡ arrive (steps beat) 341 (rest_joined_from_low (steps beat) tiles sprites (257, c))
+rambo_rest_in_joined_from_low c0 b0 beat hb tiles sprites c hc =
+  let ht = late-timing beat hb in
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let w0 : OnWay = (257, c) in
+  let w1 = turn own 257 false w0 in
+  let a257 = arrive own 258 w0 in
+  let a257_eq : a257 ≡ own 257 c = next-step own 257 w0 omega ∙ ap (own 257) (own_steps_zero own 257 c) in
+  let a_low = see false a257 in
+  let hk257 : RamboHere c0 b0 a257 = subst (RamboHere c0 b0) (sym a257_eq) ((rambo_watches c0 b0 (past beat)).3 c 257 hc) in
+  let ha_low : RamboAt c0 b0 false a_low =
+    ((record hk257.0 { a12_last = false }, rambo-see-is c0 b0 false a257 hk257, hk257.2, hk257.3), refl,
+     λ bad. absurd (true≢false (sym bad))) in
+  -- Dots 257..260 are all low -> RamboStands at 261 with `w1`.
+  let fl = rambo-flat c0 b0 beat level false 3 258 a_low ha_low.0 (rambo-at-see c0 b0 false a_low ha_low)
+    (λ d h1 h2. r-level-low tiles sprites 32 d (omega (h1)) (omega (h2))) in
+  let dot257 : see (level 257) (own 257 c) ≡ a_low =
+    ap (λ b. see b (own 257 c)) (r-level-low tiles sprites 32 257 omega omega) ∙ ap (see false) (sym a257_eq) in
+  let dots_261 : dot_levels own level 257 4 c ≡ own_steps own 258 3 a_low =
+    dot_levels_suc own level 257 3 c ∙ ap (dot_levels own level 258 3) dot257 ∙ fl.0 in
+  let step_261 : own_steps own 258 4 a_low ≡ own 261 (own_steps own 258 3 a_low) =
+    own_steps_add own 258 3 1 a_low
+    ∙ own_steps_suc own 261 0 (own_steps own 258 3 a_low)
+    ∙ own_steps_zero own 262 (own 261 (own_steps own 258 3 a_low)) in
+  let cl_261 : own_steps own 258 4 a_low ≡ cart_beside (past beat 262 - past beat 258) a_low =
+    clocked_steps (past beat) (past-next-t beat ht) 4 258 a_low in
+  let s261 : RamboStands c0 b0 beat level 257 c false 261 w1 =
+    ( omega, omega
+    , subst (RamboAt c0 b0 false) (sym cl_261)
+        (rambo-at-clocks c0 b0 false (past beat 262 - past beat 258) a_low ha_low)
+    , step_261 ∙ ap (own 261) (sym dots_261)
+    ) in
+  -- Sprite 0 (`i = 0`, `up = false`): from 261 to 265.
+  let sp0_w = cond (sprites 0) (turn own 261 true w1) w1 in
+  let mine0 : (d : ℕ) → 261 ≤ d → d < 265 → level d ≡ sprites 0 =
+    λ d a b. r-level-sprite tiles sprites 0 d omega a b in
+  let s265 : RamboStands c0 b0 beat level 257 c (sprites 0) 265 sp0_w =
+    elim_bool (sprites 0)
+      (λ h.
+        let s_hi = rambo-turns-high c0 b0 beat ht level 257 c false 261 w1 (omega (hb.5))
+          (λ d a b. mine0 d a b ∙ h) s261 in
+        subst (λ (x : Bool × OnWay). RamboStands c0 b0 beat level 257 c x.0 265 x.1)
+          (λ i. (sym h i, sym (cond_on (sprites 0) (turn own 261 true w1) w1 h) i)) s_hi)
+      (λ h.
+        let s_lo = rambo-waits-low c0 b0 beat ht level 257 c 261 265 w1 omega
+          (λ d a b. mine0 d a b ∙ h) s261 in
+        subst (λ (x : Bool × OnWay). RamboStands c0 b0 beat level 257 c x.0 265 x.1)
+          (λ i. (sym h i, sym (cond_off (sprites 0) (turn own 261 true w1) w1 h) i)) s_lo) in
+  -- Sprites 1..7 (`n = 7, i = 1`) from 265 to 325.
+  let s325_7 = rambo-all-joined c0 b0 beat ht tiles sprites 257 c 7 1 (sprites 0) sp0_w (omega (hb.5)) refl s265 in
+  let js_eq : joined_sprites own sprites 7 1 (sprites 0) sp0_w ≡ joined_sprites own sprites 8 0 false w1 =
+    sym (joined_sprites_suc own sprites 7 0 false w1) in
+  let s325 = subst (RamboStands c0 b0 beat level 257 c false 325) js_eq s325_7 in
+  rambo-ahead-finish c0 b0 beat ht tiles sprites 257 c 340
+    (joined_sprites own sprites 8 0 false w1) (omega (hb.5)) omega omega s325
+
+-- Core theorem 3: early half (dots 1..256 plus trailing cycles `≥ past beat 258 - past beat 257`).
+pub rambo_early_over_eq :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (reg : Regular beat)
+  (tiles : Bool) (sprites : ℕ → Bool) (cycles : ℕ) (c1 : Cart) →
+  past beat 258 ≤ cycles → RamboHere c0 b0 c1 →
+  cart_beside (cycles - past beat 257) (dot_levels (steps beat) (line_level tiles sprites) 1 256 c1)
+    ≡ cart_beside (cycles - past beat 257) (arrive (steps beat) 257 (column_turns (steps beat) 1 tiles (1, c1)))
+rambo_early_over_eq c0 b0 beat reg tiles sprites cycles c1 henough hc1 =
+  let ht = reg-timing beat reg in
+  let own = steps beat in
+  let level = line_level tiles sprites in
+  let a = turn own 1 false (1, c1) in
+  let s0 = rambo-first-low c0 b0 beat ht tiles sprites 1 c1 (1, c1) omega omega omega hc1 (own_steps_zero own 1 c1) in
+  elim_bool tiles
+    (λ h.
+      let s257 = rambo-columns-high c0 b0 beat ht tiles sprites 1 c1 a (omega (reg.5)) h s0 in
+      let w_hi = turn own 5 true a in
+      let own257_arr : arrive own 258 w_hi ≡ own 257 (arrive own 257 w_hi) =
+        next-step own 257 w_hi omega in
+      let step257_eq : own 257 (dot_levels own level 1 256 c1) ≡ own 257 (arrive own 257 w_hi) =
+        sym s257.3 ∙ own257_arr in
+      let split_cyc : cycles - past beat 257 ≡ (past beat 258 - past beat 257) + (cycles - past beat 258) =
+        omega (henough, past_next beat reg 257) in
+      let combine : (x : Cart) → cart_beside (cycles - past beat 257) x
+          ≡ cart_beside (cycles - past beat 258) (own 257 x) = λ x.
+        ap (λ n. cart_beside n x) split_cyc
+        ∙ cart_beside_append (past beat 258 - past beat 257) (cycles - past beat 258) x in
+      combine (dot_levels own level 1 256 c1)
+      ∙ ap (cart_beside (cycles - past beat 258)) step257_eq
+      ∙ sym (combine (arrive own 257 w_hi))
+      ∙ ap (λ w. cart_beside (cycles - past beat 257) (arrive own 257 w))
+          (sym (cond_on tiles w_hi a h)))
+    (λ h.
+      let s256 = rambo-columns-low c0 b0 beat ht tiles sprites 1 c1 a 256 h omega omega s0 in
+      let low256 : level 256 ≡ false = r-level-tile tiles sprites 31 256 omega omega (inl omega) ∙ h in
+      let d256 = rambo-finish c0 b0 beat level 1 c1 256 a low256 s256 in
+      ap (cart_beside (cycles - past beat 257)) d256
+      ∙ ap (λ w. cart_beside (cycles - past beat 257) (arrive own 257 w))
+          (sym (cond_off tiles (turn own 5 true a) a h)))
+
+-- ============================================================================
+-- Section 4: High-level theorems for `src/rambo.rt`
+-- ============================================================================
+
+dot-levels-stays-r :
+  (c0 : Cart) (b0 : Paged) (beat : Beat) (lv : ℕ → Bool) (x n : ℕ) (d : Cart) →
+  RamboHere c0 b0 d → RamboHere c0 b0 (dot_levels (steps beat) lv x n d)
+unfolding dot_levels
+dot-levels-stays-r _ _ _ _ _ zero _ hd = hd
+dot-levels-stays-r c0 b0 beat lv x (suc n) d hd =
+  let ok = rambo_watches c0 b0 (past beat) in
+  dot-levels-stays-r c0 b0 beat lv (suc x) n (see (lv x) (steps beat x d))
+    (see_stays (RamboHere c0 b0) (steps beat) ok (lv x) (steps beat x d) (ok.3 d x hd))
+
+begun-one-r : (b : Beat) (tiles : Bool) (c : Cart) → b.from ≡ 1 → begun b tiles c ≡ (1, c)
+begun-one-r b tiles c e = ap (λ n. cond (eqb n 0) (turn (steps b) 0 tiles (n, c)) (n, c)) e
+
+-- 1. Whole visible line on RAMBO-1 (`rambo::whole`).
+pub rambo_line_counted :
+  (b : Beat) → Regular b
+  → (l : Look) (p : Ppu) (c : Cart) (vid new : Video) (last faded : Ppu) (cycles : ℕ)
+  → (hit : Bool) (a1 a2 a3 : Column) (sprites : ℕ → Bool)
+  → IsRambo c → Sees l c
+  → Starts p → b.from ≡ p.dot → p.bg.latch_nt < 256 → Takes p c → GivenPicture p c hit a1 a2 a3
+  → (let q = picture_done hit a1 a2 a3 p in
+      Fetched q c last
+      → ((i : ℕ) → i < 8 → sprite_high q i ≡ sprites i)
+      → Painted p.scanline (line_value p c) vid new
+      → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+      → faded ≡ decay_dots (341 - b.from) last
+      → let k = line_over b (tiles_high q) sprites cycles c in
+        ((faded, k, new) ≡ after_line b cycles (p, c, vid)) × IsRambo k × Sees l k)
+rambo_line_counted b regular l p c vid new last faded cycles hit a1 a2 a3 sprites hr sees starts from
+    latched takes given f same painted h1 h2 decayed =
+  let b0 = hr.0 in
+  let q = picture_done hit a1 a2 a3 p in
+  let tiles = tiles_high q in
+  let own = steps b in
+  let here : Cart → Type 0 = RamboHere c b0 in
+  let ok = rambo_watches c b0 (past b) in
+  let hc : here c = rambo_here c b0 hr.1 hr.2 in
+  let image : show_dots 260 1 p.scanline (line_value p c) vid ≡ new =
+    line_shown p.scanline (line_value p c) vid new.pixels starts.1 h1 h2 painted.0 painted.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym painted.2 i }) in
+  let ends : OnWay → Cart = λ w. arrive own 341 (line_joined own 1 tiles sprites w) in
+  let e = ends (begun b tiles c) in
+  let made : (woven_dot (λ k. own (b.from + k)) (341 - b.from) p c vid ≡ (last, e, new)) × here e =
+    elim (either (eqb b.from 0)) [
+      inl first ↦
+        let zero_from : b.from ≡ 0 = (eqb-eq-true_iff b.from 0).0 first in
+        let dot : p.dot ≡ 0 = sym from ∙ zero_from in
+        let c1 : Cart = see tiles (own 0 c) in
+        let hc1 : here c1 = see_stays here own ok tiles (own 0 c) (ok.3 c 0 hc) in
+        let g =
+          line_between_from_start here own ok p c c vid hc hc takes starts.1 dot latched hit a1 a2 a3 given
+            f.0 f.1 f.2 f.3 f.4 f.5 in
+        let board1 : dot_levels own (line_level tiles (sprite_high q)) 1 340 c1 ≡ e =
+          rambo_line_in_joined c b0 b (reg-timing b regular) tiles (sprite_high q) 1 340 c1 (1, c1)
+            (omega (regular.5)) omega omega omega omega omega hc1 (own_steps_zero own 1 c1)
+          ∙ ap (arrive own 341) (line-same own tiles (sprite_high q) sprites (1, c1) same)
+          ∙ ap ends (sym (begun-zero b tiles c zero_from)) in
+        let count : 341 - b.from ≡ 341 = omega (zero_from) in
+        let place : (k : ℕ) → b.from + k ≡ k = λ k. omega (zero_from) in
+        ( (λ i. woven_dot (λ k. own (place k i)) (count i) p c vid)
+          ∙ g.0 ∙ (λ i. (sym f.6 i, board1 i, image i))
+        , subst here board1 g.1
+        )
+      | inr second ↦
+        let one : b.from ≡ 1 = omega ((eqb-eq-false_iff b.from 0).0 second, regular.5) in
+        let dot : p.dot ≡ 1 = sym from ∙ one in
+        let g =
+          line_between here own ok p c c vid hc hc takes starts.1 dot hit a1 a2 a3 given
+            f.0 f.1 f.2 f.3 f.4 f.5 in
+        let board1 : dot_levels own (line_level tiles (sprite_high q)) 1 340 c ≡ e =
+          rambo_line_in_joined c b0 b (reg-timing b regular) tiles (sprite_high q) 1 340 c (1, c)
+            (omega (regular.5)) omega omega omega omega omega hc (own_steps_zero own 1 c)
+          ∙ ap (arrive own 341) (line-same own tiles (sprite_high q) sprites (1, c) same)
+          ∙ ap ends (sym (begun-one-r b tiles c one)) in
+        let count : 341 - b.from ≡ 340 = omega (one) in
+        let place : (k : ℕ) → b.from + k ≡ 1 + k = λ k. omega (one) in
+        ( (λ i. woven_dot (λ k. own (place k i)) (count i) p c vid)
+          ∙ g.0 ∙ (λ i. (sym f.6 i, board1 i, image i))
+        , subst here board1 g.1
+        )
+    ] in
+  let n = 341 - b.from in
+  let fades : Scene → Scene = λ x. (decay_dots (0 + n) x.0, x.1, x.2) in
+  let end_c : Scene → Scene = λ x. (x.0, cart_beside (cycles - past b 341) x.1, x.2) in
+  let z_add : 0 + n ≡ n = omega in
+  let ticks : woven_tick (λ k. own (b.from + k)) n p c vid ≡ (faded, e, new) =
+    ap (λ (x : Ppu). woven_tick (λ k. own (b.from + k)) n x c vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (λ k. own (b.from + k)) n 0 p c vid (settled_is_idle p starts.4)
+    ∙ ap fades made.0
+    ∙ (λ i. (decay_dots (z_add i) last, e, new))
+    ∙ (λ i. (sym decayed i, e, new)) in
+  let k = line_over b tiles sprites cycles c in
+  let k_plain = mmc3_line_over b tiles sprites cycles c in
+  let k_eq : k ≡ k_plain =
+    cond_off (cart_is_mcacc c) (mcacc_cart (eqb b.from 0) tiles sprites c) k_plain (rambo-not-mcacc c hr) in
+  let hk : here k = subst here (sym k_eq) (rambo_beside_here c b0 e (cycles - past b 341) made.1) in
+  ( (λ i. (faded, k_eq i, new)) ∙ sym (ap end_c ticks)
+  , is_rambo_here c b0 k hk
+  , sees_rambo l c k b0 hr.1 hr.2 hk sees
+  )
+
+-- 2. Early half (dots 0/1 to 256) on RAMBO-1 (`rambo::early`).
+pub rambo_early_counted :
+  (b : Beat) → Regular b
+  → (l : Look) (p : Ppu) (c : Cart) (vid new : Video) (last faded : Ppu) (cycles : ℕ)
+  → (hit : Bool) (a1 a2 a3 : Column)
+  → IsRambo c → Sees l c
+  → Starts p → b.from ≡ p.dot → p.bg.latch_nt < 256 → past b 258 ≤ cycles
+  → Takes p c → GivenPicture p c hit a1 a2 a3
+  → last ≡ picture_done hit a1 a2 a3 p
+  → Part p.scanline 252 (line_value p c) vid new
+  → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+  → faded ≡ decay_dots (257 - b.from) last
+  → let k = early_over b (tiles_high p) cycles c in
+    ((faded, k, new) ≡ after_early b cycles (p, c, vid)) × IsRambo k × Sees l k
+rambo_early_counted b regular l p c vid new last faded cycles hit a1 a2 a3 hr sees starts from
+    latched henough takes given qlast part h1 h2 decayed =
+  let b0 = hr.0 in
+  let q = picture_done hit a1 a2 a3 p in
+  let tiles = tiles_high p in
+  let own = steps b in
+  let here : Cart → Type 0 = RamboHere c b0 in
+  let ok = rambo_watches c b0 (past b) in
+  let hc : here c = rambo_here c b0 hr.1 hr.2 in
+  let image : show_dots 256 1 p.scanline (line_value p c) vid ≡ new =
+    early_shown p.scanline (line_value p c) vid new.pixels starts.1 h1 h2 part.0 part.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym part.2 i }) in
+  let sprites : ℕ → Bool = λ _. false in
+  let k = early_over b tiles cycles c in
+  let k_plain = mmc3_early_over b tiles cycles c in
+  let k_eq : k ≡ k_plain =
+    cond_off (cart_is_mcacc c) (mcacc_early_cart (eqb b.from 0) tiles c) k_plain (rambo-not-mcacc c hr) in
+  let n = 257 - b.from in
+  let fades : Scene → Scene = λ x. (decay_dots (0 + n) x.0, x.1, x.2) in
+  let end_c : Scene → Scene = λ x. (x.0, cart_beside (cycles - past b 257) x.1, x.2) in
+  let dec_q : faded ≡ decay_dots n q = decayed ∙ ap (decay_dots n) qlast in
+  let made : (cart_beside (cycles - past b 257) (woven_dot (λ j. own (b.from + j)) n p c vid).1 ≡ k_plain)
+      × ((woven_dot (λ j. own (b.from + j)) n p c vid).0 ≡ q)
+      × ((woven_dot (λ j. own (b.from + j)) n p c vid).2 ≡ new)
+      × here k_plain =
+    elim (either (eqb b.from 0)) [
+      inl first ↦
+        let zero_from : b.from ≡ 0 = (eqb-eq-true_iff b.from 0).0 first in
+        let dot : p.dot ≡ 0 = sym from ∙ zero_from in
+        let c1 : Cart = see tiles (own 0 c) in
+        let hc1 : here c1 = see_stays here own ok tiles (own 0 c) (ok.3 c 0 hc) in
+        let g = early_between_from_start here own ok sprites p c c vid hc hc takes starts.1 dot latched hit a1 a2 a3 given in
+        let count : n ≡ 257 = omega (zero_from) in
+        let place : (j : ℕ) → b.from + j ≡ j = λ j. omega (zero_from) in
+        let wv : woven_dot (λ j. own (b.from + j)) n p c vid ≡ (q, dot_levels own (line_level tiles sprites) 1 256 c1, new) =
+          (λ i. woven_dot (λ j. own (place j i)) (count i) p c vid) ∙ g.0 ∙ (λ i. (q, dot_levels own (line_level tiles sprites) 1 256 c1, image i)) in
+        let eq_c : cart_beside (cycles - past b 257) (dot_levels own (line_level tiles sprites) 1 256 c1) ≡ k_plain =
+          rambo_early_over_eq c b0 b regular tiles sprites cycles c1 henough hc1
+          ∙ ap (λ w. cart_beside (cycles - past b 257) (arrive own 257 (column_turns own 1 tiles w))) (sym (begun-zero b tiles c zero_from)) in
+        ( ap (λ (x : Scene). cart_beside (cycles - past b 257) x.1) wv ∙ eq_c
+        , ap (λ (x : Scene). x.0) wv
+        , ap (λ (x : Scene). x.2) wv
+        , subst here eq_c (rambo_beside_here c b0 (dot_levels own (line_level tiles sprites) 1 256 c1) (cycles - past b 257) g.1)
+        )
+      | inr second ↦
+        let one : b.from ≡ 1 = omega ((eqb-eq-false_iff b.from 0).0 second, regular.5) in
+        let dot : p.dot ≡ 1 = sym from ∙ one in
+        let g = early_between here own ok sprites p c c vid hc hc takes starts.1 dot hit a1 a2 a3 given in
+        let count : n ≡ 256 = omega (one) in
+        let place : (j : ℕ) → b.from + j ≡ 1 + j = λ j. omega (one) in
+        let wv : woven_dot (λ j. own (b.from + j)) n p c vid ≡ (q, dot_levels own (line_level tiles sprites) 1 256 c, new) =
+          (λ i. woven_dot (λ j. own (place j i)) (count i) p c vid) ∙ g.0 ∙ (λ i. (q, dot_levels own (line_level tiles sprites) 1 256 c, image i)) in
+        let eq_c : cart_beside (cycles - past b 257) (dot_levels own (line_level tiles sprites) 1 256 c) ≡ k_plain =
+          rambo_early_over_eq c b0 b regular tiles sprites cycles c henough hc
+          ∙ ap (λ w. cart_beside (cycles - past b 257) (arrive own 257 (column_turns own 1 tiles w))) (sym (begun-one-r b tiles c one)) in
+        ( ap (λ (x : Scene). cart_beside (cycles - past b 257) x.1) wv ∙ eq_c
+        , ap (λ (x : Scene). x.0) wv
+        , ap (λ (x : Scene). x.2) wv
+        , subst here eq_c (rambo_beside_here c b0 (dot_levels own (line_level tiles sprites) 1 256 c) (cycles - past b 257) g.1)
+        )
+    ] in
+  let t_dot = woven_dot (λ j. own (b.from + j)) n p c vid in
+  let z_add : 0 + n ≡ n = omega in
+  let ticks : woven_tick (λ j. own (b.from + j)) n p c vid ≡ (faded, t_dot.1, new) =
+    ap (λ (x : Ppu). woven_tick (λ j. own (b.from + j)) n x c vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (λ j. own (b.from + j)) n 0 p c vid (settled_is_idle p starts.4)
+    ∙ (λ i. (decay_dots (z_add i) (made.1 i), t_dot.1, made.2 i))
+    ∙ (λ i. (sym dec_q i, t_dot.1, new)) in
+  let hk : here k = subst here (sym k_eq) made.3 in
+  ( (λ i. (faded, (k_eq ∙ sym made.0) i, new)) ∙ sym (ap end_c ticks)
+  , is_rambo_here c b0 k hk
+  , sees_rambo l c k b0 hr.1 hr.2 hk sees
+  )
+
+-- 3. Late half (dots 257 to 340) on RAMBO-1 (`rambo::late`).
+rest-same-r :
+  (own : ℕ → Cart → Cart) (tiles : Bool) (f g : ℕ → Bool) (w : OnWay) → ((i : ℕ) → i < 8 → f i ≡ g i) →
+  rest_joined_from_low own tiles f w ≡ rest_joined_from_low own tiles g w
+rest-same-r own tiles f g w same =
+  let js : (n i : ℕ) (up : Bool) (u : OnWay) → i + n ≡ 8 →
+      joined_sprites own f n i up u ≡ joined_sprites own g n i up u = go in
+  ap (λ (x : OnWay). cond tiles (pulse own 325 337 x) x) (js 8 0 false (turn own 257 false w) refl)
+  where
+    go : (n i : ℕ) (up : Bool) (u : OnWay) → i + n ≡ 8 →
+      joined_sprites own f n i up u ≡ joined_sprites own g n i up u
+    go zero i up u _ = joined_sprites_zero own f i up u ∙ sym (joined_sprites_zero own g i up u)
+    go (suc n) i up u e =
+      let one : f i ≡ g i = same i (omega (e)) in
+      let rises = cond up u (turn own (8 * i + 261) true u) in
+      let falls = cond up (turn own (8 * i + 257) false u) u in
+      joined_sprites_suc own f n i up u
+      ∙ ap (λ (b : Bool). joined_sprites own f n (suc i) b (cond b rises falls)) one
+      ∙ go n (suc i) (g i) (cond (g i) rises falls) (omega (e))
+      ∙ sym (joined_sprites_suc own g n i up u)
+
+pub rambo_late_counted :
+  (b : Beat) → LateBeat b
+  → (l : Look) (p : Ppu) (c : Cart) (vid : Video) (last faded : Ppu) (cycles : ℕ) (sprites : ℕ → Bool)
+  → IsRambo c → Sees l c
+  → LateStarts p → Bytes p c → Wide p → length p.pixel.out ≡ 2 → Fetched p c last
+  → ((i : ℕ) → i < 8 → sprite_high p i ≡ sprites i)
+  → faded ≡ decay_dots 84 last
+  → let k = late_over b (tiles_high p) sprites cycles c in
+    ((faded, k, (last_pixels p vid).1) ≡ after_late b cycles (p, c, vid)) × IsRambo k × Sees l k
+rambo_late_counted b hb l p c vid last faded cycles sprites hr sees starts bytes wide two f same decayed =
+  let b0 = hr.0 in
+  let own = steps b in
+  let tiles = tiles_high p in
+  let here : Cart → Type 0 = RamboHere c b0 in
+  let ok = rambo_watches c b0 (past b) in
+  let hc : here c = rambo_here c b0 hr.1 hr.2 in
+  let row : Row p c = (bytes, wide, starts.3, settled_shows p starts.4) in
+  let g =
+    rest_between here own ok p c c vid hc hc starts.4 starts.2 starts.1 starts.0 starts.5 row two
+      f.0 f.1 f.2 f.3 f.4 f.5 in
+  let e = arrive own 341 (rest_joined_from_low own tiles sprites (257, c)) in
+  let board1 : dot_levels own (line_level tiles (sprite_high p)) 257 84 c ≡ e =
+    rambo_rest_in_joined_from_low c b0 b hb tiles (sprite_high p) c hc
+    ∙ ap (arrive own 341) (rest-same-r own tiles (sprite_high p) sprites (257, c) same) in
+  let shown : Video = (last_pixels p vid).1 in
+  let fades : Scene → Scene = λ x. (decay_dots (0 + 84) x.0, x.1, x.2) in
+  let end_c : Scene → Scene = λ x. (x.0, cart_beside (cycles - past b 341) x.1, x.2) in
+  let ticks : woven_tick (λ k. own (257 + k)) 84 p c vid ≡ (faded, e, shown) =
+    ap (λ (x : Ppu). woven_tick (λ k. own (257 + k)) 84 x c vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (λ k. own (257 + k)) 84 0 p c vid (settled_is_idle p starts.4)
+    ∙ ap fades (g.0 ∙ (λ i. (sym f.6 i, board1 i, shown)))
+    ∙ (λ i. (sym decayed i, e, shown)) in
+  let k = late_over b tiles sprites cycles c in
+  let k_plain = mmc3_late_over b tiles sprites cycles c in
+  let k_eq : k ≡ k_plain =
+    cond_off (cart_is_mcacc c) (mcacc_late_cart tiles sprites c) k_plain (rambo-not-mcacc c hr) in
+  let he : here e = subst here board1 g.1 in
+  let hk : here k = subst here (sym k_eq) (rambo_beside_here c b0 e (cycles - past b 341) he) in
+  ( (λ i. (faded, k_eq i, shown)) ∙ sym (ap end_c ticks)
+  , is_rambo_here c b0 k hk
+  , sees_rambo l c k b0 hr.1 hr.2 hk sees
+  )
+
+-- 4. Pre-render line (from dot 2, 3 or 4, normal or short) on RAMBO-1 (`rambo::pre_step`).
+pub rambo_pre_render_counted :
+  (b : Beat) → PreBeat b →
+  (l : Look) (p : Ppu) (c : Cart) (vid : Video) (out faded : Ppu) (short : Bool) (cycles : ℕ)
+  (sprites : ℕ → Bool) →
+  IsRambo c → Sees l c → PreStarts p → b.from ≡ p.dot → short ≡ skips_last p →
+  Bytes p c → Wide p → p.addr_latch < 256 → p.bg.latch_nt < 256 → p.bg.latch_lo < 256 →
+  PreRun p c short out →
+  ((i : ℕ) → i < 8 → sprite_high p i ≡ sprites i) →
+  faded ≡ decay_dots (cond short 340 341 - b.from) out →
+  let k = pre_line_over b (tiles_high p) sprites short cycles c in
+  ((faded, k, finish_frame_video vid) ≡ after_pre_render b short cycles (p, c, vid))
+    × IsRambo k × Sees l k
+rambo_pre_render_counted b hb l p c vid out faded short cycles sprites hr sees starts from hshort
+    bytes wide ha hnt hlo run same decayed =
+  let b0 = hr.0 in
+  let own = steps b in
+  let end = cond short 340 341 in
+  let end_dot = cond short 339 340 in
+  let end_suc : suc end_dot ≡ end =
+    elim short as (λ s. suc (cond s 339 340) ≡ cond s 340 341) [ true ↦ refl | false ↦ refl ] in
+  let n = end - b.from in
+  let h4 : p.dot ≤ 4 = omega (from, hb.6) in
+  let here : Cart → Type 0 = RamboHere c b0 in
+  let ok = rambo_watches c b0 (past b) in
+  let hc : here c = rambo_here c b0 hr.1 hr.2 in
+  let run_skip : PreRun p c (skips_last p) out = subst (λ s. PreRun p c s out) hshort run in
+  let plain = pre_render_plain here ok.0 p c vid out hc starts bytes wide ha hlo run_skip in
+  let w0 = woven-frame-from here own ok p c c vid hc hc starts.6 starts.3 bytes ha hnt starts.2 starts.0 h4 in
+  let e = arrive own end (line_joined own b.from (tiles_high p) sprites (b.from, c)) in
+  let zero_ : b.from - b.from ≡ 0 = omega in
+  let stands : arrive own b.from (b.from, c) ≡ c =
+    ap (λ m. own_steps own b.from m c) zero_ ∙ own_steps_zero own b.from c in
+  let board_eq : dot_levels own (line_level (tiles_high p) (sprite_high p)) b.from n c ≡ e =
+    ap (λ m. dot_levels own (line_level (tiles_high p) (sprite_high p)) b.from (m - b.from) c) (sym end_suc)
+    ∙ rambo_line_in_joined c b0 b (pre-timing b hb) (tiles_high p) (sprite_high p) b.from end_dot c (b.from, c)
+        (omega (hb.6)) (omega (hb.5)) (omega (hb.6))
+        (cond_holds (λ x. 339 ≤ x) short 339 340 omega omega)
+        (cond_holds (λ x. x ≤ 340) short 339 340 omega omega)
+        omega hc stands
+    ∙ (λ i. arrive own (end_suc i) (line-same-from own b.from (tiles_high p) (sprite_high p) sprites (b.from, c) same i)) in
+  let n_eq : cond (skips_last p) 340 341 - p.dot ≡ n = λ i. cond (sym hshort i) 340 341 - sym from i in
+  let w_from : woven_dot (λ k. own (b.from + k)) n p c vid ≡ (out, e, finish_frame_video vid) =
+    (λ i. woven_dot (λ k. own (from i + k)) (sym n_eq i) p c vid)
+    ∙ w0.0
+    ∙ (λ i. (plain.0 i, (ap (λ (x : ℕ × ℕ). dot_levels own (line_level (tiles_high p) (sprite_high p)) x.0 x.1 c)
+        (λ j. (sym from j, n_eq j)) ∙ board_eq) i, plain.2 i)) in
+  let he : here e =
+    subst here
+      (ap (λ (x : ℕ × ℕ). dot_levels own (line_level (tiles_high p) (sprite_high p)) x.0 x.1 c)
+        (λ j. (sym from j, n_eq j)) ∙ board_eq)
+      w0.2 in
+  let fades : Scene → Scene = λ x. (decay_dots (0 + n) x.0, x.1, x.2) in
+  let end_c : Scene → Scene = λ x. (x.0, cart_beside (cycles - past b end) x.1, x.2) in
+  let z_add : 0 + n ≡ n = omega in
+  let ticks : woven_tick (λ k. own (b.from + k)) n p c vid ≡ (faded, e, finish_frame_video vid) =
+    ap (λ (x : Ppu). woven_tick (λ k. own (b.from + k)) n x c vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (λ k. own (b.from + k)) n 0 p c vid (settled_is_idle p starts.6)
+    ∙ ap fades w_from
+    ∙ (λ i. (decay_dots (z_add i) out, e, finish_frame_video vid))
+    ∙ (λ i. (sym decayed i, e, finish_frame_video vid)) in
+  let k = pre_line_over b (tiles_high p) sprites short cycles c in
+  let k_plain = mmc3_pre_line_over b (tiles_high p) sprites short cycles c in
+  let k_eq : k ≡ k_plain =
+    cond_off (cart_is_mcacc c) (mcacc_cart false (tiles_high p) sprites c) k_plain (rambo-not-mcacc c hr) in
+  let hk : here k = subst here (sym k_eq) (rambo_beside_here c b0 e (cycles - past b end) he) in
+  ( (λ i. (faded, k_eq i, finish_frame_video vid)) ∙ sym (ap end_c ticks)
+  , is_rambo_here c b0 k hk
+  , sees_rambo l c k b0 hr.1 hr.2 hk sees
+  )
+
+-- 5. Deferred line 0 on RAMBO-1 (`rambo::deferred_step`).
+pub rambo_deferred_counted :
+  (b : Beat) → Regular b → (l : Look) (p : Ppu) (c : Cart) (vid new : Video) (last faded : Ppu) (cycles : ℕ)
+  → (hit : Bool) (a1 a2 a3 : Column) (sprites : ℕ → Bool)
+  → IsRambo c → Sees l c → DeferredStarts p → b.from ≡ p.dot → p.addr_latch < 256
+  → Bytes p c → Wide p → length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 → Sized (shots_of p)
+  → let p' = shift_deferred (hit_zero p) p in
+    let q = picture_done hit a1 a2 a3 p' in
+    GivenPicture p' c hit a1 a2 a3
+    → Fetched q c last
+    → ((i : ℕ) → i < 8 → sprite_high q i ≡ sprites i)
+    → Painted 0 (line_value p' c) vid new
+    → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+    → faded ≡ decay_dots (341 - b.from) last
+    → let k = line_over_low b (tiles_high q) sprites cycles c in
+      ((faded, k, set_pixel0 new (pixel_zero p)) ≡ after_line b cycles (p, c, vid)) × IsRambo k × Sees l k
+rambo_deferred_counted b regular l p c vid new last faded cycles hit a1 a2 a3 sprites hr sees ds from
+    hlatch bytes wide h32 h2 sized given f same painted hv1 hv2 decayed =
+  let b0 = hr.0 in
+  let p' = shift_deferred (hit_zero p) p in
+  let q = picture_done hit a1 a2 a3 p' in
+  let own = steps b in
+  let tiles = tiles_high q in
+  let here : Cart → Type 0 = RamboHere c b0 in
+  let ok = rambo_watches c b0 (past b) in
+  let hc : here c = rambo_here c b0 hr.1 hr.2 in
+  let ends : OnWay → Cart = λ w. arrive own 341 (line_joined own 1 tiles sprites w) in
+  let e = ends (begun b false c) in
+  let made =
+    deferred-woven-dots here b regular ok p c e vid new last hit a1 a2 a3 sprites hc ds from hlatch bytes wide
+      h32 h2 sized given f same painted hv1 hv2
+      (λ z0 sp same_sp hc1.
+        rambo_line_in_joined c b0 b (reg-timing b regular) tiles sp 1 340 (see false (own 0 c))
+          (1, see false (own 0 c)) (omega (regular.5)) omega omega omega omega omega hc1
+          (own_steps_zero own 1 (see false (own 0 c)))
+        ∙ ap (arrive own 341) (line-same own tiles sp sprites (1, see false (own 0 c)) same_sp)
+        ∙ ap ends (sym (begun-zero-low b c z0)))
+      (λ one sp same_sp.
+        rambo_line_in_joined c b0 b (reg-timing b regular) tiles sp 1 340 c (1, c)
+          (omega (regular.5)) omega omega omega omega omega hc (own_steps_zero own 1 c)
+        ∙ ap (arrive own 341) (line-same own tiles sp sprites (1, c) same_sp)
+        ∙ ap ends (sym (begun-one-low b c one))) in
+  let n = 341 - b.from in
+  let fades : Scene → Scene = λ x. (decay_dots (0 + n) x.0, x.1, x.2) in
+  let end_c : Scene → Scene = λ x. (x.0, cart_beside (cycles - past b 341) x.1, x.2) in
+  let z_add : 0 + n ≡ n = omega in
+  let ticks : woven_tick (λ j. own (b.from + j)) n p c vid ≡ (faded, e, set_pixel0 new (pixel_zero p)) =
+    ap (λ (x : Ppu). woven_tick (λ j. own (b.from + j)) n x c vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (λ j. own (b.from + j)) n 0 p c vid (settled_is_idle p ds.4)
+    ∙ ap fades made.0
+    ∙ (λ i. (decay_dots (z_add i) last, e, set_pixel0 new (pixel_zero p)))
+    ∙ (λ i. (sym decayed i, e, set_pixel0 new (pixel_zero p))) in
+  let k = line_over_low b tiles sprites cycles c in
+  let k_plain = mmc3_line_over_low b tiles sprites cycles c in
+  let k_eq : k ≡ k_plain =
+    cond_off (cart_is_mcacc c) (mcacc_cart false tiles sprites c) k_plain (rambo-not-mcacc c hr) in
+  let hk : here k = subst here (sym k_eq) (rambo_beside_here c b0 e (cycles - past b 341) made.1) in
+  ( (λ i. (faded, k_eq i, set_pixel0 new (pixel_zero p))) ∙ sym (ap end_c ticks)
+  , is_rambo_here c b0 k hk
+  , sees_rambo l c k b0 hr.1 hr.2 hk sees
+  )
+
+-- 6. Many whole visible lines on RAMBO-1 (`rambo::several`).
+
+board-one-rambo :
+  (c0 c : Cart) (b0 : Paged) (b : Beat) (tiles : Bool) (sprites : ℕ → Bool) (cycles : ℕ) →
+  Regular b → b.from ≡ 0 → RamboHere c0 b0 c →
+  let e = dot_levels (steps b) (line_level tiles sprites) 1 340 (see tiles (steps b 0 c)) in
+  let out = line_over b tiles sprites cycles c in
+  (cart_beside (cycles - past b 341) e ≡ out) × RamboHere c0 b0 out
+board-one-rambo c0 c b0 b tiles sprites cycles reg from hc =
+  let own = steps b in
+  let here : Cart → Type 0 = RamboHere c0 b0 in
+  let ok = rambo_watches c0 b0 (past b) in
+  let c1 = see tiles (own 0 c) in
+  let hc1 : here c1 = see_stays here own ok tiles (own 0 c) (ok.3 c 0 hc) in
+  let e = dot_levels own (line_level tiles sprites) 1 340 c1 in
+  let e_eq : e ≡ arrive own 341 (line_joined own 1 tiles sprites (begun b tiles c)) =
+    rambo_line_in_joined c0 b0 b (reg-timing b reg) tiles sprites 1 340 c1 (1, c1)
+      (omega (reg.5)) omega omega omega omega omega hc1 (own_steps_zero own 1 c1)
+    ∙ ap (λ (w : OnWay). arrive own 341 (line_joined own 1 tiles sprites w)) (sym (begun-zero b tiles c from)) in
+  let not_acc : cart_is_mcacc c ≡ false = rambo-not-mcacc c (is_rambo_here c0 b0 c hc) in
+  let out_eq : cart_beside (cycles - past b 341) e ≡ line_over b tiles sprites cycles c =
+    ap (cart_beside (cycles - past b 341)) e_eq
+    ∙ sym (cond_off (cart_is_mcacc c) (mcacc_cart (eqb b.from 0) tiles sprites c)
+        (mmc3_line_over b tiles sprites cycles c) not_acc) in
+  let he : here e = dot-levels-stays-r c0 b0 b (line_level tiles sprites) 1 340 c1 hc1 in
+  (out_eq, subst here out_eq (rambo_beside_here c0 b0 e (cycles - past b 341) he))
+
+keep-rambo :
+  (r : Region) (w0 : ℕ) (p : Ppu) (c0 : Cart) (b0 : Paged) →
+  0 < w0 → c0.board ≡ Board.Paged b0 → paged_rambo b0 ≡ true →
+  (j : ℕ) → RamboHere c0 b0 (count_lines r w0 p j c0)
+keep-rambo r w0 p c0 b0 _ hb hr zero =
+  subst (RamboHere c0 b0) (sym (count_lines_zero r w0 p c0)) (rambo_here c0 b0 hb hr)
+keep-rambo r w0 p c0 b0 hw0 hb hr (suc j) =
+  let prev = keep-rambo r w0 p c0 b0 hw0 hb hr j in
+  let b = line_beat r w0 j in
+  let reg = line_beat_regular r w0 j hw0 in
+  let step = board-one-rambo c0 (count_lines r w0 p j c0) b0 b (tiles_high p)
+      (sprite_high (evaluated (on_row p j))) (line_cycles r w0 j) reg refl prev in
+  subst (RamboHere c0 b0) (sym (count_lines_suc r w0 p j c0)) step.1
+
+pub rambo_count_lines_keeps :
+  (r : Region) (w0 k : ℕ) (p : Ppu) (l : Look) (c0 : Cart) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → IsRambo c0 → Sees l c0 →
+  let ck = count_lines r w0 p k c0 in
+  IsRambo ck × Sees l ck
+rambo_count_lines_keeps r w0 k p l c0 hw0 _ hr sees =
+  let hc : RamboHere c0 hr.0 (count_lines r w0 p k c0) = keep-rambo r w0 p c0 hr.0 hw0 hr.1 hr.2 k in
+  (is_rambo_here c0 hr.0 (count_lines r w0 p k c0) hc, sees_rambo l c0 (count_lines r w0 p k c0) hr.0 hr.1 hr.2 hc sees)
+
+counted-lines-rambo :
+  (r : Region) (w0 k : ℕ) (p : Ppu) (c0 : Cart) (b0 : Paged) (vid : Video) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → p.scanline + k ≤ 240 →
+  c0.board ≡ Board.Paged b0 → paged_rambo b0 ≡ true →
+  StateAt 0 p c0 p → Bytes p c0 →
+  let t = woven_dot (between r w0) (k * 341) p c0 vid in
+  let s = lines_state k p c0 vid in
+  let ck = count_lines r w0 p k c0 in
+  (t.0 ≡ s.0) × (t.2 ≡ s.1)
+  × (cart_beside (done_at r w0 k - given r w0 (k * 341)) t.1 ≡ ck)
+  × RamboHere c0 b0 ck × StateAt k p c0 s.0
+unfolding lines_state
+counted-lines-rambo r w0 zero p c0 b0 vid hw0 hw0_le _ hb hr st0 _ =
+  let dz : done_at r w0 0 - 0 ≡ 0 = omega (done_at_zero r w0 hw0 hw0_le) in
+  ( ap (λ (x : Ppu × Cart × Video). x.0) (woven_dot_zero (between r w0) p c0 vid)
+  , ap (λ (x : Ppu × Cart × Video). x.2) (woven_dot_zero (between r w0) p c0 vid)
+  , ap (λ (x : Ppu × Cart × Video). cart_beside (done_at r w0 0 - 0) x.1) (woven_dot_zero (between r w0) p c0 vid)
+    ∙ ap (λ (n : ℕ). cart_beside n c0) dz
+    ∙ cart_beside_none c0
+    ∙ sym (count_lines_zero r w0 p c0)
+  , subst (RamboHere c0 b0) (sym (count_lines_zero r w0 p c0)) (rambo_here c0 b0 hb hr)
+  , st0
+  )
+counted-lines-rambo r w0 (suc k) p c0 b0 vid hw0 hw0_le hl hb hr st0 bytes =
+  let ih = counted-lines-rambo r w0 k p c0 b0 vid hw0 hw0_le (omega (hl)) hb hr st0 bytes in
+  let t = woven_dot (between r w0) (k * 341) p c0 vid in
+  let s = lines_state k p c0 vid in
+  let ck = count_lines r w0 p k c0 in
+  let b = line_beat r w0 k in
+  let reg = line_beat_regular r w0 k hw0 in
+  let here : Cart → Type 0 = RamboHere c0 b0 in
+  let ok = rambo_watches c0 b0 (past b) in
+  let hc0 : here c0 = rambo_here c0 b0 hb hr in
+  let answers : Answers here s.0.ciram =
+    subst (Answers here) (sym ih.4.5) (answers-here here ok.0 p c0 hc0 bytes) in
+  let split : suc k * 341 ≡ k * 341 + 341 = omega in
+  let own_k : ℕ → Cart → Cart = λ j. between r w0 (k * 341 + j) in
+  let z0 : k * 341 + 0 ≡ k * 341 = omega in
+  let dot0_cart : own_k 0 t.1 ≡ steps b 0 ck =
+    ap (λ (m : ℕ). between r w0 m t.1) z0
+    ∙ ap (λ (n : ℕ). cart_beside (n - given r w0 (k * 341)) t.1) (due-at-line r w0 k hw0)
+    ∙ ih.2
+    ∙ sym (steps-zero-id r w0 k ck hw0) in
+  let same_step : woven_dot own_k 341 s.0 t.1 s.1 ≡ woven_dot (steps b) 341 s.0 ck s.1 =
+    woven_dot_suc own_k 340 s.0 t.1 s.1
+    ∙ (λ i.
+        let r0 = ppu_dot s.0 (dot0_cart i) s.1 in
+        woven_dot (λ j. between-shift-suc r w0 k j hw0 i) 340 r0.0 r0.1 r0.2)
+    ∙ sym (woven_dot_suc (steps b) 340 s.0 ck s.1) in
+  let one =
+    woven-one-line here (steps b) ok s.0 c0 ck s.1 hc0 ih.3 answers ih.4.0 (omega (ih.4.3, hl)) ih.4.2 ih.4.4 in
+  let all : woven_dot (between r w0) (suc k * 341) p c0 vid
+      ≡ ( (drawn_line (crossed s.0) c0 s.1).0
+        , dot_levels (steps b) (line_level (tiles_high s.0) (sprite_high (evaluated s.0))) 1 340
+            (see (tiles_high s.0) (steps b 0 ck))
+        , (drawn_line (crossed s.0) c0 s.1).1
+        ) =
+    ap (λ (n : ℕ). woven_dot (between r w0) n p c0 vid) split
+    ∙ woven_dot_add (between r w0) (k * 341) 341 p c0 vid
+    ∙ (λ i. woven_dot own_k 341 (ih.0 i) t.1 (ih.1 i))
+    ∙ same_step
+    ∙ one.0 in
+  let th_eq : tiles_high s.0 ≡ tiles_high p = ap (λ (x : ℕ). not (eqb (bit_and x 16) 0)) ih.4.6 in
+  let sp_eq : sprite_high (evaluated s.0) ≡ sprite_high (evaluated (on_row p k)) =
+    let f = found_by s.0 (on_row p k) ih.4.7 ih.4.3 ih.4.6 in
+    λ i n. sprite_high (evaluated_by 0 (f i).1 false (record p { scanline = ih.4.3 i; ctrl_out = ih.4.6 i })) n in
+  let e_eq :
+      dot_levels (steps b) (line_level (tiles_high s.0) (sprite_high (evaluated s.0))) 1 340
+        (see (tiles_high s.0) (steps b 0 ck))
+      ≡ dot_levels (steps b) (line_level (tiles_high p) (sprite_high (evaluated (on_row p k)))) 1 340
+          (see (tiles_high p) (steps b 0 ck)) =
+    λ i. dot_levels (steps b) (line_level (th_eq i) (sp_eq i)) 1 340 (see (th_eq i) (steps b 0 ck)) in
+  let bd = board-one-rambo c0 ck b0 b (tiles_high p) (sprite_high (evaluated (on_row p k)))
+      (line_cycles r w0 k) reg refl ih.3 in
+  let suc_s = lines-state-suc k p c0 vid in
+  let suc_c = sym (count_lines_suc r w0 p k c0) in
+  ( (λ i. (all i).0) ∙ (λ i. (suc_s i).0)
+  , (λ i. (all i).2) ∙ (λ i. (suc_s i).1)
+  , (λ i. cart_beside (tail-cycles-eq r w0 k hw0 i) ((all i).1))
+    ∙ ap (cart_beside (line_cycles r w0 k - past b 341)) e_eq
+    ∙ bd.0
+    ∙ suc_c
+  , subst here suc_c bd.1
+  , subst (StateAt (suc k) p c0) (λ i. (suc_s i).0) (state-at-next k p c0 s.1 s.0 ih.4)
+  )
+
+pub rambo_several_lines_picture :
+  {nes1 : Nes} {p_drawn p_new : Ppu} {vid_new : Video} {lines_arg over dots_arg : ℕ}
+  (nes nes_new : Nes) (out out_new : Output) (l : Look) (more left : ℕ) →
+  0 < left → 0 < more → nes.ppu.scanline + more < 240 → nes.ppu.dot ≡ 0 →
+  nes.ppu.bg.latch_nt < 256 →
+  0 < nes.clock.ppu_wait → nes.clock.ppu_wait ≤ (timing_spec nes.region).cpu_div →
+  nes.clock.ppu_wait + (more + 1) * 341 * ppu_div nes.region
+    ≤ left * (timing_spec nes.region).cpu_div + ppu_div nes.region →
+  IsRambo nes.cart → Sees l nes.cart → Starts nes.ppu → TakesMany nes.ppu nes.cart →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  lines_arg ≡ more + 1 →
+  dots_arg ≡ 341 * (more + 1) →
+  over ≡ done_at nes.region nes.clock.ppu_wait lines_arg →
+  nes1 ≡ record nes {
+    cart = count_lines nes.region nes.clock.ppu_wait nes.ppu lines_arg nes.cart;
+    clock = record nes.clock { ppu_wait = wait_at nes.region nes.clock.ppu_wait lines_arg };
+  } →
+  (p_drawn, vid_new) ≡ lines_and_one more (crossed nes1.ppu) nes1.cart out.video →
+  p_new ≡ decay_dots dots_arg p_drawn →
+  nes_new ≡ record nes1 { ppu = p_new } →
+  out_new ≡ record out { video = vid_new } →
+  picture (left - over) (nes_new, out_new) ≡ picture left (nes, out)
+unfolding lines_state
+rambo_several_lines_picture {nes1} {p_drawn} {p_new} {vid_new} {lines_arg} {over} {dots_arg}
+    nes nes_new out out_new l more left
+    hleft hmore hinside hdot hlatch hw0 hw0_le hfits hr sees starts takes chip_c cnt_c
+    hlines hdots hover hnes1 hdrawn hdec hnes_new hout_new =
+  let r = nes.region in
+  let w0 = nes.clock.ppu_wait in
+  let p = nes.ppu in
+  let c0 = nes.cart in
+  let b0 = hr.0 in
+  let vid = out.video in
+  let lines_n = suc more in
+  let lines_eq : lines_arg ≡ lines_n = omega (hlines) in
+  let dots_n = lines_n * 341 in
+  let dots_eq : dots_arg ≡ dots_n = omega (hdots) in
+  let h = takes.0 in
+  let start : Starting p c0 =
+    (start_is_ready p h.2 h.0 h.1 h.4 h.5, h.3, (takes.1, h.6.0, h.6.1, h.6.2, h.6.3), hdot, takes.3) in
+  let st0 : StateAt 0 p c0 p =
+    (start.0, start_going p c0 start, hdot, omega, hlatch, refl, refl, refl, refl, refl) in
+  let bytes : Bytes p c0 = h.3.0 in
+  let c_new = count_lines r w0 p lines_n c0 in
+  let over_n = done_at r w0 lines_n in
+  let w_new = wait_at r w0 lines_n in
+  let nes1_ppu : nes1.ppu ≡ p = ap (λ (x : Nes). x.ppu) hnes1 in
+  let nes1_cart : nes1.cart ≡ c_new =
+    ap (λ (x : Nes). x.cart) hnes1 ∙ ap (λ (k : ℕ). count_lines r w0 p k c0) lines_eq in
+  let wv = counted-lines-rambo r w0 lines_n p c0 b0 vid hw0 hw0_le (omega (hinside)) hr.1 hr.2 st0 bytes in
+  let same_c : (p_drawn, vid_new) ≡ lines_and_one more (crossed p) c0 vid =
+    hdrawn
+    ∙ (λ i. lines_and_one more (crossed (nes1_ppu i)) (nes1_cart i) vid)
+    ∙ lines_and_one_alike (RamboHere c0 b0) (rambo_is_plain c0 b0) more (crossed p) c_new c0 vid wv.3
+        (rambo_here c0 b0 hr.1 hr.2) in
+  let t_dot = woven_dot (between r w0) dots_n p c0 vid in
+  let t_tick = woven_tick (between r w0) dots_n p c0 vid in
+  let ticks_eq : t_tick ≡ (decay_dots (0 + dots_n) t_dot.0, t_dot.1, t_dot.2) =
+    ap (λ (x : Ppu). woven_tick (between r w0) dots_n x c0 vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (between r w0) dots_n 0 p c0 vid (settled_is_idle p starts.4) in
+  let z_add : dots_n ≡ 0 + dots_n = omega in
+  let p_eq : p_new ≡ t_tick.0 =
+    hdec
+    ∙ (λ i. decay_dots (dots_eq i) (same_c i).0)
+    ∙ ap (decay_dots dots_n) (sym wv.0)
+    ∙ ap (λ (k : ℕ). decay_dots k t_dot.0) z_add
+    ∙ sym (ap (λ (x : Ppu × Cart × Video). x.0) ticks_eq) in
+  let v_eq : vid_new ≡ t_tick.2 =
+    (λ i. (same_c i).1) ∙ sym wv.1 ∙ sym (ap (λ (x : Ppu × Cart × Video). x.2) ticks_eq) in
+  let c_eq : c_new ≡ cart_beside (over_n - given r w0 dots_n) t_tick.1 =
+    sym wv.2
+    ∙ ap (cart_beside (over_n - given r w0 dots_n)) (sym (ap (λ (x : Ppu × Cart × Video). x.1) ticks_eq)) in
+  let dk = decay-keeps-counts dots_arg p_drawn in
+  let f_eq : p_new.frame ≡ p.frame =
+    ap (λ (x : Ppu). x.frame) hdec ∙ dk.0 ∙ (λ i. (same_c i).0.frame) ∙ wv.4.8 in
+  let vb_eq : p_new.vblanks ≡ p.vblanks =
+    ap (λ (x : Ppu). x.vblanks) hdec ∙ dk.1 ∙ (λ i. (same_c i).0.vblanks) ∙ wv.4.9 in
+  let cnt_f : nes.counters.frames ≡ counted_on nes.counters.frames p.frame p_new.frame =
+    sym (ap (counted_on nes.counters.frames p.frame) f_eq ∙ counted-none nes.counters.frames p.frame cnt_c.0) in
+  let cnt_v : nes.counters.vblanks ≡ counted_on nes.counters.vblanks p.vblanks p_new.vblanks =
+    sym (ap (counted_on nes.counters.vblanks p.vblanks) vb_eq ∙ counted-none nes.counters.vblanks p.vblanks cnt_c.1) in
+  let more_suc : more + 1 ≡ lines_n = omega in
+  let fits1 : w0 + dots_n * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r =
+    subst (λ (k : ℕ). w0 + k * 341 * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r) more_suc hfits in
+  let bnds = done-at-bounds r w0 lines_n left hw0 omega fits1 in
+  let skips = woven_skips dots_n over_n left (nes, out) chip_c cnt_c hleft fits1 bnds.0 bnds.1 bnds.2 in
+  let over_eq : over ≡ over_n = hover ∙ ap (done_at r w0) lines_eq in
+  let state_eq :
+      (nes_new, out_new)
+      ≡ after_dots nes out (w0 + dots_n * ppu_div r - over_n * (timing_spec r).cpu_div)
+          (t_tick.0, cart_beside (over_n - given r w0 dots_n) t_tick.1, t_tick.2) =
+    (λ i. (hnes_new i, hout_new i))
+    ∙ ap (λ (x : Nes). (record x { ppu = p_new }, record out { video = vid_new })) hnes1
+    ∙ (λ i.
+      ( record nes {
+          ppu = p_new;
+          cart = count_lines r w0 p (lines_eq i) c0;
+          clock = record nes.clock { ppu_wait = wait_at r w0 (lines_eq i) };
+          counters = record nes.counters { frames = cnt_f i; vblanks = cnt_v i };
+        }
+      , record out { video = vid_new }
+      ))
+    ∙ (λ i. after_dots nes out w_new (p_eq i, c_eq i, v_eq i)) in
+  (λ i. picture (left - over_eq i) (state_eq i))
+  ∙ sym skips
