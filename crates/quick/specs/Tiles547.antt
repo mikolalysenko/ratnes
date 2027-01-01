@@ -1,0 +1,370 @@
+-- Tiles and sprite rows on a VRC5 (mapper 547, `src/tiles547.rt`).
+--
+-- The chip watches reads on the PPU bus (`phase`, `last`, `bank`) to tell background tiles from
+-- sprites. Starting from `phase = 0`, the four reads of a background tile whose name is not in the
+-- attribute range (`v & 0x03C0 != 0x03C0`) step `phase` through `1 -> 2 -> 3 -> 0` and leave `last`
+-- at `nt_addr v` and `bank` at the QTRAM byte for that nametable position (`vrc5_tile_in_turns`).
+-- For a sprite whose two nametable reads hit the same address (`first == name`), `phase` steps
+-- `0 -> 1 -> 1 -> 0 -> 0` and both pattern bytes come from the plain CHR-RAM bank (`vrc5_sprite_in_turns`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+-- - https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Addressing use bank_offset, ciram_index, read_chr
+from Rattle.cart.specs.Cart use cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Vrc5 use
+  vrc5_arrangement, vrc5_plain_page, vrc5_ppu_read, vrc5_ppu_read_step, vrc5_read_picture, vrc5_reg
+from Rattle.cart.types use Board, Cart, board-vrc5-Vrc5 as Vrc5
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Choice use and_false, elim_bool, eqb_no, eqb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Columns use Column, fetched, fits_bus
+from Rattle.ppu.specs.Loads use entry_of, sprite_addr
+from Rattle.ppu.specs.Plain use first_read
+from Rattle.ppu.specs.Varied use column_from, sight, sprite_fetch
+from Rattle.ppu.types use Ppu
+from Rattle.quick.specs.Columns use name_sum
+from Rattle.quick.specs.Gather use column_got, held_v, sprite_got
+from Rattle.quick.specs.TilesMmc5 use colours_at, first_at, names_at, rows_at, tile_row
+from RattleGenerated.Prelude use
+  Bool, List, [], bit_and, cond, eqb, false, length, ltb, not, refl, true, ◌&&◌, ◌≡◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero, bit_and_run
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or
+from native.Nat use mod-eq_of_lt
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What the code finds
+-- ============================================================================
+
+-- A byte of a row in 8 KiB of pattern RAM, in bank 0 or 1: `more` is 0 or 8.
+abbrev pub vrc5_ram_byte : List ℕ → (bank at more : ℕ) → ℕ
+vrc5_ram_byte chr_ram bank at more = get_or chr_ram (bank * 4096 + bit_and at 4095 + more) 0
+
+abbrev pub vrc5_name : Vrc5 → (ciram : List ℕ) → (addr : ℕ) → ℕ
+vrc5_name b ciram addr = get_or ciram (ciram_index (vrc5_arrangement b) addr) 0
+
+abbrev pub vrc5_tile_board : Vrc5 → (vram : List ℕ) → (v : ℕ) → Vrc5
+vrc5_tile_board b vram v =
+  let a = nt_addr v in
+  record b { phase = 0; last = a; bank = get_or vram (ciram_index (vrc5_arrangement b) a) 0 }
+
+abbrev pub vrc5_tile_answers : Vrc5 → (v ctrl : ℕ) → (chr chr_ram vram ciram : List ℕ) → Column
+vrc5_tile_answers b v ctrl chr chr_ram vram ciram =
+  let b1 = vrc5_tile_board b vram v in
+  let name = vrc5_name b ciram (nt_addr v) in
+  let attr = vrc5_name b ciram (at_addr v) in
+  let at = tile_row v ctrl name in
+  let lo = cond (not (eqb (bit_and b1.bank 64) 0))
+    (vrc5_read_picture b1 chr at)
+    (vrc5_ram_byte chr_ram (bit_and b1.bank 1) at 0) in
+  let hi = cond (not (eqb (bit_and b1.bank 64) 0))
+    (vrc5_read_picture b1 chr (at + 8))
+    (vrc5_ram_byte chr_ram (bit_and b1.bank 1) at 8) in
+  (name, attr, lo, hi)
+
+abbrev pub vrc5_tile_step : Vrc5 → (v ctrl : ℕ) → (chr chr_ram vram ciram : List ℕ) → (Column × Vrc5)
+vrc5_tile_step b v ctrl chr chr_ram vram ciram =
+  (vrc5_tile_answers b v ctrl chr chr_ram vram ciram, vrc5_tile_board b vram v)
+
+abbrev pub vrc5_row_byte : (at more : ℕ) → Cart → ℕ
+vrc5_row_byte at more c =
+  elim c.board [
+    Board.Vrc5 b ↦ vrc5_ram_byte c.chr_ram (bit_and (vrc5_plain_page b at) 1) at more
+    | _ ↦ 0
+  ]
+
+abbrev pub vrc5_row_cart : (name : ℕ) → Cart → Cart
+vrc5_row_cart name c =
+  elim c.board [
+    Board.Vrc5 b ↦
+      record c {
+        board = Board.Vrc5 (record b {
+          phase = 0;
+          last = name;
+          bank = get_or c.vram (ciram_index (vrc5_arrangement b) name) 0;
+        })
+      }
+    | _ ↦ c
+  ]
+
+-- ---- When it is so ----
+
+abbrev pub Ready547 : Cart → Type 0
+Ready547 c =
+  (b : Vrc5) × (c.board ≡ Board.Vrc5 b) × (b.phase ≡ 0) × (2048 ≤ length c.vram) × (length c.chr_ram ≡ 8192)
+
+-- ============================================================================
+-- Pattern RAM and bit helpers
+-- ============================================================================
+
+pub ram_row_in : (bank at : ℕ) → bank ≤ 1 → at % 16 < 8 → bank * 4096 + bit_and at 4095 + 8 < 8192
+ram_row_in bank at hb h =
+  let lo : bit_and at 4095 ≡ at % 4096 = bit_and-two-pow-sub-one 12 at in
+  omega (hb, h, lo)
+
+ram_read_at :
+  (chr_ram : List ℕ) (bank at : ℕ) → length chr_ram ≡ 8192 → bank ≤ 1 →
+  read_chr [] chr_ram 4096 bank at ≡ get_or chr_ram (bank * 4096 + bit_and at 4095) 0
+ram_read_at chr_ram bank at hlen hb =
+  let b_mod : bank % 2 ≡ bank = omega (hb) in
+  let lo : bit_and at 4095 ≡ at % 4096 = bit_and-two-pow-sub-one 12 at in
+  let fits : bank * 4096 + bit_and at 4095 < 8192 = omega (hb, lo) in
+  let off : (bank % 2 * 4096 + bit_and at 4095) % 8192 ≡ bank * 4096 + bit_and at 4095 =
+    ap (λ (q : ℕ). (q * 4096 + bit_and at 4095) % 8192) b_mod ∙ mod-eq_of_lt fits in
+  ap (λ (n : ℕ). cond (eqb n 0) (bit_and at 255) (get_or chr_ram (bank_offset n 4096 bank at) 0)) hlen
+  ∙ ap (λ (idx : ℕ). get_or chr_ram idx 0) off
+
+ram_read_lo :
+  (chr_ram : List ℕ) (bank at : ℕ) → length chr_ram ≡ 8192 → bank ≤ 1 →
+  read_chr [] chr_ram 4096 bank at ≡ vrc5_ram_byte chr_ram bank at 0
+ram_read_lo chr_ram bank at hlen hb =
+  ram_read_at chr_ram bank at hlen hb ∙ ap (λ (idx : ℕ). get_or chr_ram idx 0) omega
+
+ram_read_hi :
+  (chr_ram : List ℕ) (bank at : ℕ) → length chr_ram ≡ 8192 → bank ≤ 1 → at % 16 < 8 →
+  read_chr [] chr_ram 4096 bank (at + 8) ≡ vrc5_ram_byte chr_ram bank at 8
+ram_read_hi chr_ram bank at hlen hb h =
+  let lo0 : bit_and at 4095 ≡ at % 4096 = bit_and-two-pow-sub-one 12 at in
+  let lo8 : bit_and (at + 8) 4095 ≡ (at + 8) % 4096 = bit_and-two-pow-sub-one 12 (at + 8) in
+  let sum : bank * 4096 + bit_and (at + 8) 4095 ≡ bank * 4096 + bit_and at 4095 + 8 = omega (lo0, lo8, h) in
+  ram_read_at chr_ram bank (at + 8) hlen hb ∙ ap (λ (idx : ℕ). get_or chr_ram idx 0) sum
+
+pub bit_one_le : (x : ℕ) → bit_and x 1 ≤ 1
+bit_one_le x = omega (bit_and-two-pow-sub-one 1 x)
+
+plain_page_bit : (b : Vrc5) (at : ℕ) → bit_and (vrc5_plain_page b at) 1 ≡ vrc5_plain_page b at
+plain_page_bit b at =
+  let r : bit_and (vrc5_reg b 5) 1 < 2 = omega (bit_and-two-pow-sub-one 1 (vrc5_reg b 5)) in
+  let once : bit_and (bit_and (vrc5_reg b 5) 1) 1 ≡ bit_and (vrc5_reg b 5) 1 =
+    bit_and-two-pow-sub-one 1 (bit_and (vrc5_reg b 5) 1) ∙ omega (r) in
+  elim (ltb at 4096) as (λ (t : Bool).
+      bit_and (cond t (bit_and (vrc5_reg b 5) 1) 1) 1 ≡ cond t (bit_and (vrc5_reg b 5) 1) 1) [
+    true ↦ once
+    | false ↦ refl
+  ]
+
+plain_page_small : (b : Vrc5) (at : ℕ) → vrc5_plain_page b at ≤ 1
+plain_page_small b at =
+  let r : bit_and (vrc5_reg b 5) 1 ≤ 1 = bit_one_le (vrc5_reg b 5) in
+  elim (ltb at 4096) as (λ (t : Bool). cond t (bit_and (vrc5_reg b 5) 1) 1 ≤ 1) [
+    true ↦ r
+    | false ↦ omega
+  ]
+
+plain_page_beside : (b : Vrc5) (at : ℕ) → at % 16 < 8 → vrc5_plain_page b (at + 8) ≡ vrc5_plain_page b at
+plain_page_beside b at h =
+  let half : ltb (at + 8) 4096 ≡ ltb at 4096 =
+    elim_bool (ltb at 4096)
+      (λ e. ltb_yes (at + 8) 4096 (omega ((ltb-eq-true_iff at 4096).0 e, h)) ∙ sym e)
+      (λ e. ltb_no (at + 8) 4096 (omega ((ltb-eq-false_iff at 4096).0 e)) ∙ sym e) in
+  λ i. cond (half i) (bit_and (vrc5_reg b 5) 1) 1
+
+nt_not_at : (v : ℕ) → bit_and v 960 ≢ 960 → at_addr v ≢ nt_addr v
+nt_not_at v h =
+  let c = colours_at v in
+  let n_mask : bit_and (nt_addr v) 960 ≡ bit_and v 960 =
+    omega (name_sum v, bit_and_run (nt_addr v) 960, bit_and-zero (nt_addr v), bit_and_run v 960, bit_and-zero v) in
+  λ e. h (sym n_mask ∙ ap (λ (x : ℕ). bit_and x 960) (sym e) ∙ c.2)
+
+-- ============================================================================
+-- Reading on a VRC5
+-- ============================================================================
+
+abbrev onto : Cart → Vrc5 → Cart
+onto c b = record c { board = Board.Vrc5 b }
+
+twice_nat : (t : Bool) (x : ℕ) → cond t x x ≡ x
+twice_nat true _ = refl
+twice_nat false _ = refl
+
+read_val_is :
+  (c : Cart) (b : Vrc5) (a : ℕ) (ciram : List ℕ) → a < 16384 →
+  cart_ppu_read_val (onto c b) a ciram ≡ vrc5_ppu_read b c.rom.chr c.chr_ram ciram a
+read_val_is c b a ciram low =
+  let bus : bit_and a 16383 ≡ a = fits_bus a low in
+  twice_nat (ltb (bit_and a 16383) 8192) (vrc5_ppu_read b c.rom.chr c.chr_ram ciram (bit_and a 16383))
+  ∙ ap (vrc5_ppu_read b c.rom.chr c.chr_ram ciram) bus
+
+-- ============================================================================
+-- A background tile
+-- ============================================================================
+
+tile_onto_vrc5 :
+  (v ctrl : ℕ) (ciram : List ℕ) (c : Cart) (b : Vrc5) →
+  b.phase ≡ 0 → length c.chr_ram ≡ 8192 → bit_and v 960 ≢ 960 →
+  vrc5_name b ciram (nt_addr v) < 256 →
+  let r = vrc5_tile_step b v ctrl c.rom.chr c.chr_ram c.vram ciram in
+  (r.0, onto c r.1) ≡ column_from v ctrl ciram (onto c b)
+tile_onto_vrc5 v ctrl ciram c b ph0 hchr hnot small =
+  let a1 : ℕ = nt_addr v in
+  let a2 : ℕ = at_addr v in
+  let name : ℕ = vrc5_name b ciram a1 in
+  let attr : ℕ = vrc5_name b ciram a2 in
+  let at : ℕ = tile_row v ctrl name in
+  let bank : ℕ = get_or c.vram (ciram_index (vrc5_arrangement b) a1) 0 in
+  let b1 : Vrc5 = record b { phase = 1; last = a1; bank = bank } in
+  let b2 : Vrc5 = record b { phase = 2; last = a1; bank = bank } in
+  let b3 : Vrc5 = record b { phase = 3; last = a1; bank = bank } in
+  let b4 : Vrc5 = record b { phase = 0; last = a1; bank = bank } in
+  let r1 = names_at v in
+  let r2 = colours_at v in
+  let r3 = rows_at v ctrl name small in
+  let low8 : at + 8 < 8192 = omega (r3.0, r3.1) in
+  let hi1 : ltb a1 8192 ≡ false = ltb_no a1 8192 r1.0 in
+  let hi2 : ltb a2 8192 ≡ false = ltb_no a2 8192 r2.0 in
+  let lo3 : ltb at 8192 ≡ true = ltb_yes at 8192 r3.0 in
+  let lo4 : ltb (at + 8) 8192 ≡ true = ltb_yes (at + 8) 8192 low8 in
+  let bus3 : bit_and at 16383 ≡ at = fits_bus at (omega (r3.0)) in
+  let bus4 : bit_and ((at + 8) % 65536) 16383 ≡ at + 8 =
+    ap (λ (y : ℕ). bit_and y 16383) (omega (low8)) ∙ fits_bus (at + 8) (omega (low8)) in
+  let pic : Bool = not (eqb (bit_and bank 64) 0) in
+  let lo : ℕ = cond pic (vrc5_read_picture b4 c.rom.chr at) (vrc5_ram_byte c.chr_ram (bit_and bank 1) at 0) in
+  let hi : ℕ = cond pic (vrc5_read_picture b4 c.rom.chr (at + 8)) (vrc5_ram_byte c.chr_ram (bit_and bank 1) at 8) in
+  let p0 : eqb b.phase 1 ≡ false = eqb_no b.phase 1 (λ e. omega (e, ph0)) in
+  let ne : eqb a2 a1 ≡ false = eqb_no a2 a1 (nt_not_at v hnot) in
+  let at_mask : eqb (bit_and a2 960) 960 ≡ true = eqb_yes (bit_and a2 960) 960 r2.2 in
+  let v1 : cart_ppu_read_val (onto c b) a1 ciram ≡ name =
+    read_val_is c b a1 ciram (omega (r1.1)) ∙ rw hi1 refl in
+  let s1 : cart_ppu_read_state (onto c b) a1 ≡ onto c b1 =
+    ap (onto c) (rw (hi1, p0) refl) in
+  let v2 : cart_ppu_read_val (onto c b1) a2 ciram ≡ attr =
+    read_val_is c b1 a2 ciram (omega (r2.1)) ∙ rw hi2 refl in
+  let s2 : cart_ppu_read_state (onto c b1) a2 ≡ onto c b2 =
+    ap (onto c) (rw (hi2, ne, at_mask) refl) in
+  let v3 : cart_ppu_read_val (onto c b2) at ciram ≡ lo =
+    read_val_is c b2 at ciram (omega (r3.0))
+    ∙ rw lo3 (ap (cond pic (vrc5_read_picture b4 c.rom.chr at))
+        (ram_read_lo c.chr_ram (bit_and bank 1) at hchr (bit_one_le bank))) in
+  let s3 : cart_ppu_read_state (onto c b2) at ≡ onto c b3 =
+    ap (onto c) (rw lo3 refl) in
+  let v4 : cart_ppu_read_val (onto c b3) (at + 8) ciram ≡ hi =
+    read_val_is c b3 (at + 8) ciram (omega (low8))
+    ∙ rw lo4 (ap (cond pic (vrc5_read_picture b4 c.rom.chr (at + 8)))
+        (ram_read_hi c.chr_ram (bit_and bank 1) at hchr (bit_one_le bank) r3.1)) in
+  let s4 : cart_ppu_read_state (onto c b3) (at + 8) ≡ onto c b4 =
+    ap (onto c) (rw lo4 refl) in
+  let g1 : (name, onto c b1) ≡ fetched a1 ciram (onto c b) = λ i. (sym v1 i, sym s1 i) in
+  let g2 : (attr, onto c b2) ≡ fetched a2 ciram (onto c b1) = λ i. (sym v2 i, sym s2 i) in
+  let g3 : (lo, onto c b3) ≡ fetched (bit_and at 16383) ciram (onto c b2) =
+    (λ i. (sym v3 i, sym s3 i)) ∙ (λ i. fetched (sym bus3 i) ciram (onto c b2)) in
+  let g4 : (hi, onto c b4) ≡ fetched (bit_and ((at + 8) % 65536) 16383) ciram (onto c b3) =
+    (λ i. (sym v4 i, sym s4 i)) ∙ (λ i. fetched (sym bus4 i) ciram (onto c b3)) in
+  column_got v ctrl ciram (onto c b) (onto c b1) (onto c b2) (onto c b3) (onto c b4)
+    name attr at lo hi g1 g2 refl g3 g4
+
+pub vrc5_tile_in_turns :
+  (v ctrl : ℕ) (ciram : List ℕ) (c : Cart) (b : Vrc5) →
+  c.board ≡ Board.Vrc5 b → b.phase ≡ 0 → length c.chr_ram ≡ 8192 → bit_and v 960 ≢ 960 →
+  vrc5_name b ciram (nt_addr v) < 256 →
+  let r = vrc5_tile_step b v ctrl c.rom.chr c.chr_ram c.vram ciram in
+  (r.0, record c { board = Board.Vrc5 r.1 }) ≡ column_from v ctrl ciram c
+vrc5_tile_in_turns v ctrl ciram c b hb ph0 hchr hnot small =
+  let is : c ≡ onto c b = λ i. record c { board = hb i } in
+  tile_onto_vrc5 v ctrl ciram c b ph0 hchr hnot small ∙ ap (column_from v ctrl ciram) (sym is)
+
+-- ============================================================================
+-- A sprite row
+-- ============================================================================
+
+sprite_onto_vrc5 :
+  (v i at : ℕ) (q : Ppu) (c : Cart) (b : Vrc5) →
+  at ≡ sprite_addr q (entry_of q i) →
+  b.phase ≡ 0 → length c.chr_ram ≡ 8192 →
+  first_read (held_v q.v v i) v ≡ nt_addr v →
+  at < 8192 → at % 16 < 8 →
+  let r = sprite_fetch v q.v (sight q) i (onto c b) in
+  (vrc5_ram_byte c.chr_ram (bit_and (vrc5_plain_page b at) 1) at 0 ≡ r.0.1)
+  × (vrc5_ram_byte c.chr_ram (bit_and (vrc5_plain_page b at) 1) at 8 ≡ r.0.2)
+  × (onto c (record b {
+       phase = 0;
+       last = nt_addr v;
+       bank = get_or c.vram (ciram_index (vrc5_arrangement b) (nt_addr v)) 0;
+     }) ≡ r.1)
+sprite_onto_vrc5 v i at q c b place ph0 hchr same low small =
+  let ciram : List ℕ = q.ciram in
+  let u : ℕ = held_v q.v v i in
+  let a1 : ℕ = first_read u v in
+  let a2 : ℕ = nt_addr v in
+  let r1 = first_at u v in
+  let r2 = names_at v in
+  let low8 : at + 8 < 8192 = omega (low, small) in
+  let hi1 : ltb a1 8192 ≡ false = ltb_no a1 8192 r1.0 in
+  let hi2 : ltb a2 8192 ≡ false = ltb_no a2 8192 r2.0 in
+  let lo3 : ltb at 8192 ≡ true = ltb_yes at 8192 low in
+  let lo4 : ltb (at + 8) 8192 ≡ true = ltb_yes (at + 8) 8192 low8 in
+  let bus1 : bit_and a1 16383 ≡ a1 = fits_bus a1 (omega (r1.1)) in
+  let bus3 : bit_and at 16383 ≡ at = fits_bus at (omega (low)) in
+  let bus4 : bit_and (at + 8) 16383 ≡ at + 8 = fits_bus (at + 8) (omega (low8)) in
+  let b1 : Vrc5 = record b {
+    phase = 1;
+    last = a1;
+    bank = get_or c.vram (ciram_index (vrc5_arrangement b) a1) 0;
+  } in
+  let b2 : Vrc5 = record b {
+    phase = 1;
+    last = a2;
+    bank = get_or c.vram (ciram_index (vrc5_arrangement b) a2) 0;
+  } in
+  let b3 : Vrc5 = record b {
+    phase = 0;
+    last = a2;
+    bank = get_or c.vram (ciram_index (vrc5_arrangement b) a2) 0;
+  } in
+  let p0 : eqb b.phase 1 ≡ false = eqb_no b.phase 1 (λ e. omega (e, ph0)) in
+  let eq12 : eqb a2 a1 ≡ true = eqb_yes a2 a1 (sym same) in
+  let pg : ℕ = vrc5_plain_page b at in
+  let pg_bit : bit_and pg 1 ≡ pg = plain_page_bit b at in
+  let pg_le : pg ≤ 1 = plain_page_small b at in
+  let lo : ℕ = vrc5_ram_byte c.chr_ram (bit_and pg 1) at 0 in
+  let hi : ℕ = vrc5_ram_byte c.chr_ram (bit_and pg 1) at 8 in
+  let unused : ℕ = cart_ppu_read_val (onto c b1) a2 ciram in
+  let g0 : onto c b1 ≡ cart_ppu_read_state (onto c b) (bit_and a1 16383) =
+    sym (ap (onto c) (rw (hi1, p0) refl)) ∙ (λ j. cart_ppu_read_state (onto c b) (sym bus1 j)) in
+  let s2 : cart_ppu_read_state (onto c b1) a2 ≡ onto c b2 =
+    ap (onto c) (rw (hi2, eq12) refl) in
+  let g1 : (unused, onto c b2) ≡ fetched a2 ciram (onto c b1) = λ j. (unused, sym s2 j) in
+  let v3 : cart_ppu_read_val (onto c b2) at ciram ≡ lo =
+    read_val_is c b2 at ciram (omega (low))
+    ∙ rw lo3 (ram_read_lo c.chr_ram pg at hchr pg_le)
+    ∙ ap (λ (k : ℕ). vrc5_ram_byte c.chr_ram k at 0) (sym pg_bit) in
+  let s3 : cart_ppu_read_state (onto c b2) at ≡ onto c b3 =
+    ap (onto c) (rw lo3 refl) in
+  let v4 : cart_ppu_read_val (onto c b3) (at + 8) ciram ≡ hi =
+    read_val_is c b3 (at + 8) ciram (omega (low8))
+    ∙ rw lo4 (ap (λ (k : ℕ). read_chr [] c.chr_ram 4096 k (at + 8)) (plain_page_beside b at small)
+        ∙ ram_read_hi c.chr_ram pg at hchr pg_le small)
+    ∙ ap (λ (k : ℕ). vrc5_ram_byte c.chr_ram k at 8) (sym pg_bit) in
+  let s4 : cart_ppu_read_state (onto c b3) (at + 8) ≡ onto c b3 =
+    ap (onto c) (rw lo4 refl) in
+  let g2 : (lo, onto c b3) ≡ fetched (bit_and at 16383) ciram (onto c b2) =
+    (λ j. (sym v3 j, sym s3 j)) ∙ (λ j. fetched (sym bus3 j) ciram (onto c b2)) in
+  let g3 : (hi, onto c b3) ≡ fetched (bit_and (at + 8) 16383) ciram (onto c b3) =
+    (λ j. (sym v4 j, sym s4 j)) ∙ (λ j. fetched (sym bus4 j) ciram (onto c b3)) in
+  sprite_got v i q (onto c b) (onto c b) (onto c b1) (onto c b2) (onto c b3) (onto c b3)
+    (nt_addr u) a2 a1 at unused lo hi refl refl refl refl g0 g1 place g2 g3
+
+pub vrc5_sprite_in_turns :
+  (v i at : ℕ) (q : Ppu) (c : Cart) →
+  at ≡ sprite_addr q (entry_of q i) →
+  Ready547 c →
+  first_read (held_v q.v v i) v ≡ nt_addr v →
+  at < 8192 → at % 16 < 8 →
+  let r = sprite_fetch v q.v (sight q) i c in
+  (vrc5_row_byte at 0 c ≡ r.0.1)
+  × (vrc5_row_byte at 8 c ≡ r.0.2)
+  × (vrc5_row_cart (nt_addr v) c ≡ r.1)
+vrc5_sprite_in_turns v i at q c place ready same low small =
+  let b : Vrc5 = ready.0 in
+  let is : c ≡ onto c b = λ j. record c { board = ready.1 j } in
+  subst
+    (λ (z : Cart).
+      let r = sprite_fetch v q.v (sight q) i z in
+      (vrc5_row_byte at 0 z ≡ r.0.1)
+      × (vrc5_row_byte at 8 z ≡ r.0.2)
+      × (vrc5_row_cart (nt_addr v) z ≡ r.1))
+    (sym is) (sprite_onto_vrc5 v i at q c b place ready.2 ready.4 same low small)
