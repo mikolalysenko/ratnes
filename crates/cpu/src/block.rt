@@ -80,6 +80,8 @@ pub struct Regs {
     pub polled: u32,
     /// Whether a store has changed a byte since the last jump backwards.
     pub changed: bool,
+    /// Trial: whether one has written cartridge RAM.
+    pub far: bool,
 }
 
 /// The registers at the last jump backwards, to find loops that do nothing.
@@ -190,6 +192,7 @@ fn put(r: &mut Regs, ram: &mut [u8; 2048], wram: &mut [u8], map: &Map, addr: u32
     } else {
         let page = map.wram[((addr >> 12) & 1) as usize] as usize;
         r.changed = true;
+        r.far = true;
         wram[page.wrapping_add((addr & 0xFFF) as usize)] = value as u8;
     }
 }
@@ -268,7 +271,7 @@ fn regs_of(cpu: &Cpu) -> Regs
         s: cpu.s as u32, p: cpu.p as u32, pc: cpu.pc as u32,
         ptr: cpu.ptr as u32, addr_lo: cpu.addr_lo as u32, addr_hi: cpu.addr_hi as u32,
         data: cpu.data as u32, crossed: cpu.crossed,
-        code: 0, t: 0, last: 0, polled: 0, changed: false,
+        code: 0, t: 0, last: 0, polled: 0, changed: false, far: false,
     }
 }
 
@@ -1092,15 +1095,74 @@ fn rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: 
     }
 {
     let mut mark = Turn { here: 0, rest: NOWHERE, t: 0, age: 0 };
+    let mut busy: u32 = 0;
     let mut end = BACK;
     while end == BACK {
         end = stretch(r, ram, prg, wram, map, stop);
         if end == BACK {
+            busy += r.changed as u32;
             turn(r, &mut mark, map, stop);
             stir(r, ram, prg, map, stop);
+            if busy == BUSY {
+                return circle(r, ram, prg, wram, map, stop);
+            }
         }
     }
     end
+}
+
+/// Trial: after so many jumps backwards with a store that changed something, `circle` takes over.
+const BUSY: u32 = 32;
+/// Trial: how many jumps backwards a mark holds at first.
+const WINDOW: u32 = 300;
+
+/// Trial: the same for a program that goes round and changes memory, as those do that stir a random number while
+/// they wait. Sooner or later all is as it was some rounds before, memory too, and from there on it goes on
+/// like that for ever.
+#[inline(never)]
+fn circle(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, stop: u32) -> u32
+{
+    let mut still = Turn { here: 0, rest: NOWHERE, t: 0, age: 0 };
+    let mut mark = Turn { here: here_of(r), rest: rest_of(r), t: r.t, age: 0 };
+    let mut kept: [u8; 2048] = *ram;
+    let mut window = WINDOW;
+    let mut odd: usize = 0;
+    r.far = false;
+    let mut end = BACK;
+    while end == BACK {
+        end = stretch(r, ram, prg, wram, map, stop);
+        if end == BACK {
+            turn(r, &mut still, map, stop);
+            stir(r, ram, prg, map, stop);
+            mark.age += 1;
+            if !r.far && ram[odd & 0x7FF] == kept[odd & 0x7FF] && here_of(r) == mark.here && rest_of(r) == mark.rest {
+                odd = differs(ram, &kept);
+                if odd == 2048 {
+                    repeat(r, mark.t, map.status_until, stop);
+                    mark.t = r.t;
+                    mark.age = 0;
+                    odd = 0;
+                }
+            }
+            if mark.age >= window {
+                mark = Turn { here: here_of(r), rest: rest_of(r), t: r.t, age: 0 };
+                kept = *ram;
+                r.far = false;
+                if r.t > 12000 { window = window * 2; }
+            }
+        }
+    }
+    end
+}
+
+/// Trial: the first place at which two memories differ, or 2048.
+fn differs(a: &[u8; 2048], b: &[u8; 2048]) -> usize
+{
+    let mut i: usize = 0;
+    while i < 2048 && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
 /// Whether there is an instruction in `word` and it is sure to take at most `room`
