@@ -332,15 +332,16 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
 8. **2C02 high pattern shifter fills with `1`** (`crates/ppu/src/background.rt:55`):
    `shift_pat_hi = (shift_pat_hi << 1) | 1`, modelling the 2C02 hardware quirk noted in the
    code comment ([PPU rendering](https://www.nesdev.org/wiki/PPU_rendering)).
-9. **PAL/Dendy timing placeholders** (`crates/ppu/src/timing.rt:54-79`): marked `UNPINNED`;
-   follow the NESdev clock tables with `odd_frame_skip = false` and
-   `vblank_suppress_enabled = false`.
+9. **PAL and Dendy lines** (`region_timing` in `crates/ppu/src/timing.rt`): PAL's are in the tables on the
+   2C07's own die, which `tests/test_chip_tables.py` reads; Dendy's follow the
+   [Cycle reference chart](https://www.nesdev.org/wiki/Cycle_reference_chart) and are marked `UNPINNED`.
+   Neither leaves out a dot (`odd_frame_skip = false`).
 10. **`Ppu::vblanks` wraps at `2^64`** (`crates/ppu/src/lib.rt:299`): uses `wrapping_add(1)`
     so `tick` stays unconditionally total without a precondition on frame count.
-11. **`$2002` read suppression window** (`crates/ppu/src/registers.rt:123-133`): enabled only
-    on NTSC at `scanline == 241`: dot 1 reads VBL as `0` and sets
-    `suppress_vbl = true, suppress_nmi = true`; dots 2–3 read VBL normally, clear it, and set
-    `suppress_nmi = true` (because CPU reads happen before `tick` for the current `ppu.dot`).
+11. **`$2002` read suppression window** (`registers::read_status` and its spec `reg_read_status`): on the line
+    on which vertical blank starts, on all three consoles. A read during which dot 1 comes returns VBL as `0`, and
+    sets `suppress_vbl` and `suppress_nmi`; one on the next two dots reads VBL as usual, clears it and sets
+    `suppress_nmi`. Test ROMs pin it on NTSC only; on PAL and Dendy the width is marked `UNPINNED`.
 12. **Two accesses to `$2007` in neighbouring cycles outside rendering**
     follow the same rule as while the PPU renders (`registers::begin_access`, `finish_access`): what
     the second one returns, and whether it counts, follows from the position of the
