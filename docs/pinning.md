@@ -205,7 +205,9 @@ all of its 16 places from cycle to cycle ([forum](https://forums.nesdev.org/view
 Its author, who ran it on a console, writes where the line that it draws can begin after a reset:
 column 82, 83 or 84. With `byte_at` 13 or 14 more than `flag_at` the 16 places give those three
 columns and no other. The NTSC values scaled to PAL gave a difference of 11 and in some starts
-column 81. ratnes has 15 and 1. How the 14 divides between the flag and the picture is UNPINNED, and
+column 81. ratnes has 15 and 1: from all 40 starts that its two parameters allow, the line begins in
+column 82, 83 or 84. (Mesen 2.1.1 reads the flag 5 master clocks later in the cycle and draws the line from
+column 81 in 21 of 33 starts.) How the 14 divides between the flag and the picture is UNPINNED, and
 so are PAL's `read_at` and all of the Dendy's values.
 
 The sections below are the record of what was measured with the older model, one instant for reads
