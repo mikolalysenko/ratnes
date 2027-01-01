@@ -73,9 +73,14 @@ pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_MAX * 2;
 
 /// The longest wait in `mask_delay`: a write to `$2001` turns rendering on or off from the first
 /// dot that begins after M2 has fallen (`registers::Moment`). That is two dots after the write in
-/// one position of the CPU's and the PPU's clocks and one in the other three.
+/// one position of the CPU's and the PPU's clocks and one in the other three. A 2C07 takes up to two
+/// dots more (`registers::switch_wait`).
 /// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
-pub const MASK_WAIT_MAX: u8 = 2;
+pub const MASK_WAIT_MAX: u8 = 4;
+
+/// The longest waits in `out_wait` and `late_wait`.
+pub const OUT_WAIT_MAX: u8 = 2;
+pub const LATE_WAIT_MAX: u8 = 3;
 
 /// The longest wait in `v_copy_delay`: the second write to `$2006` copies `t` to `v` in the first
 /// dot that begins after M2 has fallen, three dots after the write in one position of the clocks
@@ -205,6 +210,9 @@ pub struct Ppu {
     pub mask_out: u8,
     /// Dots until `ctrl_out` and `mask_out` follow a write, 0 if they have.
     pub out_wait: u8,
+    /// On a 2C07, dots until greyscale (`PixelState::mask`) and the enable bit of the NMI (bit 7 of
+    /// `ctrl_out`) follow a write, 0 if they have. Always 0 on the others, where they don't wait.
+    pub late_wait: u8,
     /// Dots until the second write to `$2006` copies `t` to `v`, 0 if none is under way. The two dots
     /// after the copy have `V_COPIED` and one less.
     /// https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
@@ -264,12 +272,13 @@ pub struct Ppu {
     ghost v_ok: { v < 32768 },
     ghost t_ok: { t < 32768 },
     ghost fine_x_ok: { fine_x < 8 },
-    ghost mask_delay_ok: { mask_delay ≤ 2 },
+    ghost mask_delay_ok: { mask_delay ≤ 4 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 5 },
     ghost copy_lets_ok: { copy_lets < 32768 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 12 },
     ghost latch_follows_ok: { latch_follows ≤ 4 },
     ghost out_wait_ok: { out_wait ≤ 2 },
+    ghost late_wait_ok: { late_wait ≤ 3 },
 }
 
 impl Ppu {
@@ -324,6 +333,7 @@ impl Ppu {
             ctrl_out: 0,
             mask_out: 0,
             out_wait: 0,
+            late_wait: 0,
             v_copy_delay: 0,
             copy_lets: 0,
             oam_addr: 0,
@@ -454,6 +464,7 @@ impl Ppu {
         self.ctrl_out = 0;
         self.mask_out = 0;
         self.out_wait = 0;
+        self.late_wait = 0;
         self.v_copy_delay = 0;
         self.copy_lets = 0;
         self.fine_x = 0;
@@ -617,14 +628,29 @@ impl Ppu {
         }
         self.bg.was_on = self.rendering_active;
         self.pixel.fine_x = self.fine_x;
-        self.pixel.mask = self.mask;
+        self.follow_writes();
+    }
+
+    /// The end of a dot for what a write to `$2000` or `$2001` has on its way: the outputs of the two
+    /// registers, and on a 2C07 greyscale and the enable bit of the NMI, which come later still.
+    fn follow_writes(&mut self) {
         if self.out_wait > 0 {
             self.out_wait -= 1;
             if self.out_wait == 0 {
-                self.ctrl_out = self.ctrl;
+                let enable = if self.late_wait > 0 { self.ctrl_out } else { self.ctrl };
+                self.ctrl_out = (self.ctrl & 0x7F) | (enable & 0x80);
                 self.mask_out = self.mask;
             }
         }
+        if self.late_wait > 1 {
+            self.late_wait -= 1;
+            return;
+        }
+        if self.late_wait == 1 {
+            self.late_wait = 0;
+            self.ctrl_out = (self.ctrl_out & 0x7F) | (self.ctrl & 0x80);
+        }
+        self.pixel.mask = self.mask;
     }
 
     /// Dot `dot` of a line between the picture and the pre-render line.
@@ -722,7 +748,7 @@ impl Ppu {
         if !pre_render || dot < 280 || dot > 304 {
             return;
         }
-        let switches = self.bg.early && self.mask_delay == 1;
+        let switches = timing::switches_early(self);
         if switches && !self.mask_next_active || !switches && !self.rendering_active {
             return;
         }
@@ -908,7 +934,8 @@ impl Ppu {
         ensures { result ≡ ((self.now.vblank && not (eqb (bit_and self.now.ctrl 128) 0)) && not self.now.suppress_nmi) }
         ensures sem { result ≡ specs.ppu_nmi self.now }
     {
-        self.vblank && (self.ctrl & 0x80 != 0) && !self.suppress_nmi
+        let enable = if timing::late_bits(self.region) { self.ctrl_out } else { self.ctrl };
+        self.vblank && (enable & 0x80 != 0) && !self.suppress_nmi
     }
 
     /// Whether the PPU renders in the dot that comes next.

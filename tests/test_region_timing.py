@@ -155,16 +155,16 @@ class RegionVblankTimingTests(unittest.TestCase):
         #   PAL:   241*341+1-6 = 82,176 -> master 82,177*5 = 410,885 -> ceil(/16) = 25,681 cycles
         #   Dendy: 291*341+1-6 = 99,226 -> master 99,227*5 = 496,135 -> ceil(/15) = 33,076 cycles
         # First NMI fires on frame 1 (after frame-0 warm-up ends). The CPU sees it in the same cycle if
-        # the dot begins by `Timing::lines_at` (7 of 12, 15 of 16, 9 of 15), else in the next:
+        # the dot begins by `Timing::lines_at` (7 of 12, 10 of 16, 9 of 15), else in the next:
         #   NTSC:  dot 89,342 + 82,176 = 171,518 -> master 686,076 = 57,173 * 12 + 0 -> 57,173
-        #   PAL:   dot 106,392 + 82,176 = 188,568 -> master 942,845 = 58,927 * 16 + 13 -> 58,927
+        #   PAL:   dot 106,392 + 82,176 = 188,568 -> master 942,845 = 58,927 * 16 + 13 -> 58,928
         #   Dendy: dot 106,392 + 99,226 = 205,618 -> master 1,028,095 = 68,539 * 15 + 10 -> 68,540
         # https://www.nesdev.org/wiki/Cycle_reference_chart
         # https://www.nesdev.org/wiki/PPU_frame_timing
         rom = self._save("nmi.nes", build_nmi_probe_rom())
         cases = [
             ("ntsc",  27393, 241, 57173),
-            ("pal",   25681, 241, 58927),
+            ("pal",   25681, 241, 58928),
             ("dendy", 33076, 291, 68540),
         ]
         for region, exp_first_vbl_cyc, exp_vbl_line, exp_nmi_signal_cyc in cases:
@@ -255,10 +255,12 @@ class RegionVblankTimingTests(unittest.TestCase):
                 self.assertEqual(lda_a[0], pre_render_line)
 
     def test_pal_and_ntsc_ppumask_write_instant_dot(self):
-        # The first grey column after a write to $2001, by the CPU's byte on the PPU's bus (`byte_at`
-        # in crates/nes/src/clock.rt, 5 on NTSC and 15 on PAL). On real consoles the byte's
-        # moment shows in where the grey line of `nmi_sync`'s demos begins
-        # (tests/test_host.py): https://www.nesdev.org/wiki/Consistent_frame_synchronization
+        # The first grey column after a write to $2001. On NTSC it goes by the CPU's byte on the PPU's
+        # bus (`byte_at` in crates/nes/src/clock.rt, 5). On PAL greyscale waits for the end of the write
+        # and comes `LATE_WAY` after M2's fall, 14 + 5. On real consoles these moments show in where the
+        # grey line of `nmi_sync`'s demos begins (tests/test_host.py):
+        # https://www.nesdev.org/wiki/Consistent_frame_synchronization
+        # https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md
         # References:
         # - https://www.nesdev.org/wiki/Clock_rate
         # - https://www.nesdev.org/wiki/CPU_pinout
@@ -266,9 +268,11 @@ class RegionVblankTimingTests(unittest.TestCase):
         # With rendering off, palette $3F00 = $01 (chromatic blue) is output as backdrop, and writing
         # $2001 = $01 (greyscale) turns the pixels whose colour is read after it to grey ($00).
         # The colour of column x is read in dot x + 3, and greyscale counts until dot x + 4 begins
-        # (docs/semantics-ppu.md). A dot that begins one master clock after `byte_at`, or
-        # on PAL one or two, still shows the byte that was on the bus before (`shown` in
+        # (docs/semantics-ppu.md). On NTSC a dot that begins one master clock after `byte_at`
+        # still shows the byte that was on the bus before (`shown` in
         # crates/ppu/src/registers.rt), which has bit 0 clear here.
+        # Five delays in a row put the write at all five places that it can have in a PAL dot, and
+        # there is only one on NTSC.
         def build_rom(delay_cycles):
             code = bytearray([
                 0x78,             # SEI
@@ -309,12 +313,16 @@ class RegionVblankTimingTests(unittest.TestCase):
             return ines(prg), sta_on_pc
 
         cases = [
-            # (region, delay_cycles, cpu_div, ppu_div, frame_dots, expected_byte_at, old byte after it)
-            ("pal",  18230, 16, 5, 312 * 341, 15, 2),
+            # (region, delay_cycles, cpu_div, ppu_div, frame_dots, moment of the write, old byte after it)
+            ("pal",  18230, 16, 5, 312 * 341, 19, 0),
+            ("pal",  18231, 16, 5, 312 * 341, 19, 0),
+            ("pal",  18232, 16, 5, 312 * 341, 19, 0),
+            ("pal",  18233, 16, 5, 312 * 341, 19, 0),
+            ("pal",  18234, 16, 5, 312 * 341, 19, 0),
             ("ntsc", 13762, 12, 4, 262 * 341, 5, 1),
         ]
         for region, delay, cpu_div, ppu_div, frame_dots, want_byte_at, old in cases:
-            with self.subTest(region=region):
+            with self.subTest(region=region, delay=delay):
                 rom_bytes, sta_pc = build_rom(delay)
                 rom_path = self._save(f"gray_{region}.nes", rom_bytes)
                 png_path = os.path.join(self.dir.name, f"gray_{region}.png")
@@ -335,7 +343,7 @@ class RegionVblankTimingTests(unittest.TestCase):
                 self.assertEqual(
                     gray_xs[0], want_x,
                     f"{region}: grayscale started at x={gray_xs[0]}, expected x={want_x} "
-                    f"(byte_at={want_byte_at}, cyc={hit['cyc']})",
+                    f"(moment={want_byte_at}, cyc={hit['cyc']})",
                 )
 
 
