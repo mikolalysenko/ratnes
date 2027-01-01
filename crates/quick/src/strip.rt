@@ -8,7 +8,7 @@
 #![dialect(Rust)]
 
 use cart::Cart;
-use ppu::{background, many, pixel, sprites, Ppu, Video};
+use ppu::{background, many, pixel, sprites, timing, Ppu, Video};
 use crate::draw;
 use crate::line;
 use crate::look::Look;
@@ -51,6 +51,201 @@ pub fn run(ppu: &mut Ppu, cart: &mut Cart, look: &Option<Look>, video: &mut Vide
     judge(ppu, dot, n);
     ppu.dot = dot + n;
     many::decay(ppu, n as u32);
+}
+
+/// The next `n` dots, which end with dot 256 or before, reading memory through `look` without
+/// notifying `cart` of bus accesses. For boards whose reads don't alter their banks (`FiltersA12`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub fn drawn(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video, n: u16)
+    requires ready { specs.StripReady ppu.old }
+    requires some { 1 ≤ n }
+    requires fits { ppu.old.dot + n ≤ 257 }
+    requires sees { specs.Sees look.now cart.now }
+    requires plain { specs.FiltersA12 cart.now }
+    ensures sem {
+        let r = specs.iter_tick n ppu.old cart.now video.old in
+        (ppu.new ≡ r.0) × (video.new ≡ r.2)
+    }
+{
+    let dot = ppu.dot;
+    let phase = ((dot - 1) & 7) as usize;
+    let mut back = [0u8; 288];
+    let mut front = [0u8; 288];
+    let came = pixel::came(ppu, dot);
+    let first = ppu.pixel.color;
+    let way = [ppu.pixel.out[0], ppu.pixel.out[1], came];
+    draw::held_from(ppu, phase, &mut back);
+    fetch_look(ppu, cart, look, n, &mut back);
+    let has_zero = units(ppu, n, &mut front);
+    ppu.pixel.sprite = front[(n - 1) as usize];
+    let from = phase + (ppu.pixel.fine_x & 7) as usize;
+    draw::piece(ppu, dot, n, has_zero, first, &way, &mut back, from, &mut front, video);
+    judge(ppu, dot, n);
+    ppu.dot = dot + n;
+    many::decay(ppu, n as u32);
+}
+
+/// The background's fetches over `n` dots from `ppu.dot` on, reading through `look` without
+/// mutating `cart`.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn fetch_look(ppu: &mut Ppu, cart: &Cart, look: &Look, n: u16, back: &mut [u8; 288])
+    requires ready { specs.StripReady ppu.old }
+    requires some { 1 ≤ n }
+    requires fits { ppu.old.dot + n ≤ 257 }
+    requires sees { specs.Sees look.now cart.now }
+    requires plain { specs.FiltersA12 cart.now }
+    requires held { specs.HeldWindow ppu.old ((ppu.old.dot - 1) % 8) back.old }
+    ensures sem { specs.FetchedStripLook ppu.old cart.now n ppu.new back.new }
+{
+    let end = ppu.dot + n;
+    let mut d = ppu.dot;
+    let mut at = 8usize;
+    while d < end {
+        let p = (d - 1) & 7;
+        let room = if 8 - p < end - d { 8 - p } else { end - d };
+        if d + room == end {
+            keep(ppu, room);
+        }
+        if room == 8 {
+            whole_look(ppu, cart, look, d == 249);
+        } else {
+            fetch_part_look(ppu, cart, look, d, room);
+        }
+        at += 8;
+        if p + room == 8 {
+            draw::held_low(ppu, at, back);
+        }
+        d += room;
+    }
+}
+
+/// `room` dots of background shifts and fetches within one 8-dot tile cycle, reading through `look`.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn fetch_part_look(ppu: &mut Ppu, cart: &Cart, look: &Look, d: u16, room: u16)
+    requires settled { (specs.ppu_settled ppu.old ≡ true) × (ppu.old.rendering_active ≡ true) }
+    requires span { (1 ≤ d) × (1 ≤ room) × (room ≤ 8) × ((d - 1) % 8 + room ≤ 8) × (d + room ≤ 257) }
+    requires sees { specs.Sees look.now cart.now }
+    requires plain { specs.FiltersA12 cart.now }
+    ensures sem { specs.PartFetchedLook ppu.old cart.now d room ppu.new }
+{
+    let mut i: u16 = 0;
+    while i < room {
+        fetch_step_look(ppu, cart, look, d + i);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn set_ale(ppu: &mut Ppu, addr: u16)
+    ensures sem {
+        let at = bit_and addr 16383 in
+        ppu.new ≡ record ppu.old {
+            addr_latch = bit_and at 255;
+            bg = record ppu.old.bg { addr_high = (at / 256) % 256 };
+        }
+    }
+{
+    let at = addr & 0x3FFF;
+    ppu.addr_latch = (at & 0xFF) as u8;
+    ppu.bg.addr_high = (at >> 8) as u8;
+}
+
+#[inline(always)]
+fn read_name_look(ppu: &mut Ppu, cart: &Cart, look: &Look, addr: u16) -> u8
+    requires sees { specs.Sees look.now cart.now }
+    requires above { (8192 ≤ addr) × (addr < 16384) }
+    ensures sem {
+        let at = bit_or (bit_and addr 16128) ppu.old.addr_latch in
+        let byte = specs.cart_ppu_read_val cart.now at ppu.old.ciram in
+        (result ≡ byte)
+        × (ppu.new ≡ record ppu.old {
+            bus_data = byte;
+            bg = record ppu.old.bg { addr_high = (at / 256) % 256 };
+        })
+    }
+{
+    let at = (addr & 0x3F00) | (ppu.addr_latch as u16);
+    let byte = look.name(cart, &ppu.ciram, at);
+    ppu.bus_data = byte;
+    ppu.bg.addr_high = (at >> 8) as u8;
+    byte
+}
+
+#[inline(always)]
+fn read_pat_look(ppu: &mut Ppu, cart: &Cart, look: &Look, addr: u16) -> u8
+    requires sees { specs.Sees look.now cart.now }
+    requires below { addr < 8192 }
+    ensures sem {
+        let at = bit_or (bit_and addr 16128) ppu.old.addr_latch in
+        let byte = specs.cart_ppu_read_val cart.now at ppu.old.ciram in
+        (result ≡ byte)
+        × (ppu.new ≡ record ppu.old {
+            bus_data = byte;
+            bg = record ppu.old.bg { addr_high = (at / 256) % 256 };
+        })
+    }
+{
+    let at = (addr & 0x3F00) | (ppu.addr_latch as u16);
+    let byte = look.pattern(cart, at);
+    ppu.bus_data = byte;
+    ppu.bg.addr_high = (at >> 8) as u8;
+    byte
+}
+
+#[inline(always)]
+fn load_shifters_look(ppu: &mut Ppu, colors: u8)
+    ensures sem { ppu.new ≡ specs.bg_load_shifters ppu.old colors }
+{
+    ppu.bg.shift_pat_lo = (ppu.bg.shift_pat_lo & 0xFF00) | (ppu.bg.latch_lo as u16);
+    ppu.bg.shift_pat_hi = (ppu.bg.shift_pat_hi & 0xFF00) | (ppu.bg.latch_hi as u16);
+    ppu.bg.shift_at_lo = (ppu.bg.shift_at_lo & 0xFF00) | (if colors & 1 != 0 { 0xFF } else { 0 });
+    ppu.bg.shift_at_hi = (ppu.bg.shift_at_hi & 0xFF00) | (if colors & 2 != 0 { 0xFF } else { 0 });
+}
+
+/// One dot of background shift and fetch using `look`, without notifying `cart`.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn fetch_step_look(ppu: &mut Ppu, cart: &Cart, look: &Look, dot: u16)
+    requires settled { (specs.ppu_settled ppu.old ≡ true) × (ppu.old.rendering_active ≡ true) }
+    requires sees { specs.Sees look.now cart.now }
+    ensures sem {
+        let r = specs.fetch_dot ppu.old dot cart.now in
+        ppu.new ≡ record r.0 { pixel = ppu.old.pixel }
+    }
+{
+    background::shift(ppu);
+    match dot & 7 {
+        1 => set_ale(ppu, background::nt_addr(ppu.v)),
+        2 => ppu.bg.latch_nt = read_name_look(ppu, cart, look, background::nt_addr(ppu.v)),
+        3 => set_ale(ppu, background::at_addr(ppu.v)),
+        4 => ppu.bg.latch_at = read_name_look(ppu, cart, look, background::at_addr(ppu.v)),
+        5 => set_ale(ppu, background::pt_addr(ppu)),
+        6 => ppu.bg.latch_lo = read_pat_look(ppu, cart, look, background::pt_addr(ppu)),
+        7 => set_ale(ppu, background::pt_addr(ppu).wrapping_add(8) & 0x3FFF),
+        0 => {
+            let addr = background::pt_addr(ppu).wrapping_add(8) & 0x3FFF;
+            let column = ppu.v;
+            ppu.bg.latch_hi = read_pat_look(ppu, cart, look, addr);
+            timing::increment_x(ppu);
+            if dot == 256 {
+                timing::increment_y(ppu);
+            }
+            let shift = ((ppu.v >> 4) & 4) | (column & 2);
+            let colors = (ppu.bg.latch_at >> shift) & 3;
+            load_shifters_look(ppu, colors);
+        }
+        _ => {}
+    }
+}
+
+/// The eight dots of a whole tile, reading through `look` without notifying `cart`.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+fn whole_look(ppu: &mut Ppu, cart: &Cart, look: &Look, last: bool)
+    requires settled { (specs.ppu_settled ppu.old ≡ true) × (ppu.old.rendering_active ≡ true) }
+    requires sees { specs.Sees look.now cart.now }
+    ensures sem { ppu.new ≡ specs.take_column ppu.old (specs.column_read ppu.old cart.now) last }
+{
+    let c = line::column(ppu, cart, look, ppu.v);
+    ppu::line::take_column(ppu, &c, last);
 }
 
 /// The background's fetches over `n` dots from `ppu.dot` on. `back` gets the tiles, with the initial
