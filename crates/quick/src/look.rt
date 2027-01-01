@@ -2,10 +2,10 @@
 #![dialect(Rust)]
 
 use cart::board::latch::{Latch, LatchKind};
+use cart::board::lone::{Lone, LoneKind};
 use cart::board::mmc1::Mmc1;
 use cart::board::mmc3x::{Mmc3x, Mmc3xKind};
-use cart::board::multi::{Multi, MultiKind};
-use cart::board::ntbank::{ciram_at, window, Ntbank, NtbankKind};
+use cart::board::ntbank::{ciram_at, Ntbank, NtbankKind};
 use cart::board::paged::{Paged, PagedKind};
 use cart::board::{bank_offset, ciram_index, Arrangement};
 use cart::{Board, Cart, Mirroring};
@@ -38,23 +38,43 @@ pub fn covers(cart: &Cart) -> bool
     tabled(&cart.board) && len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF && ram_ok(cart)
 }
 
+/// Whether an MMC3-extension board can map any pattern slot into CHR RAM alongside CHR ROM in its
+/// current state.
+/// https://www.nesdev.org/wiki/INES_Mapper_052
+/// https://www.nesdev.org/wiki/INES_Mapper_074
+/// https://www.nesdev.org/wiki/INES_Mapper_119
+/// https://www.nesdev.org/wiki/INES_Mapper_191
+/// https://www.nesdev.org/wiki/INES_Mapper_192
+/// https://www.nesdev.org/wiki/INES_Mapper_194
+/// https://www.nesdev.org/wiki/INES_Mapper_245
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_262
+fn mmc3x_uses_chr_ram(b: &Mmc3x) -> bool
+    ensures sem { result ≡ specs.mmc3x_uses_chr_ram b.now }
+{
+    match b.kind {
+        Mmc3xKind::M52Ram | Mmc3xKind::M52Wide | Mmc3xKind::M262 | Mmc3xKind::M410 => b.in_chr_ram(0),
+        Mmc3xKind::M74 | Mmc3xKind::M119 | Mmc3xKind::M191 | Mmc3xKind::M191Outer
+        | Mmc3xKind::M192 | Mmc3xKind::M194 | Mmc3xKind::M245 => true,
+        _ => false,
+    }
+}
+
 /// Whether CHR RAM has whole pages on boards that can map pattern slots into it alongside CHR ROM
-/// (1 KiB on mapper 119, 2 KiB on mapper 77), and whether mapper 141 has CHR ROM (its CHR RAM variant
-/// wires 8 KiB straight to the PPU).
+/// (1 KiB on MMC3-extension boards, 2 KiB on mapper 77), and whether mapper 141 has CHR ROM (its
+/// CHR RAM variant wires 8 KiB straight to the PPU). On mapper 99 a populated CHR socket has to be
+/// selected.
 /// https://www.nesdev.org/wiki/INES_Mapper_119
 /// https://www.nesdev.org/wiki/INES_Mapper_077
 /// https://www.nesdev.org/wiki/Sachen_8259#Errata
+/// https://www.nesdev.org/wiki/INES_Mapper_099
 fn ram_ok(cart: &Cart) -> bool
     ensures sem { result ≡ specs.chr_ram_ok cart.now }
 {
     match &cart.board {
-        Board::Mmc3x(b) => match b.kind {
-            Mmc3xKind::M119 => {
-                let len = cart.chr_ram.len();
-                len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF
-            }
-            _ => true,
-        },
+        Board::Mmc3x(b) => {
+            let len = cart.chr_ram.len();
+            !mmc3x_uses_chr_ram(b) || (len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF)
+        }
         Board::Latch(b) => match b.kind {
             LatchKind::M77 => {
                 let len = cart.chr_ram.len();
@@ -66,6 +86,7 @@ fn ram_ok(cart: &Cart) -> bool
             PagedKind::M141 => !cart.rom.chr.is_empty(),
             _ => true,
         },
+        Board::Lone(b) => !b.chr_missing(cart.rom.chr.len()),
         _ => true,
     }
 }
@@ -79,38 +100,26 @@ fn tabled(board: &Board) -> bool
         | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_)
         | Board::Cprom(_) | Board::Camerica(_) | Board::Mmc3(_) | Board::Irem78(_)
         | Board::Unrom180(_) | Board::Vrc24(_) | Board::Fcg(_) | Board::Fme7(_)
-        | Board::Mmc1Multi(_) | Board::Txsrom(_) => true,
+        | Board::Mmc1Multi(_) | Board::Txsrom(_) | Board::Mmc3x(_) | Board::Multi(_)
+        | Board::Event(_) => true,
         // Some of these switch the pattern tables off. https://www.nesdev.org/wiki/CNROM#Security_CNROM
         Board::Latch(b) => latch_tables(b) && !b.chr_disabled(),
-        Board::Multi(b) => multi_sided(b),
         Board::Paged(b) => paged_tabled(b),
         Board::Ntbank(b) => ntbank_tabled(b),
-        Board::Mmc3x(b) => mmc3x_tabled(b),
+        Board::Lone(b) => lone_sided(b),
         _ => false,
     }
 }
 
-/// Of the multicart boards, every kind except mapper 234, whose CPU reads latch registers.
-/// https://www.nesdev.org/wiki/INES_Mapper_234
-fn multi_sided(b: &Multi) -> bool
-    ensures sem { result ≡ specs.multi_sided b.now.kind }
+/// Of the standalone boards, mappers 99 (Vs. System), 216 and 244.
+/// https://www.nesdev.org/wiki/INES_Mapper_099
+/// https://www.nesdev.org/wiki/INES_Mapper_216
+/// https://www.nesdev.org/wiki/INES_Mapper_244
+fn lone_sided(b: &Lone) -> bool
+    ensures sem { result ≡ specs.lone_sided b.now.kind }
 {
     match b.kind {
-        MultiKind::M234 => false,
-        _ => true,
-    }
-}
-
-/// Boards around an MMC3 whose pattern tables are covered: TQROM (119) mixes CHR ROM and CHR RAM;
-/// 37 and 47 select an outer CHR ROM bank.
-/// https://www.nesdev.org/wiki/INES_Mapper_119
-/// https://www.nesdev.org/wiki/INES_Mapper_037
-/// https://www.nesdev.org/wiki/INES_Mapper_047
-fn mmc3x_tabled(b: &Mmc3x) -> bool
-    ensures sem { result ≡ specs.mmc3x_tabled b.now.kind }
-{
-    match b.kind {
-        Mmc3xKind::M119 | Mmc3xKind::M37 | Mmc3xKind::M47 => true,
+        LoneKind::M99 | LoneKind::M216 | LoneKind::M244 => true,
         _ => false,
     }
 }
@@ -128,22 +137,26 @@ fn latch_tables(b: &Latch) -> bool
 }
 
 /// Of those with a register file some listen to the picture chip. Mapper 141 has pattern banks only
-/// while pattern ROM is present (`ram_ok`).
+/// while pattern ROM is present (`ram_ok`). Mapper 48 has table pages too, and counts falls in `falls`.
 /// https://www.nesdev.org/wiki/Sachen_8259#Errata
+/// https://www.nesdev.org/wiki/INES_Mapper_048
 fn paged_tabled(b: &Paged) -> bool
     ensures sem { result ≡ specs.paged_tabled b.now.kind }
 {
     match b.kind {
-        PagedKind::M48 | PagedKind::M64 | PagedKind::M158 | PagedKind::Vs126 | PagedKind::Vs127 => false,
+        PagedKind::M64 | PagedKind::M158 | PagedKind::Vs126 | PagedKind::Vs127 => false,
         _ => true,
     }
 }
 
-/// These choose each page of the nametables, the VRC6 and the Sunsoft 4 from pattern ROM too.
+/// These choose each page of the nametables, the VRC6, Sunsoft 4, UNROM 512 and GTROM from pattern
+/// memory too.
 /// https://www.nesdev.org/wiki/VRC6#PPU_Banking_Style_($B003)
 /// https://www.nesdev.org/wiki/VRC7
 /// https://www.nesdev.org/wiki/INES_Mapper_068
 /// https://www.nesdev.org/wiki/INES_Mapper_019
+/// https://www.nesdev.org/wiki/UNROM_512
+/// https://www.nesdev.org/wiki/GTROM
 fn ntbank_tabled(b: &Ntbank) -> bool
     ensures sem { result ≡ specs.ntbank_tabled b.now }
 {
@@ -151,6 +164,7 @@ fn ntbank_tabled(b: &Ntbank) -> bool
         NtbankKind::N163 => n163_tables(b),
         NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual => true,
         NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => true,
+        NtbankKind::Unrom512 | NtbankKind::Gtrom => true,
         _ => false,
     }
 }
@@ -240,16 +254,19 @@ pub fn rom_pages(chr: [u32; 8]) -> Look
 }
 
 /// Whether the pattern slot at `addr` reads CHR RAM directly, even when CHR ROM is present.
+/// https://www.nesdev.org/wiki/INES_Mapper_074
 /// https://www.nesdev.org/wiki/INES_Mapper_119
 /// https://www.nesdev.org/wiki/INES_Mapper_077
+/// https://www.nesdev.org/wiki/INES_Mapper_191
+/// https://www.nesdev.org/wiki/INES_Mapper_192
+/// https://www.nesdev.org/wiki/INES_Mapper_194
+/// https://www.nesdev.org/wiki/INES_Mapper_245
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_262
 fn chr_in_ram(board: &Board, addr: u16) -> bool
     ensures sem { result ≡ specs.chr_in_ram board.now addr }
 {
     match board {
-        Board::Mmc3x(b) => match b.kind {
-            Mmc3xKind::M119 => (b.mmc3.chr_bank(addr) & 0x40) != 0,
-            _ => false,
-        },
+        Board::Mmc3x(b) => b.in_chr_ram(b.mmc3.chr_bank(b.wired_ppu(addr))),
         Board::Latch(b) => match b.kind {
             LatchKind::M77 => addr >= 0x0800,
             _ => false,
@@ -298,6 +315,7 @@ fn name_page(cart: &Cart, way: Arrangement, vram: bool, addr: u16) -> u32
         Board::Ntbank(b) => chosen_page(b, pattern_length(cart), addr),
         Board::Paged(b) => b.ciram_index(cart.rom.header.mirroring, addr),
         Board::Txsrom(b) => b.ciram_index(addr),
+        Board::Lone(b) => b.ciram_index(addr),
         _ => ciram_index(way, addr),
     };
     at as u32
@@ -309,7 +327,7 @@ fn chosen_page(b: &Ntbank, len: usize, addr: u16) -> usize
     ensures inside { result < 4294967296 }
     ensures sem { result ≡ specs.chosen_place b.now len addr }
 {
-    let slot = window(addr);
+    let slot = b.slot_of(addr);
     if b.in_ciram(slot) { ciram_at(b.page(slot), addr) } else { bank_offset(len, 0x400, b.page(slot), addr) }
 }
 
@@ -318,7 +336,7 @@ fn outside(board: &Board, addr: u16) -> bool
     ensures sem { result ≡ specs.names_outside board.now addr }
 {
     match board {
-        Board::Ntbank(b) => !b.in_ciram(window(addr)),
+        Board::Ntbank(b) => !b.in_ciram(b.slot_of(addr)),
         _ => false,
     }
 }
@@ -330,16 +348,13 @@ fn slot_length(cart: &Cart, addr: u16) -> usize
     ensures fits { (0 < result) × (result < 4294967296) }
 {
     match &cart.board {
-        Board::Mmc3x(b) => match b.kind {
-            Mmc3xKind::M119 => {
-                if (b.mmc3.chr_bank(addr) & 0x40) != 0 {
-                    cart.chr_ram.len()
-                } else {
-                    pattern_length(cart)
-                }
+        Board::Mmc3x(b) => {
+            if b.in_chr_ram(b.mmc3.chr_bank(b.wired_ppu(addr))) {
+                cart.chr_ram.len()
+            } else {
+                pattern_length(cart)
             }
-            _ => pattern_length(cart),
-        },
+        }
         Board::Latch(b) => match b.kind {
             LatchKind::M77 => {
                 if addr >= 0x0800 {
@@ -385,9 +400,10 @@ fn bank_size(board: &Board) -> usize
 {
     match board {
         Board::Mmc1(b) => if b.control & 0x10 == 0 { 0x2000 } else { 0x1000 },
-        Board::Nina001(_) | Board::Cprom(_) | Board::Mmc1Multi(_) => 0x1000,
+        Board::Nina001(_) | Board::Cprom(_) | Board::Mmc1Multi(_) | Board::Lone(_) => 0x1000,
         Board::Mmc3(_) | Board::Paged(_) | Board::Vrc24(_) | Board::Fme7(_)
-        | Board::Ntbank(_) | Board::Txsrom(_) | Board::Mmc3x(_) => 0x400,
+        | Board::Ntbank(_) | Board::Txsrom(_) => 0x400,
+        Board::Mmc3x(b) => if b.plain_chr_ram() && b.in_chr_ram(0) { 0x2000 } else { 0x400 },
         Board::Latch(b) => latch_unit(b),
         Board::Fcg(b) => if b.plain_chr() { 0x2000 } else { 0x400 },
         _ => 0x2000,
@@ -441,22 +457,30 @@ fn bank(board: &Board, addr: u16) -> usize
         Board::Mmc1Multi(b) => b.chr_page(((addr as usize) >> 12) & 0x01),
         Board::Txsrom(b) => b.mmc3.chr_bank(addr) & 0x7F,
         Board::Mmc3x(b) => mmc3x_bank(b, addr),
+        Board::Lone(b) => b.chr_page(((addr as usize) >> 12) & 0x01),
         _ => 0,
     }
 }
 
+/// Pattern bank for any MMC3-extension board: ROM page with outer/wired bits, 0 for plain 8 KiB
+/// CHR RAM, or the MMC3 page for banked CHR RAM.
+/// https://www.nesdev.org/wiki/MMC3
 /// https://www.nesdev.org/wiki/INES_Mapper_037
 /// https://www.nesdev.org/wiki/INES_Mapper_047
+/// https://www.nesdev.org/wiki/INES_Mapper_115
 /// https://www.nesdev.org/wiki/INES_Mapper_119
+/// https://www.nesdev.org/wiki/INES_Mapper_189
+/// https://www.nesdev.org/wiki/INES_Mapper_250
 fn mmc3x_bank(b: &Mmc3x, addr: u16) -> usize
     ensures sem { result ≡ specs.mmc3x_table_bank b.now addr }
 {
-    let page = b.mmc3.chr_bank(addr);
-    match b.kind {
-        Mmc3xKind::M37 => (page & 0x7F) | ((b.reg(0) & 0x04) * 32),
-        Mmc3xKind::M47 => (page & 0x7F) | ((b.reg(0) & 0x01) * 128),
-        Mmc3xKind::M119 => if (page & 0x40) == 0 { page & 0x3F } else { page },
-        _ => 0,
+    let page = b.mmc3.chr_bank(b.wired_ppu(addr));
+    if !b.in_chr_ram(page) {
+        b.rom_page(page, addr)
+    } else if b.plain_chr_ram() {
+        0
+    } else {
+        page
     }
 }
 
