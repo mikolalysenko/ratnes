@@ -34,6 +34,10 @@ DMC_RATE_PAL = [
 # After this many the tick is on the next GET cycle and the output unit is untouched.
 TO_FIRST_DMC_TICK = "c 1022"
 
+# A channel's bit of $4015 reaches the chip's latch with the next PUT cycle, and a load before that is lost
+# (docs/pinning.md, "When a channel starts and stops"). Two cycles keep the APU's parity.
+ON = "c 2"
+
 
 def _run_apu(commands, pal=False):
     args = [APUCHECK]
@@ -78,11 +82,11 @@ class PalTablePinTests(unittest.TestCase):
         for idx, period in enumerate(table):
             with self.subTest(index=idx, period=period):
                 cmds = [
-                    "w 4015 08",
+                    "w 4015 08", ON,
                     "w 400C 3F",  # halt=1, const=1, vol=15
                     f"w 400E {idx:02X}",
                     "w 400F 08",
-                    "c 4096",     # to the first shift, 2,048 APU cycles after power-on
+                    "c 4095",     # to the first shift, 2,048 APU cycles after power-on, and its way to the output
                     f"trace {20 * period}",
                 ]
                 out = _run_apu(cmds, pal=pal)
@@ -94,7 +98,7 @@ class PalTablePinTests(unittest.TestCase):
                     shift = _lfsr_step(shift, mode=False)
                     vol = 0 if (shift & 1) else 15
                     if vol != prev_vol:
-                        expected_events.append((4096 + step * period, vol))
+                        expected_events.append((4097 + step * period, vol))
                         prev_vol = vol
                 got_events = [(cyc, lv[3]) for cyc, lv in events]
                 self.assertEqual(got_events, expected_events)
@@ -141,9 +145,9 @@ class FrameCounterWrapPinTests(unittest.TestCase):
         # load length=2 right before the wrap and verify the second sequence's
         # half-frame tick expires it on exact cycle `wrap + q5` (not ±1 or ±2).
         cmds = [
+            "w 4015 01", ON,
             "w 4017 80",
             "c 3",              # enter 5-step mode at cycle 0
-            "w 4015 01",
             "w 4000 10",        # halt=0
             f"c {q5}",          # first sequence q5 just fired
             "w 4003 18",        # reload length=2 (flushed on next cycle)
@@ -171,10 +175,10 @@ class ResetTests(unittest.TestCase):
     # The frame counter's place in the first cycle of the CPU's reset sequence, by whether that is a GET cycle.
     START = (-1, 2)
     # A length of 2, which the second half-frame clock ends.
-    TWO = ["w 4015 01", "w 4000 10", "w 4003 18"]
+    TWO = ["w 4015 01", ON, "w 4000 10", "w 4003 18"]
 
     def _ends_after(self, before, cycles):
-        out = _run_apu(before + self.TWO + [f"c {cycles - 1}", "r", "c 1", "r"])
+        out = _run_apu(before + self.TWO + [f"c {cycles - 3}", "r", "c 1", "r"])
         self.assertEqual([int(x, 16) & 1 for x in out], [1, 0])
 
     def test_the_frame_counter_at_power_on(self):
@@ -199,7 +203,7 @@ class ResetTests(unittest.TestCase):
 
     def test_the_pulses_periods_are_empty_and_their_settings_stay(self):
         for base, status in ((0x4000, 1), (0x4004, 2)):
-            before = [f"w {base:04X} BF", f"w {base + 2:04X} FF", "reset", f"w 4015 {status:02X}"]
+            before = [f"w {base:04X} BF", f"w {base + 2:04X} FF", "reset", f"w 4015 {status:02X}", ON]
             for low, heard in (([], set()), ([f"w {base + 2:04X} FF"], {0, 15})):
                 with self.subTest(channel=status, low=low):
                     out = _run_apu(before + low + [f"w {base + 3:04X} 08", "trace 5000"])
@@ -207,12 +211,12 @@ class ResetTests(unittest.TestCase):
                     self.assertEqual({levels[status - 1] for _, levels in _parse_trace(out)}, heard)
 
     def test_the_triangles_period_is_empty_and_its_reload_value_stays(self):
-        out = _run_apu(["w 4008 FF", "w 400A 80", "reset", "w 4015 04", "w 400B 08", "c 7460", "lv", "c 1", "lv", "c 1", "lv"])
+        out = _run_apu(["w 4008 FF", "w 400A 80", "reset", "w 4015 04", ON, "w 400B 08", "c 7458", "lv", "c 1", "lv", "c 1", "lv"])
         steps = [int(line.split()[2]) for line in out]
         self.assertEqual([abs(a - b) for a, b in zip(steps, steps[1:])], [1, 1])
 
     def test_the_noise_goes_on_at_the_shortest_period(self):
-        out = _run_apu(["w 400C 3F", "w 400E 0F", "reset", "w 4015 08", "w 400F 08", "trace 5000"])
+        out = _run_apu(["w 400C 3F", "w 400E 0F", "reset", "w 4015 08", ON, "w 400F 08", "trace 5000"])
         self.assertEqual({levels[3] for _, levels in _parse_trace(out)}, {0, 15})
 
 

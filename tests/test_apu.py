@@ -66,6 +66,12 @@ def lfsr_step(shift, mode):
 # The noise's first shift comes with this cycle, 2,048 APU cycles after power-on or a reset.
 FIRST_NOISE_SHIFT = 4096
 
+# A channel's bit of $4015 reaches the chip's latch with the next PUT cycle, and a load before that is lost
+# (docs/pinning.md, "When a channel starts and stops"). Two cycles keep the APU's parity.
+ON = "c 2"
+# The pulses' and the noise's output latch shows a step one cycle after it.
+SEEN = 1
+
 
 def trigger_half_frame(cmds):
     """A quarter and half frame clock by $4017 = $80, on the second cycle after it at even parity;
@@ -85,27 +91,39 @@ class ApuPowerAndStatusTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
 
     def test_status_enable_disable_and_disabled_load(self):
-        # Loading while disabled is ignored.
+        # A load while the channel is off is lost.
         out = run_apu([
             "w 4003 08",
-            "c 1",
-            "w 4015 01",
+            "c 2",
+            "w 4015 01", ON,
             "r",
             # Now load while enabled (index 1 -> length 254).
             "w 4003 08",
             "c 1",
             "r",
-            # Disabling clears the length counter immediately.
-            "w 4015 00",
-            "r",
         ])
-        self.assertEqual(out, ["00", "01", "00"])
+        self.assertEqual(out, ["00", "01"])
+
+    def test_a_channel_goes_on_for_a_moment_when_it_is_switched_off(self):
+        """It ends with the next GET cycle after the one of the write, for all four length counters; and a load of a
+        channel that is off plays until then. Read off the 2A03's transistor netlist (docs/pinning.md, "When a channel
+        starts and stops"). **Not checked on a console.**"""
+        # A PUT write is in the latch before the GET cycle next to it.
+        for wait, left in ((2, 1), (3, 2)):
+            for bit, load in enumerate(("4003", "4007", "400B", "400F")):
+                with self.subTest(wait=wait, load=load):
+                    out = run_apu([f"w 4015 {1 << bit:02X}", ON, f"w {load} 08", f"c {wait}", "w 4015 00"] + ["c 1", "r"] * 3)
+                    self.assertEqual([int(v, 16) >> bit & 1 for v in out], [1] * left + [0] * (3 - left))
+        for wait, left in ((2, 1), (3, 0)):
+            with self.subTest(load_while_off=wait):
+                out = run_apu([f"c {wait}", "w 400B 08"] + ["c 1", "r"] * 3)
+                self.assertEqual([int(v, 16) >> 2 & 1 for v in out], [1] * left + [0] * (3 - left))
 
     def test_reset_preserves_noise_lfsr_and_clears_channels(self):
         # Advance noise several shifts, verify $4015 clears on reset, triangle
         # resets to 15, DMC level keeps only bit 0, and noise LFSR stays put.
         cmds = [
-            "w 4015 0F",
+            "w 4015 0F", ON,
             "w 4000 3F",
             "w 4002 10",
             "w 4003 18",  # pulse1 len=2, period=16
@@ -134,7 +152,7 @@ class ApuPowerAndStatusTests(unittest.TestCase):
 
         # The noise's shift register is not reset, but its timer is: the next shift
         # comes a whole timer run after the reset, and goes on from the state before.
-        on = ["w 4015 08", "w 400C 3F", "w 400E 00", "w 400F 18"]
+        on = ["w 4015 08", ON, "w 400C 3F", "w 400E 00", "w 400F 18"]
         read = ["lv", "c 4"] * 40
         out_cont = run_apu(on + [f"c {FIRST_NOISE_SHIFT + 4 * 59}", "reset"] + on
                            + [f"c {FIRST_NOISE_SHIFT}"] + read)
@@ -150,7 +168,7 @@ class LengthCounterTests(unittest.TestCase):
         # After L clocks the counter reaches 0.
         for idx, expected in enumerate(LENGTH_TABLE):
             cmds = [
-                "w 4015 01",
+                "w 4015 01", ON,
                 "w 4000 10",  # halt=0
                 f"w 4003 {(idx << 3):02X}",
                 "c 1",
@@ -169,7 +187,7 @@ class LengthCounterTests(unittest.TestCase):
 
     def test_halt_flag_stops_decrement(self):
         cmds = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 30",  # halt=1
             "w 4003 18",  # index 3 -> length 2
             "c 2",        # flush reload+halt and align even
@@ -182,7 +200,7 @@ class LengthCounterTests(unittest.TestCase):
     def test_reload_race_with_half_frame_clock(self):
         # Case A: counter is 0 when reload races a half-frame clock -> loads 2, NOT decremented.
         cmds_zero = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 10",  # halt=0
             "w 4017 80",  # its clock is in 2 cycles
             "c 1",
@@ -202,7 +220,7 @@ class LengthCounterTests(unittest.TestCase):
 
         # Case B: counter is non-zero (1) when reload races half-frame -> reload ignored, 1 -> 0.
         cmds_nonzero = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 10",  # halt=0
             "w 4003 18",  # length 2
             "c 2",        # flush + align even
@@ -221,7 +239,7 @@ class LengthCounterTests(unittest.TestCase):
 class EnvelopeTests(unittest.TestCase):
     def test_constant_volume(self):
         out = run_apu([
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 F9",  # duty 3 (step 0 outputs 1), halt=1, const=1, vol=9
             "w 4002 10",  # period >= 8 so not muted
             "w 4003 08",  # load length, reset duty_pos=0
@@ -235,7 +253,7 @@ class EnvelopeTests(unittest.TestCase):
         # Start flag triggers on first clock: decay = 15, divider = 1.
         # Use duty 2 (steps 1..4 are 1) and sweep negate=1 so period $7FF is never muted.
         cmds = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 A1",  # duty 2, halt/loop=1, const=0, period=1
             "w 4001 08",  # negate=1 so target period never overflows $7FF
             "w 4002 FF",
@@ -261,7 +279,7 @@ class EnvelopeTests(unittest.TestCase):
         # With period=0 and loop=0, decay goes 15,14,...,0 in 16 clocks.
         # Length counter 254 stays > 0 throughout 19 clocks.
         cmds = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 80",  # duty 2 (steps 1..4 are 1), halt/loop=0, const=0, period=0
             "w 4001 08",  # negate=1 so period $7FF is not sweep-muted
             "w 4002 FF",
@@ -281,7 +299,7 @@ class PulseAndSweepTests(unittest.TestCase):
         for duty in range(4):
             ctrl = (duty << 6) | 0x3F  # halt=1, const=1, vol=15
             cmds = [
-                "w 4015 01",
+                "w 4015 01", ON,
                 f"w 4000 {ctrl:02X}",
                 "w 4002 08",
                 "w 4003 08",  # timer=8, duty_pos=0, length=254
@@ -298,13 +316,14 @@ class PulseAndSweepTests(unittest.TestCase):
 
     def test_pulse_muted_when_period_below_8(self):
         out = run_apu([
-            "w 4015 01",
-            "w 4000 FF",  # duty 3 (step 0 = 1), vol=15
+            "w 4015 01", ON,
+            "w 4000 BF",  # duty 2 (steps 1 to 4 are 1), vol=15
             "w 4002 07",  # period 7 -> muted
             "w 4003 08",
-            "c 1",
+            "c 3",        # step 1 is at the output's latch
             "lv",
             "w 4002 08",  # period 8 -> audible
+            "c 2",        # the latch is open again
             "lv",
         ])
         self.assertEqual(parse_levels(out[0])[0], 0)
@@ -317,7 +336,7 @@ class PulseAndSweepTests(unittest.TestCase):
         # Pulse 1 (ones' comp): 32 - 16 - 1 = 15 (step = 32 CPU cycles).
         # Pulse 2 (two's comp): 32 - 16 = 16 (step = 34 CPU cycles).
         cmds = [
-            "w 4015 03",
+            "w 4015 03", ON,
             "w 4000 FF",  # duty 3, halt, const vol 15
             "w 4001 99",  # enable=1, period=1, negate=1, shift=1
             "w 4002 20",
@@ -350,29 +369,48 @@ class PulseAndSweepTests(unittest.TestCase):
     def test_sweep_overflow_mutes_channel(self):
         # Period = $600, shift = 1, negate = 0 -> target = $900 > $7FF -> muted!
         out = run_apu([
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 FF",  # duty 3, const vol 15
             "w 4001 01",  # negate=0, shift=1 (enable=0 still mutes on overflow!)
             "w 4002 00",
             "w 4003 0E",  # high=6 -> period=$600
+            "c 2",        # the timer has taken it, and no step comes any more
+            "w 4003 0E",  # step 0, which is 1
             "c 1",
             "lv",
             # Flip negate=1 -> target = $300 <= $7FF -> audible!
             "w 4001 09",
+            "c 2",
             "lv",
             # Shift=0, negate=0, enable=0 still mutes when period >= $400 (target = 2*period > $7FF).
             "w 4001 00",
             "w 4002 00",
             "w 4003 0C",  # period = $400 -> muted
+            "c 2",
             "lv",
             "w 4002 FF",
             "w 4003 0B",  # period = $3FF -> audible
+            "c 2",
             "lv",
         ])
-        self.assertEqual(parse_levels(out[0])[0], 0)
-        self.assertEqual(parse_levels(out[1])[0], 15)
-        self.assertEqual(parse_levels(out[2])[0], 0)
-        self.assertEqual(parse_levels(out[3])[0], 15)
+        self.assertEqual([parse_levels(line)[0] for line in out], [0, 15, 0, 15])
+
+    def test_the_sweep_leaves_the_period_of_a_silent_channel_alone(self):
+        """A half-frame clock sweeps the period only if the length counter isn't empty. Read off the 2A03's transistor
+        netlist (docs/pinning.md, "When a channel starts and stops"). **Not checked on a console.**"""
+        for status, period in (("01", 0x30), ("00", 0x20)):
+            cmds = ["w 4015 01", ON, "w 4000 BF", "w 4001 81", "w 4002 20", "w 4003 08", "c 2", f"w 4015 {status}", "c 4",
+                    "w 4017 80", "c 4", "w 4001 00", "w 4015 01", ON, "w 4003 08", "trace 2000"]
+            changes = [c for c, _ in parse_trace(run_apu(cmds))][-4:]
+            with self.subTest(status=status):
+                self.assertEqual(changes[2] - changes[0], 16 * (period + 1))
+
+    def test_a_step_reaches_the_output_one_cycle_later(self):
+        """The output's latch opens on PUT cycles, and the envelope's level doesn't wait for it. Read off the 2A03's
+        transistor netlist. **Not checked on a console.**"""
+        # Duty 2, period 8: step 1 comes with the GET cycle 4, and its level with cycle 5.
+        out = run_apu(["w 4015 01", ON, "w 4000 BF", "w 4002 08", "w 4003 08"] + ["c 1", "lv"] * 3 + ["w 4000 B5", "lv"])
+        self.assertEqual([parse_levels(line)[0] for line in out], [0, 0, 15, 5])
 
     def test_sweep_divider_period_and_shift_zero(self):
         # Period = $20, shift = 1, negate = 0, sweep period = 1, enable = 1.
@@ -381,7 +419,7 @@ class PulseAndSweepTests(unittest.TestCase):
         #   clock 2: divider is 1 -> no update, decrements divider 1->0
         #   clock 3: divider is 0 -> updates period $30->$48!
         cmds = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 FF",
             "w 4001 91",  # enable=1, period=1, negate=0, shift=1
             "w 4002 20",
@@ -401,7 +439,7 @@ class PulseAndSweepTests(unittest.TestCase):
 
         # Clock 2 does NOT update (divider 1->0); clock 3 updates $30->$48 (period 72 -> 146 cycles/step).
         cmds_div = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 FF",
             "w 4001 91",
             "w 4002 20",
@@ -421,7 +459,7 @@ class PulseAndSweepTests(unittest.TestCase):
         self.assertEqual(d_rise - d_drop, 2 * 98)
 
         cmds_div3 = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 FF",
             "w 4001 91",
             "w 4002 20",
@@ -444,7 +482,7 @@ class PulseAndSweepTests(unittest.TestCase):
 
         # shift=0 never updates the period even when enabled and divider=0.
         cmds_s0 = [
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 FF",
             "w 4001 80",  # enable=1, period=0, negate=0, shift=0
             "w 4002 20",  # period 32 -> 66 cycles/step
@@ -467,7 +505,7 @@ class TriangleTests(unittest.TestCase):
         # Timer period = 3 -> 4 CPU cycles per step.
         # Control flag = 1, linear reload = 10, enable triangle.
         cmds = [
-            "w 4015 04",
+            "w 4015 04", ON,
             "w 4008 8A",  # control=1 (halt=1), linear reload=10
             "w 400A 03",  # timer period = 3
             "w 400B 08",  # load length, set linear reload flag
@@ -493,7 +531,7 @@ class TriangleTests(unittest.TestCase):
         # control=0, linear reload=2 -> clears reload flag on clock 1 (loads 2),
         # clock 2 -> 1, clock 3 -> 0, then triangle stops advancing and holds its step!
         cmds = [
-            "w 4015 04",
+            "w 4015 04", ON,
             "w 4008 02",  # control=0, linear reload=2
             "w 400A 00",  # period=0 (step every CPU cycle)
             "w 400B 08",  # load length, set reload flag
@@ -521,11 +559,11 @@ class NoiseTests(unittest.TestCase):
     def _check_noise_mode(self, mode, rate_idx, period, pal=False):
         mode_byte = (0x80 if mode else 0x00) | rate_idx
         cmds = [
-            "w 4015 08",
+            "w 4015 08", ON,
             "w 400C 3F",  # halt=1, const=1, vol=15
             f"w 400E {mode_byte:02X}",
             "w 400F 08",
-            f"c {FIRST_NOISE_SHIFT}",
+            f"c {FIRST_NOISE_SHIFT - 2 + SEEN}",  # 2 of them are in ON
         ]
         for _ in range(40):
             cmds.extend(["lv", f"c {period}"])
@@ -554,7 +592,7 @@ class NoiseTests(unittest.TestCase):
 class FrameCounterTests(unittest.TestCase):
     def _test_4step_irq_and_clocks(self, pal, q1, q2, q3, irq_start, q4):
         cmds = [
-            "w 4015 04",
+            "w 4015 04", ON,
             "w 4008 7F",  # control=0, linear=127
             "w 400A 00",
             "w 400B 08",  # length=254, linear_reload_flag=1
@@ -584,9 +622,9 @@ class FrameCounterTests(unittest.TestCase):
 
         # Verify exact quarter-frame and half-frame clock timings using length counter=2.
         cmds_len = [
+            "w 4015 01", ON,
             "w 4017 00",
             "c 3",
-            "w 4015 01",
             "w 4000 10",  # halt=0
             "w 4003 18",  # length = 2 (takes 2 half-frames to expire)
             f"c {q2 - 1}",
@@ -609,13 +647,13 @@ class FrameCounterTests(unittest.TestCase):
         # Duty 2 is 1 at steps 2..3 (q1); switch to duty 3 (1 at steps 4..7) for q2 and q3
         # without restarting the envelope.
         cmds_q = [
-            "w 4017 00",
-            "c 3",
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 80",  # duty 2, const=0, divider period=0
             "w 4001 08",  # negate=1
             "w 4002 FF",
             "w 4003 0F",  # start=1, decay=0 initially -> 15 on q1, 14 on q2, 13 on q3
+            "w 4017 00",
+            "c 3",
             f"c {q1 - 1}",
             "lv",
             "c 1",
@@ -647,9 +685,9 @@ class FrameCounterTests(unittest.TestCase):
         # Write $4017=$80 (resets the counter in 3 cycles and clocks the units in 2).
         # Load length=2 after that, then check q2 (2->1) and q5 (1->0) and no IRQ.
         cmds = [
+            "w 4015 01", ON,
             "w 4017 80",
             "c 3",
-            "w 4015 01",
             "w 4000 10",  # halt=0
             "w 4003 18",  # length=2
             f"c {q2 - 1}",
@@ -682,7 +720,7 @@ class FrameCounterTests(unittest.TestCase):
         # bit 7 are one cycle before it, on cycle 2. Read off the 2A03's transistor netlist.
         # https://www.nesdev.org/wiki/APU_Frame_Counter
         even_out = run_apu([
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 10",  # halt=0
             "w 4003 18",  # length=2
             "c 2",        # flush length, stay on even parity
@@ -696,7 +734,7 @@ class FrameCounterTests(unittest.TestCase):
 
         # More direct: use envelope start flag (decay 0 -> 15 on exact clock cycle).
         even_env = run_apu([
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 80",  # duty 2 (step 1 = 1), const=0
             "w 4001 08",  # negate=1
             "w 4002 FF",
@@ -712,7 +750,7 @@ class FrameCounterTests(unittest.TestCase):
         self.assertEqual(parse_levels(even_env[1])[0], 15)
 
         odd_env = run_apu([
-            "w 4015 01",
+            "w 4015 01", ON,
             "w 4000 80",  # duty 2 (step 1 = 1), const=0
             "w 4001 08",  # negate=1
             "w 4002 FF",
@@ -736,8 +774,8 @@ class FrameCounterTests(unittest.TestCase):
             for ahead, left in ((-2, 2), (0, 2), (2, 1)):
                 out = run_apu([
                     "w 4017 00", "c 3",        # The counter is at 0, at odd parity.
-                    f"c {step + ahead - 40}",
-                    "w 4015 01", "w 4000 10",
+                    f"c {step + ahead - 42}",
+                    "w 4015 01", ON, "w 4000 10",
                     "w 4003 28",               # Length 4.
                     "c 38",
                     "w 4017 80", "c 2", "c 2",  # Its clock is at step + ahead, its reset one later.
@@ -772,7 +810,7 @@ class FrameCounterTests(unittest.TestCase):
                 got = []
                 for k in range(9):
                     out = run_apu([
-                        "w 4015 01", "w 4000 00", "w 4003 00",
+                        "w 4015 01", ON, "w 4000 00", "w 4003 00",
                         f"c {2 - late}", f"w 4017 {old:02x}", f"c {29829 - 3 + k}", f"w 4017 {new:02x}", "c 8", "r",
                     ] + ["w 4017 c0", "c 6", "r"] * 12)
                     left = [int(v, 16) & 1 for v in out].index(0)
@@ -791,7 +829,7 @@ class FrameCounterTests(unittest.TestCase):
 
         def clocks(late, one, two):
             """How often the two writes clock a length counter that stands at 10."""
-            out = run_apu(["w 4015 01", "w 4000 00", "w 4003 00", f"c {2 + late}", f"w 4017 {one:02x}", "c 1", f"w 4017 {two:02x}",
+            out = run_apu(["w 4015 01", ON, "w 4000 00", "w 4003 00", f"c {2 + late}", f"w 4017 {one:02x}", "c 1", f"w 4017 {two:02x}",
                            "c 8", "r"] + ["w 4017 c0", "c 6", "r"] * 12)
             return 10 - [int(v, 16) & 1 for v in out].index(0)
 

@@ -150,13 +150,14 @@ class Apu22Tests(unittest.TestCase):
     def test_noise_first_shift_and_its_parity(self):
         # Read off the 2A03's transistor netlist: reset empties the timer's 11-bit
         # LFSR, the first shift comes with the 4,096th cycle after it, and every shift
-        # falls on a GET cycle (an even 1-based `trace` number), as the pulses' steps do.
+        # falls on a GET cycle (an even 1-based `trace` number), as the pulses' steps do. The
+        # output's latch shows it one cycle later.
         # The shift register starts at 0, and its first clock shifts in a 1, which
         # reaches the output 14 shifts later.
         # https://www.nesdev.org/wiki/Visual_2A03
         # https://www.nesdev.org/wiki/CPU_power_up_state
         cmds = [
-            "w 4015 08",
+            "w 4015 08", "c 2",  # the channel is on two cycles later
             "w 400C 3F",  # halt=1, const=1, vol=15
             "w 400E 00",  # rate 0 = 4 CPU cycles
             "w 400F 08",
@@ -166,8 +167,8 @@ class Apu22Tests(unittest.TestCase):
         out = run_apu(cmds)
         self.assertEqual(int(out[0].split()[3]), 15)
         events = [(cycle, levels[3]) for cycle, levels in parse_trace(out[1:])]
-        self.assertEqual(events[0], (4096 + 14 * 4, 0))
-        self.assertEqual({cycle % 2 for cycle, _ in events}, {0})
+        self.assertEqual(events[0], (4097 + 14 * 4, 0))
+        self.assertEqual({cycle % 2 for cycle, _ in events}, {1})
 
 
 if __name__ == "__main__":
