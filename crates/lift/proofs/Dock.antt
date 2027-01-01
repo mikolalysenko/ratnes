@@ -1,0 +1,205 @@
+-- The chip of a table of places (specs/Dock.antt), whichever it is: what a row of bus operations
+-- leaves, what the CPU finds, and what one store changes. Whoever needs more than these lemmas say
+-- would have to tell the boards apart.
+-- https://www.nesdev.org/wiki/MMC1
+-- https://www.nesdev.org/wiki/MMC2
+from Prim.Native.Nat use bit_and, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use
+    mmc1_cpu_read_for, mmc1_cpu_write_board, mmc24_cpu_read, mmc24_cpu_write_board
+from Rattle.cart.types use board-mmc1-Mmc1 as Mmc1, board-mmc24-Mmc24 as Mmc24
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.Mmc2 use after, bank-goes, bank-stays, low-store
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.TrailChip use
+    Idle as SerialIdle, keeps, port-low as serial-low, port-reads as serial-reads,
+    port-store as serial-store, rests as serial-rests
+from Rattle.lift.specs.Bank use
+    Mmc1Ram, byte_of, in_cart_ram, mmc1_ram, mmc1_ram_answers, mmc1_ram_op, mmc2_op, mmc2_with, port
+from Rattle.lift.specs.Dock use
+    Alike, Dock, Eight, Serial, Wired, blank, cellar, dock, placed, ready, socket_answers, socket_byte,
+    socket_calm, socket_store
+from Rattle.lift.specs.Trail use all_low, ram_placed, reads
+from Rattle.lift.types use socket-Socket as Socket
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, eqb, false, leb, length, ltb, not, true, ⊤, ◌&&◌, ◌||◌,
+    ◌∷◌, ◌≡◌
+from native.List use get_or, get_or-replicate, length-replicate, length-set, replicate, set
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- ============================================================================
+-- A row of bus operations
+-- ============================================================================
+
+abbrev pub Idle : Dock → Type 0
+Idle (Serial r) = SerialIdle r
+Idle (Eight _) = ⊤
+
+lifted : (img : List ℕ) (r : Mmc1Ram) (xs : List BusOp) →
+    port dock img (Serial r) xs ≡ Serial (port mmc1_ram img r xs)
+lifted img r [] = refl
+lifted img r (x ∷ xs) = lifted img (mmc1_ram_op img r x) xs
+
+pub port-reads : (img : List ℕ) (r : Dock) (ats : List ℕ) (ys : List BusOp) → Idle r →
+    port dock img r (reads ats ++ ys) ≡ port dock img r ys
+port-reads img (Serial r) ats ys idle =
+    lifted img r (reads ats ++ ys) ∙ ap Serial (serial-reads img r ats ys idle) ∙ sym (lifted img r ys)
+port-reads img (Eight b) [] ys idle = refl
+port-reads img (Eight b) (a ∷ ats) ys idle = port-reads img (Eight b) ats ys idle
+
+pub port-low : (img : List ℕ) (r : Dock) (xs : List BusOp) → Idle r → all_low xs ≡ true →
+    port dock img r xs ≡ r
+port-low img (Serial r) xs idle low = lifted img r xs ∙ ap Serial (serial-low img r xs idle low)
+port-low img (Eight b) [] idle low = refl
+port-low img (Eight b) (Read a ∷ xs) idle low = port-low img (Eight b) xs idle low
+port-low img (Eight b) (Write a v ∷ xs) idle low =
+    let first : ltb a 16416 ≡ true = grind only low in
+    let rest : all_low xs ≡ true = grind only low in
+    ap (λ n. port dock img (Eight n) xs) (low-store b a v (grind only first))
+        ∙ port-low img (Eight b) xs idle rest
+
+pub rests : (r : Dock) → Idle r → dock.rest r ≡ r
+rests (Serial r) idle = ap Serial (serial-rests r idle)
+rests (Eight b) idle = refl
+
+-- One store at the end of the row, wherever it goes.
+pub port-store : (img : List ℕ) (r : Dock) (ats : List ℕ) (a v : ℕ) → Idle r →
+    dock.rest (port dock img r (reads ats ++ (Write a v ∷ []))) ≡ placed r a v
+port-store img (Serial r) ats a v idle =
+    ap dock.rest (lifted img r (reads ats ++ (Write a v ∷ []))) ∙ ap Serial (serial-store img r ats a v idle)
+port-store img (Eight b) [] a v idle = refl
+port-store img (Eight b) (x ∷ ats) a v idle = port-store img (Eight b) ats a v idle
+
+pub idles : (c : Socket) (r : Dock) → Wired c r → socket_calm c ≡ true → Idle r
+idles (Socket.Serial c) (Serial r) wired calm =
+    let still : c.write_cooldown ≡ 0 = grind only calm in
+    ap (λ (z : Mmc1). z.write_cooldown) wired.0 ∙ still
+idles (Socket.Eight m) (Eight b) wired calm = tt
+idles (Socket.Serial c) (Eight b) bad calm = absurd bad
+idles (Socket.Eight m) (Serial r) bad calm = absurd bad
+
+-- ============================================================================
+-- What the CPU finds
+-- ============================================================================
+
+-- Of the board only the bank counts.
+by-bank : (m : Mmc24) (img : List ℕ) (a : ℕ) → m.is_mmc4 ≡ false →
+    mmc24_cpu_read m img [] a ≡ mmc24_cpu_read (mmc2_with m.prg_bank) img [] a
+by-bank m img a two = rw two refl
+
+pub seen-is : (c : Socket) (r : Dock) (img : List ℕ) (a : ℕ) → Wired c r → 32768 ≤ a →
+    dock.seen img r (a - 32768) ≡ socket_byte c img a
+seen-is (Socket.Serial c) (Serial r) img a (chip, first, _, _) low =
+    let i = 32768 + (a - 32768) in
+    let back : i ≡ a = omega only low in
+    ap (λ z. byte_of (mmc1_cpu_read_for z img [] false false r.regs.first i)) chip
+        ∙ ap (λ b. byte_of (mmc1_cpu_read_for c img [] false false b i)) first
+        ∙ ap (λ j. byte_of (mmc1_cpu_read_for c img [] false false false j)) back
+seen-is (Socket.Eight m) (Eight b) img a (two, bank) low =
+    let back : 32768 + (a - 32768) ≡ a = omega only low in
+    ap (λ i. byte_of (mmc24_cpu_read (mmc2_with b) img [] i)) back
+        ∙ ap (λ n. byte_of (mmc24_cpu_read (mmc2_with n) img [] a)) (sym bank)
+        ∙ sym (ap byte_of (by-bank m img a two))
+seen-is (Socket.Serial c) (Eight b) img a bad low = absurd bad
+seen-is (Socket.Eight m) (Serial r) img a bad low = absurd bad
+
+-- Where RAM answers, the machine has it in view.
+pub ram-is : (c : Socket) (r : Dock) → Wired c r → socket_answers c ≡ true →
+    (dock.ram r ≡ Some (cellar r)) × (length (cellar r) ≡ 8192)
+ram-is (Socket.Serial c) (Serial r) (chip, _, known, size) on =
+    let both : (r.known && mmc1_ram_answers r.regs.chip) ≡ true =
+        ap (λ b. b && mmc1_ram_answers r.regs.chip) known ∙ ap mmc1_ram_answers chip ∙ on in
+    (ap (λ b. cond b (Some r.ram) None) both, size)
+ram-is (Socket.Eight m) (Eight b) wired on = absurd (grind only on)
+ram-is (Socket.Serial c) (Eight b) bad on = absurd bad
+ram-is (Socket.Eight m) (Serial r) bad on = absurd bad
+
+-- ============================================================================
+-- One store
+-- ============================================================================
+
+-- Below 6000h it does not reach the cartridge's RAM, nor the chip.
+pub placed-low : (r : Dock) (a x : ℕ) → a < 24576 → placed r a x ≡ r
+placed-low (Serial r) a x low =
+    let rom : leb 32768 a ≡ false = grind only low in
+    let out : in_cart_ram a ≡ false = grind only low in
+    ap Serial (rw (rom, out) (ap (λ b. record r { known = b }) (keeps r.known)))
+placed-low (Eight b) a x low = ap Eight (low-store b a x (omega only low))
+
+pub fills : (c : Socket) (r : Dock) (a x : ℕ) → 24576 ≤ a → a < 32768 → socket_answers c ≡ true →
+    Wired c r → (cellar (placed r a x) ≡ set (cellar r) (a - 24576) x) × Wired c (placed r a x)
+fills (Socket.Serial c) (Serial r) a x low high on (chip, first, known, size) =
+    let rom : leb 32768 a ≡ false = grind only high in
+    let here : in_cart_ram a ≡ true = grind only (low, high) in
+    let next = ram_placed r a x in
+    let regs : next.regs ≡ r.regs = rw rom refl in
+    let ram : next.ram ≡ set r.ram (a - 24576) x = rw here refl in
+    let sure : next.known ≡ true =
+        ap (λ b. r.known && (not b || mmc1_ram_answers r.regs.chip)) here
+            ∙ ap (λ b. b && mmc1_ram_answers r.regs.chip) known ∙ ap mmc1_ram_answers chip ∙ on in
+    (ram, (ap (λ y. y.chip) regs ∙ chip, ap (λ y. y.first) regs ∙ first, sure,
+        ap length ram ∙ length-set r.ram (a - 24576) x ∙ size))
+fills (Socket.Eight m) (Eight b) a x low high on wired = absurd (grind only on)
+fills (Socket.Serial c) (Eight b) a x low high on bad = absurd bad
+fills (Socket.Eight m) (Serial r) a x low high on bad = absurd bad
+
+-- A store at A000h to AFFFh sets the bank of an MMC2.
+picks : (m : Mmc24) (a x : ℕ) →
+    (cond (leb 40960 a && ltb a 45056) (record m { prg_bank = bit_and x 15 }) m).prg_bank
+        ≡ (after (mmc2_with m.prg_bank) a x).prg_bank
+picks m a x = elim (cases-bit (leb 40960 a)) [
+    inr low ↦ rw low refl
+  | inl high ↦ elim (cases-bit (ltb a 45056)) [
+      inl bank ↦ rw (high, bank) refl
+    | inr off ↦
+        let same : (cond (leb 40960 a && ltb a 45056) (record m { prg_bank = bit_and x 15 }) m).prg_bank
+                ≡ m.prg_bank = rw (high, off) refl in
+        same ∙ sym (bank-stays (mmc2_with m.prg_bank) a x off) ] ]
+
+kind-stays : (m : Mmc24) (b : Bool) (n : ℕ) → (cond b (record m { prg_bank = n }) m).is_mmc4 ≡ m.is_mmc4
+kind-stays m true n = refl
+kind-stays m false n = refl
+
+-- A store from 8000h on moves the chip.
+pub moves : (c : Socket) (r : Dock) (a x : ℕ) → 32768 ≤ a → Wired c r →
+    (cellar (placed r a x) ≡ cellar r) × Wired (socket_store c a x) (placed r a x)
+moves (Socket.Serial c) (Serial r) a x high (chip, first, known, size) =
+    let rom : leb 32768 a ≡ true = grind only high in
+    let past : in_cart_ram a ≡ false = grind only high in
+    let next = ram_placed r a x in
+    let now : next.regs.chip ≡ record (mmc1_cpu_write_board c a x) { write_cooldown = 0 } =
+        ap (λ b. cond b (record (mmc1_cpu_write_board r.regs.chip a x) { write_cooldown = 0 }) r.regs.chip) rom
+            ∙ ap (λ y. record (mmc1_cpu_write_board y a x) { write_cooldown = 0 }) chip in
+    let ram : next.ram ≡ r.ram = rw past refl in
+    let sure : next.known ≡ true =
+        ap (λ b. r.known && (not b || mmc1_ram_answers r.regs.chip)) past ∙ keeps r.known ∙ known in
+    (ram, (now, first, sure, ap length ram ∙ size))
+moves (Socket.Eight m) (Eight b) a x high (two, bank) =
+    (refl, (kind-stays m (leb 40960 a && ltb a 45056) (bit_and x 15) ∙ two,
+        picks m a x ∙ ap (λ n. (after (mmc2_with n) a x).prg_bank) bank))
+moves (Socket.Serial c) (Eight b) a x high bad = absurd bad
+moves (Socket.Eight m) (Serial r) a x high bad = absurd bad
+
+-- ============================================================================
+-- Two chips, and the chip at power-on
+-- ============================================================================
+
+pub alike-wired : (c d : Socket) (r : Dock) → Alike c d → Wired d r → Wired c r
+alike-wired (Socket.Serial c) (Socket.Serial d) (Serial r) same wired =
+    (wired.0 ∙ same, wired.1, wired.2, wired.3)
+alike-wired (Socket.Eight m) (Socket.Eight n) (Eight b) same wired =
+    (sym same.0 ∙ wired.0, sym same.1 ∙ wired.1)
+alike-wired (Socket.Serial c) (Socket.Serial d) (Eight b) same bad = absurd bad
+alike-wired (Socket.Eight m) (Socket.Eight n) (Serial r) same bad = absurd bad
+alike-wired (Socket.Serial c) (Socket.Eight n) r bad wired = absurd bad
+alike-wired (Socket.Eight m) (Socket.Serial d) r bad wired = absurd bad
+
+pub ready-wired : (two : Bool) → Wired (ready two) (blank two)
+ready-wired false = (refl, refl, refl, length-replicate 8192 0)
+ready-wired true = (refl, refl)
+
+-- Its RAM holds zeros, or there is none.
+pub hollow : (two : Bool) (i : ℕ) → i < 8192 → get_or (cellar (blank two)) i 0 ≡ 0
+hollow false i low = get_or-replicate 0 0 8192 low
+hollow true i low = refl

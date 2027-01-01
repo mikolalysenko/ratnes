@@ -19,9 +19,6 @@ automatically.
 | [specs/Input.antt](../crates/movie/specs/Input.antt) | `command_bits_spec`, `raw_ports_for_spec`, `empty_frame`, `frame_at`, `FrameInput`, `frame_input`, and `frame_presses` |
 | [specs/Rnm.antt](../crates/movie/specs/Rnm.antt) | Complete `.rnm` version 1 encoder (`encode_movie : Movie → List ℕ`), decoder (`decode_movie : List ℕ → Option Movie`), modular `RnmSeen = List (List ℕ)` / `decode_power_on_field` / `is_power_on_key` / `mk_rnm_seen`, and validity predicate (`MovieValid : Movie → Type 0`) |
 | [specs/Fm2.antt](../crates/movie/specs/Fm2.antt) | FCEUX FM2 export/import subset (`fm2_encode`, `fm2_decode`), lossy projection (`fm2_project`), and validity predicate (`Fm2Valid`) |
-| [specs/Blocks.antt](../crates/movie/specs/Blocks.antt) | What SHA-256 and MD5 share: a message with its padding (`over_message`), taken block by block |
-| [specs/Sha256.antt](../crates/movie/specs/Sha256.antt) | `sha256_digest`, written from FIPS 180-4 |
-| [specs/Md5.antt](../crates/movie/specs/Md5.antt) | `md5_digest`, written from RFC 1321 |
 | [specs/Lib.antt](../crates/movie/specs/Lib.antt) | Re-exports every definition into `specs.NAME` |
 
 ## What stays tested, not specified
@@ -39,13 +36,8 @@ automatically.
 - `time.rt`: `crystal_hz`, `gcd` (`ensures is_gcd`), `from_master`, `for_region`,
   `millis_truncated`, `push_dec2`, `push_dec3`, `format_hms_ms`.
 - `base64.rt`: `encode`, `decode`, `decode_char`.
-- `md5.rt` / `sha256.rt`: `to_hex`, `from_hex`, `hex_nibble`, and the hashes
-  themselves: `sha256(data)` is `specs.sha256_digest data` and `md5(data)` is
-  `specs.md5_digest data` for every `data`. The contracts of `update` and
-  `finish` say what each of them does to the blocks taken in and the bytes held.
-  [`HashExamples.antt`](../crates/movie/proofs/HashExamples.antt) has the prover
-  compute published digests from the two specifications, three for SHA-256 and
-  the seven of RFC 1321 for MD5, as a check that they were copied without a slip.
+- `md5.rt` / `sha256.rt`: `to_hex`, `from_hex`, `hex_nibble`. The hashes themselves
+  are in `crates/hash` ([semantics-hash.md](semantics-hash.md)).
 - `rnm.rt`: `write` (`result ≡ specs.encode_movie movie.now`), `parse`
   (`Ok m ↔ decode_movie bytes.now ≡ Some m`, `Err _ ↔ decode_movie bytes.now ≡ None`),
   plus field/line helpers.
@@ -140,12 +132,12 @@ snapshot `cc423b2c3c94918fb0ccab7b1a175d872ec5c72b` (exit code 0, 0 axioms,
 0 `#[partial]`):
 
 - **Specs** (`crates/movie/specs/`): `Text.antt`, `Base64.antt`, `Input.antt`,
-  `Rnm.antt`, `Fm2.antt`, `Blocks.antt`, `Sha256.antt`, `Md5.antt`, `Lib.antt`.
+  `Rnm.antt`, `Fm2.antt`, `Lib.antt`.
 - **Source contracts** (`crates/movie/src/`): `lib.rt`, `time.rt`, `md5.rt`,
   `sha256.rt`, `base64.rt`, `fm2.rt`, `rnm.rt`.
 - **Proof modules** (`crates/movie/proofs/`): `Time.antt`, `Text.antt`,
   `Base64.antt`, `Helpers.antt`, `Invariants.antt`, `Lib.antt`, `Rnm.antt`,
-  `Fm2.antt`, `Blocks.antt`, `Sha256.antt`, `Md5.antt`, `HashExamples.antt`.
+  `Fm2.antt`.
 - **Key theorems**: `decode-encode-b64`, `decode-encode-b64-field`,
   `decode-power-on-step`, `encode-header-reassoc`, `decode-encode-header-p1`,
   `decode-encode-header-p2`, `decode-encode-header`, `decode-encode-frames`,

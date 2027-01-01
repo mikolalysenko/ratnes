@@ -14,9 +14,9 @@ MMC1](#a-32-kb-image-on-an-mmc1), but only about images that never
 write to the mapper. It gives no bound for a real MMC1 game. A third
 covers [cartridges that switch program
 banks](#a-cartridge-that-switches-program-banks), so far UNROM, AxROM
-and MMC1. For an MMC1 with 8 KB of RAM, `liftcheck places` checks
-[tables of places](#tables-of-places). No program checks a certificate
-for UNROM or AxROM yet.
+and MMC1. For an MMC1 with 8 KB of RAM, and for an MMC2,
+`liftcheck places` checks [tables of places](#tables-of-places). No
+program checks a certificate for UNROM or AxROM yet.
 
 **Status.** The hosted prover checked the cycle induction in
 [`R1Step.r1`](../crates/lift/proofs/R1Step.antt) and the transfer through
@@ -1241,6 +1241,45 @@ proof that the console keeps to it is in the `BankDusk` files.
 `BankFully.fully` is the bound with this gauge, and the one to use for a
 game. It asks nothing more of the console than `keenly`.
 
+### Handlers that interrupt each other
+
+Some programs switch NMIs on again before their handler has returned. If
+the handler is still busy when the next vertical blank begins, it is
+interrupted in turn. Each entry leaves three bytes on the stack.
+
+The states of such a run differ in how many handlers are open. A
+certificate that lists states would need each of them once for every
+number. [`BankNest`](../crates/lift/proofs/BankNest.antt) lets it
+describe one handler:
+
+* `Nest` is the list of what the program has to show. `Inner` describes
+  the code that runs, with the bytes of its own that are on the stack.
+  `Left` describes a place where a handler was interrupted. Neither says
+  how many handlers are open. All that a condition may use of that is
+  that they are fewer than `depth`.
+* `entered` and `returned` say that an entry leaves a frame and that the
+  RTI over it finds it again. So the RTI goes back to a place of which
+  `Left` is known.
+* `count` says that each open handler has used up a tick.
+* `nested` is the bound that follows, `depth` ticks from power-on.
+  `nested-from` is for a chain that can begin only at a later tick. It
+  adds what is left of `depth` to a bound for the time before. Both give
+  `BankBoundSafe`, so `BankBound.bound` carries them to the console.
+
+One tick can make more than one entry. A store to the control register
+that switches NMIs on makes an NMI pending whenever the vertical blank
+flag is up, and an entry doesn't take the flag down. So a handler has to
+read the status register before it switches them on again, and `Nest`
+asks for that: an instruction may make an NMI pending only if a tick has
+passed since the last entry.
+
+`Nest` also asks that a handler is interrupted only when its own bytes
+are off the stack again. A program that is interrupted in the middle of
+its work is not covered.
+
+[`BankNestSample`](../crates/lift/proofs/BankNestSample.antt) is a small
+program that meets all of it. No game has been put through it yet.
+
 To add a chip, give a `Chip` and prove `Laws` for it. If its registers do
 more than hold a bank number, `Holds true` describes them right after a
 store and `Holds false` between two instructions. Only a chip that carries
@@ -1252,10 +1291,19 @@ machine leaves reads from `$4020` to `$7FFF` open.
 `liftcheck places ROM TABLE` proves that a byte of the console's RAM does
 not have a certain value before so many frames have ended since power-on,
 whatever the two controllers do in any cycle. It is for a cartridge with
-an MMC1, a program of up to 256 KB and 8 KB of RAM. The program is
-[`walk.rt`](../crates/lift/src/walk.rt), and its theorem
-`accepted-from-file` in
+an MMC1, a program of up to 256 KB and 8 KB of RAM, or with an
+[MMC2](https://www.nesdev.org/wiki/MMC2). The program is
+[`walk.rt`](../crates/lift/src/walk.rt), and its theorems
+`accepted-from-file` and `accepted-from-mmc2-file` are in
 [`WalkBounded`](../crates/lift/proofs/WalkBounded.antt).
+
+The header of the file says which chip it is. What the rest of the proof
+needs from a chip is listed in [`Dock.antt`](../crates/lift/specs/Dock.antt),
+and [`DockLaws`](../crates/lift/proofs/DockLaws.antt) proves it for both.
+Of an MMC2 a place knows only the bank at $8000. The other banks of the
+program are fixed, and what the PPU reads can not change the bank, only
+the tiles. There is no RAM on such a cartridge here, so a store to
+$6000-$7FFF is refused.
 
 The table is a finite list of *places*. A place is a set of states of the
 machine: what is known of each bit of the registers, of the 2 KB and the
@@ -1328,8 +1376,8 @@ stored as a template of the memory for each depth and the cells that differ
 from it. Files that begin with `WALK0002`, from before there were rows and
 ladders, are refused.
 
-**Limits of the theorem.** NTSC. Mapper 1 without submappers 5 and 7, no
-trainer. All RAM is zero at power-on, that of the cartridge too, so a
+**Limits of the theorem.** NTSC. Mapper 1 without submappers 5 and 7, or
+mapper 9 without RAM on the cartridge; no trainer. All RAM is zero at power-on, that of the cartridge too, so a
 cartridge with a saved game is not covered. The vertical blank flag is down
 at power-on, as it is in this emulator. On a console it is random then, and
 [often set](https://www.nesdev.org/wiki/PPU_power_up_state), so that

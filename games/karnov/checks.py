@@ -10,10 +10,10 @@ CHECKS = [
           "the time of win.rnm, from the first Start to the ending", slow=True),
     Check("ordinary", movie.ordinary, {"start": 64, "end": 4952, "text": 5022, "frames": 4889, "clocks": 1747162380},
           "the time of ordinary.rnm, the fastest run that plays stage 9 to its end", slow=True),
-    Check("jump", movie.jump, {"start": 64, "end": 2006, "text": 2077, "frames": 1943, "clocks": 694362144},
-          "the time of runs/karnov-1943.rnm, which jumps from stage 3 to the ending", slow=True),
+    Check("jump", movie.jump, {"start": 64, "end": 1548, "text": 1618, "frames": 1485, "clocks": 530688516},
+          "the time of runs/karnov-1485.rnm, which jumps from stage 3 to the ending", slow=True),
     Check("phases", movie.phases, {"tried": 24, "ends": [
-        "0/0/0", "0/0/1", "0/0/2", "0/0/3", "1/0/0", "1/0/1", "1/0/2", "1/0/3", "1/1/0", "1/1/1",
+        "0/0/0", "0/0/1", "0/0/2", "0/0/3", "1/0/0", "1/0/1", "1/0/2", "1/0/3", "1/1/0", "1/1/1", "1/1/2", "1/1/3",
         "2/0/0", "2/0/1", "2/0/2", "2/0/3", "2/1/0", "2/1/1", "2/1/2", "2/1/3"]},
           "the ways for the clocks to stand at power-on (dot-offset/get-first/alignment) in which that run works", slow=True),
     Check("trace", movie.trace, {"camera": 2496, "init": 5235, "setup": 14, "live": 470, "death": 544, "nmi": 13, "sprite": 20315,

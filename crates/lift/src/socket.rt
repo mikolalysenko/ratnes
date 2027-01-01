@@ -1,0 +1,117 @@
+//! What a place of the walker knows of the cartridge's chip: an MMC1 with 8 KB of RAM, or an MMC2.
+//! The meaning is in specs/Dock.antt.
+//! https://www.nesdev.org/wiki/MMC1
+//! https://www.nesdev.org/wiki/MMC2
+#![dialect(Rust)]
+
+use cart::board::mmc1::Mmc1;
+use cart::board::mmc24::Mmc24;
+
+#[derive(Copy, Clone)]
+pub enum Socket {
+    Serial(Mmc1),
+    /// Only its bank of the program counts. The banks of tiles stay as they were at the start.
+    Eight(Mmc24),
+}
+
+/// The chip at power-on: an MMC2 if `two`, else an MMC1.
+pub(crate) fn ready(two: bool) -> Socket
+    ensures sem { result ≡ specs.dock.ready two }
+{
+    if two { Socket::Eight(Mmc24::new(false)) } else { Socket::Serial(Mmc1::new()) }
+}
+
+/// The RAM of an MMC1 answers, whatever the PPU does.
+/// https://www.nesdev.org/wiki/MMC1#SNROM
+fn open(c: &Mmc1) -> bool
+    ensures sem { result ≡ specs.bank.mmc1_ram_answers c.now }
+{
+    c.prg_bank & 0x10 == 0 && c.chr_bank0 & 0x10 == 0
+        && (c.control & 0x10 == 0 || c.chr_bank1 & 0x10 == 0)
+}
+
+fn same_serial(c: &Mmc1, d: &Mmc1) -> bool
+    ensures sem { result ≡ true → d.now ≡ c.now }
+{
+    c.shift == d.shift && c.count == d.count && c.control == d.control && c.chr_bank0 == d.chr_bank0
+        && c.chr_bank1 == d.chr_bank1 && c.prg_bank == d.prg_bank
+        && c.write_cooldown == d.write_cooldown && c.ppu_a12 == d.ppu_a12
+}
+
+fn same_eight(c: &Mmc24, d: &Mmc24) -> bool
+    ensures sem { result ≡ true → (d.now.is_mmc4 ≡ c.now.is_mmc4) × (d.now.prg_bank ≡ c.now.prg_bank) }
+{
+    c.is_mmc4 == d.is_mmc4 && c.prg_bank == d.prg_bank
+}
+
+impl Socket {
+    /// There is RAM at $6000 to $7FFF, and it answers.
+    pub(crate) fn answers(&self) -> bool
+        ensures sem { result ≡ specs.dock.socket_answers self.now }
+    {
+        match self {
+            Socket::Serial(c) => open(c),
+            Socket::Eight(_) => false,
+        }
+    }
+
+    /// The chip takes the next store.
+    /// https://www.nesdev.org/wiki/MMC1#Consecutive-cycle_writes
+    pub(crate) fn calm(&self) -> bool
+        ensures sem { result ≡ specs.dock.socket_calm self.now }
+    {
+        match self {
+            Socket::Serial(c) => c.write_cooldown == 0,
+            Socket::Eight(_) => true,
+        }
+    }
+
+    /// The byte that the CPU finds at $8000 or above.
+    pub(crate) fn byte(&self, img: &[u8], a: u16) -> u8
+        ensures sem { result ≡ specs.dock.socket_byte self.now img.now a }
+    {
+        let found = match self {
+            Socket::Serial(c) => c.cpu_read_for(img, &[], false, false, false, a),
+            Socket::Eight(m) => m.cpu_read(img, &[], a),
+        };
+        match found {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    /// The chip behind an instruction that stores `v` there.
+    pub(crate) fn stored(self, a: u16, v: u8) -> Socket
+        ensures sem { result ≡ specs.dock.socket_store self a v }
+    {
+        match self {
+            Socket::Serial(c) => {
+                let mut d = c;
+                d.write_port(a, v);
+                d.write_cooldown = 0;
+                Socket::Serial(d)
+            }
+            Socket::Eight(m) => {
+                let mut d = m;
+                if a >= 0xA000 && a < 0xB000 { d.prg_bank = v & 0x0F; }
+                Socket::Eight(d)
+            }
+        }
+    }
+
+    /// Whatever fits `other` fits this one.
+    pub(crate) fn fits(&self, other: &Socket) -> bool
+        ensures sem { result ≡ true → specs.dock.Alike self.now other.now }
+    {
+        match self {
+            Socket::Serial(c) => match other {
+                Socket::Serial(d) => same_serial(c, d),
+                Socket::Eight(_) => false,
+            },
+            Socket::Eight(m) => match other {
+                Socket::Eight(n) => same_eight(m, n),
+                Socket::Serial(_) => false,
+            },
+        }
+    }
+}
