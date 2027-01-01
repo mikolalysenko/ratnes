@@ -879,8 +879,8 @@ frame that differs, in 5,830,401 frames. On the build with them 76 runs have bee
 | `#7172` | Space Shuttle Project | 396, in 12 stretches of 33 | the low bits of `$2002` are the PPU's I/O latch. ratnes holds it for about 600 ms, 36 frames; Mesen for 3, "a very conservative estimate" by its own comment. `UNPINNED` |
 | `#3282` | Cybernoid | 14 | the moment of the next input, above: the game reads the pad on line 240 |
 | `#6341` | Micro Machines | 6, each alone | a `$2004` read at the end of the sprite fetches. ratnes gives the byte of the last dot that ended before M2 falls, as the 2C02's netlist does in all four positions of the clocks; Mesen looks one or two dots earlier |
-| `#6260` | Wizardry | 1 | the frame of a reset; not traced |
-| `#2867` | Wizards & Warriors III | 1 | the movie's last frame; not traced |
+| `#6260` | Wizardry | 1 | the frame of a reset: below |
+| `#2867` | Wizards & Warriors III | 1 | the movie's last frame: below |
 
 **The third round (2026-12-31).** The 100 longest published runs, 5,826,201 frames, with ratnes as it is now and a new build that copies
 Mesen's way with N1, the DMC tie, the sample channel's reset, the MMC3's `$C001` and the interrupt of mapper 18. Four runs also got
@@ -895,7 +895,26 @@ Mesen's way with N1, the DMC tie, the sample channel's reset, the MMC3's `$C001`
 | `#4065` | L'Empereur | 671 | an MMC5 game. This build has the MMC5's `$5204` as ratnes has it; the first one copied Mesen's and had no frame that differs. Not traced |
 | `#7172` | Space Shuttle Project | 396, in 12 stretches of 33 | as above |
 | `#3282` | Cybernoid | 14 | as above |
-| `#2878`, `#2867`, `#6260` | Jurassic Park, Wizards & Warriors III, Wizardry | 1 each | not traced |
+| `#2878` | Jurassic Park | 1 | a second fetch of the sample channel: below |
+| `#2867` | Wizards & Warriors III | 1 | the PPU's latch after a read of `$2004`: below |
+| `#6260` | Wizardry | 1 | an instruction that a reset cuts off: below |
+
+These three were then traced instruction by instruction:
+
+- ***Jurassic Park*, frame 3,812.** At frame 3,808 the game starts a sample anew with `$4015`, and its first byte arrives just as the
+  output unit ends a cycle. ratnes fetches the next byte at once, as chips from about mid-1990 on do
+  (`power-on.unexpected-dmc-reload`, [nondeterminism.md](nondeterminism.md)); Mesen does so only for a sample of a single byte. The
+  CPU is 4 cycles later from there on, for four frames. In the last of them a fetch falls on a read of `$4016` in Mesen, which costs the
+  game a button, and one cycle before it in ratnes. The game reads the controller twice and compares, so that only its stack and a few
+  work bytes show it. Two other blocks of the run's 8,731 (4,096 instructions each) differ as well, at frames 2,136 and 3,707: the
+  interrupt during a fetch that holds up a taken branch, of Section 0.8, in which the netlist agrees with ratnes.
+- ***Wizards & Warriors III*, frame 62,838.** The game takes `$281D` for the address of a table and so reads the PPU's registers, on
+  line 39 while the PPU renders. `$2004` gives both emulators `$27`. The next read is of `$2005`, which can't be read and gives what the
+  PPU's own latch holds. In Mesen that is `$27` again; in ratnes it is `$99`, the byte of the dot after, for the latch closes later than
+  the CPU takes its byte ([semantics-ppu.md](semantics-ppu.md)). That is so in the 2C02's netlist in all four positions of the clocks,
+  and for `$2004` on a console as well.
+- ***Wizardry*, frame 970.** The game counts in `$40` while it waits. The reset comes two cycles into an `INC $40`: Mesen ends the
+  instruction first, ratnes cuts it off.
 
 *Cosmo Police: Galivan* `#3135`, *Kirby's Adventure* `#6389`, *Wizardry III* `#1834` and *Puzznic* `#1939`, which were unfinished
 or open above, have no frame that differs. What had parted the first three was the place of the PPU after the reset.

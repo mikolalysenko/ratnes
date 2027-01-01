@@ -23,7 +23,7 @@ PLACES = (0, 2, 3, 1)
 # On the chip the processor waited at $4000 in the fetches of $C015 and $C017 in one of the four places, in that of $C016
 # in the place two cycles on, and in the other two at none.
 WAITS = {0: (True, False, True), 2: (False, True, False), 1: (False,) * 3, 3: (False,) * 3}
-DMC = 86        # where the sample channel begins in the state's part `APU` (docs/savestate-format.md)
+DMC = 97        # where the sample channel begins in the state's part `APU` (docs/savestate-format.md)
 
 
 def image(pad, at_c015):

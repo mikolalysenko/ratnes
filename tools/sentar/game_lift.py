@@ -50,7 +50,7 @@ def validate(config):
 # docs/savestate-format.md, canonical full save of VERSION only. CONS starts
 # after the header + section tag/length. Region, PPU wait and counters
 # precede the 2 KiB RAM. Never project another format or the search key.
-VERSION = 25  # nes::FORMAT_VERSION
+VERSION = 26  # nes::FORMAT_VERSION
 MAGIC = b"RNST" + VERSION.to_bytes(2, "little") + b"CONS"
 RAM = 6 + 8 + 1 + 8 + 4 * 8  # header, section tag and length, region, PPU wait, four counters
 
