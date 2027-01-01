@@ -59,8 +59,12 @@ fn mmc3x_uses_chr_ram(b: &Mmc3x) -> bool
     }
 }
 
-/// Whether CHR RAM is whole 1 KiB pages on boards that can map pattern slots into it alongside CHR ROM.
+/// Whether CHR RAM has whole pages on boards that can map pattern slots into it alongside CHR ROM
+/// (1 KiB on MMC3-extension boards, 2 KiB on mapper 77), and whether mapper 141 has CHR ROM (its
+/// CHR RAM variant wires 8 KiB straight to the PPU).
 /// https://www.nesdev.org/wiki/INES_Mapper_119
+/// https://www.nesdev.org/wiki/INES_Mapper_077
+/// https://www.nesdev.org/wiki/Sachen_8259#Errata
 fn ram_ok(cart: &Cart) -> bool
     ensures sem { result ≡ specs.chr_ram_ok cart.now }
 {
@@ -69,6 +73,17 @@ fn ram_ok(cart: &Cart) -> bool
             let len = cart.chr_ram.len();
             !mmc3x_uses_chr_ram(b) || (len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF)
         }
+        Board::Latch(b) => match b.kind {
+            LatchKind::M77 => {
+                let len = cart.chr_ram.len();
+                len != 0 && len % 2048 == 0 && len <= 0xFFFF_FFFF
+            }
+            _ => true,
+        },
+        Board::Paged(b) => match b.kind {
+            PagedKind::M141 => !cart.rom.chr.is_empty(),
+            _ => true,
+        },
         _ => true,
     }
 }
@@ -103,28 +118,27 @@ fn multi_sided(b: &Multi) -> bool
     }
 }
 
-/// Of the boards with a latch one has a bank that the picture chip's addresses choose, and one keeps
-/// the nametables' other half in pattern RAM.
+/// Of the boards with a latch one has a bank that the picture chip's addresses choose.
 /// https://www.nesdev.org/wiki/INES_Mapper_096
 /// https://www.nesdev.org/wiki/INES_Mapper_077
 fn latch_tables(b: &Latch) -> bool
     ensures sem { result ≡ specs.latch_tables b.now.kind }
 {
     match b.kind {
-        LatchKind::M96 | LatchKind::M77 => false,
+        LatchKind::M96 => false,
         _ => true,
     }
 }
 
-/// Of those with a register file some listen to the picture chip, and one can have pattern RAM without its
-/// banks.
+/// Of those with a register file some listen to the picture chip. Mapper 141 has pattern banks only
+/// while pattern ROM is present (`ram_ok`). Mapper 48 has table pages too, and counts falls in `falls`.
 /// https://www.nesdev.org/wiki/Sachen_8259#Errata
+/// https://www.nesdev.org/wiki/INES_Mapper_048
 fn paged_tabled(b: &Paged) -> bool
     ensures sem { result ≡ specs.paged_tabled b.now.kind }
 {
     match b.kind {
-        PagedKind::M48 | PagedKind::M64 | PagedKind::M158 | PagedKind::Vs126 | PagedKind::Vs127
-        | PagedKind::M141 => false,
+        PagedKind::M64 | PagedKind::M158 | PagedKind::Vs126 | PagedKind::Vs127 => false,
         _ => true,
     }
 }
@@ -236,6 +250,7 @@ pub fn rom_pages(chr: [u32; 8]) -> Look
 /// Whether the pattern slot at `addr` reads CHR RAM directly, even when CHR ROM is present.
 /// https://www.nesdev.org/wiki/INES_Mapper_074
 /// https://www.nesdev.org/wiki/INES_Mapper_119
+/// https://www.nesdev.org/wiki/INES_Mapper_077
 /// https://www.nesdev.org/wiki/INES_Mapper_191
 /// https://www.nesdev.org/wiki/INES_Mapper_192
 /// https://www.nesdev.org/wiki/INES_Mapper_194
@@ -246,6 +261,10 @@ fn chr_in_ram(board: &Board, addr: u16) -> bool
 {
     match board {
         Board::Mmc3x(b) => b.in_chr_ram(b.mmc3.chr_bank(b.wired_ppu(addr))),
+        Board::Latch(b) => match b.kind {
+            LatchKind::M77 => addr >= 0x0800,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -329,11 +348,21 @@ fn slot_length(cart: &Cart, addr: u16) -> usize
                 pattern_length(cart)
             }
         }
+        Board::Latch(b) => match b.kind {
+            LatchKind::M77 => {
+                if addr >= 0x0800 {
+                    cart.chr_ram.len()
+                } else {
+                    pattern_length(cart)
+                }
+            }
+            _ => pattern_length(cart),
+        },
         _ => pattern_length(cart),
     }
 }
 
-/// Byte offset in pattern memory where the bank size is one of the three powers of two (1, 4 or 8 KiB).
+/// Byte offset in pattern memory where the bank size is one of the powers of two (1, 2, 4 or 8 KiB).
 #[inline(always)]
 fn chr_offset(len: usize, unit: usize, bank: usize, addr: u16) -> usize
     requires non_zero { (0 < len) × (0 < unit) }
@@ -342,6 +371,7 @@ fn chr_offset(len: usize, unit: usize, bank: usize, addr: u16) -> usize
 {
     match unit {
         0x400 => bank_offset(len, 0x400, bank, addr),
+        0x800 => bank_offset(len, 0x800, bank, addr),
         0x1000 => bank_offset(len, 0x1000, bank, addr),
         0x2000 => bank_offset(len, 0x2000, bank, addr),
         _ => bank_offset(len, unit, bank, addr),
@@ -373,13 +403,16 @@ fn bank_size(board: &Board) -> usize
     }
 }
 
-/// One board with a latch has two banks of 4 KiB. https://www.nesdev.org/wiki/INES_Mapper_184
+/// One board with a latch has two banks of 4 KiB, and mapper 77 has 2 KiB of CHR ROM beside CHR RAM.
+/// https://www.nesdev.org/wiki/INES_Mapper_184
+/// https://www.nesdev.org/wiki/INES_Mapper_077
 fn latch_unit(b: &Latch) -> usize
     ensures some { 0 < result }
     ensures sem { result ≡ specs.latch_unit b.now.kind }
 {
     match b.kind {
         LatchKind::M184 => 0x1000,
+        LatchKind::M77 => 0x0800,
         _ => 0x2000,
     }
 }
@@ -389,6 +422,7 @@ fn latch_bank(b: &Latch, addr: u16) -> usize
 {
     match b.kind {
         LatchKind::M184 => b.chr_184(addr),
+        LatchKind::M77 => if addr < 0x0800 { (b.reg as usize) >> 4 } else { (addr as usize) >> 11 },
         _ => b.chr_bank(),
     }
 }
