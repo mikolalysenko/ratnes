@@ -165,7 +165,13 @@ hint when two prefixes reach the same state or several moves win at
 once. The checker still requires complete coverage at every shorter
 depth, verifies the winning path against the allowed moves and replays
 every stored edge. A bad proposal cannot change the rules or supply
-a missing edge. The state cap and all replay checks still apply.
+a missing edge. All replay checks still apply, and so does the state cap:
+
+- Shorter layers stop at the cap as they do without a proposal.
+- At depth `k` the hint is only used if `--max-states` is at least the number of moves. Then the one parent that is
+  expanded first can't reach the cap, so a hint never turns a find into `stopped`.
+- The other way round it can happen: a hint finds a route in a layer that would reach the cap before the
+  search comes to that route. The route is checked like any other.
 
 ### Beam and longer holds
 
