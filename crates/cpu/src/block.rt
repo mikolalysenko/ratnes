@@ -55,6 +55,9 @@ pub struct Map {
     /// Trial: before this cycle of the run, writes to the picture chip's registers can wait for it, with the bits of
     /// `$2000` and `$2001` that must stay as they are; and whether those to the sound chip's channels can.
     pub calm: u32,
+    /// The same for reads of `$2002`, and whether the two ports have plain controllers and the strobe is down.
+    pub known: u32,
+    pub pads: bool,
     pub tones: bool,
     pub ctrl: u8,
     pub mask: u8,
@@ -71,11 +74,27 @@ pub struct Notes {
     /// How far the chips are behind as the run begins.
     pub owed: u32,
     pub behind: u32,
+    /// The flags that `$2002` shows now, and the bits under them.
+    pub flags: u32,
+    pub latch: u32,
+    /// The controllers' shift registers, as they were before the last access to them too; what the program presses in
+    /// them while the strobe is up; the strobe, and before the last access; one more than the cycle of that access, or
+    /// 0; what it was (0 and 1 for a read of a port, 2 and 3 for a strobe of 0 and 1); and whether any was read.
+    pub pad: [u32; 2],
+    pub was: [u32; 2],
+    pub buttons: [u32; 2],
+    pub strobe: u32,
+    pub held: u32,
+    pub event: u32,
+    pub kind: u32,
+    pub read: bool,
+    /// The byte of the last such access.
+    pub io: u32,
 }
 
 impl Notes {
     pub fn new() -> Notes {
-        Notes { picture: [0; 256], pictures: 0, sound: [0; 64], sounds: 0, owed: 0, behind: 0 }
+        Notes { picture: [0; 256], pictures: 0, sound: [0; 64], sounds: 0, owed: 0, behind: 0, flags: 0, latch: 0, pad: [0; 2], was: [0; 2], buttons: [0; 2], strobe: 0, held: 0, event: 0, kind: 0, read: false, io: 0 }
     }
 }
 
@@ -86,21 +105,86 @@ fn noted(r: &mut Regs, log: &mut Notes, map: &Map, op: u8, at: u32) -> bool {
     if at < 0x4000 {
         let reg = at & 7;
         let held = if reg == 0 { (v ^ map.ctrl as u32) & 0x80 } else if reg == 1 { (v ^ map.mask as u32) & 0x18 } else { 0 };
-        if t >= map.calm || held != 0 || reg >= 2 && reg <= 4 || log.pictures >= 256 {
+        if t >= map.calm || held != 0 || reg >= 2 && reg <= 4 || log.pictures >= 254 {
             return false;
         }
+        asked(r, log);
+        log.latch = v & 0x1F;
         log.picture[log.pictures as usize] = ((log.owed + t) << 13) | (reg << 8) | v;
         log.pictures += 1;
     } else {
         let reg = at & 0xFF;
+        if reg == 0x16 && map.pads {
+            strobed(r, log, v);
+            return true;
+        }
         if !map.tones || reg == 0x10 || reg > 0x13 || log.sounds >= 64 {
             return false;
         }
         log.sound[log.sounds as usize] = ((log.behind + t) << 13) | (reg << 8) | v;
         log.sounds += 1;
     }
+    log.io = v;
     r.changed = true;
     true
+}
+
+/// Notes the last read of `$2002`, which takes the flag of the vertical blank and the scroll's latch back. Those before
+/// it have done the same.
+fn asked(r: &mut Regs, log: &mut Notes) {
+    if r.polled != 0 {
+        log.picture[log.pictures as usize] = ((log.owed + r.polled - 1) << 13) | (2 << 8) | log.flags | log.latch;
+        log.pictures += 1;
+        r.polled = 0;
+    }
+}
+
+fn strobed(r: &mut Regs, log: &mut Notes, v: u32) {
+    log.was = log.pad;
+    log.held = log.strobe;
+    log.strobe = v & 1;
+    if log.strobe != 0 || log.held != 0 {
+        log.pad = log.buttons;
+    }
+    log.event = r.t + 4;
+    log.kind = 2 + log.strobe;
+    log.io = v;
+    r.changed = true;
+}
+
+/// What a read of `$2002`, `$4016` or `$4017` in cycle `r.t + 3` gives, or `MISS` if that isn't known here.
+fn answer(r: &mut Regs, log: &mut Notes, map: &Map, at: u32) -> u32 {
+    if at & 0xE007 == 0x2002 {
+        let begins = log.flags & 0x80 != 0;
+        if r.t.wrapping_add(3) >= map.known || log.pictures >= 254 || begins && map.ctrl & 0x80 != 0 {
+            return MISS;
+        }
+        let v = log.flags | log.latch;
+        log.flags &= 0x60;
+        log.io = v;
+        if begins {
+            asked(r, log);
+        }
+        r.polled = r.t + 4;
+        if begins {
+            asked(r, log);
+            r.changed = true;
+        }
+        return v;
+    }
+    if at & 0xFFFE != 0x4016 || !map.pads || log.strobe != 0 {
+        return MISS;
+    }
+    let p = (at & 1) as usize;
+    log.was = log.pad;
+    let v = 0x40 | log.pad[p] & 1;
+    log.pad[p] = log.pad[p] >> 1 | 0x80;
+    log.event = r.t + 4;
+    log.kind = p as u32;
+    log.read = true;
+    log.io = v;
+    r.changed = true;
+    v
 }
 
 /// The registers of a run, outside `Cpu` so that they stay in the host's.
@@ -495,6 +579,7 @@ fn reach(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &
 {
     if kind == READ {
         let v = look(ram, prg, wram, map, at);
+        let v = if v == MISS && step == 3 && bytes == 3 { answer(r, log, map, at) } else { v };
         if v == MISS {
             return held(r, bytes, step, last);
         }
@@ -1081,7 +1166,7 @@ fn turn(r: &mut Regs, mark: &mut Turn, map: &Map, stop: u32)
     } else if here == mark.here {
         let rest = rest_of(r);
         if rest == mark.rest {
-            repeat(r, mark.t, map.status_until, stop);
+            repeat(r, mark.t, if map.known != 0 { map.known } else { map.status_until }, stop);
         }
         mark.rest = rest;
         mark.t = r.t;
@@ -1316,6 +1401,9 @@ pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log
 {
     let mut r = regs_of(cpu);
     let step = blocks(&mut r, ram, prg, wram, log, map, budget);
+    if map.known != 0 {
+        asked(&mut r, log);
+    }
     if r.t > 0 {
         put_regs(cpu, &r);
         put_phase(cpu, r.code, step);

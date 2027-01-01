@@ -31,6 +31,12 @@ pub fn picture(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
         let reg = (set >> 8 & 7) as u16;
         lag::picture(nes, at - done, out);
         done = at;
+        if reg == 2 {
+            lag::asked(nes, out);
+            done = at + 1;
+            i += 1;
+            continue;
+        }
         let moment = nes::access_at(t, BusOwner::Cpu, true, 0x2000 | reg, nes.ppu.blank_line(), nes.ppu.renders());
         lag::partway(nes, moment, out);
         let moment = clock::moment(t, nes.clock.ppu_wait);
@@ -59,8 +65,97 @@ pub fn heard(nes: &mut Nes, quick: &mut Quick, listens: bool) {
     quick.behind = 0;
 }
 
+/// Looks ahead for the next blocks: for how long writes can wait and `$2002` is known, and what it reads as.
+pub fn prepare(nes: &Nes, quick: &mut Quick, ppu_id: u8) {
+    let calm = if ppu_id != 0 { 0 } else { calm(nes, quick, quick.left) };
+    quick.gap = quick.left - calm;
+    quick.unknown = quick.left - if calm == 0 { 0 } else { known(nes, quick, calm) };
+    if quick.notes.pictures == 0 {
+        let p = &nes.ppu;
+        quick.notes.latch = (p.io_latch & 0x1F) as u32;
+        quick.notes.flags = (p.vblank as u32) << 7 | (p.sprite0_hit as u32) << 6 | (p.sprite_overflow as u32) << 5;
+    }
+}
+
+/// For how many of them no flag of `$2002` goes up or down by itself, nor a bit under them.
+fn known(nes: &Nes, quick: &Quick, left: u32) -> u32 {
+    let p = &nes.ppu;
+    let t = region_timing(p.region);
+    if p.latch_follows != 0 || p.sprite_overflow_pending || p.scanline == t.vblank_start_line && p.dot < 5
+        || p.scanline >= t.pre_render_line || p.latch_decay_dots != 0 && p.latch_decay_dots < STAYS
+    {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < 5 && p.latch_decay_dots != 0 {
+        if p.io_latch >> i & 1 != 0 && p.latch_age[i] + STAYS >= p.latch_decay_dots {
+            return 0;
+        }
+        i += 1;
+    }
+    let end = if p.scanline < t.vblank_start_line { t.vblank_start_line } else { t.pre_render_line };
+    let safe = until(nes, quick, end);
+    if safe < left { safe } else { left }
+}
+
+/// More dots than a picture has.
+const STAYS: u64 = 120000;
+
+/// The cycles after those that the chip is behind, to two before line `end`.
+fn until(nes: &Nes, quick: &Quick, end: u16) -> u32 {
+    let p = &nes.ppu;
+    let dots = (end as u32 * 341 - p.scanline as u32 * 341 - p.dot as u32) as u64;
+    let c = clock::timing(nes.region);
+    ((dots * c.ppu_div / c.cpu_div) as u32).saturating_sub(quick.owed + 2)
+}
+
+/// What the block needs to know of the controllers, if they are plain ones: `plain` says so.
+pub fn hold_pads(nes: &Nes, quick: &mut Quick, pads: [u8; 2], plain: bool) {
+    let p = &nes.ports;
+    let n = &mut quick.notes;
+    quick.map.pads = plain && !p.strobe;
+    n.event = 0;
+    n.read = false;
+    n.strobe = 0;
+    n.buttons = [pads[0] as u32, pads[1] as u32];
+    n.pad = n.buttons;
+    if !p.out_strobe {
+        n.pad = [clocked(p.shift[0], p.oe & 1), clocked(p.shift[1], p.oe >> 1 & 1)];
+    }
+}
+
+/// A controller's shift register once the read that is under way has ended.
+fn clocked(shift: u8, reads: u8) -> u32 {
+    (if reads != 0 { shift >> 1 | 0x80 } else { shift }) as u32
+}
+
+/// The ports after a block of `cycles` cycles; `odd` is whether its first one ends a get cycle.
+pub fn leave_pads(nes: &mut Nes, quick: &Quick, cycles: u32, odd: bool, pads: [u8; 2]) {
+    let n = &quick.notes;
+    if n.event == 0 {
+        return;
+    }
+    let p = &mut nes.ports;
+    p.polled = p.polled || n.read;
+    p.shift = [n.was[0] as u8, n.was[1] as u8];
+    p.strobe = n.held != 0;
+    p.out_strobe = n.held != 0;
+    p.oe = 0;
+    if n.kind < 2 {
+        p.oe = 1 << n.kind;
+        p.strobe = false;
+        p.out_strobe = false;
+    } else {
+        p.write(n.strobe as u8, pads);
+        p.finish_bus(0, pads);
+    }
+    let here = odd != ((n.event - 1) % 2 == 1);
+    p.tick(here, pads);
+    lag::settle_ports(p, cycles - n.event, !here, pads);
+}
+
 /// For how many of the next `left` cycles nothing is drawn and nobody but the picture chip minds a write to it.
-pub fn calm(nes: &Nes, quick: &Quick, left: u32) -> u32 {
+fn calm(nes: &Nes, quick: &Quick, left: u32) -> u32 {
     let p = &nes.ppu;
     if quick.later != 0 || quick.polled != 0 || quick.map.status_until != 0 || p.mask_delay != 0 || p.warming_up
         || listens(&nes.cart) || !ports::deaf(&nes.cart)
@@ -74,10 +169,7 @@ pub fn calm(nes: &Nes, quick: &Quick, left: u32) -> u32 {
     if p.scanline <= t.post_render_line || p.scanline >= t.pre_render_line {
         return 0;
     }
-    let dots = (t.pre_render_line as u32 * 341 - p.scanline as u32 * 341 - p.dot as u32) as u64;
-    let c = clock::timing(nes.region);
-    let cycles = (dots * c.ppu_div / c.cpu_div) as u32;
-    let safe = cycles.saturating_sub(quick.owed + 2);
+    let safe = until(nes, quick, t.pre_render_line);
     if safe < left { safe } else { left }
 }
 
