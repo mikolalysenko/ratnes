@@ -1522,10 +1522,32 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
      its store. A read of `$2004` then finds the copied byte, and if the store comes in dot 0 itself, the last byte that the
      sprite unit showed (`registers::shown_before`).
 
-   This was read from the netlist with sprite DMAs from the PPU's registers (ROM `oam`, `REGISTERS TO OAM`). Of 220 random
-   programs of that kind, each in four positions, 878 of 880 runs gave the same bytes here as there. **Not explained yet:** the
-   other two, both in position 3, where `$2003` is written before a DMA that runs from the vertical blank into the picture. Three
-   and seven bytes of sprite memory differ there. No console's record of any of this is known.
+   This was read from the netlist with sprite DMAs from the PPU's registers (ROM `oam`, `REGISTERS TO OAM`).
+   With row copies on, 220 random programs now give the same bytes as the simulated chips in all four
+   positions, 880 runs in all. Two programs in position 3 showed why the byte that evaluation sees can
+   differ from the one in the cell. In both, the DMA that sets up the sprites is in the vertical blank.
+   The write to `$2003` and the start of the DMA from the registers are on line 1 of the picture.
+   In position 3 the write first changes OAMADDR in dot 121 in program 132 (`$23`) and dot 179
+   in program 136 (`$35`).
+
+   - **A delayed `$2004` pulse in an odd dot of evaluation.** The write drives all eight bits while the
+     row is open in the second half of the dot. An attribute cell stores only five. In program 132,
+     during a later DMA from page `$02`, dot 109 of line 7 stores `$82` at `$5E` and dot 110 copies
+     `$96` to secondary OAM. In dot 93 of line 9 the cell at `$56` takes `$00` but the counter tests
+     `$04` as the Y. That puts the sprite in range, so the counter steps by one. Six dots later
+     `$C2` lands at `$5A`, the first of seven bytes that used to differ at the end.
+   - **A write to `$2003` in an odd dot of evaluation.** The column can change twice while the row
+     is open. If the first row copies a zero over a one in the middle row, both bit lines in that
+     column go low. If the second change selects that column, the cell takes zero and the bus
+     keeps the bit from the preceding column.
+     Selecting an attribute column leaves bits 2 to 4 as they were, even with just one change.
+     In program 136 OAMADDR goes from `$B4` through `$20` to `$35` in the second half of dot 179.
+     The cell at `$35` takes `$00` but the bus holds `$FF`, so no sprite is found. The DMA writes
+     `$C8` at `$20` in dot 233. That store is overwritten. The one at `$40` in dot 245 accounts
+     for the first of the three bytes that used to differ at the end.
+
+   The two programs' full OAM dumps agree in all 2,048 bytes across the four positions. Eight shorter
+   tests in `OAM BUS` check the two rules. No console's record of either is known.
 
    With RAM, the cartridge or the sound chip in the next cycle nothing is different. ratnes therefore stores
    at once and corrects the store in the next cycle if that accesses a register (`registers::replaced`,
@@ -1588,8 +1610,9 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    which also moves OAMADDR in the lines in which it refreshes OAM, and for the UA6538.
 6. **`$2003`.** OAMADDR follows the data bus for as long as M2 is high: first the byte that was on
    the bus before, then the CPU's (`write_oam_addr`). So the write acts from the dot in which M2
-   *rises*, and `Nes` makes it there (`access_at`). An odd dot of evaluation then shows
-   the byte at the new address, and the next dot judges or stores that byte. In positions 2 and 3 M2
+   *rises*, and `Nes` makes it there (`access_at`). An odd dot of evaluation shows the byte at the
+   address reached in that dot, with the bits the bus keeps as above (`retained_oam_bits`).
+   The next dot judges or stores that byte. In positions 2 and 3 M2
    falls just as such a dot hands evaluation its next address. The write is then lost, and
    evaluation goes on from where it was, with low bits that `settled_addr` gives. Dot 65 is an exception: the
    counter had no step to make for 64 dots, so the next one is ready, and evaluation goes on from there. In every other case

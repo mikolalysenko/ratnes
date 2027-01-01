@@ -7,11 +7,16 @@ import random
 from cases_ppu import DMA_ODD, OAM, PRE, Dots, crowded, loose, random_programs
 
 
-def copy(s):
-    """A sprite DMA from $0200."""
-    s.do("lda #2\nsta $4014\n")
+def copy_from(s, page):
+    """A sprite DMA from the given page."""
+    s.do("lda #%d\nsta $4014\n" % page)
     s.t += 513 + (s.t + DMA_ODD) % 2
     return s
+
+
+def copy(s):
+    """A sprite DMA from $0200."""
+    return copy_from(s, 2)
 
 
 # The first byte of each row of OAM. What was read is written back, which moves OAMADDR on.
@@ -289,10 +294,63 @@ def stores_at_the_turn():
         yield loose(s, "ldx #200\ne1: dex\nbne e1\nstx $2001\n" + OAM % (0x0300, 0x0301)).case("REGISTERS TO OAM", name, 2)
 
 
+def oam_bus():
+    """What evaluation sees when a write changes the cell or the column while the sprite bus is in use.
+    https://www.nesdev.org/wiki/PPU_OAM#Byte_2 https://www.nesdev.org/wiki/Errata#Video"""
+    def primary(s, line, addr, place):
+        # Stop in the sprite fetches with OAMADDR at zero. Walk to the byte without writing $2003.
+        s.to(line, 300).on(0)
+        loose(s, "ldx #%d\nb1: lda $2004\nsta $2004\ndex\nbne b1\n" % addr)
+        return s.look(0x2004, place)
+
+    # In places 2 and 3 the pulse in dot 73 writes the tile to an attribute cell. Read the copy
+    # from secondary OAM during the fetch ($9E), then the primary cell with three bits missing ($82).
+    t = [0xF8] * 256
+    t[8:12] = [1, 0x9E, 0x20, 0x55]
+    s = Dots((1, 68), True).sprites(t).on().put_on(0x89, 0x2004, 263, 68)
+    s.to(263, 257).look(0x2004, 0)
+    yield primary(s, 263, 0x0A, 1).case("OAM BUS", "TILE TO ATTRIBUTES", 2)
+
+    # Start two bytes out of step. The same pulse now puts X ($04) in the place of the next Y.
+    # $04 is on line 9 and $00 isn't. Read ahead in the search and then read the Y in the fetches.
+    t = [0xF8] * 256
+    t[6:14] = [2, 0x33, 0x51, 4, 0x83, 0xA4, 0xA5, 0x18]
+    s = Dots((9, 68), True).sprites(t).on().put_on(6, 0x2003, 271, 20)
+    s.put_on(0xA4, 0x2004, 271, 68).look(0x2004, 0).to(271, 263).look(0x2004, 1)
+    yield s.case("OAM BUS", "X AS Y", 2)
+    # A DMA repeats the pulse six dots later. Its destination depends on which Y was judged.
+    s = Dots((9, 68), True).sprites(t).on().put_on(6, 0x2003, 271, 20)
+    copy_from(s.to(271, 53), 0x20)
+    yield primary(s, 276, 0x0E, 0).case("OAM BUS", "DMA AFTER X", 1)
+
+    # In place 3 the address goes from $07 to the high byte of the STA operand and then to
+    # the written address, all in dot 73. Read the X that was copied. Vary the old byte in the
+    # middle row, and put an attribute column on each side of the second change.
+    for high, addr, old in ((0x20, 0x35, 0xA5), (0x20, 0x35, 0x5A), (0x20, 0x36, 0), (0x26, 0x35, 0xFF)):
+        t = [0xF8] * 256
+        t[:8] = [0xF0, 0x12, 0x84, 0x80, 1, 3, 0x42, 0x5F]
+        t[(high & 0xF8) | (addr & 7)] = old
+        s = Dots((1, 71), True).sprites(t).on().put_on(addr, high * 256 + 3, 263, 71)
+        s.to(263, 260).look(0x2004, 0)
+        yield s.case("OAM BUS", "X VIA %02X TO %02X OLD %02X" % (high, addr, old), 1)
+
+    # Four sprites found by dot 179. In place 3 the address goes $B4 -> $20 -> $35. The
+    # sprite bus holds $FF while $35 gets $00. Finding another sprite would move the DMA stores.
+    t = [0xF8] * 256
+    for i in range(0, 16, 4):
+        t[i] = 1
+    t[0xB0] = t[0x25] = t[0x40] = 0xFF
+    t[0xB5], t[0xFC] = 0, 0xC8
+    s = Dots((1, 177), True).sprites(t).on().put_on(0x35, 0x2003, 263, 177)
+    copy_from(s.to(263, 213), 0x20)
+    yield primary(s, 268, 0x40, 0).case("OAM BUS", "DMA AFTER ADDRESS", 1)
+
+
 def sprites_at_random():
     return random_programs(("RANDOM OAM",))
 
 
 def cases():
-    for make in (oam_reads, oam_turns, oam_writes, off_before_the_picture, oam_edges, oam_ends, oam_steps, oam_cuts, dma_from_registers, stores_at_the_turn, sprites_at_random):
+    for make in (oam_reads, oam_turns, oam_writes, off_before_the_picture, oam_edges, oam_ends, oam_steps, oam_cuts,
+                 dma_from_registers, stores_at_the_turn, oam_bus, sprites_at_random):
         yield from make()
