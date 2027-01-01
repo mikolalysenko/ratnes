@@ -193,7 +193,7 @@ pub fn dark(ppu: &mut Ppu, t: &timing::RegionTiming, video: &mut Video, draw: bo
     let dot = ppu.dot as u32;
     if n > 0 && ppu.scanline < t.visible_lines && dot >= 1 && dot <= 260 {
         if draw {
-            fill(ppu, video, dot, n);
+            fill(ppu, video, ppu.scanline, dot, n);
         }
         if dot <= 256 {
             count_sprites(ppu, n);
@@ -201,6 +201,92 @@ pub fn dark(ppu: &mut Ppu, t: &timing::RegionTiming, video: &mut Video, draw: bo
     }
     ppu.dot = (dot + n) as u16;
     n
+}
+
+/// The same from anywhere in the picture to its end, over as many lines as the `left` dots reach. With rendering off
+/// nothing happens in dots 339 and 340 either, and nothing sets the sprites' counters back, so they run on from line
+/// to line. Returns 0 where the way of the pixels doesn't rest yet.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub fn dark_lines(ppu: &mut Ppu, video: &mut Video, left: u32) -> u32
+    requires settles { specs.settled ppu.old ≡ true }
+    requires no_overflow { ppu.old.sprite_overflow_pending ≡ false }
+    requires off { ppu.old.rendering_active ≡ false }
+    ensures within { result ≤ left }
+    ensures count { result ≡ specs.dark_lines_count ppu.old left }
+    ensures sem { ppu.new ≡ specs.dark_lines_to result ppu.old }
+    ensures shown { video.new ≡ specs.dark_lines_video result ppu.old video.old }
+    ensures same { specs.UnseenDots result ppu.old ppu.new }
+    ensures drawn { specs.DrawnDots result ppu.old ppu.new video.old video.new }
+    ensures stay { (result ≡ 0) → (ppu.new ≡ ppu.old) × (video.new ≡ video.old) }
+    ensures keeps {
+        (specs.settled ppu.new ≡ true)
+        × (ppu.new.sprite_overflow_pending ≡ false)
+        × (ppu.new.rendering_active ≡ false)
+    }
+{
+    if left == 0 || ppu.scanline >= 240 || ppu.spr.eval_copy_step != 0 || ppu.spr.counting_reset_pending || !still(ppu) {
+        return 0;
+    }
+    let from = ppu.scanline as u32 * WIDTH + ppu.dot as u32;
+    let room = 240 * WIDTH - from;
+    let n = if room < left { room } else { left };
+    let to = from + n;
+    fill_lines(ppu, video, to);
+    let counts = shown_before(to) - shown_before(from);
+    if counts != 0 {
+        count_sprites(ppu, counts);
+    }
+    ppu.scanline = (to / WIDTH) as u16;
+    ppu.dot = (to % WIDTH) as u16;
+    n
+}
+
+/// Dots of a line.
+const WIDTH: u32 = 341;
+
+/// How many of the picture's first `at` dots are dots 1 to 256 of their lines.
+fn shown_before(at: u32) -> u32
+    requires fit { at ≤ 240 * 341 }
+    ensures sem { result ≡ specs.shown_before at }
+{
+    let dot = at % WIDTH;
+    let part = if dot == 0 {
+        0
+    } else if dot > 257 {
+        256
+    } else {
+        dot - 1
+    };
+    at / WIDTH * 256 + part
+}
+
+/// Writes the pixels from the chip's position to dot `to` of the picture in the one color that shows.
+fn fill_lines(ppu: &Ppu, video: &mut Video, to: u32)
+    requires line { ppu.now.scanline < 240 }
+    requires span {
+        (ppu.now.scanline * 341 + ppu.now.dot ≤ to)
+        × (to ≤ 240 * 341)
+    }
+    ensures sem {
+        video.new ≡ specs.show_positions (to - (ppu.now.scanline * 341 + ppu.now.dot))
+            (ppu.now.scanline * 341 + ppu.now.dot) (specs.dark_pixel_on ppu.now) video.old
+    }
+{
+    let mut line = ppu.scanline;
+    let mut first = ppu.dot as u32;
+    let last = (to / WIDTH) as u16;
+    while line < last {
+        if first < 261 {
+            fill(ppu, video, line, first, 261 - first);
+        }
+        line += 1;
+        first = 0;
+    }
+    let end = to % WIDTH;
+    let end = if end > 261 { 261 } else { end };
+    if first < end {
+        fill(ppu, video, line, first, end - first);
+    }
 }
 
 /// How many dots [`dark`] takes: as many as are of one kind.
@@ -272,19 +358,19 @@ fn count_sprites(ppu: &mut Ppu, n: u32)
     }
 }
 
-/// Writes the pixels of `n` dots from `dot` on in the one color that shows.
+/// Writes the pixels of `n` dots from `dot` on in line `row`, in the one color that shows.
 /// https://www.nesdev.org/wiki/PPU_rendering
-fn fill(ppu: &Ppu, video: &mut Video, dot: u32, n: u32)
-    requires line { ppu.now.scanline < 240 }
+fn fill(ppu: &Ppu, video: &mut Video, row: u16, dot: u32, n: u32)
+    requires line { row < 240 }
     requires room { dot + n ≤ 261 }
     ensures sem {
         video.new ≡ specs.show_dots n dot
-            ppu.now.scanline
-            (specs.dark_pixel ppu.now)
+            row
+            (specs.dark_pixel_on ppu.now row)
             video.old
     }
 {
-    let row = ppu.scanline as u32;
+    let line = row as u32;
     let value = palette::pack_pixel(ppu.pixel.color, ppu.mask_out);
     let edged = match ppu.region {
         Region::Ntsc => false,
@@ -293,8 +379,8 @@ fn fill(ppu: &Ppu, video: &mut Video, dot: u32, n: u32)
     let mut d = if dot < 5 { 5 } else { dot };
     while d < dot + n {
         let x = d - 5;
-        let border = edged && (row == 0 || x < 2 || x >= 254);
-        video.pixels[(row * 256 + x) as usize] = if border { 0x000F } else { value };
+        let border = edged && (line == 0 || x < 2 || x >= 254);
+        video.pixels[(line * 256 + x) as usize] = if border { 0x000F } else { value };
         d += 1;
     }
 }

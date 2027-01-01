@@ -3,17 +3,21 @@
 The question: how many frames after the first Start press does *Super Mario Bros.* (World, NTSC)
 need at least until it shows its ending, whatever both players press in every CPU cycle?
 
+As the ending counts the moment when the game enters its final mode in world 8 (`$0770 = 02` together with
+`$075F = 07`), on any level. The closing text comes later. The console starts with cleared memory, has standard
+controllers and is never reset ([the exact statement](../../docs/optimality.md#the-statement)).
+
 State of 1 January 2027:
 
-- **Checked: at least 2,239 frames** ([what was checked](../../docs/optimality.md#the-2239-frame-check)).
+- **Checked: at least 2,251 frames** ([what was checked](../../docs/optimality.md#the-2251-frame-check)).
   The proof follows everything the game can do from the first Start press through all of World 1-1
   and on into 1-2, until Mario is at x 512 there: play, the pipe and the bonus room,
   lost lives, falling, the restart half way, game over, the title screen, the flagpole, the castle and
   the screens before 1-2. It counts the game clock and how far Mario is: until x 1,088
   of 1-1, in the bonus room and behind the pipe for those who take it, and again in 1-2.
 - **Fastest known finish: 3,389 frames**, [Elián’s replay](../../docs/optimality.md#the-3389-frame-replay).
-  That leaves 1,150 frames between the two.
-- **Checked: no ending in the first 5,839 frames unless 1-1 was finished before**
+  That leaves 1,138 frames between the two.
+- **Checked: no ending before frame 5,839 unless 1-1 was finished before**
   ([what was checked](../../docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames)).
   So a shortcut out of 1-1, known or not, can't beat the fastest known finish. This was checked on a
   copy of the game in which 1-1 can't be finished; a short argument carries it over to the real game.
@@ -38,20 +42,21 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 8 | x 512 in 1-2 | the same, two sections further, and the way back from the title screen | 2,192 | **accepted** |
 | 9 | x 512 in 1-2 | the same, with Mario’s position until x 1,024 on the ground, and on the way through the pipe also in the fall into the bonus room and behind the pipe | 2,214 | **accepted** |
 | 10 | x 512 in 1-2 | the same, with Mario’s position until x 1,088 on the ground | 2,239 | **accepted** |
-| 11 | x 512 in 1-2 | the same, and his position on the whole way over the ground | up to about 110 more | in work; see below |
-| 11 | x 512 in 1-2 | the same, and that Mario starts from rest in 1-1 | about 12 more | in work; see below |
-| 11 | about x 640 in 1-2 | the same, with the time since control as the count in 1-2 | about 40 more | in work; see below |
+| 11 | x 512 in 1-2 | the same, and that Mario starts from rest in 1-1 | 2,251 | **accepted** |
+| 12 | x 512 in 1-2 | the same, and that he starts from rest in 1-2 as well | about 25 more | in work; see below |
+| 12 | x 512 in 1-2 | the same, and his position on the whole way over the ground | up to about 110 more | in work; see below |
+| 12 | about x 608 in 1-2 | the same, with the time since control as the count in 1-2 | about 40 more | in work; see below |
 
-Only the first ten numbers are proved. The others are calculated from the books that exist or are
+Only the first eleven numbers are proved. The others are calculated from the books that exist or are
 planned, and can still change.
 
 There are two ways through 1-1, over the ground and through the pipe. The proof lets the flagpole be
-touched after 1,035 frames on the first and after 1,142 on the second. The bound follows the way that ends
+touched after 1,048 frames on the first and after 1,154 on the second. The bound follows the way that ends
 sooner, so it only rises when both do. Now it waits for the way over the ground.
 
 **The way through the pipe: in the proof.** Mario’s position counts now in the fall into the bonus room, on
 the walk to its side pipe, and behind the pipe up to the flagpole. In the pipes and while the game loads,
-its own counters set the price. This way alone would allow a bound of about 2,340.
+its own counters set the price. This way alone would allow a bound of about 2,360.
 
 **The way over the ground: in a new form.** Until x 1,088 his position counts already. Behind it a block
 that he hits can make the picture jump ahead, and when he stands at its left edge then, it takes him
@@ -70,11 +75,14 @@ still open. This is the hardest open part of 1-1.
 **Simpler, and begun this morning: a flat 3 pixels a frame.** Before the flagpole, and unless a block
 pushes the picture ahead, Mario never moves more than 3 pixels in a frame. If the proof counts only that, it
 has to know nothing about heights, blocks, pits or enemies, only where he, the picture and the drawing are. That is less exact than
-2.5 pixels, but it would do for the whole way to the flagpole. Our program has closed the first two sections in
-this form, from starting situations made by hand. The checker hasn’t seen them yet (1 January).
+2.5 pixels, but it would do for the whole way to the flagpole. The checker has accepted two sections in
+this form, each on its own (1 January). But they can’t be joined to the older sections behind them yet: in
+this form the drawing of the level may fall far behind the picture, and the older ones don’t allow that. So
+the sections will be cut at other places.
 
-**The start from rest: also new.** So far the proof treats Mario as if he ran at full speed from the first
-step. A small section for the first 24 frames, in which he still has to speed up, would bring about 12.
+**The start from rest: in the proof for 1-1, next in 1-2.** In 1-1 a small section for the first 21 frames
+after Mario gets control knows how fast he can be by then. That brought nearly 12 frames. In 1-2 he falls from
+the top of the picture first and can hardly speed up before he lands; there the same step would bring about 25.
 
 **1-2 in a new form.** There the time since control is counted, and where Mario and the first goombas can
 be follows from it. Seventeen sections are needed. Fifteen are accepted, each on its own and with its small
@@ -90,16 +98,17 @@ accepted. Two are missing, and they also have to show that he can’t get past t
 ## How the proof is put together
 
 **The pieces.** One table that is true for the whole level would say too little about any single
-moment. So the way is cut into pieces. In front stands a list of 112,347 situations: from power-on
-through the title to the first moment of play, and the black screens after a lost life. Behind it
-come 105 **books of contracts** with 56 million rows. A book says for every instruction that the
+moment. So the way is cut into pieces. In front stand two lists of situations:
+161,186 from power-on until the level begins, 152 frames after the first Start press, and 112,347 for
+the title screen, the start of the level and the black screens after a lost life. Behind them
+come 106 **books of contracts** with 56 million rows. A book says for every instruction that the
 game can reach in its stretch which values each byte can have, whatever is pressed on the two
 controllers.
 
 | Stretch | Books | Rows |
 | --- | ---: | ---: |
 | loading the level, at its beginning and at the halfway point, and where play begins again after a lost life | 7 | 21,805 |
-| outdoors, map columns 24 to 56 | 8 | 5,834,856 |
+| outdoors, map columns 24 to 56 | 9 | 6,605,548 |
 | outdoors, columns 56 to 66, where the pipe stands | 1 | 553,859 |
 | outdoors, columns 66 to 198 | 8 | 7,735,217 |
 | outdoors, column 198 and later: the flagpole and the ground behind it | 3 | 4,248,007 |
@@ -119,7 +128,7 @@ bonus room, the castle and on the screens before 1-2 it follows from what the ga
 game clock is a part of it: every unit that is still on the clock costs one frame behind the castle, and
 a unit that is gone took 24 frames.
 
-**The borders.** Where one book ends, others begin. Each of the 1,473,957 ways out has to fit a start
+**The borders.** Where one book ends, others begin. Each of the 1,476,028 ways out has to fit a start
 row of the next book as a whole: the values of every byte, the values that belong together, and
 every limit on a sum. The next book must also promise at least as many frames as the price at the
 border still counts on. The checker compares all of them and assumes nothing. A way may lead back,
@@ -139,13 +148,14 @@ table", "Sums" and "Gates".
 **False versions.** A mistake in making the books can only lead to a refusal. But a file could still
 claim something other than we think. So the checker also gets copies with one deliberate mistake
 each, and has to refuse them at the place of the mistake. For the joined file of 2,214 frames
-these were 49: the whole claim one frame higher, 20 books that promise one frame too many, 21 wrong bytes
+there were 49: the whole claim one frame higher, 20 books that promise one frame too many, 21 wrong bytes
 in start rows, four games with one changed instruction, one of them three times with other books in front,
-and a situation behind the title screen that assumes too much. The file of 2,239 frames has one new book,
-and nine more were made for it. The checker refused every one of them, 53 at the place that we had
-predicted and five at another place of the same kind. Most books had such tests of their own before they were joined, from 2 to 57.
+and a situation behind the title screen that assumes too much. For the file of 2,239 frames nine more were
+made: the whole claim one frame higher, a changed starting fact, and seven for the new book and its borders.
+For the file of 2,251 frames there are eight more, made in the same way. The checker refused all 66, 61 of
+them at the place that we had predicted and five at another place of the same kind. Most books had such tests of their own before they were joined, from 2 to 57.
 
-## Where the 2,239 frames come from
+## Where the 2,251 frames come from
 
 The cheapest way that the books can’t rule out:
 
@@ -153,30 +163,34 @@ The cheapest way that the books can’t rule out:
 | ---: | ---: | --- |
 | 152 | 152 | first Start press to the start of the level |
 | 2 | 154 | first pictures of the level |
-| 322 | 476 | outdoors until column 76 has been drawn; Mario’s position counts here |
-| 89 | 565 | on over the ground until Mario is at x 1,088; his position counts here too. New: column 85 is the last one that can be drawn by then |
-| 224 | 789 | over the ground until column 142 has been drawn; from x 1,088 on only the drawing counts |
-| 224 | 1,013 | the same until the flagpole’s column has been drawn |
-| 22 | 1,035 | until the touch of the pole, at a place where the books don’t know how high the castle’s flag stands |
-| 368 | 1,403 | the clock counts down to zero, 364 units are left on this way; the slide and the walk into the castle are hardly counted yet |
-| 106 | 1,509 | the wait in the castle |
-| 147 | 1,656 | the black screen with the name of the level |
-| 17 | 1,673 | loading the short scene before 1-2 |
-| 335 | 2,008 | the short scene: Mario walks to the pipe and goes in |
-| 24 | 2,032 | loading the map of 1-2 |
-| 18 | 2,050 | first pictures of 1-2, until the player controls Mario |
-| 189 | 2,239 | 1-2 until Mario is at x 512; his position counts here |
+| 22 | 176 | the start from rest: one picture until he gets control, then 21 in which the books know how fast he can be by then. New in this proof |
+| 312 | 488 | outdoors until column 76 has been drawn; Mario’s position counts here |
+| 89 | 577 | on over the ground until Mario is at x 1,088; his position counts here too. Column 85 is the last one that can be drawn by then |
+| 223 | 800 | over the ground until column 142 has been drawn; from x 1,088 on only the drawing counts |
+| 225 | 1,025 | the same until the flagpole’s column has been drawn |
+| 23 | 1,048 | until the touch of the pole, at a place where the books don’t know how high the castle’s flag stands |
+| 367 | 1,415 | the clock counts down to zero, 363 units are left on this way; the slide and the walk into the castle are hardly counted yet |
+| 106 | 1,521 | the wait in the castle |
+| 147 | 1,668 | the black screen with the name of the level |
+| 17 | 1,685 | loading the short scene before 1-2 |
+| 335 | 2,020 | the short scene: Mario walks to the pipe and goes in |
+| 24 | 2,044 | loading the map of 1-2 |
+| 18 | 2,062 | first pictures of 1-2, until the player controls Mario |
+| 189 | 2,251 | 1-2 until Mario is at x 512; his position counts here |
 
-New in this proof is the fourth line. The picture only moves on when Mario stood at least 80 pixels
-right of its left edge at the last drawing. So when he is at x 1,088, column 85 is the last one that can
-have been drawn; before, it was column 86 at x 1,024. Up to there every pixel that he still has to go
-costs three eighths of a frame; at his highest speed he needs two fifths.
+New in this proof is the second line. Before, Mario could run at his highest speed from the first
+picture on. Now a book of its own knows how fast he can be when he starts from rest. In the first 21
+pictures after he gets control he can move by at most 1, 2, 4, 6, 7, 8 and so on, up to 34 sixteenths of
+a pixel. That makes 21 pixels instead of 52. He still has to run the 31 pixels that he is short, and
+that is worth nearly 12 frames. They show in the third line.
 
-Behind x 1,088 of 1-1 the books don’t use his position on the ground yet. A column costs four frames
-there, and at his highest speed he needs more than six. On the way through the pipe his position counts
-in the bonus room and behind the pipe up to the flagpole; there the earliest touch of the pole is frame
-1,142. In the fastest known run the pole is touched in frame 1,376 and control in 1-2 comes in frame
-2,567.
+Up to x 1,088 every pixel that he still has to go costs three eighths of a frame; at his highest speed
+he needs two fifths. Behind it the books don’t use his position on the ground yet. A column costs four
+frames there, and at his highest speed he needs more than six. Until the flagpole’s column 113 more
+columns have to appear. The last one is there after the first of its four frames, and all sums are
+rounded down, so that makes 448. On the way through the pipe his position counts in the bonus room and
+behind the pipe up to the flagpole; there the earliest touch of the pole is frame 1,154. In the fastest
+known run the pole is touched in frame 1,376 and control in 1-2 comes in frame 2,567.
 
 ## The two hard places
 
@@ -203,33 +217,34 @@ can’t happen.
 
 ## Checking
 
-You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, PRG SHA-256
+You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, an iNES file. Its program part, the
+32,768 bytes behind the header of 16 bytes, has the SHA-256
 `5374abb64cfb9b5d961856c60166cedc55859164cf2b8867730e144fa2bdd594`. No ROM data is in this folder
 or in the releases.
 
-The [record of the 2,239-frame check](checkpoints/2239.json) has the names, sizes and SHA-256 of all
+The [record of the 2,251-frame check](checkpoints/2251.json) has the names, sizes and SHA-256 of all
 files, the commands and the results. The files themselves are in the release
-[`smb-proof-2239`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2239), together with
-the proved checker. On Linux on x86-64 with Python 3.9, `zstd` and 7 GB of memory for the checker (with 6 threads; more need more):
+[`smb-proof-2251`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2251), together with
+the proved checker. Load both archives into one folder; unpacked they take about 6 GB. On Linux on x86-64 with Python 3.9, `zstd` and 7 GB of memory for the checker (with 6 threads; more need more):
 
 ```sh
-tar --zstd -xf checker-2239.tar.zst; tar --zstd -xf proof-2239.tar.zst
-cd checker-2239
-python3 -B replay.py 2239 --packet ../proof-2239 --checker ./liftcheck --image /path/to/your.nes
+tar --zstd -xf checker-2251.tar.zst && tar --zstd -xf proof-2251.tar.zst
+cd checker-2251
+python3 -B replay.py 2251 --packet ../proof-2251 --checker ./liftcheck --image /path/to/your.nes --threads 6
 ```
 
 This compares every file with the record. Then it checks the claim, the claim one frame higher and
-a changed starting fact; the last two have to be refused. The first took 46 minutes and the second 2 seconds,
-with 6 threads on a small server. The tool uses all cores, at most 14; with `--threads N` you can set
-a smaller number, which needs less memory and more time.
+a changed starting fact; the last two have to be refused. The first took 42 minutes and the second 3 seconds,
+with 6 threads on a small server. At the end stands `Claim and both controls matched`. Without `--threads` the
+tool uses all cores, at most 14; that is faster and needs more memory.
 
 The statement about 1-1 has its own [record](checkpoints/unfinished/5839.json) and its own release,
 [`smb-proof-1-1-5839`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839). It is checked in the same way, with `5839 --unfinished` in place of
-`2239` and the `liftcheck` from that release. The tool makes the changed copy from your own file.
+`2251` and the `liftcheck` from that release. The tool makes the changed copy from your own file.
 
 The release [`smb-1-1-wip-2026-12-25`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-1-1-wip-2026-12-25)
 has the books as they were on 25 December, together with the `liftcheck` that accepted them (Linux,
-x86-64). Most books of the 2,239-frame proof are newer. To check one of those older pieces:
+x86-64). Most books of the 2,251-frame proof are newer. To check one of those older pieces:
 
 ```sh
 tar --zstd -xf checker.tar.zst; tar --zstd -xf checks-pieces.tar.zst
@@ -251,7 +266,7 @@ liftcheck smb.nes p152/p152-meta.rlft --blocks p152/p152-pages.rblk --jobs 1 \
 ```
 
 The goal in these checks is game mode 2 (`0770`) in world 8 (`075F` = 7), at any level. So the
-bound holds for every kind of finish.
+bound holds for a finish on any level, and not only for one in 8-4.
 
 ## What is in the folder
 
@@ -260,7 +275,7 @@ bound holds for every kind of finish.
 | [checkpoints](checkpoints/) | the records of the checked bounds, and a tool that compares and replays them |
 | [facts](facts/) | what the game’s program does, byte by byte, as far as the pieces need it |
 | [castle/pole-to-1-2.md](castle/pole-to-1-2.md) | from the flagpole to control in 1-2 |
-| [notes](notes/), [outdoors-1](outdoors-1/), [outdoors-2](outdoors-2/), [bonus-room](bonus-room/), [castle](castle/), [joints](joints/) | plan, settings, writers and open questions **as they were on 25 December**. All of the pieces in them that belong to chains 1 to 10 have been closed since then |
+| [notes](notes/), [outdoors-1](outdoors-1/), [outdoors-2](outdoors-2/), [bonus-room](bonus-room/), [castle](castle/), [joints](joints/) | plan, settings, writers and open questions **as they were on 25 December**. All of the pieces in them that belong to chains 1 to 11 have been closed since then |
 
 The facts and notes are working notes, copied as they are. In them and in the scripts `$WORK`,
 `$BOOKS`, `$TOOLS`, `$ROM` and `$TMP` stand for folders on our own machines. Not everything they

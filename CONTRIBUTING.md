@@ -78,7 +78,7 @@ savestates, or `Nes::key` ([docs/game-analysis.md](docs/game-analysis.md)).
 
 2. **Check hardware coverage before trusting a result on a new game**
    - Check whether your game's mapper is supported in [docs/boards.md](docs/boards.md) (`49`
-     board modules cover `606` mapper numbers: `471` documented plus `135` experimental,
+     board modules cover `607` mapper numbers: `472` documented plus `135` experimental,
      including MMC5, the [Famicom Disk System](docs/disk-system.md), the
      [Vs. System](docs/vs-system.md), and five expansion sound chips).
    - Run `ratnes run game.nes --movie run.rnm --coverage cov.json` to see which CPU opcodes,
@@ -115,9 +115,9 @@ savestates, or `Nes::key` ([docs/game-analysis.md](docs/game-analysis.md)).
      ([docs/optimality.md](docs/optimality.md), [docs/semantics-r1.md](docs/semantics-r1.md),
      [docs/semantics-lift.md](docs/semantics-lift.md)).
    - **Current `R1` scope:** NTSC, NROM (mapper 0), power-on CPU RAM filled with `$00`
-     (quantifying over arbitrary initial PPU flags/CIRAM/OAM/palette, whole-dot lead `0..2`,
+     (quantifying over arbitrary initial PPU flags/CIRAM/OAM/palette, whole-dot lead `0..8`,
      APU GET/PUT parity, and all 65,536 initial shift-register pairs via `R1Choices.span` and
-     `R1Seeded`), Reset released, two standard US NES controllers with arbitrary per-cycle
+     `R1Shifted`), Reset released, two standard US NES controllers with arbitrary per-cycle
      inputs. For [cartridges that switch program
      banks](docs/semantics-r1.md#a-cartridge-that-switches-program-banks) (UNROM, AxROM, MMC1)
      there is a theorem of its own. For an MMC1 with 8 KB of cartridge RAM, `liftcheck places`
@@ -180,7 +180,7 @@ and CI enforce these invariants automatically:
   `test_rules.py` enforces ≤ 100), use `for`/`while`/`if`/`match` without guards or `&mut`
   capturing closures, and use explicit `wrapping_add` / `wrapping_sub` / bitmasks where
   hardware wraps (unchecked overflow aborts with `SIGILL` in Rattle's Rust dialect).
-- **Proved code stays proved.** All 10 machine crates carry `#![total]` with `0 #[partial]` and
+- **Proved code stays proved.** All 11 machine crates carry `#![total]` with `0 #[partial]` and
   `0` axioms. Do not remove contracts, weaken postconditions, add axioms, or mark functions
   `#[partial]` to work around a proof failure. See [docs/proving.md](docs/proving.md) and
   [docs/semantics.md](docs/semantics.md).
@@ -194,7 +194,7 @@ and CI enforce these invariants automatically:
 
 - **Speedrun research on SMB and other games:**
   - Generating symbolic **RLFT v3** certificates and **`--joint`** routine-contract books for
-    *Super Mario Bros.* to scale the proved lower bound past `2,239` frames, from x 512 in World 1-2 on
+    *Super Mario Bros.* to scale the proved lower bound past `2,251` frames, from x 512 in World 1-2 on
     ([wip/smb-1-1/](wip/smb-1-1/README.md)),
     toward a repaired whole-game potential ([lift-gap.md](docs/lift-gap.md#what-has-broken-s5-since))
     and `T*`.

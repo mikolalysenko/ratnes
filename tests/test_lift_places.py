@@ -8,7 +8,8 @@ handler may be interrupted by the next NMI, so that a row stands for many depths
 player leaves a loop whose passes all take the same time, a handler waits for bit 6 of the status
 register, and a program looks at that bit for ever while the sprites are off. Then one waits for an
 NMI that comes promptly once the PPU has the bit for it. The one for the MMC2 chooses a bank and
-runs in it. Each table is accepted for what is true, and refused as soon as anything in it, or in
+runs in it. The last two store through a pointer that an index picks, and compare a number with a
+byte of which only some bits are known. Each table is accepted for what is true, and refused as soon as anything in it, or in
 the claim, is wrong.
 
 https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
@@ -1211,6 +1212,93 @@ class Banks(PlacesCase):
         other = bytearray(image)
         other[6] = other[6] & 0x0F | 0x10
         self.assertEqual(self.answer(self.table().pack(), bytes(other)).returncode, 1)
+
+
+class Pointers(PlacesCase):
+    """A store and a load through a pointer that X picks. The two cells of the pointer are $10 and
+    $11, or $FF and $00 over the end of the zero page.
+
+    https://www.nesdev.org/wiki/CPU_addressing_modes"""
+
+    def program(self, base, x):
+        low, high = (base + x) % 256, (base + x + 1) % 256
+        self.CODE = bytes([0x78, 0xA9, 0x20, 0x85, low, 0xA9, 0x03, 0x85, high, 0xA2, x,
+                           0xA9, 0x77, 0x81, base, 0xA9, 0x00, 0xA1, base, 0x4C, 0x13, 0xC0])
+        return {low: (0x20, 255), high: (0x03, 255), 0x320: (0x77, 255)}
+
+    def table(self, base=0x0C, x=4):
+        words = {"a": (0x77, 255), "x": (x, 255), "known": self.program(base, x)}
+        return Table(0x320, 0x13, 1000000, (Node(0xC000), [run(10)], 1),
+                     (Node(0xC013, lo=2416, hi=2426, **words), [LATER, run(1)], 2),
+                     (Node(0xC013, late=1, soon=2, lo=0, bounded=0, **words), [run(1)], 2))
+
+    def test_the_byte_and_the_time(self):
+        for base, x in ((0x0C, 4), (0x20, 0xF0), (0xFE, 1), (0, 0xFF)):
+            with self.subTest((base, x)):
+                self.accept(self.table(base, x))
+
+    def test_what_is_wrong_behind_it(self):
+        for words in ({"a": (0x76, 255)}, {"lo": 2417}, {"hi": 2425}, {"pc": 0xC012}):
+            with self.subTest(words):
+                def change(t):
+                    for name, value in words.items():
+                        setattr(t.entries[1][0], name, value)
+                self.refuse(self.table(), change)
+
+    def test_the_value_that_is_stored(self):
+        def change(t):
+            t.value = 0x77
+        self.refuse(self.table(), change)
+
+    def test_an_open_index_or_pointer(self):
+        """X and the two cells are loaded from the program. Then one of them comes from a controller
+        port instead."""
+        def table(port=None):
+            code = bytearray([0x78, 0xAD, 0x30, 0xC0, 0x85, 0x10, 0xAD, 0x31, 0xC0, 0x85, 0x11,
+                              0xAE, 0x32, 0xC0, 0x81, 0x0C, 0x4C, 0x10, 0xC0]) + b"\xEA" * 29 + bytes([0x20, 3, 4])
+            if port is not None:
+                code[port:port + 2] = bytes([0x16, 0x40])
+            self.CODE = bytes(code)
+            loop = Node(0xC010, a=(0, 0), x=(0, 0), p=(0x24, 0x7D), late=1, soon=2, lo=0, bounded=0, base=1,
+                        known={0x12: (0, 255)})
+            return Table(0x12, 0x13, 1000000, (Node(0xC000), [LATER, run(7)], 1), (loop, [run(1)], 1))
+        self.accept(table())
+        for port in (2, 7, 12):
+            with self.subTest(port):
+                self.refuse(table(port))
+
+
+class Compares(PlacesCase):
+    """A controller port is read, and compared with a number. Bits 1 to 4 of the port are always 0.
+    Where one of them is 1 in the number, the two are not equal, and the program never gets to the
+    store.
+
+    https://www.nesdev.org/wiki/Standard_controller"""
+
+    def table(self, number=2, load=0xAD, compare=0xC9, name="a"):
+        self.CODE = bytes([0x78, load, 0x16, 0x40, compare, number, 0xF0, 0x03, 0x4C, 0x08, 0xC0,
+                           0xA9, 0x13, 0x85, 0x12, 0x4C, 0x0F, 0xC0])
+        loop = Node(0xC008, late=1, soon=2, lo=0, bounded=0, p=(0x24, 0x7E), **{name: (0, 0x1E)})
+        return Table(0x12, 0x13, 1000000, (Node(0xC000), [LATER, run(4)], 1), (loop, [run(1)], 1))
+
+    REGISTERS = ((0xAD, 0xC9, "a"), (0xAE, 0xE0, "x"), (0xAC, 0xC0, "y"))
+
+    def test_a_bit_that_differs(self):
+        for register in self.REGISTERS:
+            for number in (0x02, 0x04, 0x08, 0x10, 0x1F, 0xFF):
+                with self.subTest((register, number)):
+                    self.accept(self.table(number, *register))
+
+    def test_they_may_be_equal(self):
+        for register in self.REGISTERS:
+            for number in (0x00, 0x01, 0x20, 0xE1):
+                with self.subTest((register, number)):
+                    self.refuse(self.table(number, *register))
+
+    def test_the_flag_is_not_up(self):
+        def change(t):
+            t.entries[1][0].p = (0x26, 0x7E)
+        self.refuse(self.table(), change)
 
 
 if __name__ == "__main__":
