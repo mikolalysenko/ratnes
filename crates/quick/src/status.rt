@@ -8,7 +8,7 @@
 use cart::Cart;
 use nes::{clock, Nes};
 use ppu::many::settled;
-use ppu::timing::region_timing;
+use ppu::timing::{region_timing, RegionTiming};
 use ppu::Ppu;
 use crate::{jump, line, look};
 
@@ -88,7 +88,7 @@ fn flag_dots(cart: &Cart, p: &Ppu) -> u32
         return t.pre_render_line as u32 * 341 - at;
     }
     if !line::starts(p) {
-        return 0;
+        return amid(p, &t);
     }
     let most = 240 - p.scanline as u32;
     let (hit, extra) = unhit(cart, p, most);
@@ -104,6 +104,236 @@ fn flag_dots(cart: &Cart, p: &Ppu) -> u32
     } else {
         341 * few - p.dot as u32
     }
+}
+
+/// Whether none of sprite slots 1 to 7 is marked as sprite 0.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn only_first(p: &Ppu) -> bool
+    ensures sem { result ≡ true → specs.OnlyFirst p.now }
+{
+    !p.spr.is_zero[1] && !p.spr.is_zero[2] && !p.spr.is_zero[3]
+        && !p.spr.is_zero[4] && !p.spr.is_zero[5] && !p.spr.is_zero[6]
+        && !p.spr.is_zero[7]
+}
+
+/// Whether sprite 0 may be loaded into slot 0 for the next scanline, from where evaluation stands now.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn next_has_zero(p: &Ppu) -> bool
+    requires dot { p.now.dot < 341 }
+    ensures sem { result ≡ false → specs.NextZeroClear p.now }
+{
+    let line = p.scanline as u32;
+    let tall = height(p);
+    if p.dot <= 64 {
+        let y = p.oam[0] as u32;
+        p.oam_addr != 0 || (line >= y && line - y < tall)
+    } else if p.dot == 65 {
+        if p.spr.eval_copy_step != 0 || p.spr.eval_end {
+            false
+        } else {
+            let y = p.oam[0] as u32;
+            p.oam_addr != 0 || (line >= y && line - y < tall)
+        }
+    } else if p.dot == 66 {
+        let y = p.spr.oam_read_latch as u32;
+        p.spr.eval_copy_step == 0 && !p.spr.eval_end && line >= y && line - y < tall
+    } else if p.dot <= 257 {
+        p.spr.sprite0_in_next
+    } else {
+        p.spr.is_zero[0]
+    }
+}
+
+/// Lines from this one on in which sprite 0 isn't put into lines after the next, by its Y alone.
+/// The current line and the next one are checked separately.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_0
+fn zero_free_after(p: &Ppu, most: u32) -> u32
+    requires lines { (p.now.scanline < 240) × (p.now.scanline + most ≡ 240) }
+    ensures within { (1 ≤ result) × (result ≤ most) }
+    ensures sem { specs.ZeroOffAfter result p.now }
+{
+    let line = p.scanline as u32;
+    let next = line + 1;
+    let y = p.oam[0] as u32;
+    if next >= y + height(p) {
+        most
+    } else if next >= y {
+        if 2 < most { 2 } else { most }
+    } else if y + 1 - line < most {
+        y + 1 - line
+    } else {
+        most
+    }
+}
+
+/// Lines from this one on in which sprite 0 cannot hit, starting from `p.dot`.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn mid_unhit(p: &Ppu, most: u32) -> u32
+    requires lines { (p.now.scanline < 240) × (p.now.scanline + most ≡ 240) }
+    requires dot { p.now.dot < 341 }
+    ensures within { result ≤ most }
+    ensures sem { 0 < result → specs.MidUnhit result p.now }
+{
+    if p.sprite0_hit || p.mask_out & 0x18 != 0x18 {
+        return most;
+    }
+    if p.dot < 257 {
+        if p.spr.is_zero[0] || (p.dot >= 2 && p.pixel.sprite & 0x20 != 0) {
+            return 0;
+        }
+    }
+    if next_has_zero(p) {
+        return 1;
+    }
+    zero_free_after(p, most)
+}
+
+/// Starting sprite index and committed secondary OAM bytes for the rest of this line's evaluation,
+/// when secondary OAM has not overflowed and OAMADDR is aligned with `eval_copy_step`.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn eval_rem(p: &Ppu) -> (usize, u32)
+    requires visible { p.now.scanline < 240 }
+    requires eval_phase { p.now.dot ≤ 256 }
+    ensures within { (result.0 ≤ 64) × (result.1 ≤ 35) }
+    ensures sem { specs.eval_rem_match p.now result.0 result.1 }
+{
+    let s = (p.oam_addr >> 2) as usize;
+    if p.dot <= 64 {
+        return (s, 0);
+    }
+    let addr2 = p.spr.oam2_addr as u32;
+    let step = p.spr.eval_copy_step as u32;
+    if p.spr.eval_end {
+        return (64, addr2 + if step == 0 { 0 } else { 4 - step });
+    }
+    if p.dot & 1 == 1 {
+        let ended = p.dot > 65
+            && p.spr.eval_from & 0xFC == 0xFC
+            && !(p.spr.eval_copies && p.spr.eval_from & 3 != 3);
+        if ended {
+            (64, addr2 + if step == 0 { 0 } else { 4 - step })
+        } else if step == 0 {
+            (s, addr2)
+        } else {
+            (s + 1, addr2 + (4 - step))
+        }
+    } else if step == 0 {
+        let first = p.scanline as u32;
+        let y = p.spr.oam_read_latch as u32;
+        let on = first >= y && first - y < height(p);
+        (s + 1, addr2 + if on { 4 } else { 0 })
+    } else {
+        (s + 1, addr2 + (4 - step))
+    }
+}
+
+/// Lines from this one on on which evaluation causes no overflow: checks the rest of this line
+/// (when `check_here`) and all lines after it in a single pass over OAM.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn uncrowded_mid(p: &Ppu, most: u32, check_here: bool, start: usize, base: u32, cap: u32) -> u32
+    requires lines { (p.now.scanline < 240) × (p.now.scanline + most ≡ 240) }
+    requires bounds { (start ≤ 64) × (base ≤ 35) × (1 ≤ cap) × (cap ≤ most) }
+    ensures within { result ≤ most }
+    ensures sem {
+        0 < result →
+          (check_here ≡ true → base + 4 * specs.count_on_line (64 - start) start p.now < 32)
+          × specs.NoOverflowAfter result p.now
+    }
+{
+    let tall = height(p) as usize;
+    let first = p.scanline as usize;
+    let mut starts = [0u8; 256];
+    let mut rem: u32 = 0;
+    let mut n: usize = 0;
+    while n < 64 {
+        let y = p.oam[n * 4] as usize;
+        starts[y] += 1;
+        if check_here && n >= start && first >= y && first - y < tall {
+            rem += 1;
+        }
+        n += 1;
+    }
+    if check_here && base + 4 * rem >= 32 {
+        return 0;
+    }
+    if cap == 1 {
+        return 1;
+    }
+    let mut count: u32 = 0;
+    let mut line: usize = 0;
+    while line < 240 {
+        count += starts[line] as u32;
+        if line >= tall {
+            count -= starts[line - tall] as u32;
+        }
+        if line > first && count >= 8 {
+            return (line - first) as u32;
+        }
+        line += 1;
+    }
+    most
+}
+
+/// Dots from the midst of a visible scanline in which neither sprite flag nor VBL changes.
+/// Sprite 0 cannot hit in the rest of this line if no slot holds it and the latched sprite pixel is
+/// clear, or once pixel output is past column 254 (dot 257 on); overflow cannot occur if evaluation
+/// has ended, too few even dots remain to fill secondary OAM, or remaining OAM sprites fit in the
+/// free secondary OAM slots. Subsequent lines follow ordinary evaluation from dot 0.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn amid(p: &Ppu, t: &RegionTiming) -> u32
+    requires calm { (p.now.vblank ≡ false) × (p.now.sprite_overflow_pending ≡ false) }
+    requires visible { p.now.scanline < 240 }
+    requires timing { t.now ≡ specs.region_timing p.now.region }
+    ensures bounded { result ≤ 106392 }
+    ensures sem { 0 < result → specs.AmidSteady result p.now }
+{
+    if !p.rendering_active || p.dot >= 341 || !settled(p) {
+        return 0;
+    }
+    if p.spr.counting_reset_pending != (p.dot == 340) || !only_first(p) {
+        return 0;
+    }
+    if (p.dot >= 257 && p.dot <= 320 && p.spr.eval_copy_step != 0)
+        || (p.dot >= 321 && p.oam_addr != 0)
+    {
+        return 0;
+    }
+    let most = 240 - p.scanline as u32;
+    let hit = mid_unhit(p, most);
+    if hit == 0 {
+        return 0;
+    }
+    let few = if p.sprite_overflow {
+        hit
+    } else {
+        let this_ok = p.dot >= 257
+            || (p.dot >= 65 && p.spr.eval_end && p.spr.eval_copy_step == 0)
+            || (p.dot >= 65 && !p.spr.oam2_overflow
+                && p.spr.oam2_addr as u32 + (258 - p.dot as u32) / 2 <= 32);
+        if this_ok && hit == 1 {
+            1
+        } else if !this_ok
+            && ((p.dot <= 64 && p.oam_addr & 3 != 0)
+                || (p.dot >= 65
+                    && (p.spr.oam2_overflow || (p.oam_addr & 3) != p.spr.eval_copy_step)))
+        {
+            return 0;
+        } else {
+            let (start, base) = if this_ok { (64, 0) } else { eval_rem(p) };
+            uncrowded_mid(p, most, !this_ok, start, base, hit)
+        }
+    };
+    let lines = if hit < few { hit } else { few };
+    if lines == 0 {
+        return 0;
+    }
+    let to = if lines == most {
+        t.vblank_start_line as u32 * 341 + 1
+    } else {
+        (p.scanline as u32 + lines) * 341
+    };
+    to - (p.scanline as u32 * 341 + p.dot as u32)
 }
 
 fn height(p: &Ppu) -> u32

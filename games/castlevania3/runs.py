@@ -1,0 +1,48 @@
+"""The run on ratnes, in each of the 24 ways in which the clocks can stand at power-on (docs/nondeterminism.md)."""
+import itertools
+import os
+import re
+
+from tools.kit import checks
+from tools.kit.lift import require
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CREDITS = os.path.join(HERE, os.pardir, os.pardir, "runs", "castlevania3-15889.rnm")
+SPLITS = ("--split", "start=press-any:T", "--split", "credits=ram:eq:0018:0D", "--split", "last=ram:eq:0019:0B")
+
+
+def image(im):
+    return {"mapper": im.mapper, "prg": len(im.prg), "chr": len(im.chr)}
+
+
+def splits(out):
+    return {name: int(frame) for name, frame in re.findall(r"^split (\w+) at=\w+ frame=(\d+) ", out, re.M)}
+
+
+def credits(im):
+    """The frames of the first Start, of the credits and of their last screen, which has to stay for 600 frames."""
+    with checks.files(im) as (_, rom):
+        out = checks.ratnes("run", rom, "--movie", CREDITS, "--frames", "20800", "--peek", "0018,0019", *SPLITS)
+    require(re.search(r"\b0018=0D\b", out) and re.search(r"\b0019=0B\b", out), "the last screen didn't stay: " + out[-200:])
+    return splits(out)
+
+
+def phases(im):
+    """Where the credits come up, as dot-offset/get-first/alignment, and in which frames."""
+    with open(CREDITS) as f:
+        text = f.read()
+    ends, frames = [], set()
+    with checks.files(im) as (folder, rom):
+        for dots, get, alignment in itertools.product(range(3), range(2), range(4)):
+            changed = text
+            for key, value in ("dot-offset", dots), ("get-first", get), ("alignment", alignment):
+                changed, n = re.subn(r"(?m)^power-on\.%s \d+$" % key, "power-on.%s %d" % (key, value), changed)
+                require(n == 1, "the movie doesn't set " + key)
+            movie = os.path.join(folder, "phase.rnm")
+            with open(movie, "w") as f:
+                f.write(changed)
+            at = splits(checks.ratnes("run", rom, "--movie", movie, "--frames", "15950", *SPLITS[:4]))
+            if "credits" in at:
+                ends.append("%d/%d/%d" % (dots, get, alignment))
+                frames.add(at["credits"])
+    return {"tried": 24, "ends": ends, "frames": sorted(frames)}

@@ -126,9 +126,9 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
       <a href="runs/punchout-926.rnm"><code>runs/punchout-926.rnm</code></a>
     </td>
     <td align="center" width="25%">
-      <a href="runs/README.md#6-mike-tysons-punch-out"><img src="runs/media/punchout-5856.gif" alt="Mike Tyson's Punch-Out!!, Tyson beaten in frame 5,856" width="210"></a><br>
-      <b>Punch-Out!!, Tyson</b> — <code>5,856</code>f (<code>1:37.440</code>)<br>
-      <a href="runs/punchout-5856.rnm"><code>runs/punchout-5856.rnm</code></a>
+      <a href="runs/README.md#7-castlevania-iii-draculas-curse"><img src="runs/media/castlevania3-15889.gif" alt="Castlevania III, from the Clock Tower to the staff credits in 15,889 frames" width="210"></a><br>
+      <b>Castlevania III</b> — <code>15,889</code>f (<code>4:24.381</code>)<br>
+      <a href="runs/castlevania3-15889.rnm"><code>runs/castlevania3-15889.rnm</code></a>
     </td>
   </tr>
 </table>
@@ -140,7 +140,8 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
 | **Battletoads** | [`runs/battletoads-3349.rnm`](runs/battletoads-3349.rnm) | `0:55.708` (`3,348f`) | proof-checked `ratnes`, `tools/clocked` | Needs `dot-offset 1` (set in `.rnm`); builds on [TASVideos #3528](https://tasvideos.org/3528M) |
 | **Contra** | [`runs/contra-4598.rnm`](runs/contra-4598.rnm) | `1:16.51` (`4,598f`) | `ratnes`, `tools/clocked`, Mesen 2.1.1 | 2-player Stage 1 warp; requires `dot-offset 0`, `get-first 0` (set in `.rnm`; use `--frames 10500` for credits) |
 | **Karnov** | [`runs/karnov-1485.rnm`](runs/karnov-1485.rnm) | `0:24.709` (`1,485f`) | `ratnes`, Mesen 2.1.1 | Stage select to stage 3, then a jump to the real ending. Works in 20 of 24 power-on phases. [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
-| **Mike Tyson's Punch-Out!!** | [`926`](runs/punchout-926.rnm) · [`5856`](runs/punchout-5856.rnm) | `0:15.408` / `1:37.440` | `ratnes`, Mesen 2.1.1, all 24 power-on phases | Staff credits by their password, [proved](games/punchout/README.md) to be the fastest for any input; Tyson beaten, by his password, without a lower bound so far |
+| **Mike Tyson's Punch-Out!!** | [`runs/punchout-926.rnm`](runs/punchout-926.rnm) | `0:15.408` (`926f`) | `ratnes`, Mesen 2.1.1, all 24 power-on phases | Staff credits by their password, [proved](games/punchout/README.md) to be the fastest for any input |
+| **Castlevania III** | [`runs/castlevania3-15889.rnm`](runs/castlevania3-15889.rnm) | `4:24.381` (`15,889f`) | `ratnes` | Clock Tower to the staff credits, by throwing a weapon that doesn't exist. Works in 4 of 24 power-on phases. [Still being shortened](games/castlevania3/README.md), no lower bound so far |
 
 See **[runs/README.md](runs/README.md)** for contact sheets, ROM hashes, caveats, and exact replay commands.
 
@@ -153,6 +154,7 @@ These movies build on decades of work by runners, researchers, judges, console v
 - ***Battletoads*:** builds on [MESHUGGAH, feos, and Koh1fds’ movie](https://tasvideos.org/3528M) through the Level 3 restart; the new search covers the final 30 frames.
 - ***Karnov*:** uses no published movie; if this jump to the ending was known before, [please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
 - ***Mike Tyson's Punch-Out!!*:** uses no published movie; if someone was faster, [please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
+- ***Castlevania III*:** uses no published movie; if this jump to the credits was known before, [please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
 
 Full credits: [publication credits](runs/README.md#publication-credits) (50 SMB movies + Zelda, Battletoads, Contra) · [hardware test credits](docs/test-roms.md#benchmark-credits).
 
@@ -165,10 +167,10 @@ A recorded movie only proves an **upper bound** (a time is achievable). Proving 
 1. **Theorem `R1` (proved once):** reduces the full NTSC console (`Nes::cycle`) to a smaller lifted machine that keeps only what game logic can observe across frames, spanning power-on clock/PPU/APU choices and all 65,536 initial controller shift-register pairs (`R1Shifted`).
 2. **Theorem `R3` (`liftcheck`):** a small proved verifier that checks lower-bound certificates and rely-guarantee contract books against the lifted machine.
 
-![Super Mario Bros. from Start, 2,214 frames proved and 3,389 replayed by Elián, with a gap of 1,175 frames](docs/media/smb-lower-bound.svg)
+![Super Mario Bros. from Start, 2,251 frames proved and 3,389 replayed by Elián, with a gap of 1,138 frames](docs/media/smb-lower-bound.svg)
 
-- **Proved lower bound (whole game):** **[2,214 frames from Start](docs/optimality.md#the-2214-frame-check)**, for any input on both controllers and all 65,536 initial shift-register pairs. The first 152 frames come from enumeration, the other 2,062 from 106 books of contracts that cover all of World 1-1, the way from its flagpole into World 1-2 and the first eight sections there. That leaves **1,175 frames** to Elián’s 3,389-frame finish. All proof files are in the [release](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2214), so anyone with a copy of the game can repeat the check.
-- **No shortcut out of World 1-1 can beat the fastest known finish:** as long as the game hasn’t counted 1-1 as finished, its ending can’t come in the first [5,839 frames](docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames), whatever is pressed ([files](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839)). This is a statement about World 1-1, not a bound for the whole game.
+- **Proved lower bound (whole game):** **[2,251 frames from Start](docs/optimality.md#the-2251-frame-check)**, for any input on both controllers and all 65,536 initial shift-register pairs. It counts up to the frame in which the game enters its final mode in world 8, on a console that starts with cleared memory and is never reset ([the exact statement](docs/optimality.md#the-statement)). The first 152 frames come from enumeration, the other 2,099 from 106 books of contracts that cover all of World 1-1, the way from its flagpole into World 1-2 and the first eight sections there. That leaves **1,138 frames** to Elián’s 3,389-frame finish. All proof files are in the [release](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2251), so anyone with a copy of the game can repeat the check.
+- **No shortcut out of World 1-1 can beat the fastest known finish:** as long as the game hasn’t counted 1-1 as finished, its ending can’t come before frame [5,839](docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames), whatever is pressed ([files](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839)). This is a statement about World 1-1, not a bound for the whole game. It was checked on a copy of the game in which 1-1 can’t be finished; a short argument carries it over to the real one.
 - **Replay-verified upper bounds:** **`3,389` frames** (`0:56.390`) for any finish (Elián’s World 1-2 replay), and **`17,826` frames** (`0:04:56.611`) for Bowser’s axe in World 8-4 ([HappyLee’s TASVideos #1715](https://tasvideos.org/1715M), matching Mesen across all 36.6M RAM bytes).
 - **Local exact bound on the console:** `≥ 6` frames to move 1 px right from frame 195 of World 1-1 over 8 pad-1 moves (`15,902` states checked exhaustively via `crates/exact`, with no CPU premise).
 - **In work:** Mario’s position in the second half of [World 1-1](wip/smb-1-1/README.md#how-it-goes-on), where the proof still counts only how fast the level can be drawn, and more of [World 1-2](wip/smb-1-2/).
@@ -271,6 +273,6 @@ Code is licensed under the [MIT License](LICENSE). Contributions are welcome —
 
 ---
 
-*Note on formal verification: every function across all eleven machine crates (`5,606` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `431,511` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
+*Note on formal verification: every function across all eleven machine crates (`5,718` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `442,977` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
 
 *The logo was drawn by an image model. Nintendo and NES are trademarks of Nintendo, which has nothing to do with this project.*

@@ -31,6 +31,7 @@
 -- - https://www.nesdev.org/wiki/Sunsoft_FME-7
 -- - https://www.nesdev.org/wiki/VRC6
 -- - https://www.nesdev.org/wiki/VRC7
+-- - https://www.nesdev.org/wiki/NES_2.0_Mapper_547
 -- - https://www.nesdev.org/wiki/Category:Discrete_logic_mappers
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
@@ -43,10 +44,11 @@ from Rattle.cart.specs.Cart use
     cart_cpu_clock, cart_cpu_read_ack, cart_irq, cart_ppu_addr, cart_ppu_read_state,
     cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_chr, cart_ppu_write_ciram,
     cart_snoop_vram
-from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate_fixed, iterate_none, iterate_one
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate_along, iterate_fixed, iterate_none, iterate_one
 from Rattle.cart.specs.Lone use lone_cpu_read_ack
 from Rattle.cart.specs.Many use cart_clocks_none, cart_clocks_step
 from Rattle.cart.specs.ManyCounters use mmc1_clocks, mmc1_clocks_eq, mmc3_clocks, mmc3_clocks_is
+from Rattle.cart.specs.ManyTimers use vrc5_clocks, vrc5_clocks_is
 from Rattle.cart.specs.ManyEvent use
     event_clocks, event_clocks_addressed, event_clocks_eq, event_clocks_none, event_clocks_whole, event_high,
     event_whole
@@ -72,13 +74,16 @@ from Rattle.cart.specs.Ntbank use
 from Rattle.cart.specs.SidesMmc5 use
     mmc5_rests, mmc5_unheard, names_exram, names_past, snoops, step_exram, step_past, step_unheard, tick_exram,
     tick_past, tick_unheard, unread, unsnooped
+from Rattle.cart.specs.Vrc5 use
+    vrc5_cpu_clock, vrc5_latch, vrc5_ppu_read_step, vrc5_ppu_write_chr, vrc5_ppu_write_vram
 from Rattle.cart.types use
     Board, Cart, Mirroring, board-event-Event as Event, board-latch-Latch as Latch, board-latch-LatchKind as LatchKind,
     board-lone-Lone as Lone, board-lone-LoneKind as LoneKind,
     board-mmc1-Mmc1 as Mmc1, board-mmc1multi-Mmc1Multi as Mmc1Multi, board-mmc3-Mmc3 as Mmc3,
     board-mmc5-Mmc5 as Mmc5, board-multi-Multi as Multi, board-multi-MultiKind as MultiKind,
     board-ntbank-Ntbank as Ntbank, board-ntbank-NtbankKind as NtbankKind,
-    board-paged-Paged as Paged, board-paged-PagedKind as PagedKind, board-txsrom-Txsrom as Txsrom
+    board-paged-Paged as Paged, board-paged-PagedKind as PagedKind, board-txsrom-Txsrom as Txsrom,
+    board-vrc5-Vrc5 as Vrc5
 from RattleGenerated.Prelude use
     Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌≢◌, ◌||◌
 from native.Bits use bit_and-div-two-pow, bit_and-le_left
@@ -199,6 +204,7 @@ two_sided board =
         | Board.Mmc3x _ ↦ true
         | Board.Lone b ↦ lone_sided b.kind
         | Board.Event b ↦ event_whole b
+        | Board.Vrc5 _ ↦ true
         | _ ↦ false
     ]
 
@@ -213,6 +219,7 @@ uncounted board =
         | Board.Ntbank _ ↦ false
         | Board.Mmc5 _ ↦ false
         | Board.Event _ ↦ false
+        | Board.Vrc5 _ ↦ false
         | other ↦ two_sided other
     ]
 
@@ -225,6 +232,7 @@ uncounted_sided b u =
         | Board.Lone _ ↦ λ s. s
         | Board.Mmc5 _ ↦ λ bad. absurd (cc only (bad))
         | Board.Event _ ↦ λ bad. absurd (cc only (bad))
+        | Board.Vrc5 _ ↦ λ bad. absurd (cc only (bad))
         | _ ↦ λ s. cc only (s)
     ] u
 
@@ -521,6 +529,11 @@ rambo_unheard_prg_page b len slot is =
 abbrev pub latch_unheard : Latch → Latch
 latch_unheard b = record b { aux = elim b.kind [ LatchKind.M96 ↦ 0 | _ ↦ b.aux ] }
 
+-- A VRC5 without what it heard on the picture chip's bus (`phase`, `last`, `bank`).
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+abbrev pub vrc5_unheard : Vrc5 → Vrc5
+vrc5_unheard b = record b { phase = 0; last = 0; bank = 0 }
+
 -- A board without what it heard on the picture chip's bus.
 abbrev pub unheard : Board → Board
 unheard board =
@@ -536,6 +549,7 @@ unheard board =
         | Board.Mmc3x b ↦ Board.Mmc3x (record b { mmc3 = mmc3_unheard b.mmc3 })
         | Board.Lone b ↦ Board.Lone (record b { a12 = false })
         | Board.Event b ↦ Board.Event (record b { mmc1 = record b.mmc1 { ppu_a12 = false } })
+        | Board.Vrc5 b ↦ Board.Vrc5 (vrc5_unheard b)
         | other ↦ other
     ]
 
@@ -870,28 +884,64 @@ twice : (t : Bool) (x : Cart) → cond t x x ≡ x
 twice true x = refl
 twice false x = refl
 
+-- A VRC5 writes QTRAM (`Cart::vram`) at nametable addresses when bit 0 of register 10 is set.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+abbrev pub qtram_write : Board → Bool
+qtram_write b = elim b as (λ _. Bool) [ Board.Vrc5 _ ↦ true | _ ↦ false ]
+
 pub write_is : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → fetches c.board ≡ false
+    → qtram_write c.board ≡ false
     → cart_ppu_write_cart c a v ≡ taken (heard c a) c a v
-write_is c a v t plain =
-    elim c.board as (λ (k : Board). two_sided k ≡ true → fetches k ≡ false
+write_is c a v t plain nq =
+    elim c.board as (λ (k : Board). two_sided k ≡ true → fetches k ≡ false → qtram_write k ≡ false
         → cart_ppu_write_cart (record c { board = k }) a v
             ≡ taken (heard (record c { board = k }) a) (record c { board = k }) a v) [
-        Board.Mmc1 _ ↦ λ _ _. refl
-        | Board.Mmc3 _ ↦ λ _ _. refl
-        | Board.Mmc24 _ ↦ λ _ _. refl
-        | Board.Latch _ ↦ λ _ _. refl
-        | Board.Multi _ ↦ λ _ _. refl
-        | Board.Paged _ ↦ λ _ _. refl
-        | Board.Fme7 _ ↦ λ _ _. refl
-        | Board.Ntbank b ↦ λ _ _. twice (in_patterns a) (with_pattern (Board.Ntbank b) c a v)
-        | Board.Mmc1Multi _ ↦ λ _ _. refl
-        | Board.Txsrom _ ↦ λ _ _. refl
-        | Board.Mmc3x _ ↦ λ _ _. refl
-        | Board.Lone _ ↦ λ _ _. refl
-        | Board.Event _ ↦ λ _ _. refl
-        | Board.Mmc5 _ ↦ λ _ bad. absurd (cc only (bad))
-        | _ ↦ λ s _. cc only (s)
-    ] t plain
+        Board.Mmc1 _ ↦ λ _ _ _. refl
+        | Board.Mmc3 _ ↦ λ _ _ _. refl
+        | Board.Mmc24 _ ↦ λ _ _ _. refl
+        | Board.Latch _ ↦ λ _ _ _. refl
+        | Board.Multi _ ↦ λ _ _ _. refl
+        | Board.Paged _ ↦ λ _ _ _. refl
+        | Board.Fme7 _ ↦ λ _ _ _. refl
+        | Board.Ntbank b ↦ λ _ _ _. twice (in_patterns a) (with_pattern (Board.Ntbank b) c a v)
+        | Board.Mmc1Multi _ ↦ λ _ _ _. refl
+        | Board.Txsrom _ ↦ λ _ _ _. refl
+        | Board.Mmc3x _ ↦ λ _ _ _. refl
+        | Board.Lone _ ↦ λ _ _ _. refl
+        | Board.Event _ ↦ λ _ _ _. refl
+        | Board.Mmc5 _ ↦ λ _ bad _. absurd (cc only (bad))
+        | Board.Vrc5 _ ↦ λ _ _ bad. absurd (cc only (bad))
+        | _ ↦ λ s _ _. cc only (s)
+    ] t plain nq
+
+-- The VRC5 takes a write to pattern RAM or to QTRAM (`Cart::vram`).
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+abbrev pub vrc5_stores : Vrc5 → (a v : ℕ) → Cart → Cart
+vrc5_stores b a v c = record c {
+    board = Board.Vrc5 b;
+    chr_ram = cond (in_patterns a) (vrc5_ppu_write_chr b c.chr_ram (bit_and a 16383) v) c.chr_ram;
+    vram = cond (in_patterns a) c.vram (vrc5_ppu_write_vram b (bit_and a 16383) v c.vram);
+}
+
+vrc5_either_place : (p : Bool) (c : Cart) (b : Vrc5) (ram tables : List ℕ)
+    → cond p (record c { board = Board.Vrc5 b; chr_ram = ram }) (record c { board = Board.Vrc5 b; vram = tables })
+        ≡ record c { board = Board.Vrc5 b; chr_ram = cond p ram c.chr_ram; vram = cond p c.vram tables }
+vrc5_either_place true c b ram tables = refl
+vrc5_either_place false c b ram tables = refl
+
+pub vrc5_written : (c : Cart) (b : Vrc5) (a v : ℕ)
+    → cart_ppu_write_cart (record c { board = Board.Vrc5 b }) a v ≡ vrc5_stores b a v c
+vrc5_written c b a v =
+    vrc5_either_place (in_patterns a) c b
+        (vrc5_ppu_write_chr b c.chr_ram (bit_and a 16383) v)
+        (vrc5_ppu_write_vram b (bit_and a 16383) v c.vram)
+
+by_qtram : (P : Board → Type 0) (b : Board) → ((u : Vrc5) → P (Board.Vrc5 u)) → (qtram_write b ≡ false → P b) → P b
+by_qtram P b own others =
+    elim b as (λ (k : Board). (qtram_write k ≡ false → P k) → P k) [
+        Board.Vrc5 u ↦ λ _. own u
+        | _ ↦ λ plain. plain refl
+    ] others
 
 -- The MMC5 takes a write to pattern RAM or to a nametable in its own.
 abbrev pub mmc5_stores : Mmc5 → (a v : ℕ) → Cart → Cart
@@ -933,10 +983,11 @@ by_fetches P b own others =
     ] others
 
 others_board : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → fetches c.board ≡ false
+    → qtram_write c.board ≡ false
     → (cart_ppu_write_cart c a v).board ≡ (cart_ppu_addr c (bit_and a 16383)).board
-others_board c a v t plain =
+others_board c a v t plain nq =
     let b : Board = heard c a in
-    ap (λ (z : Cart). z.board) (write_is c a v t plain)
+    ap (λ (z : Cart). z.board) (write_is c a v t plain nq)
     ∙ taken_by (to_patterns b a) (own_tables c) (λ (z : Cart). z.board ≡ b)
         (with_pattern b c a v) (with_table b c a v) (record c { board = b }) refl refl refl
 
@@ -944,13 +995,19 @@ others_board c a v t plain =
 pub written_board : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true
     → (cart_ppu_write_cart c a v).board ≡ (cart_ppu_addr c (bit_and a 16383)).board
 written_board c a v t =
-    by_fetches
+    by_qtram
         (λ (k : Board).
             (cart_ppu_write_cart (record c { board = k }) a v).board
                 ≡ (cart_ppu_addr (record c { board = k }) (bit_and a 16383)).board)
         c.board
-        (λ m. ap (λ (z : Cart). z.board) (mmc5_written c m a v))
-        (others_board c a v t)
+        (λ u. ap (λ (z : Cart). z.board) (vrc5_written c u a v))
+        (λ nq. by_fetches
+            (λ (k : Board).
+                (cart_ppu_write_cart (record c { board = k }) a v).board
+                    ≡ (cart_ppu_addr (record c { board = k }) (bit_and a 16383)).board)
+            c.board
+            (λ m. ap (λ (z : Cart). z.board) (mmc5_written c m a v))
+            (λ plain. others_board c a v t plain nq))
 
 cooled_write : (x : ℕ) (b : Board) (chr ram vram : List ℕ) (a v : ℕ)
     → cart_ppu_write_chr (cooling x b) chr ram vram a v ≡ cart_ppu_write_chr b chr ram vram a v
@@ -982,28 +1039,40 @@ taken_worked x work b c a v =
 cooled_fetches : (x : ℕ) (b : Board) → fetches (cooling x b) ≡ fetches b
 cooled_fetches x b = elim b as (λ (k : Board). fetches (cooling x k) ≡ fetches k) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ]
 
+cooled_qtram : (x : ℕ) (b : Board) → qtram_write (cooling x b) ≡ qtram_write b
+cooled_qtram x b = elim b as (λ (k : Board). qtram_write (cooling x k) ≡ qtram_write k) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ]
+
 others_worked : (x : ℕ) (work : List ℕ) (c : Cart) (a v : ℕ) → two_sided c.board ≡ true
     → fetches c.board ≡ false
+    → qtram_write c.board ≡ false
     → cart_ppu_write_cart (worked x work c) a v ≡ worked x work (cart_ppu_write_cart c a v)
-others_worked x work c a v t plain =
+others_worked x work c a v t plain nq =
     let after : heard (worked x work c) a ≡ cooling x (heard c a) =
         ap (λ (k : Cart). k.board) (worked_addr x work c (bit_and a 16383)) in
     write_is (worked x work c) a v (worked_two_sided x work c t) (cooled_fetches x c.board ∙ plain)
+        (cooled_qtram x c.board ∙ nq)
     ∙ ap (λ (b : Board). taken b (worked x work c) a v) after
     ∙ taken_worked x work (heard c a) c a v
-    ∙ ap (worked x work) (sym (write_is c a v t plain))
+    ∙ ap (worked x work) (sym (write_is c a v t plain nq))
 
 pub worked_write_cart : (x : ℕ) (work : List ℕ) (c : Cart) (a v : ℕ) → two_sided c.board ≡ true
     → cart_ppu_write_cart (worked x work c) a v ≡ worked x work (cart_ppu_write_cart c a v)
 worked_write_cart x work c a v t =
-    by_fetches
+    by_qtram
         (λ (k : Board).
             cart_ppu_write_cart (worked x work (record c { board = k })) a v
                 ≡ worked x work (cart_ppu_write_cart (record c { board = k }) a v))
         c.board
-        (λ m. mmc5_written (record c { prg_ram = work }) m a v
-            ∙ sym (ap (worked x work) (mmc5_written c m a v)))
-        (others_worked x work c a v t)
+        (λ u. vrc5_written (record c { prg_ram = work }) u a v
+            ∙ sym (ap (worked x work) (vrc5_written c u a v)))
+        (λ nq. by_fetches
+            (λ (k : Board).
+                cart_ppu_write_cart (worked x work (record c { board = k })) a v
+                    ≡ worked x work (cart_ppu_write_cart (record c { board = k }) a v))
+            c.board
+            (λ m. mmc5_written (record c { prg_ram = work }) m a v
+                ∙ sym (ap (worked x work) (mmc5_written c m a v)))
+            (λ plain. others_worked x work c a v t plain nq))
 
 -- ============================================================================
 -- What the picture chip leaves for the program
@@ -1183,6 +1252,18 @@ latch_addr_unheard b a =
         | _ ↦ refl
     ]
 
+vrc5_unheard_if : (t : Bool) (x y b : Vrc5)
+    → vrc5_unheard x ≡ vrc5_unheard b → vrc5_unheard y ≡ vrc5_unheard b
+    → vrc5_unheard (cond t x y) ≡ vrc5_unheard b
+vrc5_unheard_if true _ _ _ hx _ = hx
+vrc5_unheard_if false _ _ _ _ hy = hy
+
+pub vrc5_read_step_unheard : (b : Vrc5) (a : ℕ) (vram : List ℕ)
+    → vrc5_unheard (vrc5_ppu_read_step b a vram) ≡ vrc5_unheard b
+vrc5_read_step_unheard b a vram =
+    vrc5_unheard_if (ltb a 8192) _ _ b refl
+        (vrc5_unheard_if (eqb b.phase 1 && not (eqb a b.last) && eqb (bit_and a 960) 960) _ _ b refl refl)
+
 pub kept_addr : (c : Cart) (a : ℕ) → two_sided c.board ≡ true → Kept c (cart_ppu_addr c a)
 kept_addr c a t =
     ( elim c.board as (λ (k : Board). two_sided k ≡ true
@@ -1200,6 +1281,7 @@ kept_addr c a t =
           | Board.Mmc5 _ ↦ λ _. refl
           | Board.Lone _ ↦ λ _. refl
           | Board.Event _ ↦ λ _. refl
+          | Board.Vrc5 _ ↦ λ _. refl
           | _ ↦ λ s. cc only (s)
       ] t
     , refl
@@ -1249,6 +1331,7 @@ kept_read_state c a t =
           | Board.Mmc5 b ↦ λ _. ap Board.Mmc5 (step_unheard b a c.vram)
           | Board.Lone _ ↦ λ _. refl
           | Board.Event _ ↦ λ _. refl
+          | Board.Vrc5 b ↦ λ _. ap Board.Vrc5 (vrc5_read_step_unheard b a c.vram)
           | _ ↦ λ s. cc only (s)
       ] t
     , refl
@@ -1294,6 +1377,7 @@ kept_beside c t =
           | Board.Mmc5 b ↦ λ _. ap Board.Mmc5 (tick_unheard b c.vram)
           | Board.Lone _ ↦ λ _. refl
           | Board.Event _ ↦ λ _. refl
+          | Board.Vrc5 _ ↦ λ _. refl
           | _ ↦ λ s. cc only (s)
       ] t
     , refl
@@ -1422,8 +1506,9 @@ mmc5_written_exram b a v c =
     ]
 
 others_kept : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → fetches c.board ≡ false
+    → qtram_write c.board ≡ false
     → Kept c (cart_ppu_write_cart c a v)
-others_kept c a v t plain =
+others_kept c a v t plain nq =
     let b : Board = heard c a in
     let h : Kept c (cart_ppu_addr c (bit_and a 16383)) = kept_addr c (bit_and a 16383) t in
     let deaf : (z : Cart) → z.board ≡ b → converting z ≡ converting c = λ z same.
@@ -1441,23 +1526,28 @@ others_kept c a v t plain =
                     ∙ sym (unflashing c (sym (heard_maps c a) ∙ plain_m)) in
                 (h.0, refl, refl, h.3, deaf (with_table b c a v) refl, fv, no_ex (with_table b c a v) refl))
             (λ _ _. (h.0, refl, refl, h.3, deaf (record c { board = b }) refl, h.5, no_ex (record c { board = b }) refl)) in
-    subst (Kept c) (sym (write_is c a v t plain)) there
+    subst (Kept c) (sym (write_is c a v t plain nq)) there
 
 pub kept_write_cart : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → Kept c (cart_ppu_write_cart c a v)
 kept_write_cart c a v t =
-    by_fetches
+    by_qtram
         (λ (k : Board). Kept (record c { board = k }) (cart_ppu_write_cart (record c { board = k }) a v))
         c.board
-        (λ m. subst (Kept (record c { board = Board.Mmc5 m })) (sym (mmc5_written c m a v))
-            ( refl
-            , refl
-            , refl
-            , refl
-            , mode_kept (mmc5_stores m a v c).vram c.vram (mmc5_written_past m a v 1050 c omega)
-            , refl
-            , mmc5_written_exram m a v c
-            ))
-        (others_kept c a v t)
+        (λ u. subst (Kept (record c { board = Board.Vrc5 u })) (sym (vrc5_written c u a v))
+            (refl, refl, refl, refl, refl, refl, refl))
+        (λ nq. by_fetches
+            (λ (k : Board). Kept (record c { board = k }) (cart_ppu_write_cart (record c { board = k }) a v))
+            c.board
+            (λ m. subst (Kept (record c { board = Board.Mmc5 m })) (sym (mmc5_written c m a v))
+                ( refl
+                , refl
+                , refl
+                , refl
+                , mode_kept (mmc5_stores m a v c).vram c.vram (mmc5_written_past m a v 1050 c omega)
+                , refl
+                , mmc5_written_exram m a v c
+                ))
+            (λ plain. others_kept c a v t plain nq))
 
 -- ============================================================================
 -- The board's own clock
@@ -1546,6 +1636,39 @@ paged_apart_unheard n b =
             ∙ sym (if_false (paged_clocks n (paged_unheard b)) (paged_unheard b) other)
     ]
 
+vrc5_clock_unheard : (b : Vrc5) → vrc5_unheard (vrc5_cpu_clock b) ≡ vrc5_cpu_clock (vrc5_unheard b)
+vrc5_clock_unheard b =
+    elim b.irq_on as (λ (on : Bool).
+        vrc5_unheard (cond on
+            (cond (eqb b.irq_count 65535)
+                (record b { irq_count = vrc5_latch b; irq_pending = true })
+                (record b { irq_count = b.irq_count + 1 }))
+            b)
+        ≡ cond on
+            (cond (eqb b.irq_count 65535)
+                (record (vrc5_unheard b) { irq_count = vrc5_latch b; irq_pending = true })
+                (record (vrc5_unheard b) { irq_count = b.irq_count + 1 }))
+            (vrc5_unheard b)) [
+        true ↦
+            elim (eqb b.irq_count 65535) as (λ (full : Bool).
+                vrc5_unheard (cond full
+                    (record b { irq_count = vrc5_latch b; irq_pending = true })
+                    (record b { irq_count = b.irq_count + 1 }))
+                ≡ cond full
+                    (record (vrc5_unheard b) { irq_count = vrc5_latch b; irq_pending = true })
+                    (record (vrc5_unheard b) { irq_count = b.irq_count + 1 })) [
+                true ↦ refl
+                | false ↦ refl
+            ]
+        | false ↦ refl
+    ]
+
+pub vrc5_apart_unheard : (n : ℕ) (b : Vrc5) → vrc5_unheard (vrc5_clocks n b) ≡ vrc5_clocks n (vrc5_unheard b)
+vrc5_apart_unheard n b =
+    ap vrc5_unheard (vrc5_clocks_is n b)
+    ∙ iterate_along vrc5_cpu_clock vrc5_cpu_clock vrc5_unheard vrc5_clock_unheard n b
+    ∙ sym (vrc5_clocks_is n (vrc5_unheard b))
+
 -- What the picture chip has told the board has no part in it.
 apart_unheard : (n : ℕ) (b : Board) → unheard (board_apart n b) ≡ board_apart n (unheard b)
 apart_unheard n b =
@@ -1558,6 +1681,7 @@ apart_unheard n b =
             ∙ sym (mmc1_clocks_eq n (record m.mmc1 { ppu_a12 = false })))
         | Board.Paged m ↦ ap Board.Paged (paged_apart_unheard n m)
         | Board.Event e ↦ ap Board.Event (event_clocks_addressed n e 0)
+        | Board.Vrc5 m ↦ ap Board.Vrc5 (vrc5_apart_unheard n m)
         | _ ↦ refl
     ]
 
