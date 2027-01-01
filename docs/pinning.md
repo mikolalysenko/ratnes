@@ -211,7 +211,7 @@ taken as the same number of nanoseconds:
 | M2 rises | 2.5 | 4.5 | 9.5 before it falls |
 | The vertical blank flag freezes for a read (`flag_at`) | 2 | 4 | with M2's rise |
 | The CPU's byte has reached a register (`byte_at`) | 5 | 7 | 2.5 after the rise |
-| The CPU looks at NMI and IRQ (`lines_at`) | 7 | 10 | 140 ns before the fall |
+| The CPU looks at NMI and IRQ (`lines_at`) | 7 | 10 | 90 to 140 ns before the fall: 10 or 11 |
 | M2 falls (`SEND_DELAY`) | 10 | 14 | |
 
 **The 2C07's registers differ from the 2C02's.** The project
