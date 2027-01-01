@@ -25,6 +25,10 @@ TRIANGLE_SEQ = [
 ]
 
 
+# The steps of the frame counter in CPU cycles, by whether the console is a PAL one: four steps, or the first three and the fifth.
+# https://www.nesdev.org/wiki/APU_Frame_Counter and tests/test_chip_tables.py
+FRAME_STEPS = {False: (7457, 14913, 22371, 29829, 37281), True: (8313, 16627, 24939, 33253, 41565)}
+
 # Reset leaves the DMC timer 1023 cycles from its first tick (crates/apu/src/dmc.rt).
 # After this many the tick is on the next GET cycle and the output unit is untouched.
 TO_FIRST_DMC_TICK = "c 1022"
@@ -673,12 +677,12 @@ class FrameCounterTests(unittest.TestCase):
 
     def test_ntsc_4step_exact_timings(self):
         self._test_4step_irq_and_clocks(
-            pal=False, q1=7457, q2=14913, q3=22371, irq_start=29828, q4=29829
+            False, *FRAME_STEPS[False][:3], irq_start=29828, q4=FRAME_STEPS[False][3]
         )
 
     def test_pal_4step_exact_timings(self):
         self._test_4step_irq_and_clocks(
-            pal=True, q1=8313, q2=16627, q3=24939, irq_start=33252, q4=33253
+            True, *FRAME_STEPS[True][:3], irq_start=33252, q4=FRAME_STEPS[True][3]
         )
 
     def _test_5step_no_irq_and_clocks(self, pal, q2, q5):
@@ -710,10 +714,10 @@ class FrameCounterTests(unittest.TestCase):
         self.assertEqual(out[5], "00")
 
     def test_ntsc_5step_exact_timings(self):
-        self._test_5step_no_irq_and_clocks(pal=False, q2=14913, q5=37281)
+        self._test_5step_no_irq_and_clocks(False, q2=FRAME_STEPS[False][1], q5=FRAME_STEPS[False][4])
 
     def test_pal_5step_exact_timings(self):
-        self._test_5step_no_irq_and_clocks(pal=True, q2=16627, q5=41565)
+        self._test_5step_no_irq_and_clocks(True, q2=FRAME_STEPS[True][1], q5=FRAME_STEPS[True][4])
 
     def test_4017_write_delay_both_parities(self):
         # Even parity (immediately after power-on): the reset is on cycle 3, and the clocks of

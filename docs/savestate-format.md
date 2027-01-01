@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`25`** (`nes::FORMAT_VERSION`).
+Format version: **`26`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `26`: `APU\0` has what the CPU wrote to a channel and the channel hasn't seen yet, in `save` and `key`: `start_pending` in `Envelope`, `reload_pending` in `Sweep`, `enabled_pending` in `LengthCounter` and `linear_reload_pending` in `Triangle`. `LengthCounter` lost `prev_counter`. New at the end of `Pulse` are `sum_before` (`Option<u16>`) and `gate` (`bool`), and at the end of `Noise` `gate`. The noise's `timer_counter` counts APU cycles now.
 - Version `25`: added `copy_lets` (`u16`) to `PPU\0` behind `v_copy_delay`, in `save` and `key`: what a second write to `$2006` in a row finds of the copy that has just ended. `latch_follows` goes up to 4, for what the PPU's latch follows, and bit 15 of the sprites' `fetch_row` says that the sprite isn't on the line.
 - Version `24`: two fields of `PPU\0` hold more, in `save` and `key`. `v_copy_delay` goes up to 5, since the two dots after a copy from `$2006` count too, and the bits 2 to 5 of `addr_held` are the wait for the pulse of a write to `$2004` that ends while the PPU renders.
 - Version `23`: `dma.prev_read` in `CONS` became `dma.last_access` with a third case, in `save` and `key`: the byte in OAM that a write to `$2004` replaced in the cycle before, which the PPU's late store may still change.
@@ -67,8 +68,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `24` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `24` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `26` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `26` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -177,16 +178,16 @@ Owner: `crates/ppu/src/state.rt`.
 Owner: `crates/apu/src/state.rt`. Identical in `save` and `key`.
 
 1. `pal`: `bool` (must match `region == Region::Pal`), `odd_cycle`: `bool`
-2. `pulse1`, `pulse2` (`Pulse`): `duty` (`<= 3`), `duty_pos` (`<= 7`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `Envelope`, `Sweep` (`ones_complement` must be `true` for pulse1, `false` for pulse2), `LengthCounter`
-3. `triangle` (`Triangle`): `control_flag` (`bool`), `linear_reload_value` (`<= 127`), `linear_counter` (`<= 127`), `linear_reload_flag` (`bool`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `step` (`<= 31`), `LengthCounter`
-4. `noise` (`Noise`): `pal` (`bool`, matches `apu.pal`), `mode` (`bool`), `period_index` (`<= 15`), `timer_counter` (`u16`), `shift` (`u16 <= 0x7FFF`), `Envelope`, `LengthCounter`
+2. `pulse1`, `pulse2` (`Pulse`): `duty` (`<= 3`), `duty_pos` (`<= 7`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `Envelope`, `Sweep` (`ones_complement` must be `true` for pulse1, `false` for pulse2), `LengthCounter`, `sum_before` (`Option<u16>`, `<= 0x07FF`: the sweep's sum from before a write in this cycle), `gate` (`bool`: what the output latch holds)
+3. `triangle` (`Triangle`): `control_flag` (`bool`), `linear_reload_value` (`<= 127`), `linear_counter` (`<= 127`), `linear_reload_flag` (`bool`), `linear_reload_pending` (`bool`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `step` (`<= 31`), `LengthCounter`
+4. `noise` (`Noise`): `pal` (`bool`, matches `apu.pal`), `mode` (`bool`), `period_index` (`<= 15`), `timer_counter` (`u16`), `shift` (`u16 <= 0x7FFF`), `Envelope`, `LengthCounter`, `gate` (`bool`)
 5. `dmc` (`Dmc`): `pal` (`bool`, matches `apu.pal`), `irq_enable`, `irq_flag`, `loop_flag`, `rate_index` (`<= 15`), `timer_counter` (`u16`), `output_level` (`<= 127`), `sample_address` (`u16`), `sample_length` (`u16`), `current_address` (`u16`), `bytes_remaining` (`u16`), `sample_buffer` (`Option<u8>`), `shift_register`, `bits_remaining` (`<= 8`), `silence`, `last_byte`, `unseen` (`bool`)
 6. `frame` (`FrameCounter`): `pal` (`bool`, matches `apu.pal`), `five_step`, `irq_inhibit`, `irq_flag`, `irq_clear_pending`, `cycle` (`u32 <= 41566`), `pending_mode` (`Option<bool>`), `pending_delay` (`<= 4`)
 
 Sub-structs:
-- `Envelope`: `start` (`bool`), `loop_flag` (`bool`), `constant_volume` (`bool`), `volume` (`<= 15`), `divider` (`<= 15`), `decay_level` (`<= 15`)
-- `Sweep`: `enabled` (`bool`), `period` (`<= 7`), `negate` (`bool`), `shift` (`<= 7`), `divider` (`<= 7`), `reload` (`bool`), `ones_complement` (`bool`)
-- `LengthCounter`: `enabled` (`bool`), `counter` (`u8`), `halt` (`bool`), `halt_pending` (`bool`), `reload_pending` (`u8`), `prev_counter` (`u8`)
+- `Envelope`: `start` (`bool`), `start_pending` (`bool`), `loop_flag` (`bool`), `constant_volume` (`bool`), `volume` (`<= 15`), `divider` (`<= 15`), `decay_level` (`<= 15`)
+- `Sweep`: `enabled` (`bool`), `period` (`<= 7`), `negate` (`bool`), `shift` (`<= 7`), `divider` (`<= 7`), `reload` (`bool`), `reload_pending` (`bool`), `ones_complement` (`bool`)
+- `LengthCounter`: `enabled` (`bool`), `enabled_pending` (`bool`), `counter` (`u8`), `halt` (`bool`), `halt_pending` (`bool`), `reload_pending` (`u8`)
 
 ### `CART` (Cartridge Mutable State)
 

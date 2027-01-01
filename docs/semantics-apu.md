@@ -20,6 +20,14 @@ The laws that other crates may import are in
 (`apu_clocks-add`), when the interrupt line rises (`irq-steady`, `irq-rises`) and when the DMC asks
 for a byte (`request-steady`, `request-comes`). `crates/quick` calls `many`.
 
+## Latches between the CPU and the channels (`Apu::settle`)
+
+A write to a channel's register goes into a `_pending` field, and `settle`, at the end of each cycle, moves it to where the
+frame counter's clocks see it. On PUT cycles `settle` also opens the output latches of the pulse channels and the noise (`gate`).
+So `apu_clock` reads: the triangle's and the DMC's timers, the frame counter with its quarter and half frame clocks, on GET cycles the
+timers of the pulses and the noise, and then `apu_settle`. The rules and their source are in [pinning.md](pinning.md) ("When a channel
+starts and stops").
+
 ## Dendy / clone CPU pulse duty swap (`Apu::swapped_duty`)
 
 - **Wiki sources:**
@@ -32,11 +40,11 @@ for a byte (`request-steady`, `request-comes`). `crates/quick` calls `many`.
   - Added `pub swapped_duty: bool` to `Apu` ([crates/apu/src/lib.rt](../crates/apu/src/lib.rt)),
     defaulting to `false` in `Apu::power_on(pal)`, with
     `Apu::power_on_with_swapped_duty(pal, swapped_duty)` for explicit configuration.
-  - Added `Pulse::output_for(&self, swapped_duty: bool)` in
-    [crates/apu/src/pulse.rt](../crates/apu/src/pulse.rt) (with `Pulse::output` delegating to
-    `output_for(false)`) and mirrored it as `effective_duty` / `pulse_output_for` in
-    [crates/apu/specs/Pulse.antt](../crates/apu/specs/Pulse.antt) and `apu_power_on_swapped` /
-    `apu_levels` in [crates/apu/specs/Apu.antt](../crates/apu/specs/Apu.antt).
+  - `Pulse::is_open(&self, swapped_duty: bool)` in [crates/apu/src/pulse.rt](../crates/apu/src/pulse.rt) says
+    whether the wave is at its high level, and `Pulse::settle` latches it for the output. Their specifications are
+    `effective_duty`, `pulse_is_open` and `pulse_settle` in
+    [crates/apu/specs/Pulse.antt](../crates/apu/specs/Pulse.antt), and `apu_power_on_swapped` and
+    `apu_settle` in [crates/apu/specs/Apu.antt](../crates/apu/specs/Apu.antt).
   - Carried `swapped_duty` through the APU savestate and search-key codec
     ([crates/apu/src/state.rt](../crates/apu/src/state.rt),
     [crates/apu/specs/StateCodec.antt](../crates/apu/specs/StateCodec.antt),
@@ -44,7 +52,7 @@ for a byte (`request-steady`, `request-comes`). `crates/quick` calls `many`.
     full round-trip (`decode-encode-apu-exact`) and key injectivity (`key-injective`).
 - **Theorems proved in [crates/apu/proofs/Observability.antt](../crates/apu/proofs/Observability.antt):**
   - `swapped-duty-pattern`: for every `Pulse`, `swapped_duty = true` maps duty `0 -> 0`,
-    `1 -> 2`, `2 -> 1`, `3 -> 3` definitionally in `pulse_output_for`.
+    `1 -> 2`, `2 -> 1`, `3 -> 3` in `pulse_is_open`.
   - `swapped-duty-unobservable`: `apu_power_on_swapped pal true` and
     `apu_power_on_swapped pal false` are `ObsEq`, so `swapped_duty` never alters `apu_irq`,
     `apu_dmc_request`, or `$4015` status under any finite sequence of `ApuEvent`s.
@@ -121,8 +129,8 @@ for a byte (`request-steady`, `request-comes`). `crates/quick` calls `many`.
   - **Noise (GET, from the netlist):** until 2026-12-22 `noise_power_on` had `timer_counter = 0`, which
     reloads on PUT cycles, as a guess. In a switch-level simulation of the 2A03 the noise's shift register moves in
     the same half of the APU cycle as the pulses' sequencers, and reset empties the timer's 11-bit LFSR, which then
-    takes 2,048 APU cycles to its reload. So `noise_power_on` and `noise_reset` set `noise_reset_timer = 4095`, the
-    counterpart of `dmc_reset_timer`. No CPU access can see any of this (`Observability.antt`), only the sound output.
+    takes 2,048 APU cycles to its reload. So `noise_power_on` and `noise_reset` set `noise_reset_timer = 2047`, in APU
+    cycles, the counterpart of `dmc_reset_timer`. No CPU access can see any of this (`Observability.antt`), only the sound output.
   - **Noise shift register at power-on:** all zeros, from which the first clock shifts in a 1
     ([CPU power up state](https://www.nesdev.org/wiki/CPU_power_up_state), from a
     [recording of a console](https://forums.nesdev.org/viewtopic.php?p=172797#p172797)). The noise page's 1 gives

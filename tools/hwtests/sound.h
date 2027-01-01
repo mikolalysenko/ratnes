@@ -1,7 +1,7 @@
 /* The sound unit's levels: runs each image from the end of the reset for a number of cycles and writes IMAGE.chip, with
  * N the noise's shift register at the start (bit 14 last), and then, each with its CPU cycle,
  * W the writes to $4000-$4017, S the sample bytes and L the five levels (two pulses, triangle, noise, samples) when they change.
- *     chip NETLIST LIST JOBS CYCLES      (sound.py builds it)
+ *     chip NETLIST LIST JOBS CYCLES      (sound.py builds it, on chip.c or second.c)
  */
 #define main run_main
 #include "run.h"
@@ -10,7 +10,7 @@ static const int out[5][7] = { OUTS };
 static const int wide[5] = { 4, 4, 4, 4, 7 };
 static int sample = -1;
 static const int lfsr[15] = { NOISE };
-static void rise(int a, int first) { sample = state[USE_PCM] && a >= 0x8000 ? a : -1; }
+static void rise(int a, int first) { sample = (SAMPLE) && a >= 0x8000 ? a : -1; }
 
 int main(int argc, char **argv) {
     if (argc != 5) fail("usage: NETLIST LIST JOBS CYCLES");

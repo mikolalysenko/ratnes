@@ -77,7 +77,7 @@ other three the Visual 2C02 (https://www.nesdev.org/wiki/Visual_2C02) runs next 
 `second.py` asks the `cpu` tests of another 2A03: the Verilog of [emu-russia/breaks](https://github.com/emu-russia/breaks),
 which its authors read from photographs of an RP2A03G. The Visual 2A03 is an earlier chip and other people's work. So where
 the two agree, two readings of two revisions do. `second.txt` has the result: the same bytes in the same number of cycles in
-all but a few tests, and those are ANE, LXA and LAE, in which two values meet on a bus. Four slips in the Verilog are put
+all but a few tests, and those are ANE, LXA and LAE, in which two values meet on a bus. Five slips in the Verilog are put
 right first, each with its reason (`SLIPS`), and the same two orders of events as in `chip.c` are put in, the ones that
 consoles decide. The PPU of that project can't serve in the same way, because its memories and shift registers are models.
 
@@ -90,6 +90,21 @@ simulated 2A03 directly, in each cycle of each opcode and in 20,000 random progr
 
     python3 tools/hwtests/holds.py chip 2a03.net --jobs 6
     python3 tools/hwtests/holds.py second BREAKS_CHECKOUT --jobs 6
+
+### What the sound channels put out
+
+A program can't read the levels of the channels, so none of the ROMs above can ask for them. `sound.py` runs short programs on the simulated
+2A03 and writes down the five levels whenever one of them changes: 574 programs, of which 534 aim one write at a clock of the frame
+counter or at a cycle next to it. `sound_expected.txt` has a line for each, with its writes and a checksum for each channel, and
+`tests/test_sound_levels.py` does the same writes in the same cycles on ratnes' sound chip. `sound.h` is the part that both chips share.
+
+    python3 tools/hwtests/sound.py chip VISUAL_2A03_FOLDER WORK_FOLDER 6 > sound_expected.txt
+    python3 tools/hwtests/sound.py second BREAKS_CHECKOUT WORK_FOLDER 6
+
+The two chips' files aren't alike, because their clocks start in different places. Put side by side cycle by cycle they are, in all 574
+([pinning.md](../../docs/pinning.md#when-a-channel-starts-and-stops)).
+
+The published netlist of the Visual 2A03 has one switch too many in the noise's table of periods. `netlist.py` leaves it out (`SURPLUS`).
 
 ## The four places of the clocks
 

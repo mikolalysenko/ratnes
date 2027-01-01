@@ -44,20 +44,20 @@ the simulated chips, in each position of the clocks, as one in the picture did b
 | 4 | `crates/nes/src/dma.rt` | `start_dmc_load` odd-cycle (get) delay | `3` | `https://www.nesdev.org/wiki/DMA` | `2`: fail (3 HW) | `4`: pass (equiv to `3`); `5`: fail (3 HW + 2 AC) | **pinned to window** (`3..=4`) |
 | 4 | `crates/nes/src/dma.rt` | `start_dmc_load` even-cycle (put) delay | `2` | `https://www.nesdev.org/wiki/DMA` | `1`: fail (1 AC; 1 synth) | `3`: pass (equiv to `2`); `4`: fail (2 AC; 1 synth) | **pinned to window** (`2..=3`) |
 | 5 | `crates/apu/src/length.rt` | `halt_pending` 1-cycle delay | `1` cycle | `https://www.nesdev.org/wiki/APU_Length_Counter` | `0` (immediate): fail (1 HW) | `2` cycles: fail (2 HW) | **pinned** |
-| 5 | `crates/apu/src/length.rt` | `flush_pending` `prev_counter == 0` guard | enabled | `https://www.nesdev.org/wiki/APU_Length_Counter` | removed: fail (1 HW; 1 synth) | — | **pinned** (behaviour) |
+| 5 | `crates/apu/src/length.rt` | a load in a clock's cycle counts only if the counter was empty (until 2026-12-31 the `prev_counter == 0` guard in `flush_pending`) | enabled | `https://www.nesdev.org/wiki/APU_Length_Counter` | removed: fail (1 HW; 1 synth) | — | **pinned** (behaviour) |
 | 5 | `crates/apu/src/frame.rt` | `$4017` write delay (`odd_cycle ? 4 : 3`) | `3`/`4` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `2`/`3`: fail (17 HW; 11 synth) | `4`/`5`: fail (12 HW; 7 synth; proof-blocked in checked build) | **pinned** |
 | 5 | `crates/apu/src/frame.rt` | NTSC frame counter step 1 | `7457` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `7456`: pass HW (1 synth) | `7458`: pass HW (1 synth) | **not pinned** |
-| PAL | `crates/apu/src/frame.rt` | PAL frame counter step 1 | `8313` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `8312`: pass HW (1 synth) | `8314`: pass HW (1 synth) | **not pinned** |
+| PAL | `crates/apu/src/frame.rt` | PAL frame counter step 1 | `8313` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `8312`: pass HW (1 synth) | `8314`: pass HW (1 synth) | no ROM; [the chip's own table](#the-sound-chips-tables) |
 | PAL | `crates/apu/src/frame.rt` | PAL frame counter step 2 | `16627` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `16626`: fail (4 HW; 1 synth) | `16628`: fail (4 HW; 1 synth) | **pinned** |
-| PAL | `crates/apu/src/frame.rt` | PAL frame counter step 3 | `24939` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `24938`: pass HW (1 synth) | `24940`: pass HW (1 synth) | **not pinned** |
+| PAL | `crates/apu/src/frame.rt` | PAL frame counter step 3 | `24939` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `24938`: pass HW (1 synth) | `24940`: pass HW (1 synth) | no ROM; [the chip's own table](#the-sound-chips-tables) |
 | PAL | `crates/apu/src/frame.rt` | PAL frame counter IRQ set 1 | `33252` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `33251`: fail (6 HW; 1 synth) | `33253` (arm removed): fail (7 HW; 1 synth) | **pinned** |
 | PAL | `crates/apu/src/frame.rt` | PAL 5-step half-frame | `41565` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `41564`: fail (1 HW; 1 synth) | `41566` (tick moved): fail (1 HW; 1 synth) | **pinned** |
-| PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[0]` | `4` | `https://www.nesdev.org/wiki/APU_Noise` | `3`: pass | `5`: pass | **not pinned** |
-| PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[8]` | `188` | `https://www.nesdev.org/wiki/APU_Noise` | `187`: pass | `189`: pass | **not pinned** |
-| PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[15]` | `3778` | `https://www.nesdev.org/wiki/APU_Noise` | `3777`: pass | `3779`: pass | **not pinned** |
-| PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[0]` | `398` | `https://www.nesdev.org/wiki/APU_DMC` | `397`: pass | `399`: pass | **not pinned** |
-| PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[8]` | `176` | `https://www.nesdev.org/wiki/APU_DMC` | `175`: pass | `177`: pass | **not pinned** |
-| PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[15]` | `50` | `https://www.nesdev.org/wiki/APU_DMC` | `49`: pass HW (1 synth) | `51`: pass HW (1 synth) | **not pinned** |
+| PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[0]` | `4` | `https://www.nesdev.org/wiki/APU_Noise` | `3`: pass | `5`: pass | no ROM; [the chip's own table](#the-sound-chips-tables) |
+| PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[8]` | `188` | `https://www.nesdev.org/wiki/APU_Noise` | `187`: pass | `189`: pass | no ROM; [the chip's own table](#the-sound-chips-tables) |
+| PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[15]` | `3778` | `https://www.nesdev.org/wiki/APU_Noise` | `3777`: pass | `3779`: pass | no ROM; [the chip's own table](#the-sound-chips-tables) |
+| PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[0]` | `398` | `https://www.nesdev.org/wiki/APU_DMC` | `397`: pass | `399`: pass | no ROM; [the chip's own table](#the-sound-chips-tables) |
+| PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[8]` | `176` | `https://www.nesdev.org/wiki/APU_DMC` | `175`: pass | `177`: pass | no ROM; [the chip's own table](#the-sound-chips-tables) |
+| PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[15]` | `50` | `https://www.nesdev.org/wiki/APU_DMC` | `49`: pass HW (1 synth) | `51`: pass HW (1 synth) | no ROM; [the chip's own table](#the-sound-chips-tables) |
 | 6 | `crates/ppu/src/lib.rt` | `PPUDATA_READ_DELAY_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_rendering` | `5`: pass HW/pics (1 synth); `4`: fail (2 AC; 1 synth) | `7`: fail (2 AC; 1 synth; proof-blocked in checked build) | **pinned to range** (`5..=6`) |
 | 6 | `crates/ppu/src/lib.rt` | `PPUDATA_WRITE_DELAY_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts` | not mutated on HW | not mutated on HW | **not pinned on HW** (`UNPINNED`; synth `test_ppudata_write_conflict.py`) |
 | 6 | `crates/nes/src/lib.rt`, `crates/ppu/src/registers.rt` | PPUCTRL bit-0 dot-257 early-write window `(read_at, write_at]` | 2 master clocks (NTSC aligns 2, 3) | `https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition` | not mutated on HW | not mutated on HW | **believed / UNPINNED** (synth `test_ppuctrl_257.py` locks `[(2, 8), (3, 8)]`) |
@@ -274,7 +274,7 @@ are its values.
   - At `4`: all proofs and tests pass
 - **`halt_pending` 1-cycle delay** (`crates/apu/src/length.rt`):
   - At `0` (immediate): onscreen: `blargg_apu_2005.07.30/10.len_halt_timing.nes` (`fail $03`)
-- **`flush_pending` `prev_counter == 0` guard** (`crates/apu/src/length.rt`):
+- **A load in a clock's cycle counts only if the counter was empty** (`crates/apu/src/length.rt`; the `prev_counter == 0` guard at that time):
   - Removed: onscreen: `blargg_apu_2005.07.30/11.len_reload_timing.nes` (`fail $04`); synthetic: `test_reload_race_with_half_frame_clock`
 - **`$4017` write delay `odd_cycle ? 4 : 3`** (`crates/apu/src/frame.rt`):
   - At `2`/`3`: AccuracyCoin (3): `APU Tests / Frame Counter 4-step`, `APU Tests / Frame Counter 5-step`, `APU Tests / Frame Counter IRQ`; blargg (8): `apu_test/apu_test.nes`, `apu_test/rom_singles/4-jitter.nes`, `apu_test/rom_singles/5-len_timing.nes`, `apu_test/rom_singles/6-irq_flag_timing.nes`, `cpu_interrupts_v2/cpu_interrupts.nes`, `cpu_interrupts_v2/rom_singles/3-nmi_and_irq.nes`, `cpu_interrupts_v2/rom_singles/4-irq_and_dma.nes`, `cpu_interrupts_v2/rom_singles/5-branch_delays_irq.nes`; onscreen (6): `blargg_apu_2005.07.30/04.clock_jitter.nes`, `05.len_timing_mode0.nes`, `06.len_timing_mode1.nes`, `07.irq_flag_timing.nes`, `08.irq_timing.nes`, `10.len_halt_timing.nes`; synthetic (11): `test_4017_inhibit_sets_status_flag_on_29828_29829_without_irq`, `test_4017_write_delay_both_parities`, `test_ntsc_4step_exact_timings`, `test_ntsc_5step_exact_timings`, `test_pal_4step_exact_timings`, `test_pal_5step_exact_timings`, `test_reload_race_with_half_frame_clock`, `test_32_steps_at_exact_period`, `probe:p07_frame_irq_inhibit`, `probe:p08_4017_parity`, `probe:p13_len_halt_reload`
@@ -302,9 +302,9 @@ are its values.
   - If the first waits for 4 cycles, both resets fall on the same cycle, and nothing tells them apart.
   - Read off the 2A03's transistor netlist with `ASL`, `LSR`, `ROR` and `DEC` at both parities. **Not checked on a console.**
     UNPINNED for the 2A07. ratnes before 2026-12-30 let the second write wait for 4 cycles more in the first case.
-- **The noise's first shift, `NOISE_RESET_TIMER` `4095`** (`crates/apu/src/noise.rt`):
+- **The noise's first shift, `NOISE_RESET_TIMER` `2047`**, in APU cycles (`crates/apu/src/noise.rt`; until 2026-12-31 `4095` CPU cycles):
   - No test ROM can see it. In the same simulation the noise's shift register first moves with the 4,096th cycle after
-    `/RST` rises, and always in the half of the APU cycle in which the pulses' sequencers move. Synthetic:
+    `/RST` rises, and always in the half of the APU cycle in which the pulses' sequencers move. Its bit comes out one cycle later. Synthetic:
     `test_apu22.py::test_noise_first_shift_and_its_parity`.
 - **`DMC_RATE_PAL[15]` `50`** (`crates/apu/src/dmc.rt`):
   - At `49` and `51`: hardware tests all pass (including `pal_apu_tests`); synthetic: `test_apu.py::test_short_sample_playback_and_rate_tables`
@@ -475,7 +475,7 @@ Note on `origin/main` divergence: between Round 1 and Round 2, `origin/main` lan
 
 Removed `UNPINNED` (now pinned both ways by hardware tests):
 - `crates/apu/src/length.rt`: `halt_pending` 1-cycle delay (`10.len_halt_timing.nes` both ways, plus `pal_apu_tests/10.len_halt_timing.nes`).
-- `crates/apu/src/length.rt`: `flush_pending` `prev_counter == 0` guard (`11.len_reload_timing.nes`).
+- `crates/apu/src/length.rt`: a load in a clock's cycle counts only if the counter was empty (`11.len_reload_timing.nes`).
 - `crates/apu/src/frame.rt`: `$4017` write delay `odd_cycle ? 4 : 3` (`apu_test`, `blargg_apu_2005.07.30`, `pal_apu_tests`, `cpu_interrupts_v2`).
 - `crates/apu/src/frame.rt`: PAL frame counter `33252` (`pal_apu_tests/04-08, 10-11`).
 - `crates/apu/src/frame.rt`: PAL frame counter `41565` (`pal_apu_tests/06.len_timing_mode1.nes`).
@@ -639,6 +639,74 @@ Six of the seven bits are an up/down counter, and bit 0 stands beside it. A writ
 80 random programs of 9,000 cycles had 14 such writes, and ten more programs wrote `$4011` in every phase of the output
 unit from levels at and near both ends; all follow the table. No console was measured. Tests: `tests/test_apu22.py`
 (`test_dmc_4011_write_in_the_output_units_cycle`).
+
+## When a channel starts and stops
+
+Until 2026-12-31 a write to a sound register worked at once in ratnes, except for the length counter's halt flag and its load. On the chip
+most of them go through a latch that opens in every second cycle. We ran the netlist of the
+[Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) at switch level, read the five channels' levels in every cycle, and wrote down the rules that
+give the same levels in every one of 2,625 programs. Of these, 2,098 aim one write at a clock of the frame counter, or at one of the cycles around it, and the rest are
+random. **No console was measured.** What consoles have shown, by the test ROMs of blargg and others, fits.
+
+Then we asked a second chip, an RP2A03G that the authors of [emu-russia/breaks](https://github.com/emu-russia/breaks) read from photographs, independently
+of the first. On the 574 programs of `tests/test_sound_levels.py` its five channels have the same levels in every cycle. One gate had to be
+corrected for that: in the project's Verilog a pulse channel falls silent with a period below 4. The gate does have an input for bit 2 on the chip, but
+[nothing is connected to it](https://www.nesdev.org/wiki/Talk:APU_Sweep), and blargg found the limit of 8 on
+[a NES of 1988](https://www.nesdev.org/apu_ref.txt).
+
+The two halves of an APU cycle are called PUT and GET here ([DMA](https://www.nesdev.org/wiki/DMA)). The latches take what the CPU has written on PUT
+cycles, and the counters and timers run on GET cycles.
+
+**Length counter** ([wiki](https://www.nesdev.org/wiki/APU_Length_Counter))
+
+- A 0 in the channel's bit of `$4015` reaches the latch with the next PUT cycle, and the GET cycle after it empties the counter. So the channel
+  goes on for one cycle after a write on PUT, and for two after one on GET.
+- A load makes the channel audible in its own cycle, also if it is off. A channel that is off loses the counter again with the next GET cycle.
+  So `$4015` and a load in neighbouring cycles, as a read-modify-write instruction could make them, aren't the same as with a cycle between them.
+- A load in the cycle of a half-frame clock is lost if the counter was running, halted or not. If it was empty, it takes the value whole.
+- The halt flag counts from the cycle after the write on.
+
+**Envelope, sweep and linear counter** ([envelope](https://www.nesdev.org/wiki/APU_Envelope), [sweep](https://www.nesdev.org/wiki/APU_Pulse#Sweep_unit),
+[triangle](https://www.nesdev.org/wiki/APU_Triangle))
+
+- The flags that restart them (the envelope's start, the sweep's reload, the triangle's reload) count from the cycle after the write on. A write in
+  the cycle of the clock isn't seen by it, and is there for the next one. But if the flag was up already, that clock serves both, and the
+  second one is lost. For the linear counter this only holds with the control flag clear, since the flag stays up otherwise.
+- All settings work at once, also in the cycle of a clock: volume, loop and constant volume, the linear counter's value and control flag, the sweep's enable bit, divider
+  period and shift, and what they mean for muting.
+- The sweep's new period is the sum that the adder showed in the cycle before. A write to the channel's period or to the sweep register in the cycle
+  of the clock decides only whether the period changes, not to what.
+- The sum has eleven bits and no sign: on the first channel, period 0 with negate on and shift 0 would give `$7FF`.
+- **The sweep leaves the period alone while the length counter is empty.** The
+  [wiki](https://www.nesdev.org/wiki/APU_Pulse#Sweep_unit) doesn't name this condition. A program can hear it: switch a channel off, let the sweep clock a few
+  times, and switch it on again without a new period.
+
+**What comes out**
+
+- The pulse channels have a latch before the output, which opens on PUT cycles. It holds whether the channel plays: length counter, muting and the
+  wave's step. The sequencer steps on GET cycles, so the step is heard one cycle later, and so are a stop and a start. The volume
+  doesn't go through the latch.
+- The noise has one for its register's bit. An empty length counter silences it at once, though.
+- The triangle and the samples have none.
+- `$4003` and `$4007` put the wave back to its first step, except on a GET cycle in which the sequencer steps anyway. Then the step wins.
+
+Tests: `tests/test_sound_levels.py` plays 574 of the programs and compares the levels in each cycle with the recordings in
+`tools/hwtests/sound_expected.txt` (`tools/hwtests/sound.py` makes them). For each rule above we turned the rule around in a model and made sure that
+at least one of the programs notices. Single cases are in `tests/test_apu.py` and `tests/test_pin_apu.py`.
+
+The published netlist isn't right everywhere. Its table of the noise's periods has a switch too many, so rate 12 takes 964 cycles in it, where the other fifteen
+rates are exactly the known ones and consoles take [762](https://www.nesdev.org/wiki/APU_Noise). `tools/hwtests/netlist.py` leaves it out.
+
+`UNPINNED`: all of this on the 2A07, which gets the same rules, and on other revisions of the 2A03.
+
+## The sound chip's tables
+
+The timers of the noise and the samples and the frame counter are shift registers, each with a table of switches that says where it starts or
+ends. emu-russia/breaks has these tables from photographs, of an
+[RP2A03G](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/APU/noise.md) and of a PAL console's
+[2A07](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/APU/pal.md). `tests/test_chip_tables.py` steps the registers and turns both
+sets into CPU cycles. All 64 periods of the noise and the samples and all ten steps of the frame counter are the ones that ratnes has. For PAL
+no test ROM measures the noise, the samples or the first and third step, so this is the evidence for them.
 
 ## The MMC3's filter on A12 (`A12_LOW_THRESHOLD`)
 

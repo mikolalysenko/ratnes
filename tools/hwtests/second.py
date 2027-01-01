@@ -44,6 +44,10 @@ SLIPS = [
     # immediate operand gets to the accumulator.
     ("Core6502/decoder.v", "assign X[128] = ~|{d[12],d[13]};", "assign X[128] = ~|{d[12],d[13],IR[0]};"),
 ]
+# The gate that silences a pulse channel with a short period has an input for bit 2 on the chip, but nothing is connected to it
+# (https://www.nesdev.org/wiki/Talk:APU_Sweep). The Visual 2A03 has none, and a NES of 1988 is silent below 8, not below 4
+# (https://www.nesdev.org/apu_ref.txt).
+SLIPS += [("APU/square.v", "nor (SW_UVF, Fx[2], Fx[3],", "nor (SW_UVF, Fx[3],")]
 # The Verilog has the 6502's decimal mode. In the 2A03 its two signals are cut (breaknes: BCD_Hack in alu.cpp).
 SLIPS += [("Core6502/alu_control.v", ".nq(n_%s));" % x, ".nq()); assign n_%s = 1'b1;" % x) for x in ("DAA", "DSA")]
 # Two registers with a reset: the reset has to empty the node that holds the bit, or the bit is back after it. In Icarus

@@ -1,6 +1,7 @@
 """The sound chip's five levels, cycle by cycle, as the 2A03's transistors give them.
 
-    sound.py NETLIST-FOLDER WORK-FOLDER [JOBS] > sound_expected.txt
+    sound.py chip NETLIST-FOLDER WORK-FOLDER [JOBS] > sound_expected.txt
+    sound.py second BREAKS-CHECKOUT WORK-FOLDER [JOBS] > OTHER        the same programs on the second 2A03 (second.py)
 
 Each program writes the sound registers and nothing else. Some are random. The others aim one write at a clock of the frame
 counter, or at the cycle before or after it, on both halves of the APU's cycle: there the chip's latches decide, which are
@@ -8,8 +9,8 @@ open in every second cycle (docs/pinning.md, "When a channel starts and stops").
 writes to ratnes. What a line has: the program's name, its cycles, the noise's shift register at the start, a digest of each
 channel's levels (`digest`), and the writes and sample bytes with their cycles.
 
-The netlist (https://www.nesdev.org/wiki/Visual_2A03) has one switch too many in the noise's table of periods: rate 12 would take
-964 cycles, and it takes 762 on consoles (https://www.nesdev.org/wiki/APU_Noise). `netlist.py` leaves it out (`SURPLUS`).
+The netlist (https://www.nesdev.org/wiki/Visual_2A03) has one switch too many in the noise's table of periods, which `netlist.py`
+leaves out (`SURPLUS`).
 """
 import hashlib
 import os
@@ -40,7 +41,8 @@ def wait(cycles):
 
 def image(writes, seed):
     """32 KiB of ROM that makes `writes`, each (cycles to wait, address, value), six cycles and the wait apart."""
-    rom = bytearray(random.Random(seed).randrange(256) for _ in range(0x8000))
+    r = random.Random(seed)
+    rom = bytearray(r.randrange(256) for _ in range(0x8000))
     code = [0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x40, 0x8D, 0x17, 0x40]   # SEI; CLD; the stack; no interrupts
     for cycles, address, value in writes:
         code += (wait(cycles) if cycles >= 2 else []) + [0xA9, value, 0x8D, address & 255, address >> 8]
@@ -227,15 +229,29 @@ def line(name, cycles, path):
     return " ".join([name, str(cycles), "%04X" % shift] + digests + events)
 
 
+def outputs(who, source, folder):
+    """Compiles the simulation with its nodes: the five levels, a fetch of a sample byte and the noise's register."""
+    if who == "chip":
+        nodes = netlist.read(source)[0]
+        outs = [["%s_out%d" % (unit, i) for i in range(bits)] for unit, bits in (("sq0", 4), ("sq1", 4), ("tri", 4), ("noi", 4), ("pcm", 7))]
+        shift, sample, code = ["noi_c%d" % i for i in range(15)], "pin(%d)" % nodes["ab_use_pcm"], "chip.c"
+        with open(folder + "/2a03.net", "w") as f:
+            subprocess.run([sys.executable, HERE + "/netlist.py", source], stdout=f, check=True)
+    else:
+        import second
+        with open(folder + "/second_net.h", "w") as f:
+            second.translate(source, f, folder + "/names")
+        nodes = {name: int(number) for number, name in (line.split() for line in open(folder + "/names"))}
+        outs = [["%s[%d]" % (unit, i) for i in range(bits)] for unit, bits in (("SQA", 4), ("SQB", 4), ("TRI", 4), ("RND", 4), ("DMC", 7))]
+        shift, sample, code = ["noise.rnd_lfsr.sout[%d]" % i for i in range(15)], "!pin(%d)" % nodes["n_DMCAB"], "second.c"
+    numbers = lambda names: ",".join(str(nodes[name]) for name in names)
+    subprocess.run(["cc", "-O2", "-w", "-I", HERE, "-I", folder, '-DPROGRAM="sound.h"', "-DOUTS=" + ",".join("{%s}" % numbers(o) for o in outs),
+                    "-DSAMPLE=" + sample, "-DNOISE=" + numbers(shift), "%s/%s" % (HERE, code), "-o", folder + "/sound"], check=True)
+
+
 def main():
-    folder, work, jobs = sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "4"
-    nodes = netlist.read(folder)[0]
-    outs = ",".join("{%s}" % ",".join(str(nodes["%s_out%d" % (unit, i)]) for i in range(bits))
-                    for unit, bits in (("sq0", 4), ("sq1", 4), ("tri", 4), ("noi", 4), ("pcm", 7)))
-    subprocess.run(["cc", "-O2", "-w", "-I", HERE, '-DPROGRAM="sound.h"', "-DOUTS=" + outs, "-DUSE_PCM=%d" % nodes["ab_use_pcm"],
-                    "-DNOISE=" + ",".join(str(nodes["noi_c%d" % i]) for i in range(15)), HERE + "/chip.c", "-o", work + "/sound"], check=True)
-    with open(work + "/2a03.net", "w") as f:
-        subprocess.run([sys.executable, HERE + "/netlist.py", folder], stdout=f, check=True)
+    who, source, work, jobs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "4"
+    outputs(who, source, work)
     todo = list(programs())
     for length in sorted({cycles for _, cycles, _ in todo}):
         names = []
