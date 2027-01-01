@@ -116,9 +116,9 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
   </tr>
   <tr>
     <td align="center" width="25%">
-      <a href="runs/README.md#5-karnov"><img src="runs/media/karnov-1943.gif" alt="Karnov, from stage 3 to the ending in 1,943 frames" width="210"></a><br>
-      <b>Karnov</b> — <code>1,943</code>f (<code>0:32.330</code>)<br>
-      <a href="runs/karnov-1943.rnm"><code>runs/karnov-1943.rnm</code></a>
+      <a href="runs/README.md#5-karnov"><img src="runs/media/karnov-1485.gif" alt="Karnov, from stage 3 to the ending in 1,485 frames" width="210"></a><br>
+      <b>Karnov</b> — <code>1,485</code>f (<code>0:24.709</code>)<br>
+      <a href="runs/karnov-1485.rnm"><code>runs/karnov-1485.rnm</code></a>
     </td>
   </tr>
 </table>
@@ -129,7 +129,7 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
 | **The Legend of Zelda** | [`160`](runs/zelda-160.rnm) · [`161`](runs/zelda-161.rnm) · [`181`](runs/zelda-181.rnm) · [`191`](runs/zelda-191.rnm) | `2.66` / `2.68` / `3.01` / `3.18 s` | `ratnes`, Mesen 2.1.1 | Sub-frame `.rnm`: staff credits (`160` at `0/0/1`, `161` at default `0/0/0`), whole ending (`181`), clean main-loop return (`191`) |
 | **Battletoads** | [`runs/battletoads-3349.rnm`](runs/battletoads-3349.rnm) | `0:55.708` (`3,348f`) | proof-checked `ratnes`, `tools/clocked` | Needs `dot-offset 1` (set in `.rnm`); builds on [TASVideos #3528](https://tasvideos.org/3528M) |
 | **Contra** | [`runs/contra-4598.rnm`](runs/contra-4598.rnm) | `1:16.51` (`4,598f`) | `ratnes`, `tools/clocked`, Mesen 2.1.1 | 2-player Stage 1 warp; requires `dot-offset 0`, `get-first 0` (set in `.rnm`; use `--frames 10500` for credits) |
-| **Karnov** | [`runs/karnov-1943.rnm`](runs/karnov-1943.rnm) | `0:32.330` (`1,943f`) | `ratnes`, Mesen 2.1.1 | Stage select to stage 3, then a jump to the real ending. Works in 18 of 24 power-on phases. [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
+| **Karnov** | [`runs/karnov-1485.rnm`](runs/karnov-1485.rnm) | `0:24.709` (`1,485f`) | `ratnes`, Mesen 2.1.1 | Stage select to stage 3, then a jump to the real ending. Works in 20 of 24 power-on phases. [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
 
 See **[runs/README.md](runs/README.md)** for contact sheets, ROM hashes, caveats, and exact replay commands.
 
