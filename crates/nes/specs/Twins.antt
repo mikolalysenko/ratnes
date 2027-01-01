@@ -1,0 +1,3033 @@
+-- Two consoles that differ only in unknown RAM bits (and hushed sound/ports/counters) stay that way.
+--
+-- `known : ℕ → ℕ` names the bits of internal 2 KiB RAM that are known at each address below 2048
+-- (255 = all bits known, 0 = none). `rest_of n` fixes `ram`, `apu`, `ports`, `counters`, and the
+-- unkeyed PPU fields (`keyed n.ppu`), keeping everything else. Two consoles are `Twin known a b`
+-- when `rest_of a ≡ rest_of b` and every RAM byte below 2048 agrees on its `known` bits.
+--
+-- While both APUs are `Hush` (frame IRQ inhibited, DMC idle and its IRQ down), DMA is idle, reset
+-- is neither held nor asserted, the CPU's address stays outside $4000-$401F, and any read below
+-- $2000 hits a fully known byte (`allowed known a ≡ true`), one cycle (`nes_cycle_lines_fn` with
+-- `no_lines`) preserves `Twin` under `after known a` and keeps both APUs `Hush` (`twins`), even
+-- when the two inputs' controller pads and the two outputs differ. The APU clock parity `odd_cycle`
+-- does not matter while DMA is idle (`dma-rests`) and $4000-$401F is untouched.
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/DMA
+-- - https://www.nesdev.org/wiki/APU
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/wiki/MMC1
+-- - https://www.nesdev.org/wiki/MMC1#SNROM
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_clock, apu_dmc_request, apu_irq, apu_levels, apu_power_on, apu_reset
+from Rattle.apu.specs.Hush use Hush, hush_clock, hush_dmc_request, hush_irq
+from Rattle.apu.types use Apu
+from Rattle.cart.specs.Boards use
+    mmc1_cpu_clock, mmc1_cpu_read_for, mmc1_cpu_write_board, mmc1_cpu_write_ram_for, mmc1_ppu_addr,
+    mmc1_prg_ram_enabled_for, mmc1_prg_ram_offset
+from Rattle.cart.specs.Cart use
+    cart_cpu_clock, cart_cpu_read, cart_cpu_read_ack, cart_cpu_write, cart_irq, cart_is_snrom,
+    cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_cart,
+    cart_ppu_write_ciram, cart_reset, cart_snoop_vram
+from Rattle.cart.specs.Range use ByteList, byte_list_set
+from Rattle.cart.types use Board, Cart, Mirroring, board-mmc1-Mmc1 as Mmc1
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.cpu.specs.LiveFacts use abs_cpu
+from Rattle.cpu.specs.Range use CoreByteValid, core_pins_data_exact_lt
+from Rattle.cpu.specs.Whole use cpu_cycle
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.nes.specs.Clock use cpu_div, is_dendy, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_spec, lines_moment, runs_on
+from Rattle.nes.specs.Dma use
+    dma_end_late, dma_finish_dmc_read, dma_finish_oam_read, dma_note_place, dma_note_store,
+    dma_record_bus, dma_replaced, dma_reset, dma_step, dmc_phase_eq, still_enters, store_ends
+from Rattle.nes.specs.EqualFutures use
+    alike, cycle_with, dma-read, ended, external-by, nes_cycle_lines_fn, no_counts, read-by,
+    update-by, worked, write-by
+from Rattle.nes.specs.Lines use
+    access_instant, nes_cycle_lines_body, nes_cycle_rest, no_lines, perform_bus_access_lines_spec,
+    perform_bus_access_lines_zero, pulled, read_dma_bus_lines, settle_read_lines, wired_register
+from Rattle.nes.specs.MemoryMap use
+    ApuReg, ApuStatus, BusTarget, CartSpace, JoyPort, OamDma, OpenBus, PpuReg, Ram, decode_cpu_read,
+    decode_cpu_write, decode_external, entered_by, ppu_moment, read_cart_nes, read_cart_val,
+    read_ends, read_ram_nes, read_ram_val, stored_by, write_cart_nes, write_ends, write_ram_nes
+from Rattle.nes.specs.NesCycle use
+    irq_seen, opt_is_none, opt_is_some, perform_bus_access_spec, pins_settled, read_cpu_spec,
+    read_external_spec, run_ppu_loop_spec, run_ppu_spec, sample_ppu, take_pins, takes_again,
+    update_dmc_after_apu_spec, write_spec
+from Rattle.nes.specs.Picture use DmaIdle, dma-rests
+from Rattle.nes.specs.Ports use ports_end, ports_finish_bus, ports_power_on
+from Rattle.nes.types use
+    Input, Nes, Output, Wires, clock-Timing as Timing, dma-BusOwner as BusOwner, dma-Dma as Dma,
+    dma-DmcPhase as DmcPhase
+from Rattle.ppu.specs.Background use
+    access_lands, bg_keep_instead, bg_last_dot_body, bg_store_in_last_dot, bus_only
+from Rattle.ppu.specs.Choice use and_true, cond_holds, elim_bool
+from Rattle.ppu.specs.Facts use ppu_tick_indep_video
+from Rattle.ppu.specs.Keyed use
+    end_store_keyed, keyed, keyed_video, late_at_keyed, read_after_keyed, same_choice,
+    take_pins_keyed, tick_keyed, write_after_keyed
+from Rattle.ppu.specs.Latch use reg_refresh_latch
+from Rattle.ppu.specs.Lookalikes use LooksAlike, Three, Two, tick-alike
+from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_nmi, ppu_reset, ppu_tick, ppu_vblank_ends_next
+from Rattle.ppu.specs.Registers use
+    access_wait, data_only, loses_second, reg_begin_access, reg_begin_body, reg_is_buffer,
+    reg_late_at, reg_left, reg_port_at, reg_port_byte, reg_read, reg_read_after, reg_read_data,
+    reg_read_data_body, reg_store_late, reg_take_back, reg_unstored, reg_write_after,
+    reg_write_data, reg_write_data_body, reg_write_with_bus
+from Rattle.ppu.specs.Timing use ppu_is_rendering
+from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl,
+    true, ◌&&◌, ◌≡◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff,
+    ltb-eq-true_iff
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use true≢false
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Definitions ----
+
+-- `n` with fixed values in `ram`, `apu`, `ports`, `counters`, and `keyed n.ppu` as its PPU.
+abbrev pub rest_of : Nes → Nes
+rest_of n = record n {
+  counters = no_counts;
+  ppu = keyed n.ppu;
+  apu = apu_power_on false;
+  ram = [];
+  ports = ports_power_on;
+}
+
+-- Agreement of two 2 KiB RAM buffers on the bits named by `known`.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+abbrev pub RamTwin : (ℕ → ℕ) → List ℕ → List ℕ → Type 0
+RamTwin known r s =
+  (i : ℕ) → i < 2048 → bit_and (get_or r i 0) (known i) ≡ bit_and (get_or s i 0) (known i)
+
+-- Two consoles that differ only in unknown RAM bits, their APU/ports/counters, and unkeyed PPU fields.
+abbrev pub Twin : (ℕ → ℕ) → Nes → Nes → Type 0
+Twin known a b = (rest_of a ≡ rest_of b) × RamTwin known a.ram b.ram
+
+-- Whether the DMA unit is idle: neither OAM nor DMC DMA is active or pending.
+-- https://www.nesdev.org/wiki/DMA
+abbrev pub dma_idle : Dma → Bool
+dma_idle d =
+  dmc_phase_eq d.dmc_phase DmcPhase.Idle
+  && not d.oam_pending
+  && not d.oam_active
+  && eqb d.dmc_enable_delay 0
+  && eqb d.dmc_disable_delay 0
+  && eqb d.dmc_after_load 0
+
+-- Whether the cycle is safe with `known`: the address is outside $4000-$401F, any read below $2000
+-- hits a fully known byte (255), the DMA unit is idle (so the cycle belongs to the CPU), and
+-- `n.reset_held` is false.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+-- https://www.nesdev.org/wiki/DMA
+abbrev pub allowed : (ℕ → ℕ) → Nes → Bool
+allowed known n =
+  let pins = cpu_pins_fn n.cpu in
+  let off_io = ltb pins.addr 16384 || leb 16416 pins.addr in
+  let ram_ok = cond (not pins.write && ltb pins.addr 8192) (eqb (known (pins.addr % 2048)) 255) true in
+  off_io && ram_ok && dma_idle n.dma && not n.reset_held
+
+-- Known RAM mask after an access with direction `write` and address `addr`.
+abbrev pub after_ram : (ℕ → ℕ) → (write : Bool) → (addr : ℕ) → (ℕ → ℕ)
+after_ram known write addr =
+  cond (write && ltb addr 8192)
+    (λ i. cond (eqb i (addr % 2048)) 255 (known i))
+    known
+
+-- Known RAM mask after one cycle of `n`: 255 at `addr % 2048` on a write below $2000.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+abbrev pub after : (ℕ → ℕ) → Nes → (ℕ → ℕ)
+after known n =
+  let pins = cpu_pins_fn n.cpu in
+  after_ram known pins.write pins.addr
+
+-- ---- Small Boolean, byte and DMA helpers ----
+
+and-true-parts : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-true-parts true b h = (refl, h)
+and-true-parts false _ h = absurd (true≢false (sym h))
+
+not-true : (b : Bool) → not b ≡ true → b ≡ false
+not-true true h = absurd (true≢false (sym h))
+not-true false _ = refl
+
+phase-idle : (p : DmcPhase) → dmc_phase_eq p DmcPhase.Idle ≡ true → p ≡ DmcPhase.Idle
+phase-idle DmcPhase.Idle _ = refl
+phase-idle DmcPhase.Delay h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Halt h = absurd (true≢false (sym h))
+phase-idle DmcPhase.HaltNow h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Dummy h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Read h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Abort h = absurd (true≢false (sym h))
+
+dma-idle-ok : (d : Dma) → dma_idle d ≡ true → DmaIdle d
+dma-idle-ok d h =
+  let h5 = and-true-parts _ _ h in
+  let h4 = and-true-parts _ _ h5.0 in
+  let h3 = and-true-parts _ _ h4.0 in
+  let h2 = and-true-parts _ _ h3.0 in
+  let h1 = and-true-parts _ _ h2.0 in
+  ( phase-idle d.dmc_phase h1.0
+  , not-true d.oam_pending h1.1
+  , not-true d.oam_active h2.1
+  , (eqb-eq-true_iff d.dmc_enable_delay 0).0 h3.1
+  , (eqb-eq-true_iff d.dmc_disable_delay 0).0 h4.1
+  , (eqb-eq-true_iff d.dmc_after_load 0).0 h5.1 )
+
+-- Two bytes below 256 that agree under `& 255` are equal.
+byte-eq-255 : (x y : ℕ) → x < 256 → y < 256 → bit_and x 255 ≡ bit_and y 255 → x ≡ y
+byte-eq-255 x y hx hy e =
+  sym (mod-eq_of_lt hx)
+  ∙ sym (bit_and-two-pow-sub-one 8 x)
+  ∙ e
+  ∙ bit_and-two-pow-sub-one 8 y
+  ∙ mod-eq_of_lt hy
+
+-- Writing the same byte to the same index below 2048 marks that byte known (255).
+ram-twin-set :
+  (known : ℕ → ℕ) (r s : List ℕ) (addr byte : ℕ)
+  → length r ≡ 2048 → length s ≡ 2048
+  → RamTwin known r s
+  → RamTwin (λ i. cond (eqb i (addr % 2048)) 255 (known i))
+      (set r (addr % 2048) byte) (set s (addr % 2048) byte)
+ram-twin-set known r s addr byte hr hs h i hi =
+  let k = addr % 2048 in
+  let hk : k < 2048 = mod-lt addr {m = 2048} omega in
+  elim_bool (eqb i k)
+    (λ same.
+      let e : i ≡ k = (eqb-eq-true_iff i k).0 same in
+      let hkr : k < length r = subst (λ n. k < n) (sym hr) hk in
+      let hks : k < length s = subst (λ n. k < n) (sym hs) hk in
+      let er : get_or (set r k byte) i 0 ≡ byte =
+        ap (λ j. get_or (set r k byte) j 0) e ∙ get_or-set_same r k byte 0 hkr in
+      let es : get_or (set s k byte) i 0 ≡ byte =
+        ap (λ j. get_or (set s k byte) j 0) e ∙ get_or-set_same s k byte 0 hks in
+      ap (λ v. bit_and v (cond (eqb i k) 255 (known i))) (er ∙ sym es))
+    (λ diff.
+      let ne : k ≢ i = λ e. (eqb-eq-false_iff i k).0 diff (sym e) in
+      let er : get_or (set r k byte) i 0 ≡ get_or r i 0 = get_or-set-ne r k i byte 0 ne in
+      let es : get_or (set s k byte) i 0 ≡ get_or s i 0 = get_or-set-ne s k i byte 0 ne in
+      let mk : cond (eqb i k) 255 (known i) ≡ known i =
+        ap (λ (b : Bool). cond b 255 (known i)) diff in
+      (λ j. bit_and (er j) (mk j))
+      ∙ h i hi
+      ∙ (λ j. bit_and (sym es j) (sym mk j)))
+
+-- ---- The PPU's dots: independent of `rest_of` and of `Output` ----
+
+abbrev seen_dots : (Ppu × Cart × Video × ℕ) → (Ppu × Cart × Video × ℕ)
+seen_dots r = (keyed r.0, r.1, r.2, r.3)
+
+abbrev no_video : (Ppu × Cart × Video × ℕ) → (Ppu × Cart × ℕ)
+no_video r = (r.0, r.1, r.3)
+
+dots-from :
+  (fuel wait step until : ℕ)
+  → ((p : Ppu) (c : Cart) (v : Video) →
+      seen_dots (run_ppu_loop_spec (keyed p) c v wait step until fuel)
+      ≡ seen_dots (run_ppu_loop_spec p c v wait step until fuel))
+  → (x y : Ppu × Cart × Video) → keyed_video x ≡ keyed_video y
+  → seen_dots (run_ppu_loop_spec x.0 x.1 x.2 wait step until fuel)
+    ≡ seen_dots (run_ppu_loop_spec y.0 y.1 y.2 wait step until fuel)
+dots-from fuel wait step until same x y e =
+  sym (same x.0 x.1 x.2)
+  ∙ ap (λ (z : Ppu × Cart × Video).
+      seen_dots (run_ppu_loop_spec z.0 z.1 z.2 wait step until fuel)) e
+  ∙ same y.0 y.1 y.2
+
+dots-keyed :
+  (fuel : ℕ) (p : Ppu) (c : Cart) (v : Video) (wait step until : ℕ)
+  → seen_dots (run_ppu_loop_spec (keyed p) c v wait step until fuel)
+    ≡ seen_dots (run_ppu_loop_spec p c v wait step until fuel)
+dots-keyed zero _ _ _ _ _ _ = refl
+dots-keyed (suc n) p c v wait step until =
+  let after_tick : (Ppu × Cart × Video) → (Ppu × Cart × Video × ℕ) =
+    λ z. run_ppu_loop_spec z.0 z.1 z.2 (wait + step) step until n in
+  let x = ppu_tick (keyed p) c v in
+  let y = ppu_tick p c v in
+  same_choice (leb wait until) seen_dots (after_tick x) (keyed p, c, v, wait)
+    (after_tick y) (p, c, v, wait)
+    (dots-from n (wait + step) step until
+      (λ q d w. dots-keyed n q d w (wait + step) step until) x y (sym (tick_keyed p c v)))
+    refl
+
+dots-unread :
+  (fuel : ℕ) (p : Ppu) (c : Cart) (v w : Video) (wait step until : ℕ)
+  → no_video (run_ppu_loop_spec p c v wait step until fuel)
+    ≡ no_video (run_ppu_loop_spec p c w wait step until fuel)
+dots-unread zero _ _ _ _ _ _ _ = refl
+dots-unread (suc n) p c v w wait step until =
+  let after_tick : (Ppu × Cart × Video) → (Ppu × Cart × Video × ℕ) =
+    λ z. run_ppu_loop_spec z.0 z.1 z.2 (wait + step) step until n in
+  let x = ppu_tick p c v in
+  let y = ppu_tick p c w in
+  let same = ppu_tick_indep_video p c v w in
+  let on : no_video (after_tick (x.0, x.1, y.2)) ≡ no_video (after_tick y) =
+    λ i. no_video (after_tick (same.0 i, same.1 i, y.2)) in
+  same_choice (leb wait until) no_video (after_tick x) (p, c, v, wait)
+    (after_tick y) (p, c, w, wait)
+    (dots-unread n x.0 x.1 x.2 y.2 (wait + step) step until ∙ on)
+    refl
+
+run-rest-self :
+  (n : Nes) (until : ℕ) (out : Output)
+  → rest_of (run_ppu_spec (rest_of n) until out).0 ≡ rest_of (run_ppu_spec n until out).0
+run-rest-self n until out =
+  ap {B = Nes} (λ (r : Ppu × Cart × Video × ℕ).
+      record (rest_of n) { ppu = keyed r.0; cart = r.1; clock = record n.clock { ppu_wait = r.3 } })
+    (dots-keyed 5 n.ppu n.cart out.video n.clock.ppu_wait (ppu_div n.region) until)
+
+run-rest-unread :
+  (n : Nes) (until : ℕ) (o u : Output)
+  → rest_of (run_ppu_spec n until o).0 ≡ rest_of (run_ppu_spec n until u).0
+run-rest-unread n until o u =
+  ap {B = Nes} (λ (r : Ppu × Cart × ℕ).
+      record (rest_of n) { ppu = keyed r.0; cart = r.1; clock = record n.clock { ppu_wait = r.2 } })
+    (dots-unread 5 n.ppu n.cart o.video u.video n.clock.ppu_wait (ppu_div n.region) until)
+
+same-run-rest :
+  (until : ℕ) (a b : Nes) (o u : Output)
+  → rest_of a ≡ rest_of b
+  → rest_of (run_ppu_spec a until o).0 ≡ rest_of (run_ppu_spec b until u).0
+same-run-rest until a b o u e =
+  alike rest_of (λ (n : Nes). rest_of (run_ppu_spec n until o).0)
+    (λ n. run-rest-self n until o) a b e
+  ∙ run-rest-unread b until o u
+
+same-sample-rest :
+  (t : Timing) (status : Bool) (at : ℕ) (a b : Nes) (o u : Output)
+  → rest_of a ≡ rest_of b
+  → rest_of (sample_ppu t status at a o).0 ≡ rest_of (sample_ppu t status at b u).0
+same-sample-rest t status at a b o u e =
+  let ma = lines_moment t status (ppu_vblank_ends_next a.ppu) at in
+  let mb = lines_moment t status (ppu_vblank_ends_next b.ppu) at in
+  let hm : ma ≡ mb = ap (λ (n : Nes). lines_moment t status (ppu_vblank_ends_next n.ppu) at) e in
+  same-run-rest ma a b o u e ∙ ap (λ (k : ℕ). rest_of (run_ppu_spec b k u).0) hm
+
+-- ---- Bus access decoding outside $4000-$401F ----
+
+decode-read-ram :
+  (addr : ℕ) → ltb addr 8192 ≡ true → decode_cpu_read addr ≡ Ram (addr % 2048)
+decode-read-ram addr low =
+  let h : addr < 8192 = (ltb-eq-true_iff addr 8192).0 low in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n7 : eqb addr 16407 ≡ false = (eqb-eq-false_iff addr 16407).1 (λ e. absurd (omega (h, e))) in
+  λ i. cond (n5 i) ApuStatus
+    (cond (n6 i) (JoyPort 0)
+      (cond (n7 i) (JoyPort 1)
+        (cond (low i) (Ram (addr % 2048))
+          (cond (ltb addr 16384) (PpuReg (bit_and addr 7))
+            (cond (ltb addr 16416) OpenBus (CartSpace addr))))))
+
+decode-read-ppu :
+  (addr : ℕ) → ltb addr 8192 ≡ false → ltb addr 16384 ≡ true
+  → decode_cpu_read addr ≡ PpuReg (bit_and addr 7)
+decode-read-ppu addr nlow lt =
+  let h : addr < 16384 = (ltb-eq-true_iff addr 16384).0 lt in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n7 : eqb addr 16407 ≡ false = (eqb-eq-false_iff addr 16407).1 (λ e. absurd (omega (h, e))) in
+  λ i. cond (n5 i) ApuStatus
+    (cond (n6 i) (JoyPort 0)
+      (cond (n7 i) (JoyPort 1)
+        (cond (nlow i) (Ram (addr % 2048))
+          (cond (lt i) (PpuReg (bit_and addr 7))
+            (cond (ltb addr 16416) OpenBus (CartSpace addr))))))
+
+decode-read-cart :
+  (addr : ℕ) → leb 16416 addr ≡ true → decode_cpu_read addr ≡ CartSpace addr
+decode-read-cart addr ge =
+  let h : 16416 ≤ addr = (leb-eq-true_iff 16416 addr).0 ge in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n7 : eqb addr 16407 ≡ false = (eqb-eq-false_iff addr 16407).1 (λ e. absurd (omega (h, e))) in
+  let nl1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega h) in
+  let nl2 : ltb addr 16384 ≡ false = (ltb-eq-false_iff addr 16384).1 (omega h) in
+  let nl3 : ltb addr 16416 ≡ false = (ltb-eq-false_iff addr 16416).1 (omega h) in
+  λ i. cond (n5 i) ApuStatus
+    (cond (n6 i) (JoyPort 0)
+      (cond (n7 i) (JoyPort 1)
+        (cond (nl1 i) (Ram (addr % 2048))
+          (cond (nl2 i) (PpuReg (bit_and addr 7))
+            (cond (nl3 i) OpenBus (CartSpace addr))))))
+
+decode-write-ram :
+  (addr : ℕ) → ltb addr 8192 ≡ true → decode_cpu_write addr ≡ Ram (addr % 2048)
+decode-write-ram addr low =
+  ap (λ (b : Bool). cond b (Ram (addr % 2048))
+      (cond (ltb addr 16384) (PpuReg (bit_and addr 7))
+        (cond (eqb addr 16404) OamDma
+          (cond (eqb addr 16406) (JoyPort 0)
+            (cond (eqb addr 16405) ApuStatus
+              (cond (ltb addr 16408) (ApuReg addr)
+                (cond (leb 16416 addr) (CartSpace addr) OpenBus))))))) low
+
+decode-write-ppu :
+  (addr : ℕ) → ltb addr 8192 ≡ false → ltb addr 16384 ≡ true
+  → decode_cpu_write addr ≡ PpuReg (bit_and addr 7)
+decode-write-ppu addr nlow lt =
+  λ i. cond (nlow i) (Ram (addr % 2048))
+    (cond (lt i) (PpuReg (bit_and addr 7))
+      (cond (eqb addr 16404) OamDma
+        (cond (eqb addr 16406) (JoyPort 0)
+          (cond (eqb addr 16405) ApuStatus
+            (cond (ltb addr 16408) (ApuReg addr)
+              (cond (leb 16416 addr) (CartSpace addr) OpenBus))))))
+
+decode-write-cart :
+  (addr : ℕ) → leb 16416 addr ≡ true → decode_cpu_write addr ≡ CartSpace addr
+decode-write-cart addr ge =
+  let h : 16416 ≤ addr = (leb-eq-true_iff 16416 addr).0 ge in
+  let nl1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega h) in
+  let nl2 : ltb addr 16384 ≡ false = (ltb-eq-false_iff addr 16384).1 (omega h) in
+  let n4 : eqb addr 16404 ≡ false = (eqb-eq-false_iff addr 16404).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let nl8 : ltb addr 16408 ≡ false = (ltb-eq-false_iff addr 16408).1 (omega h) in
+  λ i. cond (nl1 i) (Ram (addr % 2048))
+    (cond (nl2 i) (PpuReg (bit_and addr 7))
+      (cond (n4 i) OamDma
+        (cond (n6 i) (JoyPort 0)
+          (cond (n5 i) ApuStatus
+            (cond (nl8 i) (ApuReg addr)
+              (cond (ge i) (CartSpace addr) OpenBus))))))
+
+-- ---- The bus access preserves `Twin` and keeps `apu` unchanged ----
+
+abbrev seen_rest_byte : (Nes × ℕ) → (Nes × ℕ)
+seen_rest_byte r = (rest_of r.0, r.1)
+
+abbrev AccessOk : (ℕ → ℕ) → (a b : Nes) → (ra rb : Nes × ℕ) → Type 0
+AccessOk known a b ra rb =
+  (rest_of ra.0 ≡ rest_of rb.0)
+  × (ra.1 ≡ rb.1)
+  × RamTwin known ra.0.ram rb.0.ram
+  × (ra.0.apu ≡ a.apu)
+  × (rb.0.apu ≡ b.apu)
+
+read-ends-rest :
+  (n : Nes) (reg : ℕ) (p : Ppu)
+  → keyed (read_ends (rest_of n) reg (keyed p)) ≡ keyed (read_ends n reg p)
+read-ends-rest n reg p =
+  let at = ppu_moment n.region n.clock in
+  let there = still_enters n.dma at (eqb reg 2) in
+  ap (λ (byte : ℕ). keyed (store_ends n.dma at (eqb reg 2) byte (keyed p)))
+    (late_at_keyed n.ppu there reg at)
+  ∙ ap keyed
+      (end_store_keyed (opt_is_some (dma_replaced n.dma)) there (reg_late_at n.ppu there reg at) p)
+
+write-ends-rest :
+  (n : Nes) (byte : ℕ) (p : Ppu)
+  → keyed (write_ends (rest_of n) byte (keyed p)) ≡ keyed (write_ends n byte p)
+write-ends-rest n byte p =
+  let there = still_enters n.dma (ppu_moment n.region n.clock) false in
+  ap keyed (end_store_keyed (opt_is_some (dma_replaced n.dma)) there byte p)
+
+write-ppu-rest :
+  (n : Nes) (addr byte : ℕ)
+  → let reg = bit_and addr 7 in
+    let step : Nes → Nes = λ m.
+      let x = reg_write_after (dma_replaced m.dma) m.ppu reg byte m.bus
+        (ppu_moment m.region m.clock) m.cart in
+      record m {
+        bus = byte;
+        internal_bus = byte;
+        ppu = write_ends m byte x.0;
+        cart = record x.1 { vram = cart_snoop_vram x.1 addr byte };
+      } in
+    rest_of (step (rest_of n)) ≡ rest_of (step n)
+write-ppu-rest n addr byte =
+  let reg = bit_and addr 7 in
+  let y = reg_write_after (dma_replaced n.dma) n.ppu reg byte n.bus
+    (ppu_moment n.region n.clock) n.cart in
+  ap (λ (x : Ppu × Cart). record (rest_of n) {
+      bus = byte;
+      internal_bus = byte;
+      ppu = keyed (write_ends (rest_of n) byte x.0);
+      cart = record x.1 { vram = cart_snoop_vram x.1 addr byte };
+    })
+    (write_after_keyed (dma_replaced n.dma) n.ppu reg byte n.bus
+      (ppu_moment n.region n.clock) n.cart)
+  ∙ ap (λ (p : Ppu). record (rest_of n) {
+      bus = byte;
+      internal_bus = byte;
+      ppu = p;
+      cart = record y.1 { vram = cart_snoop_vram y.1 addr byte };
+    })
+    (write-ends-rest n byte y.0)
+
+read-ppu-rest :
+  (n : Nes) (addr : ℕ)
+  → let reg = bit_and addr 7 in
+    let step : Nes → (Nes × ℕ) = λ m.
+      let x = reg_read_after (dma_replaced m.dma) m.ppu reg (ppu_moment m.region m.clock) m.cart in
+      (record m { ppu = read_ends m reg x.0; cart = x.1; bus = x.2 }, x.2) in
+    seen_rest_byte (step (rest_of n)) ≡ seen_rest_byte (step n)
+read-ppu-rest n addr =
+  let reg = bit_and addr 7 in
+  let y = reg_read_after (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart in
+  ap {B = Nes × ℕ} (λ (x : Ppu × Cart × ℕ).
+      (record (rest_of n) { ppu = keyed (read_ends (rest_of n) reg x.0); cart = x.1; bus = x.2 },
+       x.2))
+    (read_after_keyed (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart)
+  ∙ ap {B = Nes × ℕ} (λ (p : Ppu). (record (rest_of n) { ppu = p; cart = y.1; bus = y.2 }, y.2))
+      (read-ends-rest n reg y.0)
+
+write-twins :
+  (known : ℕ → ℕ) (a b : Nes) (addr byte : ℕ) (i j : Input)
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → Twin known a b
+  → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → let wa = write_spec a addr byte i in
+    let wb = write_spec b addr byte j in
+    Twin (after_ram known true addr) wa wb × (wa.apu ≡ a.apu) × (wb.apu ≡ b.apu)
+write-twins known a b addr byte i j hla hlb tw off =
+  elim_bool (ltb addr 8192)
+    (λ low.
+      let hdec : decode_cpu_write addr ≡ Ram (addr % 2048) = decode-write-ram addr low in
+      let ha : write_spec a addr byte i ≡ write_ram_nes a addr byte =
+        ap (λ t. write-by t a addr byte) hdec in
+      let hb : write_spec b addr byte j ≡ write_ram_nes b addr byte =
+        ap (λ t. write-by t b addr byte) hdec in
+      let mask_eq : after_ram known true addr ≡ (λ k. cond (eqb k (addr % 2048)) 255 (known k)) =
+        ap (λ (c : Bool). cond c (λ k. cond (eqb k (addr % 2048)) 255 (known k)) known) low in
+      let r_eq : rest_of (write_ram_nes a addr byte) ≡ rest_of (write_ram_nes b addr byte) =
+        ap (λ (m : Nes). record m {
+            bus = byte;
+            internal_bus = byte;
+            cart = record m.cart { vram = cart_snoop_vram m.cart addr byte };
+          }) tw.0 in
+      let ram_tw : RamTwin (after_ram known true addr)
+            (write_ram_nes a addr byte).ram (write_ram_nes b addr byte).ram =
+        subst (λ (k : ℕ → ℕ). RamTwin k (set a.ram (addr % 2048) byte) (set b.ram (addr % 2048) byte))
+          (sym mask_eq) (ram-twin-set known a.ram b.ram addr byte hla hlb tw.1) in
+      subst (λ (z : Nes × Nes).
+          Twin (after_ram known true addr) z.0 z.1 × (z.0.apu ≡ a.apu) × (z.1.apu ≡ b.apu))
+        (λ t. (sym ha t, sym hb t)) ((r_eq, ram_tw), refl, refl))
+    (λ nlow.
+      let mask_eq : after_ram known true addr ≡ known =
+        ap (λ (c : Bool). cond c (λ k. cond (eqb k (addr % 2048)) 255 (known k)) known) nlow in
+      elim_bool (ltb addr 16384)
+        (λ lt.
+          let reg = bit_and addr 7 in
+          let hdec : decode_cpu_write addr ≡ PpuReg reg = decode-write-ppu addr nlow lt in
+          let step : Nes → Nes = λ m. write-by (PpuReg reg) m addr byte in
+          let ha : write_spec a addr byte i ≡ step a = ap (λ t. write-by t a addr byte) hdec in
+          let hb : write_spec b addr byte j ≡ step b = ap (λ t. write-by t b addr byte) hdec in
+          let r_eq : rest_of (step a) ≡ rest_of (step b) =
+            alike rest_of (λ m. rest_of (step m)) (λ m. write-ppu-rest m addr byte) a b tw.0 in
+          let ram_tw : RamTwin (after_ram known true addr) (step a).ram (step b).ram =
+            subst (λ (k : ℕ → ℕ). RamTwin k a.ram b.ram) (sym mask_eq) tw.1 in
+          subst (λ (z : Nes × Nes).
+              Twin (after_ram known true addr) z.0 z.1 × (z.0.apu ≡ a.apu) × (z.1.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t)) ((r_eq, ram_tw), refl, refl))
+        (λ nlt.
+          let ge : leb 16416 addr ≡ true =
+            sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+          let hdec : decode_cpu_write addr ≡ CartSpace addr = decode-write-cart addr ge in
+          let ha : write_spec a addr byte i ≡ write_cart_nes a addr byte =
+            ap (λ t. write-by t a addr byte) hdec in
+          let hb : write_spec b addr byte j ≡ write_cart_nes b addr byte =
+            ap (λ t. write-by t b addr byte) hdec in
+          let r_eq : rest_of (write_cart_nes a addr byte) ≡ rest_of (write_cart_nes b addr byte) =
+            ap (λ (m : Nes). record m {
+                bus = byte;
+                internal_bus = byte;
+                cart = cart_cpu_write m.cart addr byte;
+              }) tw.0 in
+          let ram_tw : RamTwin (after_ram known true addr) a.ram b.ram =
+            subst (λ (k : ℕ → ℕ). RamTwin k a.ram b.ram) (sym mask_eq) tw.1 in
+          subst (λ (z : Nes × Nes).
+              Twin (after_ram known true addr) z.0 z.1 × (z.0.apu ≡ a.apu) × (z.1.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t)) ((r_eq, ram_tw), refl, refl)))
+
+read-twins :
+  (known : ℕ → ℕ) (a b : Nes) (addr : ℕ) (i j : Input)
+  → ByteList a.ram → ByteList b.ram
+  → Twin known a b
+  → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → cond (ltb addr 8192) (eqb (known (addr % 2048)) 255) true ≡ true
+  → let ra = read_cpu_spec a addr i in
+    let rb = read_cpu_spec b addr j in
+    (rest_of ra.0 ≡ rest_of rb.0) × (ra.1 ≡ rb.1)
+    × (ra.0.ram ≡ a.ram) × (rb.0.ram ≡ b.ram)
+    × (ra.0.apu ≡ a.apu) × (rb.0.apu ≡ b.apu)
+read-twins known a b addr i j hba hbb tw off ram_ok =
+  elim_bool (ltb addr 8192)
+    (λ low.
+      let hdec : decode_cpu_read addr ≡ Ram (addr % 2048) = decode-read-ram addr low in
+      let ha : read_cpu_spec a addr i ≡ (read_ram_nes a addr, read_ram_val a addr, 0) =
+        ap (λ t. read-by t a addr i.pads) hdec in
+      let hb : read_cpu_spec b addr j ≡ (read_ram_nes b addr, read_ram_val b addr, 0) =
+        ap (λ t. read-by t b addr j.pads) hdec in
+      let k = addr % 2048 in
+      let hk : k < 2048 = mod-lt addr {m = 2048} omega in
+      let h255 : known k ≡ 255 =
+        (eqb-eq-true_iff (known k) 255).0
+          (sym (ap (λ (c : Bool). cond c (eqb (known k) 255) true) low) ∙ ram_ok) in
+      let hand : bit_and (get_or a.ram k 0) 255 ≡ bit_and (get_or b.ram k 0) 255 =
+        subst (λ (m : ℕ). bit_and (get_or a.ram k 0) m ≡ bit_and (get_or b.ram k 0) m)
+          h255 (tw.1 k hk) in
+      let hv : read_ram_val a addr ≡ read_ram_val b addr =
+        byte-eq-255 (get_or a.ram k 0) (get_or b.ram k 0) (hba k) (hbb k) hand in
+      let hr : rest_of (read_ram_nes a addr) ≡ rest_of (read_ram_nes b addr) =
+        λ t. record (tw.0 t) { bus = hv t } in
+      subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+          (rest_of z.0.0 ≡ rest_of z.1.0) × (z.0.1 ≡ z.1.1)
+          × (z.0.0.ram ≡ a.ram) × (z.1.0.ram ≡ b.ram)
+          × (z.0.0.apu ≡ a.apu) × (z.1.0.apu ≡ b.apu))
+        (λ t. (sym ha t, sym hb t)) (hr, hv, refl, refl, refl, refl))
+    (λ nlow.
+      elim_bool (ltb addr 16384)
+        (λ lt.
+          let reg = bit_and addr 7 in
+          let hdec : decode_cpu_read addr ≡ PpuReg reg = decode-read-ppu addr nlow lt in
+          let step : Nes → (Nes × ℕ) = λ m.
+            let x = reg_read_after (dma_replaced m.dma) m.ppu reg (ppu_moment m.region m.clock) m.cart in
+            (record m { ppu = read_ends m reg x.0; cart = x.1; bus = x.2 }, x.2) in
+          let ha : read_cpu_spec a addr i ≡ ((step a).0, (step a).1, 0) =
+            ap (λ t. read-by t a addr i.pads) hdec in
+          let hb : read_cpu_spec b addr j ≡ ((step b).0, (step b).1, 0) =
+            ap (λ t. read-by t b addr j.pads) hdec in
+          let same : seen_rest_byte (step a) ≡ seen_rest_byte (step b) =
+            alike rest_of (λ m. seen_rest_byte (step m)) (λ m. read-ppu-rest m addr) a b tw.0 in
+          subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+              (rest_of z.0.0 ≡ rest_of z.1.0) × (z.0.1 ≡ z.1.1)
+              × (z.0.0.ram ≡ a.ram) × (z.1.0.ram ≡ b.ram)
+              × (z.0.0.apu ≡ a.apu) × (z.1.0.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t))
+            (ap (λ (p : Nes × ℕ). p.0) same, ap (λ (p : Nes × ℕ). p.1) same, refl, refl, refl, refl))
+        (λ nlt.
+          let ge : leb 16416 addr ≡ true =
+            sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+          let hdec : decode_cpu_read addr ≡ CartSpace addr = decode-read-cart addr ge in
+          let ha : read_cpu_spec a addr i ≡ (read_cart_nes a addr, read_cart_val a addr, 0) =
+            ap (λ t. read-by t a addr i.pads) hdec in
+          let hb : read_cpu_spec b addr j ≡ (read_cart_nes b addr, read_cart_val b addr, 0) =
+            ap (λ t. read-by t b addr j.pads) hdec in
+          let hv : read_cart_val a addr ≡ read_cart_val b addr =
+            ap (λ (m : Nes). read_cart_val m addr) tw.0 in
+          let hr : rest_of (read_cart_nes a addr) ≡ rest_of (read_cart_nes b addr) =
+            ap (λ (m : Nes). record m {
+                cart = cart_cpu_read_ack m.cart addr (read_cart_val m addr);
+                bus = read_cart_val m addr;
+              }) tw.0 in
+          subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+              (rest_of z.0.0 ≡ rest_of z.1.0) × (z.0.1 ≡ z.1.1)
+              × (z.0.0.ram ≡ a.ram) × (z.1.0.ram ≡ b.ram)
+              × (z.0.0.apu ≡ a.apu) × (z.1.0.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t)) (hr, hv, refl, refl, refl, refl)))
+
+access-twins :
+  (known : ℕ → ℕ) (a b : Nes) (pins : Pins) (i j : Input)
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → ByteList a.ram → ByteList b.ram
+  → Twin known a b
+  → (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+  → cond (not pins.write && ltb pins.addr 8192) (eqb (known (pins.addr % 2048)) 255) true ≡ true
+  → let ra = perform_bus_access_lines_spec a BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+    let rb = perform_bus_access_lines_spec b BusOwner.Cpu pins.addr pins.«data» pins.write j no_lines in
+    AccessOk (after_ram known pins.write pins.addr) a b ra rb
+access-twins known a b pins i j hla hlb hba hbb tw off ram_ok =
+  let za = perform_bus_access_lines_zero a BusOwner.Cpu pins.addr pins.«data» pins.write i in
+  let zb = perform_bus_access_lines_zero b BusOwner.Cpu pins.addr pins.«data» pins.write j in
+  let addr = pins.addr in
+  let byte = pins.«data» in
+  let main : AccessOk (after_ram known pins.write addr) a b
+        (perform_bus_access_spec a BusOwner.Cpu addr byte pins.write i)
+        (perform_bus_access_spec b BusOwner.Cpu addr byte pins.write j) =
+    elim_bool pins.write
+      (λ w.
+        let wt = write-twins known a b addr byte i j hla hlb tw off in
+        let wa = write_spec a addr byte i in
+        let wb = write_spec b addr byte j in
+        let ata = ppu_moment a.region a.clock in
+        let atb = ppu_moment b.region b.clock in
+        let st : stored_by a.ppu ata addr ≡ stored_by b.ppu atb addr =
+          ap (λ (m : Nes). stored_by m.ppu (ppu_moment m.region m.clock) addr) tw.0 in
+        let ent : entered_by a.ppu ata addr ≡ entered_by b.ppu atb addr =
+          ap (λ (m : Nes). entered_by m.ppu (ppu_moment m.region m.clock) addr) tw.0 in
+        let rest_eq :
+            rest_of (record wa {
+              dma = dma_note_place
+                (dma_note_store (dma_record_bus wa.dma addr true) (stored_by a.ppu ata addr))
+                (entered_by a.ppu ata addr);
+              ports = ports_finish_bus wa.ports 0 i.pads;
+            })
+            ≡ rest_of (record wb {
+              dma = dma_note_place
+                (dma_note_store (dma_record_bus wb.dma addr true) (stored_by b.ppu atb addr))
+                (entered_by b.ppu atb addr);
+              ports = ports_finish_bus wb.ports 0 j.pads;
+            }) =
+          λ t. record (wt.0.0 t) {
+            dma = dma_note_place (dma_note_store (dma_record_bus (wt.0.0 t).dma addr true) (st t))
+              (ent t);
+          } in
+        subst (λ (c : Bool). AccessOk (after_ram known c addr) a b
+            (perform_bus_access_spec a BusOwner.Cpu addr byte c i)
+            (perform_bus_access_spec b BusOwner.Cpu addr byte c j))
+          (sym w) (rest_eq, refl, wt.0.1, wt.1, wt.2))
+      (λ nw.
+        let ok : cond (ltb addr 8192) (eqb (known (addr % 2048)) 255) true ≡ true =
+          subst (λ (c : Bool). cond (not c && ltb addr 8192) (eqb (known (addr % 2048)) 255) true ≡ true)
+            nw ram_ok in
+        let rt = read-twins known a b addr i j hba hbb tw off ok in
+        let ra = read_cpu_spec a addr i in
+        let rb = read_cpu_spec b addr j in
+        let rest_eq :
+            rest_of (record ra.0 {
+              internal_bus = ra.1;
+              dma = dma_record_bus ra.0.dma addr false;
+              ports = ports_finish_bus ra.0.ports ra.2 i.pads;
+            })
+            ≡ rest_of (record rb.0 {
+              internal_bus = rb.1;
+              dma = dma_record_bus rb.0.dma addr false;
+              ports = ports_finish_bus rb.0.ports rb.2 j.pads;
+            }) =
+          λ t. record (rt.0 t) {
+            internal_bus = rt.1 t;
+            dma = dma_record_bus (rt.0 t).dma addr false;
+          } in
+        let ram_tw : RamTwin known ra.0.ram rb.0.ram =
+          subst (λ (p : List ℕ × List ℕ). RamTwin known p.0 p.1)
+            (λ t. (sym rt.2 t, sym rt.3 t)) tw.1 in
+        subst (λ (c : Bool). AccessOk (after_ram known c addr) a b
+            (perform_bus_access_spec a BusOwner.Cpu addr byte c i)
+            (perform_bus_access_spec b BusOwner.Cpu addr byte c j))
+          (sym nw) (rest_eq, rt.1, ram_tw, rt.4, rt.5)) in
+  subst (λ (z : (Nes × ℕ) × (Nes × ℕ)). AccessOk (after_ram known pins.write addr) a b z.0 z.1)
+    (λ t. (sym za t, sym zb t)) main
+
+-- ---- Settling the read, APU clock, and the rest of the cycle ----
+
+take-rest :
+  (n : Nes) (owner : BusOwner)
+  → seen_rest_byte (take_pins (rest_of n) owner) ≡ seen_rest_byte (take_pins n owner)
+take-rest n owner =
+  ap {B = Nes × ℕ} (λ (p : Ppu × ℕ).
+      let ibus : ℕ = elim owner [ BusOwner.Cpu ↦ p.1 | _ ↦ n.internal_bus ] in
+      (record (rest_of n) { bus = p.1; internal_bus = ibus; ppu = keyed p.0 }, p.1))
+    (take_pins_keyed n.ppu (pins_settled n))
+
+settle-rest-self :
+  (n : Nes) (owner : BusOwner) (byte : ℕ) (status again : Bool)
+  → seen_rest_byte (settle_read_lines 0 (rest_of n) owner byte status again)
+    ≡ seen_rest_byte (settle_read_lines 0 n owner byte status again)
+settle-rest-self _ _ _ true _ = refl
+settle-rest-self n owner _ false true = take-rest n owner
+settle-rest-self _ _ _ false false = refl
+
+same-settle-rest :
+  (owner : BusOwner) (status : Bool) (a b : Nes) (v w : ℕ) (g h : Bool)
+  → rest_of a ≡ rest_of b → v ≡ w → g ≡ h
+  → seen_rest_byte (settle_read_lines 0 a owner v status g)
+    ≡ seen_rest_byte (settle_read_lines 0 b owner w status h)
+same-settle-rest owner status a b v w g h e byte again =
+  alike rest_of (λ (n : Nes). seen_rest_byte (settle_read_lines 0 n owner v status g))
+    (λ n. settle-rest-self n owner v status g) a b e
+  ∙ ap (λ (x : ℕ). seen_rest_byte (settle_read_lines 0 b owner x status g)) byte
+  ∙ ap (λ (x : Bool). seen_rest_byte (settle_read_lines 0 b owner w status x)) again
+
+settle-keeps-ram-apu :
+  (ppu : ℕ) (n : Nes) (owner : BusOwner) (byte : ℕ) (status again : Bool)
+  → ((settle_read_lines ppu n owner byte status again).0.ram ≡ n.ram)
+    × ((settle_read_lines ppu n owner byte status again).0.apu ≡ n.apu)
+settle-keeps-ram-apu _ _ _ _ true _ = (refl, refl)
+settle-keeps-ram-apu _ _ _ _ false true = (refl, refl)
+settle-keeps-ram-apu _ _ _ _ false false = (refl, refl)
+
+-- Under `Hush`, `update_dmc_after_apu_spec` does nothing at all.
+update-hushed-aux :
+  (m : Nes) (before now : Option ℕ) (buf : Bool) (bits : ℕ)
+  → before ≡ None → now ≡ None → buf ≡ false
+  → (let empty = buf && opt_is_none m.apu.dmc.sample_buffer in
+     let reloaded = eqb bits 1 && eqb m.apu.dmc.bits_remaining 8 in
+     update-by before now
+       (not (eqb m.dma.dmc_after_load 3) || m.dma.unexpected_dmc_reload)
+       (empty && not (eqb m.dma.dmc_disable_delay 0))
+       (eqb m.dma.dmc_disable_delay 1)
+       empty
+       (reloaded && not m.dma.unexpected_dmc_reload) m) ≡ m
+update-hushed-aux m before now buf bits hb hn hf =
+  λ t.
+    let empty = hf t && opt_is_none m.apu.dmc.sample_buffer in
+    let reloaded = eqb bits 1 && eqb m.apu.dmc.bits_remaining 8 in
+    update-by (hb t) (hn t)
+      (not (eqb m.dma.dmc_after_load 3) || m.dma.unexpected_dmc_reload)
+      (empty && not (eqb m.dma.dmc_disable_delay 0))
+      (eqb m.dma.dmc_disable_delay 1)
+      empty
+      (reloaded && not m.dma.unexpected_dmc_reload) m
+
+update-hushed :
+  (m : Nes) (u : Apu) → Hush u → Hush m.apu
+  → update_dmc_after_apu_spec m (apu_dmc_request u)
+      (opt_is_some u.dmc.sample_buffer) u.dmc.bits_remaining ≡ m
+update-hushed m u hu hm =
+  update-hushed-aux m (apu_dmc_request u) (apu_dmc_request m.apu)
+    (opt_is_some u.dmc.sample_buffer) u.dmc.bits_remaining
+    (hush_dmc_request u hu) (hush_dmc_request m.apu hm) (ap opt_is_some hu.3)
+
+-- `nes_cycle_lines_body` with `no_lines` and `cw2 = pins.write`, abstracting `dma_step`.
+abbrev body_with_dma :
+    Nes → Pins → Input → Output → (Dma × BusOwner) → (Nes × Output × ℕ × Lines × ℕ × ℕ)
+body_with_dma old pins input out ds =
+  let t = timing_spec old.region in
+  let owner = ds.1 in
+  let n0 = record old { dma = ds.0 } in
+  let at = access_at t owner pins.write pins.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
+  let r1 = run_ppu_spec n0 at out in
+  let r2 = perform_bus_access_lines_spec r1.0 owner pins.addr pins.«data» pins.write input no_lines in
+  let status_read = is_ppu_status_read_spec owner pins.write pins.addr in
+  let r3 = sample_ppu t status_read at r2.0 r1.1 in
+  let again = takes_again t owner pins.write pins.addr r2.0 in
+  let r4 : (Nes × ℕ) = settle_read_lines 0 r3.0 owner r2.1 status_read again in
+  let nmi = ppu_nmi r4.0.ppu in
+  let cart_irq_v = cart_irq r4.0.cart in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let irq = pulled false (irq_seen owner (apu_irq old.apu) n6.apu || cart_irq_v) in
+  let dmc_before = apu_dmc_request n6.apu in
+  let buf_before = opt_is_some n6.apu.dmc.sample_buffer in
+  let bits_before = n6.apu.dmc.bits_remaining in
+  let p_ticked = ports_end n6.ports false n6.apu.odd_cycle input.pads in
+  let a_clocked = apu_clock n6.apu in
+  let n7 = update_dmc_after_apu_spec
+    (record n6 { ports = p_ticked; apu = a_clocked })
+    dmc_before buf_before bits_before in
+  let c_clocked = cart_cpu_clock n7.cart in
+  let out_final = record r5.1 {
+    audio = cond r5.1.want_audio (r5.1.audio ++ (apu_levels n7.apu ∷ [])) r5.1.audio;
+  } in
+  let do_reset = input.reset && not n7.reset_held in
+  let n8 = record n7 {
+    cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+    ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+    apu = cond do_reset (apu_reset n7.apu) n7.apu;
+    dma = cond do_reset (dma_reset n7.dma) n7.dma;
+    reset_held = input.reset;
+  } in
+  let rdy : Bool = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ] in
+  let cpu_lines : Lines = record { irq = irq; nmi = nmi; rdy = rdy; reset = input.reset } in
+  let df = (n8.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64 in
+  let dv = (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 in
+  (n8, out_final, r4.1, cpu_lines, df, dv)
+
+-- Step from `r4` and `r5` to the end of `body_with_dma` when `owner = Cpu`, `reset = false` and `Hush`.
+end-twins :
+  (n5a n5b : Nes) (ta tb : Timing) (i j : Input) (known : ℕ → ℕ)
+  → i.reset ≡ false → j.reset ≡ false → ta ≡ tb
+  → Twin known n5a n5b → Hush n5a.apu → Hush n5b.apu
+  → let end_of : Nes → Timing → Input → Nes = λ n5 t input.
+      let n6 = record n5 {
+        clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+        counters = record n5.counters {
+          master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+          cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+        };
+      } in
+      let n7 = update_dmc_after_apu_spec
+        (record n6 {
+          ports = ports_end n6.ports false n6.apu.odd_cycle input.pads;
+          apu = apu_clock n6.apu;
+        })
+        (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining in
+      let c_clocked = cart_cpu_clock n7.cart in
+      let do_reset = input.reset && not n7.reset_held in
+      record n7 {
+        cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+        ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+        apu = cond do_reset (apu_reset n7.apu) n7.apu;
+        dma = cond do_reset (dma_reset n7.dma) n7.dma;
+        reset_held = input.reset;
+      } in
+    let ea = end_of n5a ta i in
+    let eb = end_of n5b tb j in
+    Twin known ea eb × Hush ea.apu × Hush eb.apu
+end-twins n5a n5b ta tb i j known hi hj ht tw ha hb =
+  let n6a = record n5a {
+    clock = record n5a.clock { ppu_wait = n5a.clock.ppu_wait - ta.cpu_div };
+    counters = record n5a.counters {
+      master = (n5a.counters.master + ta.cpu_div) % 2 ^ 64;
+      cycles = (n5a.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let n6b = record n5b {
+    clock = record n5b.clock { ppu_wait = n5b.clock.ppu_wait - tb.cpu_div };
+    counters = record n5b.counters {
+      master = (n5b.counters.master + tb.cpu_div) % 2 ^ 64;
+      cycles = (n5b.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let m6a = record n6a {
+    ports = ports_end n6a.ports false n6a.apu.odd_cycle i.pads;
+    apu = apu_clock n6a.apu;
+  } in
+  let m6b = record n6b {
+    ports = ports_end n6b.ports false n6b.apu.odd_cycle j.pads;
+    apu = apu_clock n6b.apu;
+  } in
+  let hca : Hush m6a.apu = hush_clock n5a.apu ha in
+  let hcb : Hush m6b.apu = hush_clock n5b.apu hb in
+  let n7a = update_dmc_after_apu_spec m6a (apu_dmc_request n6a.apu)
+    (opt_is_some n6a.apu.dmc.sample_buffer) n6a.apu.dmc.bits_remaining in
+  let n7b = update_dmc_after_apu_spec m6b (apu_dmc_request n6b.apu)
+    (opt_is_some n6b.apu.dmc.sample_buffer) n6b.apu.dmc.bits_remaining in
+  let hu7a : n7a ≡ m6a = update-hushed m6a n5a.apu ha hca in
+  let hu7b : n7b ≡ m6b = update-hushed m6b n5b.apu hb hcb in
+  let done_of : Nes → Input → Nes = λ n7 input.
+    let c_clocked = cart_cpu_clock n7.cart in
+    let do_reset = input.reset && not n7.reset_held in
+    record n7 {
+      cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+      ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+      apu = cond do_reset (apu_reset n7.apu) n7.apu;
+      dma = cond do_reset (dma_reset n7.dma) n7.dma;
+      reset_held = input.reset;
+    } in
+  let fa : done_of n7a i ≡ record m6a { cart = cart_cpu_clock m6a.cart; reset_held = false } =
+    ap (λ m. done_of m i) hu7a
+    ∙ (λ t.
+        let c = cart_cpu_clock m6a.cart in
+        let dr = hi t && not m6a.reset_held in
+        record m6a {
+          cart = cond dr (cart_reset c m6a.ppu.reset_wired) c;
+          ppu = cond dr (ppu_reset m6a.ppu) m6a.ppu;
+          apu = cond dr (apu_reset m6a.apu) m6a.apu;
+          dma = cond dr (dma_reset m6a.dma) m6a.dma;
+          reset_held = hi t;
+        }) in
+  let fb : done_of n7b j ≡ record m6b { cart = cart_cpu_clock m6b.cart; reset_held = false } =
+    ap (λ m. done_of m j) hu7b
+    ∙ (λ t.
+        let c = cart_cpu_clock m6b.cart in
+        let dr = hj t && not m6b.reset_held in
+        record m6b {
+          cart = cond dr (cart_reset c m6b.ppu.reset_wired) c;
+          ppu = cond dr (ppu_reset m6b.ppu) m6b.ppu;
+          apu = cond dr (apu_reset m6b.apu) m6b.apu;
+          dma = cond dr (dma_reset m6b.dma) m6b.dma;
+          reset_held = hj t;
+        }) in
+  let r_eq : rest_of (record m6a { cart = cart_cpu_clock m6a.cart; reset_held = false })
+      ≡ rest_of (record m6b { cart = cart_cpu_clock m6b.cart; reset_held = false }) =
+    λ t. record (tw.0 t) {
+      clock = record (tw.0 t).clock { ppu_wait = (tw.0 t).clock.ppu_wait - (ht t).cpu_div };
+      cart = cart_cpu_clock (tw.0 t).cart;
+      reset_held = false;
+    } in
+  subst (λ (z : Nes × Nes). Twin known z.0 z.1 × Hush z.0.apu × Hush z.1.apu)
+    (λ t. (sym fa t, sym fb t)) ((r_eq, tw.1), hca, hcb)
+
+body-cpu-twins :
+  (known : ℕ → ℕ) (a b : Nes) (pins : Pins) (i j : Input) (o u : Output)
+  → i.reset ≡ false → j.reset ≡ false
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → ByteList a.ram → ByteList b.ram
+  → Twin known a b → Hush a.apu → Hush b.apu
+  → (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+  → cond (not pins.write && ltb pins.addr 8192) (eqb (known (pins.addr % 2048)) 255) true ≡ true
+  → let ba = body_with_dma a pins i o (a.dma, BusOwner.Cpu) in
+    let bb = body_with_dma b pins j u (b.dma, BusOwner.Cpu) in
+    Twin (after_ram known pins.write pins.addr) ba.0 bb.0
+    × (ba.2 ≡ bb.2) × (ba.3 ≡ bb.3) × Hush ba.0.apu × Hush bb.0.apu
+body-cpu-twins known a b pins i j o u hi hj hla hlb hba hbb tw ha hb off ram_ok =
+  let ta = timing_spec a.region in
+  let tb = timing_spec b.region in
+  let ht : ta ≡ tb = ap (λ (n : Nes). timing_spec n.region) tw.0 in
+  let ata = access_at ta BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+  let atb = access_at tb BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line b.ppu) (ppu_is_rendering b.ppu) in
+  let hat : ata ≡ atb =
+    ap (λ (n : Nes). access_at (timing_spec n.region) BusOwner.Cpu pins.write pins.addr
+        (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu)) tw.0 in
+  let r1a = run_ppu_spec a ata o in
+  let r1b = run_ppu_spec b atb u in
+  let e1 : rest_of r1a.0 ≡ rest_of r1b.0 =
+    same-run-rest ata a b o u tw.0 ∙ ap (λ (k : ℕ). rest_of (run_ppu_spec b k u).0) hat in
+  let r2a = perform_bus_access_lines_spec r1a.0 BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+  let r2b = perform_bus_access_lines_spec r1b.0 BusOwner.Cpu pins.addr pins.«data» pins.write j no_lines in
+  let k' = after_ram known pins.write pins.addr in
+  let acc : AccessOk k' r1a.0 r1b.0 r2a r2b =
+    access-twins known r1a.0 r1b.0 pins i j hla hlb hba hbb (e1, tw.1) off ram_ok in
+  let status = is_ppu_status_read_spec BusOwner.Cpu pins.write pins.addr in
+  let r3a = sample_ppu ta status ata r2a.0 r1a.1 in
+  let r3b = sample_ppu tb status atb r2b.0 r1b.1 in
+  let e3 : rest_of r3a.0 ≡ rest_of r3b.0 =
+    same-sample-rest ta status ata r2a.0 r2b.0 r1a.1 r1b.1 acc.0
+    ∙ (λ t. rest_of (sample_ppu (ht t) status (hat t) r2b.0 r1b.1).0) in
+  let ga = takes_again ta BusOwner.Cpu pins.write pins.addr r2a.0 in
+  let gb = takes_again tb BusOwner.Cpu pins.write pins.addr r2b.0 in
+  let hg : ga ≡ gb =
+    ap (λ (n : Nes). takes_again ta BusOwner.Cpu pins.write pins.addr n) acc.0
+    ∙ ap (λ (t : Timing). takes_again t BusOwner.Cpu pins.write pins.addr r2b.0) ht in
+  let r4a : Nes × ℕ = settle_read_lines 0 r3a.0 BusOwner.Cpu r2a.1 status ga in
+  let r4b : Nes × ℕ = settle_read_lines 0 r3b.0 BusOwner.Cpu r2b.1 status gb in
+  let e4 : seen_rest_byte r4a ≡ seen_rest_byte r4b =
+    same-settle-rest BusOwner.Cpu status r3a.0 r3b.0 r2a.1 r2b.1 ga gb e3 acc.1 hg in
+  let e4n : rest_of r4a.0 ≡ rest_of r4b.0 = ap (λ (p : Nes × ℕ). p.0) e4 in
+  let e4v : r4a.1 ≡ r4b.1 = ap (λ (p : Nes × ℕ). p.1) e4 in
+  let ka = settle-keeps-ram-apu 0 r3a.0 BusOwner.Cpu r2a.1 status ga in
+  let kb = settle-keeps-ram-apu 0 r3b.0 BusOwner.Cpu r2b.1 status gb in
+  let r5a = run_ppu_spec r4a.0 ta.cpu_div r3a.1 in
+  let r5b = run_ppu_spec r4b.0 tb.cpu_div r3b.1 in
+  let e5 : rest_of r5a.0 ≡ rest_of r5b.0 =
+    same-run-rest ta.cpu_div r4a.0 r4b.0 r3a.1 r3b.1 e4n
+    ∙ ap (λ (t : Timing). rest_of (run_ppu_spec r4b.0 t.cpu_div r3b.1).0) ht in
+  let ram5 : RamTwin k' r5a.0.ram r5b.0.ram =
+    subst (λ (p : List ℕ × List ℕ). RamTwin k' p.0 p.1) (λ t. (sym ka.0 t, sym kb.0 t)) acc.2 in
+  let ha5 : Hush r5a.0.apu = subst Hush (sym (ka.1 ∙ acc.3)) ha in
+  let hb5 : Hush r5b.0.apu = subst Hush (sym (kb.1 ∙ acc.4)) hb in
+  let ended_ok = end-twins r5a.0 r5b.0 ta tb i j k' hi hj ht (e5, ram5) ha5 hb5 in
+  let nmi_eq : ppu_nmi r4a.0.ppu ≡ ppu_nmi r4b.0.ppu =
+    ap (λ (n : Nes). ppu_nmi n.ppu) e4n in
+  let cirq_eq : cart_irq r4a.0.cart ≡ cart_irq r4b.0.cart =
+    ap (λ (n : Nes). cart_irq n.cart) e4n in
+  let irq_eq : (apu_irq r5a.0.apu || cart_irq r4a.0.cart)
+      ≡ (apu_irq r5b.0.apu || cart_irq r4b.0.cart) =
+    ap (λ (b0 : Bool). b0 || cart_irq r4a.0.cart) (hush_irq r5a.0.apu ha5)
+    ∙ cirq_eq
+    ∙ sym (ap (λ (b0 : Bool). b0 || cart_irq r4b.0.cart) (hush_irq r5b.0.apu hb5)) in
+  let la : Lines = record {
+    irq = apu_irq r5a.0.apu || cart_irq r4a.0.cart;
+    nmi = ppu_nmi r4a.0.ppu;
+    rdy = true;
+    reset = i.reset;
+  } in
+  let lb : Lines = record {
+    irq = apu_irq r5b.0.apu || cart_irq r4b.0.cart;
+    nmi = ppu_nmi r4b.0.ppu;
+    rdy = true;
+    reset = j.reset;
+  } in
+  let lines_eq : la ≡ lb =
+    λ t. record { irq = irq_eq t; nmi = nmi_eq t; rdy = true; reset = (hi ∙ sym hj) t } in
+  (ended_ok.0, e4v, lines_eq, ended_ok.1, ended_ok.2)
+
+-- ---- Main theorem (Part 1) ----
+
+-- Two consoles that differ only in unknown RAM bits, hushed APUs, ports, counters and unkeyed PPU
+-- fields stay that way after one cycle (`nes_cycle_lines_fn` with `no_lines`), with `after known a`
+-- marking any RAM byte written in this cycle as known, even if the inputs' pads and the outputs differ.
+pub twins :
+  (known : ℕ → ℕ) (a b : Nes) (i j : Input) (o u : Output)
+  → i.reset ≡ false → j.reset ≡ false
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → ByteList a.ram → ByteList b.ram
+  → Twin known a b → Hush a.apu → Hush b.apu → allowed known a ≡ true
+  → let x = (nes_cycle_lines_fn a o i no_lines).0 in
+    let y = (nes_cycle_lines_fn b u j no_lines).0 in
+    Twin (after known a) x y × Hush x.apu × Hush y.apu
+unfolding nes_cycle_lines_fn
+twins known a b i j o u hi hj hla hlb hba hbb tw ha hb ok =
+  let pins = cpu_pins_fn a.cpu in
+  let a3 = and-true-parts _ _ ok in
+  let a2 = and-true-parts _ _ a3.0 in
+  let a1 = and-true-parts _ _ a2.0 in
+  let ha_idle : DmaIdle a.dma = dma-idle-ok a.dma a2.1 in
+  let hdma_eq : a.dma ≡ b.dma = ap (λ (n : Nes). n.dma) tw.0 in
+  let hb_idle : DmaIdle b.dma = subst DmaIdle hdma_eq ha_idle in
+  let hpins : cpu_pins_fn b.cpu ≡ pins = ap (λ (n : Nes). cpu_pins_fn n.cpu) (sym tw.0) in
+  let dsa : dma_step a.dma (runs_on a pins.write) a.apu.odd_cycle ≡ (a.dma, BusOwner.Cpu) =
+    dma-rests a.dma (runs_on a pins.write) a.apu.odd_cycle ha_idle in
+  let dsb : dma_step b.dma (runs_on b pins.write) b.apu.odd_cycle ≡ (b.dma, BusOwner.Cpu) =
+    dma-rests b.dma (runs_on b pins.write) b.apu.odd_cycle hb_idle in
+  let ba = body_with_dma a pins i o (a.dma, BusOwner.Cpu) in
+  let bb = body_with_dma b pins j u (b.dma, BusOwner.Cpu) in
+  let hba_body : nes_cycle_lines_body a pins pins.write i no_lines o ≡ ba =
+    ap (body_with_dma a pins i o) dsa in
+  let hbb_body : nes_cycle_lines_body b pins pins.write j no_lines u ≡ bb =
+    ap (body_with_dma b pins j u) dsb in
+  let res = body-cpu-twins known a b pins i j o u hi hj hla hlb hba hbb tw ha hb a1.0 a1.1 in
+  let hcpu : cpu_cycle ba.0.cpu ba.2 ba.3 ≡ cpu_cycle bb.0.cpu bb.2 bb.3 =
+    λ t. cpu_cycle (res.0.0 t).cpu (res.1 t) (res.2 t) in
+  let xa : (cycle_with pins a o i no_lines).0
+      ≡ record ba.0 {
+          cpu = cpu_cycle ba.0.cpu ba.2 ba.3;
+          counters = record {
+            master = (a.counters.master + cpu_div a.region) % 2 ^ 64;
+            cycles = (a.counters.cycles + 1) % 2 ^ 64;
+            frames = (a.counters.frames + ba.4) % 2 ^ 64;
+            vblanks = (a.counters.vblanks + ba.5) % 2 ^ 64;
+          };
+        } =
+    ap (λ (z : Nes × Output × ℕ × Lines × ℕ × ℕ). record z.0 {
+        cpu = cpu_cycle z.0.cpu z.2 z.3;
+        counters = record {
+          master = (a.counters.master + cpu_div a.region) % 2 ^ 64;
+          cycles = (a.counters.cycles + 1) % 2 ^ 64;
+          frames = (a.counters.frames + z.4) % 2 ^ 64;
+          vblanks = (a.counters.vblanks + z.5) % 2 ^ 64;
+        };
+      }) hba_body in
+  let yb : (cycle_with (cpu_pins_fn b.cpu) b u j no_lines).0
+      ≡ record bb.0 {
+          cpu = cpu_cycle bb.0.cpu bb.2 bb.3;
+          counters = record {
+            master = (b.counters.master + cpu_div b.region) % 2 ^ 64;
+            cycles = (b.counters.cycles + 1) % 2 ^ 64;
+            frames = (b.counters.frames + bb.4) % 2 ^ 64;
+            vblanks = (b.counters.vblanks + bb.5) % 2 ^ 64;
+          };
+        } =
+    ap (λ (p : Pins). (cycle_with p b u j no_lines).0) hpins
+    ∙ ap (λ (z : Nes × Output × ℕ × Lines × ℕ × ℕ). record z.0 {
+        cpu = cpu_cycle z.0.cpu z.2 z.3;
+        counters = record {
+          master = (b.counters.master + cpu_div b.region) % 2 ^ 64;
+          cycles = (b.counters.cycles + 1) % 2 ^ 64;
+          frames = (b.counters.frames + z.4) % 2 ^ 64;
+          vblanks = (b.counters.vblanks + z.5) % 2 ^ 64;
+        };
+      }) hbb_body in
+  let fin_rest :
+      rest_of (record ba.0 {
+        cpu = cpu_cycle ba.0.cpu ba.2 ba.3;
+        counters = record {
+          master = (a.counters.master + cpu_div a.region) % 2 ^ 64;
+          cycles = (a.counters.cycles + 1) % 2 ^ 64;
+          frames = (a.counters.frames + ba.4) % 2 ^ 64;
+          vblanks = (a.counters.vblanks + ba.5) % 2 ^ 64;
+        };
+      })
+      ≡ rest_of (record bb.0 {
+        cpu = cpu_cycle bb.0.cpu bb.2 bb.3;
+        counters = record {
+          master = (b.counters.master + cpu_div b.region) % 2 ^ 64;
+          cycles = (b.counters.cycles + 1) % 2 ^ 64;
+          frames = (b.counters.frames + bb.4) % 2 ^ 64;
+          vblanks = (b.counters.vblanks + bb.5) % 2 ^ 64;
+        };
+      }) =
+    λ t. record (res.0.0 t) { cpu = hcpu t } in
+  subst (λ (z : Nes × Nes). Twin (after known a) z.0 z.1 × Hush z.0.apu × Hush z.1.apu)
+    (λ t. (sym xa t, sym yb t)) ((fin_rest, res.0.1), res.3, res.4)
+
+-- ---- Preservation of RAM length and byte bounds ----
+
+read-ext-ram : (n : Nes) (addr : ℕ) → (read_external_spec n addr).0.ram ≡ n.ram
+read-ext-ram n addr =
+  elim (decode_external addr) as (λ t. (external-by t n addr).0.ram ≡ n.ram) [
+    Ram _ ↦ refl | PpuReg _ ↦ refl | OamDma ↦ refl | JoyPort _ ↦ refl
+    | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl | CartSpace _ ↦ refl
+  ]
+
+read-cpu-ram : (n : Nes) (addr : ℕ) (input : Input) → (read_cpu_spec n addr input).0.ram ≡ n.ram
+read-cpu-ram n addr input =
+  elim (decode_cpu_read addr) as (λ t. (read-by t n addr input.pads).0.ram ≡ n.ram) [
+    Ram _ ↦ refl | PpuReg _ ↦ refl | OamDma ↦ refl | JoyPort _ ↦ refl
+    | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl | CartSpace _ ↦ refl
+  ]
+
+dma-read-ram :
+  (status port is_dmc : Bool) (a : ℕ) (pads : List ℕ) (re : Nes × ℕ)
+  → (dma-read status port is_dmc a pads re).0.ram ≡ re.0.ram
+dma-read-ram true _ true _ _ _ = refl
+dma-read-ram true _ false _ _ _ = refl
+dma-read-ram false true _ _ _ _ = refl
+dma-read-ram false false _ _ _ _ = refl
+
+dma-lines-ram :
+  (n : Nes) (a addr : ℕ) (input : Input) (is_dmc : Bool) (lines : Wires)
+  → (read_dma_bus_lines n a addr input is_dmc lines).0.ram ≡ n.ram
+dma-lines-ram n a addr input is_dmc _ =
+  let apu_active = leb 16384 addr && leb addr 16415 in
+  let reg = bit_and a 31 in
+  dma-read-ram (apu_active && eqb reg 21) (apu_active && (eqb reg 22 || eqb reg 23)) is_dmc a
+    input.pads (read_external_spec n a)
+  ∙ read-ext-ram n a
+
+write-ram-length :
+  (n : Nes) (addr byte : ℕ) (input : Input) → length (write_spec n addr byte input).ram ≡ length n.ram
+write-ram-length n addr byte _ =
+  elim (decode_cpu_write addr) as (λ t. length (write-by t n addr byte).ram ≡ length n.ram) [
+    Ram _ ↦ length-set n.ram (addr % 2048) byte
+    | PpuReg _ ↦ refl | OamDma ↦ refl | JoyPort _ ↦ refl
+    | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl | CartSpace _ ↦ refl
+  ]
+
+write-ram-bytes :
+  (n : Nes) (addr byte : ℕ) (input : Input)
+  → ByteList n.ram → byte < 256 → ByteList (write_spec n addr byte input).ram
+write-ram-bytes n addr byte _ hbl hb =
+  elim (decode_cpu_write addr) as (λ t. ByteList (write-by t n addr byte).ram) [
+    Ram _ ↦ byte_list_set n.ram (addr % 2048) byte hbl hb
+    | PpuReg _ ↦ hbl | OamDma ↦ hbl | JoyPort _ ↦ hbl
+    | ApuStatus ↦ hbl | ApuReg _ ↦ hbl | OpenBus ↦ hbl | CartSpace _ ↦ hbl
+  ]
+
+access-ram-length :
+  (n : Nes) (owner : BusOwner) (addr byte : ℕ) (write : Bool) (input : Input) (lines : Wires)
+  → length (perform_bus_access_lines_spec n owner addr byte write input lines).0.ram ≡ length n.ram
+access-ram-length n BusOwner.Cpu addr byte true input lines =
+  write-ram-length n (wired_register addr lines.ppu) byte input
+access-ram-length n BusOwner.Cpu addr _ false input _ = ap length (read-cpu-ram n addr input)
+access-ram-length n BusOwner.HaltRepeat addr _ _ input _ = ap length (read-cpu-ram n addr input)
+access-ram-length n (BusOwner.OamRead a) addr _ _ input lines =
+  ap length (dma-lines-ram n a addr input false lines)
+access-ram-length _ (BusOwner.OamWrite _) _ _ _ _ _ = refl
+access-ram-length n (BusOwner.DmcRead a) addr _ _ input lines =
+  ap length (dma-lines-ram n a addr input true lines)
+
+access-ram-bytes :
+  (n : Nes) (owner : BusOwner) (addr byte : ℕ) (write : Bool) (input : Input) (lines : Wires)
+  → ByteList n.ram → byte < 256
+  → ByteList (perform_bus_access_lines_spec n owner addr byte write input lines).0.ram
+access-ram-bytes n BusOwner.Cpu addr byte true input lines hbl hb =
+  write-ram-bytes n (wired_register addr lines.ppu) byte input hbl hb
+access-ram-bytes n BusOwner.Cpu addr _ false input _ hbl _ =
+  subst ByteList (sym (read-cpu-ram n addr input)) hbl
+access-ram-bytes n BusOwner.HaltRepeat addr _ _ input _ hbl _ =
+  subst ByteList (sym (read-cpu-ram n addr input)) hbl
+access-ram-bytes n (BusOwner.OamRead a) addr _ _ input lines hbl _ =
+  subst ByteList (sym (dma-lines-ram n a addr input false lines)) hbl
+access-ram-bytes _ (BusOwner.OamWrite _) _ _ _ _ _ hbl _ = hbl
+access-ram-bytes n (BusOwner.DmcRead a) addr _ _ input lines hbl _ =
+  subst ByteList (sym (dma-lines-ram n a addr input true lines)) hbl
+
+update-by-ram :
+  (before now : Option ℕ) (late off last empty again : Bool) (n : Nes)
+  → (update-by before now late off last empty again n).ram ≡ n.ram
+update-by-ram None (Some _) true _ _ _ _ _ = refl
+update-by-ram None (Some _) false _ _ _ _ _ = refl
+update-by-ram None None _ true true _ _ _ = refl
+update-by-ram None None _ true false _ _ _ = refl
+update-by-ram None None _ false _ true _ _ = refl
+update-by-ram None None _ false _ false _ _ = refl
+update-by-ram (Some _) (Some _) _ _ _ _ true _ = refl
+update-by-ram (Some _) (Some _) _ _ _ _ false _ = refl
+update-by-ram (Some _) None _ _ _ _ true _ = refl
+update-by-ram (Some _) None _ _ _ _ false _ = refl
+
+update-ram :
+  (n : Nes) (before : Option ℕ) (full : Bool) (bits : ℕ)
+  → (update_dmc_after_apu_spec n before full bits).ram ≡ n.ram
+update-ram n before full bits =
+  let empty = full && opt_is_none n.apu.dmc.sample_buffer in
+  let reloaded = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+  update-by-ram before (apu_dmc_request n.apu)
+    (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+    (empty && not (eqb n.dma.dmc_disable_delay 0))
+    (eqb n.dma.dmc_disable_delay 1)
+    empty
+    (reloaded && not n.dma.unexpected_dmc_reload)
+    n
+
+rest-ram :
+  (old : Nes) (pins : Pins) (input : Input) (lines : Wires) (o1 : Output) (r2 : Nes × ℕ)
+  → (nes_cycle_rest old pins input lines o1 r2).0.ram ≡ r2.0.ram
+rest-ram old pins input lines o1 r2 =
+  let t = timing_spec old.region in
+  let owner = (dma_step old.dma (runs_on old pins.write) old.apu.odd_cycle).1 in
+  let status = is_ppu_status_read_spec owner pins.write pins.addr in
+  let at = access_instant old pins lines in
+  let r3 = sample_ppu t status at r2.0 o1 in
+  let again = takes_again t owner pins.write pins.addr r2.0 in
+  let r4 : Nes × ℕ = settle_read_lines lines.ppu r3.0 owner r2.1 status again in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let m6 = record n6 {
+    ports = ports_end n6.ports lines.gated n6.apu.odd_cycle input.pads;
+    apu = apu_clock n6.apu;
+  } in
+  update-ram m6 (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining
+  ∙ (settle-keeps-ram-apu lines.ppu r3.0 owner r2.1 status again).0
+
+-- Every cycle preserves the length of internal RAM (2048 bytes).
+pub cycle_ram_length :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → length (nes_cycle_lines_fn n out input lines).0.ram ≡ length n.ram
+unfolding nes_cycle_lines_fn
+cycle_ram_length n out input lines =
+  let pins = cpu_pins_fn n.cpu in
+  let ds = dma_step n.dma (runs_on n pins.write) n.apu.odd_cycle in
+  let at = access_instant n pins lines in
+  let r1 = run_ppu_spec (record n { dma = ds.0 }) at out in
+  let r2 = perform_bus_access_lines_spec r1.0 ds.1 pins.addr pins.«data» pins.write input lines in
+  ap length (rest-ram n pins input lines r1.1 r2)
+  ∙ access-ram-length r1.0 ds.1 pins.addr pins.«data» pins.write input lines
+
+-- Every cycle whose CPU data pin is a byte (< 256) preserves `ByteList` on internal RAM.
+pub cycle_ram_bytes :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → ByteList n.ram → (cpu_pins_fn n.cpu).«data» < 256
+  → ByteList (nes_cycle_lines_fn n out input lines).0.ram
+unfolding nes_cycle_lines_fn
+cycle_ram_bytes n out input lines hbl hdata =
+  let pins = cpu_pins_fn n.cpu in
+  let ds = dma_step n.dma (runs_on n pins.write) n.apu.odd_cycle in
+  let at = access_instant n pins lines in
+  let r1 = run_ppu_spec (record n { dma = ds.0 }) at out in
+  let r2 = perform_bus_access_lines_spec r1.0 ds.1 pins.addr pins.«data» pins.write input lines in
+  subst ByteList (sym (rest-ram n pins input lines r1.1 r2))
+    (access-ram-bytes r1.0 ds.1 pins.addr pins.«data» pins.write input lines hbl hdata)
+
+-- The same when the CPU's core is byte-valid (`Rattle.cpu.specs.Range.CoreByteValid`).
+pub cycle_ram_bytes_core :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → ByteList n.ram → CoreByteValid (abs_cpu n.cpu)
+  → ByteList (nes_cycle_lines_fn n out input lines).0.ram
+cycle_ram_bytes_core n out input lines hbl hcore =
+  cycle_ram_bytes n out input lines hbl (core_pins_data_exact_lt (abs_cpu n.cpu) hcore)
+
+
+-- ============================================================================
+-- Part 2: unknown bits in MMC1 cartridge work RAM (`cart.prg_ram`, 8192 bytes)
+-- ============================================================================
+
+-- ---- Part 2 definitions ----
+
+-- `c` with a fixed empty `prg_ram`, keeping ROM, board, CHR RAM and VRAM.
+abbrev pub rest_cart : Cart → Cart
+rest_cart c = record c { prg_ram = [] }
+
+-- `n` with fixed `ram`, `cart.prg_ram`, `apu`, `ports`, `counters`, and `keyed n.ppu`.
+abbrev pub rest_work : Nes → Nes
+rest_work n = record (rest_of n) { cart = rest_cart n.cart }
+
+-- Agreement of two 8 KiB cartridge work RAM buffers on the bits named by `known_work`.
+-- https://www.nesdev.org/wiki/MMC1
+abbrev pub WorkTwin : (ℕ → ℕ) → List ℕ → List ℕ → Type 0
+WorkTwin known_work r s =
+  (i : ℕ) → i < 8192
+  → bit_and (get_or r i 0) (known_work i) ≡ bit_and (get_or s i 0) (known_work i)
+
+-- Two consoles that differ only in unknown internal RAM bits, unknown 8 KiB cartridge work RAM
+-- bits, their APU/ports/counters, and unkeyed PPU fields.
+abbrev pub TwinWork : (ℕ → ℕ) → (ℕ → ℕ) → Nes → Nes → Type 0
+TwinWork known known_work a b =
+  (rest_work a ≡ rest_work b)
+  × RamTwin known a.ram b.ram
+  × WorkTwin known_work a.cart.prg_ram b.cart.prg_ram
+
+-- The cartridge uses mapper 1 (`Board::Mmc1`).
+-- https://www.nesdev.org/wiki/MMC1
+abbrev pub Mmc1Cart : Cart → Type 0
+Mmc1Cart c = (m : Mmc1) × (c.board ≡ Board.Mmc1 m)
+
+-- Whether the cycle is safe with `known` (internal RAM) and `known_work` (8 KiB work RAM):
+-- `allowed known n` holds, and any read at $6000-$7FFF hits a fully known byte (255).
+-- https://www.nesdev.org/wiki/MMC1
+abbrev pub allowed_work : (ℕ → ℕ) → (ℕ → ℕ) → Nes → Bool
+allowed_work known known_work n =
+  let pins = cpu_pins_fn n.cpu in
+  let work_ok =
+    cond (not pins.write && leb 24576 pins.addr && ltb pins.addr 32768)
+      (eqb (known_work (pins.addr - 24576)) 255)
+      true in
+  allowed known n && work_ok
+
+-- Empty video buffer used when stepping the PPU to determine the cartridge state at bus access.
+abbrev pub empty_video : Video
+empty_video = record { pixels = []; frames = 0 }
+
+-- The cartridge at the instant of the CPU's bus access in this cycle (independent of video).
+-- On SNROM in 4 KiB CHR mode, PPU dots before the access can toggle A12 and change whether
+-- $6000-$7FFF is enabled; evaluating the cartridge at the access instant tracks that exactly.
+-- https://www.nesdev.org/wiki/MMC1#SNROM
+abbrev pub cart_at_access : Nes → Cart
+cart_at_access n =
+  let pins = cpu_pins_fn n.cpu in
+  let t = timing_spec n.region in
+  let at = access_at t BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu) in
+  (run_ppu_loop_spec n.ppu n.cart empty_video n.clock.ppu_wait (ppu_div n.region) at 5).1
+
+-- Whether an MMC1 cartridge lets a write to $6000-$7FFF through to `prg_ram`.
+-- https://www.nesdev.org/wiki/MMC1#PRG_bank_(internal,_$E000-$FFFF)
+-- https://www.nesdev.org/wiki/MMC1#SNROM
+abbrev pub mmc1_writes_work : Cart → Bool
+mmc1_writes_work c =
+  elim c.board [
+    Board.Mmc1 b ↦
+      mmc1_prg_ram_enabled_for b (cart_is_snrom c) (eqb c.rom.header.mapper 155)
+      && not (eqb (length c.prg_ram) 0)
+    | _ ↦ false
+  ]
+
+-- Known work RAM mask after an access with direction `write`, write-enable `writable` and `addr`.
+abbrev pub after_work_mask : (ℕ → ℕ) → (write writable : Bool) → (addr : ℕ) → (ℕ → ℕ)
+after_work_mask known_work write writable addr =
+  cond (write && leb 24576 addr && ltb addr 32768 && writable)
+    (λ i. cond (eqb i (addr - 24576)) 255 (known_work i))
+    known_work
+
+-- Known work RAM mask after one cycle of `n`: 255 at `addr - 24576` on a write to $6000-$7FFF
+-- if the MMC1 board lets the write through at the access instant.
+-- https://www.nesdev.org/wiki/MMC1
+abbrev pub after_work : (ℕ → ℕ) → Nes → (ℕ → ℕ)
+after_work known_work n =
+  let pins = cpu_pins_fn n.cpu in
+  after_work_mask known_work pins.write (mmc1_writes_work (cart_at_access n)) pins.addr
+
+-- ---- MMC1 cartridge `LooksAlike` and PPU register/dot congruence ----
+
+two-cond-w :
+  (r : Cart → Cart → Type 0) (b : Bool) (x1 y1 x2 y2 : Ppu × Cart)
+  → Two r x1 y1 → Two r x2 y2 → Two r (cond b x1 x2) (cond b y1 y2)
+two-cond-w _ true _ _ _ _ h _ = h
+two-cond-w _ false _ _ _ _ _ h = h
+
+three-cond-w :
+  {A : Type 0} (r : Cart → Cart → Type 0) (b : Bool) (x1 y1 x2 y2 : Ppu × Cart × A)
+  → Three r x1 y1 → Three r x2 y2 → Three r (cond b x1 x2) (cond b y1 y2)
+three-cond-w _ true _ _ _ _ h _ = h
+three-cond-w _ false _ _ _ _ _ h = h
+
+-- PPU writes to an MMC1 cartridge never read or modify `prg_ram` and keep `Board.Mmc1`.
+mmc1-ppu-write-base :
+  (c : Cart) (m : Mmc1) (a byte : ℕ)
+  → let k = record c { board = Board.Mmc1 m } in
+    let w = cart_ppu_write_cart k a byte in
+    (rest_cart w ≡ cart_ppu_write_cart (rest_cart k) a byte)
+    × (w.prg_ram ≡ k.prg_ram)
+    × (w.board ≡ Board.Mmc1 (mmc1_ppu_addr m (bit_and a 16383)))
+mmc1-ppu-write-base c m a byte =
+  let masked = bit_and a 16383 in
+  let four : Bool =
+    elim c.rom.header.mirroring [
+      Mirroring.FourScreen ↦ leb 4096 (length c.vram)
+      | _ ↦ false
+    ] in
+  elim_bool (ltb masked 8192)
+    (λ low. rw low (refl, refl, refl))
+    (λ nlow.
+      elim_bool four
+        (λ ft. rw (nlow, ft) (refl, refl, refl))
+        (λ ff. rw (nlow, ff) (refl, refl, refl)))
+
+mmc1-ppu-write :
+  (c : Cart) (m : Mmc1) (a byte : ℕ) → c.board ≡ Board.Mmc1 m
+  → let w = cart_ppu_write_cart c a byte in
+    (rest_cart w ≡ cart_ppu_write_cart (rest_cart c) a byte)
+    × (w.prg_ram ≡ c.prg_ram)
+    × (w.board ≡ Board.Mmc1 (mmc1_ppu_addr m (bit_and a 16383)))
+mmc1-ppu-write c m a byte hm =
+  let eq : record c { board = Board.Mmc1 m } ≡ c = λ t. record c { board = sym hm t } in
+  subst (λ (k : Cart).
+      let w = cart_ppu_write_cart k a byte in
+      (rest_cart w ≡ cart_ppu_write_cart (rest_cart k) a byte)
+      × (w.prg_ram ≡ k.prg_ram)
+      × (w.board ≡ Board.Mmc1 (mmc1_ppu_addr m (bit_and a 16383))))
+    eq (mmc1-ppu-write-base c m a byte)
+
+-- Two MMC1 cartridges agreeing outside `prg_ram`, with fixed work RAM images `pa` and `pb`.
+abbrev SameWork : List ℕ → List ℕ → Cart → Cart → Type 0
+SameWork pa pb c d =
+  (rest_cart c ≡ rest_cart d)
+  × (c.prg_ram ≡ pa)
+  × (d.prg_ram ≡ pb)
+  × Mmc1Cart c
+
+work-alike : (pa pb : List ℕ) → LooksAlike (SameWork pa pb)
+work-alike pa pb =
+  ( λ c d a h.
+      ( ap (λ (k : Cart). cart_ppu_addr k a) h.0
+      , h.1
+      , h.2
+      , ( mmc1_ppu_addr h.3.0 a
+        , ap (λ (b : Board). (cart_ppu_addr (record c { board = b }) a).board) h.3.1 ) )
+  , λ c d a h.
+      ( ap (λ (k : Cart). cart_ppu_read_state k a) h.0
+      , h.1
+      , h.2
+      , ( mmc1_ppu_addr h.3.0 a
+        , ap (λ (b : Board). (cart_ppu_read_state (record c { board = b }) a).board) h.3.1 ) )
+  , λ c d a byte h.
+      let m = h.3.0 in
+      let pc = mmc1-ppu-write c m a byte h.3.1 in
+      let hm_d : d.board ≡ Board.Mmc1 m = ap (λ (k : Cart). k.board) (sym h.0) ∙ h.3.1 in
+      let pd = mmc1-ppu-write d m a byte hm_d in
+      ( pc.0 ∙ ap (λ (k : Cart). cart_ppu_write_cart k a byte) h.0 ∙ sym pd.0
+      , pc.1 ∙ h.1
+      , pd.1 ∙ h.2
+      , (mmc1_ppu_addr m (bit_and a 16383), pc.2) )
+  , λ c d a ciram h. ap (λ (k : Cart). cart_ppu_read_val k a ciram) h.0
+  , λ c d a byte ciram h. ap (λ (k : Cart). cart_ppu_write_ciram k a byte ciram) h.0 )
+
+-- Single-cartridge `LooksAlike` witness for preserving `Mmc1Cart` and `prg_ram` across PPU steps.
+abbrev KeepsPrgRam : List ℕ → Cart → Cart → Type 0
+KeepsPrgRam p c d = (c ≡ d) × (c.prg_ram ≡ p) × Mmc1Cart c
+
+keeps-alike : (p : List ℕ) → LooksAlike (KeepsPrgRam p)
+keeps-alike p =
+  ( λ c d a h.
+      ( ap (λ (k : Cart). cart_ppu_addr k a) h.0
+      , h.1
+      , ( mmc1_ppu_addr h.2.0 a
+        , ap (λ (b : Board). (cart_ppu_addr (record c { board = b }) a).board) h.2.1 ) )
+  , λ c d a h.
+      ( ap (λ (k : Cart). cart_ppu_read_state k a) h.0
+      , h.1
+      , ( mmc1_ppu_addr h.2.0 a
+        , ap (λ (b : Board). (cart_ppu_read_state (record c { board = b }) a).board) h.2.1 ) )
+  , λ c d a byte h.
+      let pc = mmc1-ppu-write c h.2.0 a byte h.2.1 in
+      ( ap (λ (k : Cart). cart_ppu_write_cart k a byte) h.0
+      , pc.1 ∙ h.1
+      , (mmc1_ppu_addr h.2.0 (bit_and a 16383), pc.2) )
+  , λ c d a ciram h. ap (λ (k : Cart). cart_ppu_read_val k a ciram) h.0
+  , λ c d a byte ciram h. ap (λ (k : Cart). cart_ppu_write_ciram k a byte ciram) h.0 )
+
+abbrev AlikeDots :
+    (Cart → Cart → Type 0) → (Ppu × Cart × Video × ℕ) → (Ppu × Cart × Video × ℕ) → Type 0
+AlikeDots r x y = (x.0 ≡ y.0) × r x.1 y.1 × (x.2 ≡ y.2) × (x.3 ≡ y.3)
+
+dots-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r
+  → (fuel step until : ℕ) (p : Ppu) (v : Video) (w : ℕ) (c d : Cart) → r c d
+  → AlikeDots r (run_ppu_loop_spec p c v w step until fuel)
+      (run_ppu_loop_spec p d v w step until fuel)
+dots-alike _ _ zero _ _ _ _ _ _ _ hr = (refl, hr, refl, refl)
+dots-alike r h (suc f) step until p v w c d hr =
+  elim_bool (leb w until)
+    (λ hb.
+      let tc = ppu_tick p c v in
+      let td = ppu_tick p d v in
+      let t : Three r tc td = tick-alike r h p v c d hr in
+      let rest = dots-alike r h f step until tc.0 tc.2 (w + step) tc.1 td.1 t.1 in
+      let moved : AlikeDots r
+          (run_ppu_loop_spec tc.0 tc.1 tc.2 (w + step) step until f)
+          (run_ppu_loop_spec td.0 td.1 td.2 (w + step) step until f) =
+        subst (λ (z : Ppu × Video). AlikeDots r
+            (run_ppu_loop_spec tc.0 tc.1 tc.2 (w + step) step until f)
+            (run_ppu_loop_spec z.0 td.1 z.1 (w + step) step until f))
+          (λ i. (t.0 i, t.2 i)) rest in
+      rw hb moved)
+    (λ hb. rw hb (refl, hr, refl, refl))
+
+-- PPU register reads and writes respect `LooksAlike`.
+
+last-dot-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d
+  → Two r (bg_store_in_last_dot p c) (bg_store_in_last_dot p d)
+unfolding bg_last_dot_body
+last-dot-alike r h p c d hr =
+  let at = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let m_eq = h.4 c d at p.addr_latch p.ciram hr in
+  let c1 = cart_ppu_write_cart c at p.addr_latch in
+  let d1 = cart_ppu_write_cart d at p.addr_latch in
+  let h1 = h.2 c d at p.addr_latch hr in
+  let b_eq : cart_ppu_read_val c1 at (cart_ppu_write_ciram c at p.addr_latch p.ciram)
+      ≡ cart_ppu_read_val d1 at (cart_ppu_write_ciram d at p.addr_latch p.ciram) =
+    h.3 c1 d1 at (cart_ppu_write_ciram c at p.addr_latch p.ciram) h1
+    ∙ ap (cart_ppu_read_val d1 at) m_eq in
+  let body : Two r (bg_last_dot_body p c) (bg_last_dot_body p d) =
+    two-cond-w r (eqb (bit_and p.dot 1) 1) _ _ _ _
+      ((λ i. bg_keep_instead (record p { ciram = m_eq i; bus_data = b_eq i })
+          (p.dot - 1) (b_eq i)),
+       h.1 c1 d1 (bit_and at 16383) h1)
+      ((λ i. record p { ciram = m_eq i }), h1) in
+  (ap (bus_only p) body.0, body.1)
+
+begin-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (wait : ℕ) (m : Moment) (c d : Cart)
+  → r c d → Two r (reg_begin_access p wait m c) (reg_begin_access p wait m d)
+unfolding reg_begin_body
+begin-alike r h p wait m c d hr =
+  let first = p.ppudata_read_pending in
+  let same = cond (ltb 6 first) (ltb 6 wait) (not (ltb 6 wait)) in
+  let sooner = record p { ppudata_read_pending = first - 1 } in
+  let sl = last-dot-alike r h sooner c d hr in
+  let mid = two-cond-w r (eqb first 8 && ppu_is_rendering p) _ _ _ _ sl (refl, hr) in
+  let body : Two r (reg_begin_body p wait m c) (reg_begin_body p wait m d) =
+    two-cond-w r (eqb first 0) _ _ _ _ (refl, hr)
+      (two-cond-w r (same && loses_second m) _ _ _ _ (refl, hr)
+        (two-cond-w r (same && not (access_lands p)) _ _ _ _
+          (ap (λ (q : Ppu). record q { bg = record q.bg { next_access = wait } }) mid.0, mid.1)
+          (refl, hr))) in
+  (ap (λ (q : Ppu). record p {
+     ciram = q.ciram; bus_data = q.bus_data;
+     ppudata_read_pending = q.ppudata_read_pending; bg = q.bg;
+   }) body.0, body.1)
+
+read-data-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (m : Moment) (c d : Cart)
+  → r c d → Three r (reg_read_data p m c) (reg_read_data p m d)
+unfolding reg_read_data_body
+read-data-alike r h p m c d hr =
+  let shown = reg_port_at p m.missed in
+  let taken = reg_port_at p (m.missed + 1) in
+  let kept = reg_port_at p (cond (ltb m.missed m.starts) m.starts m.missed + 1) in
+  let buffer = reg_is_buffer shown || reg_is_buffer taken in
+  let high = bit_and (cond buffer p.read_buffer p.io_latch) 192 in
+  let b = begin-alike r h p (access_wait m) m c d hr in
+  let make : Ppu → Ppu = λ q.
+    let follows = eqb m.missed 0 && ltb 0 m.starts && eqb q.ppudata_read_pending 1
+      && reg_is_buffer kept in
+    let q1 = record (reg_refresh_latch q (reg_port_byte p kept high)
+      (cond (buffer || reg_is_buffer kept) 255 63)) {
+        latch_follows = cond follows 4 p.latch_follows;
+      } in
+    record (data_only p q1) { latch_follows = q1.latch_follows } in
+  (ap make b.0, b.1, refl)
+
+write-data-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (byte : ℕ) (m : Moment) (c d : Cart)
+  → r c d → Two r (reg_write_data p byte m c) (reg_write_data p byte m d)
+unfolding reg_write_data_body
+write-data-alike r h p byte m c d hr =
+  let addr = bit_and p.v 16383 in
+  let low = p.addr_latch in
+  let at = bit_or (bit_and addr 16128) low in
+  let wait = 6 + access_wait m in
+  let pc = record p { ciram = cart_ppu_write_ciram c at low p.ciram; addr_latch = byte } in
+  let pd = record p { ciram = cart_ppu_write_ciram d at low p.ciram; addr_latch = byte } in
+  let peq : pc ≡ pd =
+    ap (λ mem. record p { ciram = mem; addr_latch = byte }) (h.4 c d at low p.ciram hr) in
+  let cc = cart_ppu_write_cart c at low in
+  let dc = cart_ppu_write_cart d at low in
+  let b1 : Two r (reg_begin_access pc wait m cc) (reg_begin_access pd wait m dc) =
+    subst (λ q. Two r (reg_begin_access pc wait m cc) (reg_begin_access q wait m dc)) peq
+      (begin-alike r h pc wait m cc dc (h.2 c d at low hr)) in
+  let body : Two r (reg_write_data_body p byte m c) (reg_write_data_body p byte m d) =
+    two-cond-w r (leb 7 p.ppudata_read_pending && ltb addr 16128 && not (ppu_is_rendering p))
+      _ _ _ _ b1 (begin-alike r h p wait m c d hr) in
+  (ap (data_only p) body.0, body.1)
+
+read-after-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (before : Option ℕ) (p : Ppu) (reg : ℕ) (m : Moment)
+  (c d : Cart) → r c d
+  → Three r (reg_read_after before p reg m c) (reg_read_after before p reg m d)
+read-after-alike r h before p reg m c d hr =
+  let q = reg_unstored before p m in
+  let r0 = bit_and reg 7 in
+  let rr : Three r (reg_read q reg m c) (reg_read q reg m d) =
+    three-cond-w r (eqb r0 2) _ _ _ _ (refl, hr, refl)
+      (three-cond-w r (eqb r0 4 && q.memories_readable) _ _ _ _ (refl, hr, refl)
+        (three-cond-w r (eqb r0 7) _ _ _ _ (read-data-alike r h q m c d hr) (refl, hr, refl))) in
+  (ap (reg_store_late before (reg_left before p reg m)) rr.0, rr.1, rr.2)
+
+write-with-bus-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (reg byte prev : ℕ) (m : Moment)
+  (c d : Cart) → r c d
+  → Two r (reg_write_with_bus p reg byte prev m c) (reg_write_with_bus p reg byte prev m d)
+write-with-bus-alike r h p reg byte prev m c d hr =
+  let p1 = reg_refresh_latch p byte 255 in
+  let r0 = bit_and reg 7 in
+  two-cond-w r (eqb r0 0) _ _ _ _ (refl, hr)
+    (two-cond-w r (eqb r0 1) _ _ _ _ (refl, hr)
+      (two-cond-w r (eqb r0 3) _ _ _ _ (refl, hr)
+        (two-cond-w r (eqb r0 4) _ _ _ _ (refl, hr)
+          (two-cond-w r (eqb r0 5) _ _ _ _ (refl, hr)
+            (two-cond-w r (eqb r0 6) _ _ _ _ (refl, hr)
+              (two-cond-w r (eqb r0 7) _ _ _ _ (write-data-alike r h p1 byte m c d hr)
+                (refl, hr)))))))
+
+write-after-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (before : Option ℕ) (p : Ppu) (reg byte prev : ℕ)
+  (m : Moment) (c d : Cart) → r c d
+  → Two r (reg_write_after before p reg byte prev m c)
+      (reg_write_after before p reg byte prev m d)
+write-after-alike r h before p reg byte prev m c d hr =
+  write-with-bus-alike r h (reg_store_late before byte (reg_take_back before p)) reg byte prev m c d hr
+
+-- ---- PPU dot stepping for `rest_work` ----
+
+same-run-work :
+  (until : ℕ) (a b : Nes) (o u : Output)
+  → rest_work a ≡ rest_work b → Mmc1Cart a.cart
+  → let r1a = run_ppu_spec a until o in
+    let r1b = run_ppu_spec b until u in
+    (rest_work r1a.0 ≡ rest_work r1b.0)
+    × (r1a.0.cart.prg_ram ≡ a.cart.prg_ram)
+    × (r1b.0.cart.prg_ram ≡ b.cart.prg_ram)
+    × Mmc1Cart r1a.0.cart
+same-run-work until a b o u e hm =
+  let la = run_ppu_loop_spec a.ppu a.cart o.video a.clock.ppu_wait (ppu_div a.region) until 5 in
+  let lae = run_ppu_loop_spec a.ppu a.cart empty_video a.clock.ppu_wait (ppu_div a.region) until 5 in
+  let lak =
+    run_ppu_loop_spec (keyed a.ppu) a.cart empty_video a.clock.ppu_wait (ppu_div a.region) until 5 in
+  let lb = run_ppu_loop_spec b.ppu b.cart u.video b.clock.ppu_wait (ppu_div b.region) until 5 in
+  let lbe = run_ppu_loop_spec b.ppu b.cart empty_video b.clock.ppu_wait (ppu_div b.region) until 5 in
+  let lbk =
+    run_ppu_loop_spec (keyed b.ppu) b.cart empty_video b.clock.ppu_wait (ppu_div b.region) until 5 in
+  let lbk0 =
+    run_ppu_loop_spec (keyed a.ppu) b.cart empty_video a.clock.ppu_wait (ppu_div a.region) until 5 in
+  let ua = dots-unread 5 a.ppu a.cart o.video empty_video a.clock.ppu_wait (ppu_div a.region) until in
+  let ka = dots-keyed 5 a.ppu a.cart empty_video a.clock.ppu_wait (ppu_div a.region) until in
+  let ub = dots-unread 5 b.ppu b.cart u.video empty_video b.clock.ppu_wait (ppu_div b.region) until in
+  let kb = dots-keyed 5 b.ppu b.cart empty_video b.clock.ppu_wait (ppu_div b.region) until in
+  let pa_eq : keyed la.0 ≡ keyed lak.0 =
+    ap (λ (z : Ppu × Cart × ℕ). keyed z.0) ua
+    ∙ sym (ap (λ (z : Ppu × Cart × Video × ℕ). z.0) ka) in
+  let ca_eq : la.1 ≡ lak.1 =
+    ap (λ (z : Ppu × Cart × ℕ). z.1) ua ∙ sym (ap (λ (z : Ppu × Cart × Video × ℕ). z.1) ka) in
+  let wa_eq : la.3 ≡ lak.3 =
+    ap (λ (z : Ppu × Cart × ℕ). z.2) ua ∙ sym (ap (λ (z : Ppu × Cart × Video × ℕ). z.3) ka) in
+  let pb_eq : keyed lb.0 ≡ keyed lbk.0 =
+    ap (λ (z : Ppu × Cart × ℕ). keyed z.0) ub
+    ∙ sym (ap (λ (z : Ppu × Cart × Video × ℕ). z.0) kb) in
+  let cb_eq : lb.1 ≡ lbk.1 =
+    ap (λ (z : Ppu × Cart × ℕ). z.1) ub ∙ sym (ap (λ (z : Ppu × Cart × Video × ℕ). z.1) kb) in
+  let wb_eq : lb.3 ≡ lbk.3 =
+    ap (λ (z : Ppu × Cart × ℕ). z.2) ub ∙ sym (ap (λ (z : Ppu × Cart × Video × ℕ). z.3) kb) in
+  let sw0 : SameWork a.cart.prg_ram b.cart.prg_ram a.cart b.cart =
+    (ap (λ (n : Nes). n.cart) e, refl, refl, hm) in
+  let al = dots-alike (SameWork a.cart.prg_ram b.cart.prg_ram)
+    (work-alike a.cart.prg_ram b.cart.prg_ram) 5 (ppu_div a.region) until
+    (keyed a.ppu) empty_video a.clock.ppu_wait a.cart b.cart sw0 in
+  let lbk_eq : lbk0 ≡ lbk =
+    ap (λ (n : Nes). run_ppu_loop_spec n.ppu b.cart empty_video
+        n.clock.ppu_wait (ppu_div n.region) until 5) e in
+  let ppu_eq : keyed la.0 ≡ keyed lb.0 =
+    pa_eq ∙ ap keyed (al.0 ∙ ap (λ (z : Ppu × Cart × Video × ℕ). z.0) lbk_eq) ∙ sym pb_eq in
+  let cart_eq : rest_cart la.1 ≡ rest_cart lb.1 =
+    ap rest_cart ca_eq ∙ al.1.0 ∙ ap (λ (z : Ppu × Cart × Video × ℕ). rest_cart z.1) lbk_eq
+    ∙ sym (ap rest_cart cb_eq) in
+  let wait_eq : la.3 ≡ lb.3 =
+    wa_eq ∙ al.3 ∙ ap (λ (z : Ppu × Cart × Video × ℕ). z.3) lbk_eq ∙ sym wb_eq in
+  let pa_keep : la.1.prg_ram ≡ a.cart.prg_ram = ap (λ (c : Cart). c.prg_ram) ca_eq ∙ al.1.1 in
+  let pb_keep : lb.1.prg_ram ≡ b.cart.prg_ram =
+    ap (λ (c : Cart). c.prg_ram) cb_eq
+    ∙ sym (ap (λ (z : Ppu × Cart × Video × ℕ). z.1.prg_ram) lbk_eq) ∙ al.1.2 in
+  let hm_a : Mmc1Cart la.1 = subst Mmc1Cart (sym ca_eq) al.1.3 in
+  let rest_eq : rest_work (run_ppu_spec a until o).0 ≡ rest_work (run_ppu_spec b until u).0 =
+    λ t. record (e t) {
+      ppu = ppu_eq t;
+      cart = cart_eq t;
+      clock = record (e t).clock { ppu_wait = wait_eq t };
+    } in
+  (rest_eq, pa_keep, pb_keep, hm_a)
+
+same-sample-work :
+  (t : Timing) (status : Bool) (at : ℕ) (a b : Nes) (o u : Output)
+  → rest_work a ≡ rest_work b → Mmc1Cart a.cart
+  → let r3a = sample_ppu t status at a o in
+    let r3b = sample_ppu t status at b u in
+    (rest_work r3a.0 ≡ rest_work r3b.0)
+    × (r3a.0.cart.prg_ram ≡ a.cart.prg_ram)
+    × (r3b.0.cart.prg_ram ≡ b.cart.prg_ram)
+    × Mmc1Cart r3a.0.cart
+same-sample-work t status at a b o u e hm =
+  let ma = lines_moment t status (ppu_vblank_ends_next a.ppu) at in
+  let mb = lines_moment t status (ppu_vblank_ends_next b.ppu) at in
+  let hm_m : ma ≡ mb = ap (λ (n : Nes). lines_moment t status (ppu_vblank_ends_next n.ppu) at) e in
+  let sr = same-run-work ma a b o u e hm in
+  subst (λ (k : ℕ).
+      let rb = run_ppu_spec b k u in
+      (rest_work (run_ppu_spec a ma o).0 ≡ rest_work rb.0)
+      × ((run_ppu_spec a ma o).0.cart.prg_ram ≡ a.cart.prg_ram)
+      × (rb.0.cart.prg_ram ≡ b.cart.prg_ram)
+      × Mmc1Cart (run_ppu_spec a ma o).0.cart)
+    hm_m sr
+
+-- ---- MMC1 work RAM read and write lemmas ----
+
+-- Writing the same byte to the same index in 8 KiB work RAM marks that byte known (255).
+work-twin-set :
+  (known_work : ℕ → ℕ) (r s : List ℕ) (addr byte : ℕ)
+  → leb 24576 addr ≡ true → ltb addr 32768 ≡ true
+  → length r ≡ 8192 → length s ≡ 8192
+  → WorkTwin known_work r s
+  → WorkTwin (λ i. cond (eqb i (addr - 24576)) 255 (known_work i))
+      (set r (addr - 24576) byte) (set s (addr - 24576) byte)
+work-twin-set known_work r s addr byte ge lt hr hs h i hi =
+  let k = addr - 24576 in
+  let hk : k < 8192 =
+    omega ((leb-eq-true_iff 24576 addr).0 ge, (ltb-eq-true_iff addr 32768).0 lt) in
+  elim_bool (eqb i k)
+    (λ same.
+      let e : i ≡ k = (eqb-eq-true_iff i k).0 same in
+      let hkr : k < length r = subst (λ n. k < n) (sym hr) hk in
+      let hks : k < length s = subst (λ n. k < n) (sym hs) hk in
+      let er : get_or (set r k byte) i 0 ≡ byte =
+        ap (λ j. get_or (set r k byte) j 0) e ∙ get_or-set_same r k byte 0 hkr in
+      let es : get_or (set s k byte) i 0 ≡ byte =
+        ap (λ j. get_or (set s k byte) j 0) e ∙ get_or-set_same s k byte 0 hks in
+      ap (λ v. bit_and v (cond (eqb i k) 255 (known_work i))) (er ∙ sym es))
+    (λ diff.
+      let ne : k ≢ i = λ e. (eqb-eq-false_iff i k).0 diff (sym e) in
+      let er : get_or (set r k byte) i 0 ≡ get_or r i 0 = get_or-set-ne r k i byte 0 ne in
+      let es : get_or (set s k byte) i 0 ≡ get_or s i 0 = get_or-set-ne s k i byte 0 ne in
+      let mk : cond (eqb i k) 255 (known_work i) ≡ known_work i =
+        ap (λ (b : Bool). cond b 255 (known_work i)) diff in
+      (λ j. bit_and (er j) (mk j))
+      ∙ h i hi
+      ∙ (λ j. bit_and (sym es j) (sym mk j)))
+
+-- With 8 KiB `prg_ram`, `cart_is_snrom` agrees with `rest_cart` (both satisfy `≤ 8192`).
+cart-snrom-8k : (c : Cart) → length c.prg_ram ≡ 8192 → cart_is_snrom c ≡ cart_is_snrom (rest_cart c)
+cart-snrom-8k c hlen =
+  ap (λ (k : ℕ). eqb (length c.rom.chr) 0 && leb (length c.chr_ram) 8192
+      && leb (length c.rom.prg) 262144 && leb k 8192) hlen
+
+mmc1-writes-work-en :
+  (c : Cart) (m : Mmc1) → c.board ≡ Board.Mmc1 m → length c.prg_ram ≡ 8192
+  → mmc1_writes_work c
+    ≡ mmc1_prg_ram_enabled_for m (cart_is_snrom c) (eqb c.rom.header.mapper 155)
+mmc1-writes-work-en c m hm hlen =
+  let en = mmc1_prg_ram_enabled_for m (cart_is_snrom c) (eqb c.rom.header.mapper 155) in
+  ap (λ (b : Board). mmc1_writes_work (record c { board = b })) hm
+  ∙ ap (λ (k : ℕ). en && not (eqb k 0)) hlen
+  ∙ and_true en
+
+mmc1-read-for-eq :
+  (known_work : ℕ → ℕ) (m : Mmc1) (prg ra rb : List ℕ) (lc sn m1a : Bool) (addr : ℕ)
+  → length ra ≡ 8192 → length rb ≡ 8192
+  → ByteList ra → ByteList rb
+  → WorkTwin known_work ra rb
+  → cond (leb 24576 addr && ltb addr 32768) (eqb (known_work (addr - 24576)) 255) true ≡ true
+  → mmc1_cpu_read_for m prg ra lc sn m1a addr ≡ mmc1_cpu_read_for m prg rb lc sn m1a addr
+mmc1-read-for-eq known_work m prg ra rb lc sn m1a addr hla hlb hba hbb htw work_ok =
+  elim_bool (leb 32768 addr)
+    (λ hi. rw hi refl)
+    (λ nhi.
+      elim_bool (leb 24576 addr && mmc1_prg_ram_enabled_for m sn m1a)
+        (λ yes.
+          let ge : leb 24576 addr ≡ true = (and-true-parts _ _ yes).0 in
+          let hge : 24576 ≤ addr = (leb-eq-true_iff 24576 addr).0 ge in
+          let hlt : addr < 32768 = (leb-eq-false_iff 32768 addr).0 nhi in
+          let lt : ltb addr 32768 ≡ true = (ltb-eq-true_iff addr 32768).1 hlt in
+          let k = addr - 24576 in
+          let hk : k < 8192 = omega (hge, hlt) in
+          let hka : k < length ra = subst (λ n. k < n) (sym hla) hk in
+          let hkb : k < length rb = subst (λ n. k < n) (sym hlb) hk in
+          let ok_k : eqb (known_work k) 255 ≡ true =
+            sym (ap (λ (c : Bool). cond c (eqb (known_work k) 255) true)
+              (λ t. ge t && lt t)) ∙ work_ok in
+          let h255 : known_work k ≡ 255 = (eqb-eq-true_iff (known_work k) 255).0 ok_k in
+          let hand : bit_and (get_or ra k 0) 255 ≡ bit_and (get_or rb k 0) 255 =
+            subst (λ (v : ℕ). bit_and (get_or ra k 0) v ≡ bit_and (get_or rb k 0) v)
+              h255 (htw k hk) in
+          let hv : get_or ra k 0 ≡ get_or rb k 0 =
+            byte-eq-255 (get_or ra k 0) (get_or rb k 0) (hba k) (hbb k) hand in
+          let hmod : k % 8192 ≡ k = mod-eq_of_lt hk in
+          let hget : get_elem? ra k ≡ get_elem? rb k =
+            get_elem?-eq-get_or ra 0 hka ∙ ap Some hv ∙ sym (get_elem?-eq-get_or rb 0 hkb) in
+          rw (nhi, yes, hla, hlb, hmod) hget)
+        (λ no. rw (nhi, no) refl))
+
+mmc1-cart-read-eq :
+  (known_work : ℕ → ℕ) (c d : Cart) (addr : ℕ)
+  → rest_cart c ≡ rest_cart d → Mmc1Cart c
+  → length c.prg_ram ≡ 8192 → length d.prg_ram ≡ 8192
+  → ByteList c.prg_ram → ByteList d.prg_ram
+  → WorkTwin known_work c.prg_ram d.prg_ram
+  → cond (leb 24576 addr && ltb addr 32768) (eqb (known_work (addr - 24576)) 255) true ≡ true
+  → cart_cpu_read c addr ≡ cart_cpu_read d addr
+mmc1-cart-read-eq known_work c d addr hrc (m, hm) hlc hld hbc hbd htw work_ok =
+  let hrom : c.rom ≡ d.rom = ap (λ (k : Cart). k.rom) hrc in
+  let hchr : c.chr_ram ≡ d.chr_ram = ap (λ (k : Cart). k.chr_ram) hrc in
+  let hbd_eq : c.board ≡ d.board = ap (λ (k : Cart). k.board) hrc in
+  let hm_d : d.board ≡ Board.Mmc1 m = sym hbd_eq ∙ hm in
+  let hsn : cart_is_snrom c ≡ cart_is_snrom d =
+    cart-snrom-8k c hlc ∙ ap cart_is_snrom hrc ∙ sym (cart-snrom-8k d hld) in
+  let lc = ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram) in
+  let ld = ltb 8192 (length d.rom.chr) || ltb 8192 (length d.chr_ram) in
+  let hlc_eq : lc ≡ ld =
+    λ t. ltb 8192 (length (hrom t).chr) || ltb 8192 (length (hchr t)) in
+  let hc : cart_cpu_read c addr
+      ≡ mmc1_cpu_read_for m c.rom.prg c.prg_ram lc (cart_is_snrom c) (eqb c.rom.header.mapper 155)
+          addr =
+    ap (λ (b : Board). cart_cpu_read (record c { board = b }) addr) hm in
+  let hd : cart_cpu_read d addr
+      ≡ mmc1_cpu_read_for m d.rom.prg d.prg_ram ld (cart_is_snrom d) (eqb d.rom.header.mapper 155)
+          addr =
+    ap (λ (b : Board). cart_cpu_read (record d { board = b }) addr) hm_d in
+  let mid = mmc1-read-for-eq known_work m c.rom.prg c.prg_ram d.prg_ram lc (cart_is_snrom c)
+    (eqb c.rom.header.mapper 155) addr hlc hld hbc hbd htw work_ok in
+  let move : mmc1_cpu_read_for m c.rom.prg d.prg_ram lc (cart_is_snrom c)
+        (eqb c.rom.header.mapper 155) addr
+      ≡ mmc1_cpu_read_for m d.rom.prg d.prg_ram ld (cart_is_snrom d)
+        (eqb d.rom.header.mapper 155) addr =
+    λ t. mmc1_cpu_read_for m (hrom t).prg d.prg_ram (hlc_eq t) (hsn t)
+      (eqb (hrom t).header.mapper 155) addr in
+  hc ∙ mid ∙ move ∙ sym hd
+
+mmc1-write-ram-eq :
+  (known_work : ℕ → ℕ) (m : Mmc1) (ra rb : List ℕ) (lc sn m1a : Bool) (addr byte : ℕ)
+  → length ra ≡ 8192 → length rb ≡ 8192
+  → WorkTwin known_work ra rb
+  → let en = mmc1_prg_ram_enabled_for m sn m1a in
+    WorkTwin (after_work_mask known_work true en addr)
+      (mmc1_cpu_write_ram_for m ra lc sn m1a addr byte)
+      (mmc1_cpu_write_ram_for m rb lc sn m1a addr byte)
+mmc1-write-ram-eq known_work m ra rb lc sn m1a addr byte hla hlb htw =
+  let en = mmc1_prg_ram_enabled_for m sn m1a in
+  elim_bool (leb 24576 addr)
+    (λ ge.
+      elim_bool (ltb addr 32768)
+        (λ lt.
+          elim_bool en
+            (λ yen.
+              let hk : addr - 24576 < 8192 =
+                omega ((leb-eq-true_iff 24576 addr).0 ge, (ltb-eq-true_iff addr 32768).0 lt) in
+              let hmod : (addr - 24576) % 8192 ≡ addr - 24576 = mod-eq_of_lt hk in
+              rw (ge, lt, yen, hla, hlb, hmod)
+                (work-twin-set known_work ra rb addr byte ge lt hla hlb htw))
+            (λ nen. rw (ge, lt, nen) htw))
+        (λ nlt. rw (ge, nlt) htw))
+    (λ nge. rw nge htw)
+
+mmc1-cart-write-twins :
+  (known_work : ℕ → ℕ) (c d : Cart) (addr byte : ℕ)
+  → rest_cart c ≡ rest_cart d → Mmc1Cart c
+  → length c.prg_ram ≡ 8192 → length d.prg_ram ≡ 8192
+  → WorkTwin known_work c.prg_ram d.prg_ram
+  → let wc = cart_cpu_write c addr byte in
+    let wd = cart_cpu_write d addr byte in
+    (rest_cart wc ≡ rest_cart wd)
+    × WorkTwin (after_work_mask known_work true (mmc1_writes_work c) addr) wc.prg_ram wd.prg_ram
+    × Mmc1Cart wc
+mmc1-cart-write-twins known_work c d addr byte hrc (m, hm) hlc hld htw =
+  let hrom : c.rom ≡ d.rom = ap (λ (k : Cart). k.rom) hrc in
+  let hchr : c.chr_ram ≡ d.chr_ram = ap (λ (k : Cart). k.chr_ram) hrc in
+  let hbd_eq : c.board ≡ d.board = ap (λ (k : Cart). k.board) hrc in
+  let hm_d : d.board ≡ Board.Mmc1 m = sym hbd_eq ∙ hm in
+  let hsn : cart_is_snrom c ≡ cart_is_snrom d =
+    cart-snrom-8k c hlc ∙ ap cart_is_snrom hrc ∙ sym (cart-snrom-8k d hld) in
+  let lc = ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram) in
+  let ld = ltb 8192 (length d.rom.chr) || ltb 8192 (length d.chr_ram) in
+  let hlc_eq : lc ≡ ld =
+    λ t. ltb 8192 (length (hrom t).chr) || ltb 8192 (length (hchr t)) in
+  let next_b = Board.Mmc1 (mmc1_cpu_write_board m addr byte) in
+  let hc_rc : rest_cart (cart_cpu_write c addr byte) ≡ record (rest_cart c) { board = next_b } =
+    ap (λ (b : Board). rest_cart (cart_cpu_write (record c { board = b }) addr byte)) hm in
+  let hd_rc : rest_cart (cart_cpu_write d addr byte) ≡ record (rest_cart d) { board = next_b } =
+    ap (λ (b : Board). rest_cart (cart_cpu_write (record d { board = b }) addr byte)) hm_d in
+  let rc_eq : rest_cart (cart_cpu_write c addr byte) ≡ rest_cart (cart_cpu_write d addr byte) =
+    hc_rc ∙ ap (λ (k : Cart). record k { board = next_b }) hrc ∙ sym hd_rc in
+  let hc_ram : (cart_cpu_write c addr byte).prg_ram
+      ≡ mmc1_cpu_write_ram_for m c.prg_ram lc (cart_is_snrom c) (eqb c.rom.header.mapper 155)
+          addr byte =
+    ap (λ (b : Board). (cart_cpu_write (record c { board = b }) addr byte).prg_ram) hm in
+  let hd_ram : (cart_cpu_write d addr byte).prg_ram
+      ≡ mmc1_cpu_write_ram_for m d.prg_ram lc (cart_is_snrom c) (eqb c.rom.header.mapper 155)
+          addr byte =
+    ap (λ (b : Board). (cart_cpu_write (record d { board = b }) addr byte).prg_ram) hm_d
+    ∙ (λ t. mmc1_cpu_write_ram_for m d.prg_ram (sym hlc_eq t) (sym hsn t)
+        (eqb (sym hrom t).header.mapper 155) addr byte) in
+  let en = mmc1_prg_ram_enabled_for m (cart_is_snrom c) (eqb c.rom.header.mapper 155) in
+  let hen : mmc1_writes_work c ≡ en = mmc1-writes-work-en c m hm hlc in
+  let wtw0 = mmc1-write-ram-eq known_work m c.prg_ram d.prg_ram lc (cart_is_snrom c)
+    (eqb c.rom.header.mapper 155) addr byte hlc hld htw in
+  let wtw1 : WorkTwin (after_work_mask known_work true (mmc1_writes_work c) addr)
+        (cart_cpu_write c addr byte).prg_ram (cart_cpu_write d addr byte).prg_ram =
+    subst (λ (z : Bool × List ℕ × List ℕ).
+        WorkTwin (after_work_mask known_work true z.0 addr) z.1 z.2)
+      (λ t. (sym hen t, sym hc_ram t, sym hd_ram t)) wtw0 in
+  let hm_w : Mmc1Cart (cart_cpu_write c addr byte) =
+    (mmc1_cpu_write_board m addr byte, ap (λ (k : Cart). k.board) hc_rc) in
+  (rc_eq, wtw1, hm_w)
+
+-- ---- Bus access under `TwinWork` ----
+
+abbrev WorkAccessOk : (ℕ → ℕ) → (ℕ → ℕ) → (a b : Nes) → (ra rb : Nes × ℕ) → Type 0
+WorkAccessOk known known_work a b ra rb =
+  (rest_work ra.0 ≡ rest_work rb.0)
+  × (ra.1 ≡ rb.1)
+  × RamTwin known ra.0.ram rb.0.ram
+  × WorkTwin known_work ra.0.cart.prg_ram rb.0.cart.prg_ram
+  × Mmc1Cart ra.0.cart
+  × (ra.0.apu ≡ a.apu)
+  × (rb.0.apu ≡ b.apu)
+
+mask-work-below-16384 :
+  (known_work : ℕ → ℕ) (writable : Bool) (addr : ℕ) → ltb addr 16384 ≡ true
+  → after_work_mask known_work true writable addr ≡ known_work
+mask-work-below-16384 known_work writable addr lt =
+  let nge : leb 24576 addr ≡ false =
+    (leb-eq-false_iff 24576 addr).1 (omega ((ltb-eq-true_iff addr 16384).0 lt)) in
+  rw nge refl
+
+write-ppu-work-step :
+  (a b : Nes) (addr byte : ℕ) → rest_work a ≡ rest_work b → Mmc1Cart a.cart
+  → let reg = bit_and addr 7 in
+    let wa = write-by (PpuReg reg) a addr byte in
+    let wb = write-by (PpuReg reg) b addr byte in
+    (rest_work wa ≡ rest_work wb)
+    × (wa.cart.prg_ram ≡ a.cart.prg_ram)
+    × (wb.cart.prg_ram ≡ b.cart.prg_ram)
+    × Mmc1Cart wa.cart
+write-ppu-work-step a b addr byte e hm =
+  let reg = bit_and addr 7 in
+  let xa = reg_write_after (dma_replaced a.dma) a.ppu reg byte a.bus
+    (ppu_moment a.region a.clock) a.cart in
+  let xak = reg_write_after (dma_replaced a.dma) (keyed a.ppu) reg byte a.bus
+    (ppu_moment a.region a.clock) a.cart in
+  let xb = reg_write_after (dma_replaced b.dma) b.ppu reg byte b.bus
+    (ppu_moment b.region b.clock) b.cart in
+  let xbk = reg_write_after (dma_replaced b.dma) (keyed b.ppu) reg byte b.bus
+    (ppu_moment b.region b.clock) b.cart in
+  let xbk0 = reg_write_after (dma_replaced a.dma) (keyed a.ppu) reg byte a.bus
+    (ppu_moment a.region a.clock) b.cart in
+  let ka = write_after_keyed (dma_replaced a.dma) a.ppu reg byte a.bus
+    (ppu_moment a.region a.clock) a.cart in
+  let kb = write_after_keyed (dma_replaced b.dma) b.ppu reg byte b.bus
+    (ppu_moment b.region b.clock) b.cart in
+  let sw0 : SameWork a.cart.prg_ram b.cart.prg_ram a.cart b.cart =
+    (ap (λ (n : Nes). n.cart) e, refl, refl, hm) in
+  let al = write-after-alike (SameWork a.cart.prg_ram b.cart.prg_ram)
+    (work-alike a.cart.prg_ram b.cart.prg_ram) (dma_replaced a.dma) (keyed a.ppu) reg byte a.bus
+    (ppu_moment a.region a.clock) a.cart b.cart sw0 in
+  let xbk_eq : xbk0 ≡ xbk =
+    ap (λ (n : Nes). reg_write_after (dma_replaced n.dma) n.ppu reg byte n.bus
+        (ppu_moment n.region n.clock) b.cart) e in
+  let p0_eq : keyed xa.0 ≡ keyed xb.0 =
+    sym (ap (λ (z : Ppu × Cart). z.0) ka) ∙ al.0
+    ∙ ap (λ (z : Ppu × Cart). z.0) xbk_eq ∙ ap (λ (z : Ppu × Cart). z.0) kb in
+  let c1_eq : rest_cart xa.1 ≡ rest_cart xb.1 =
+    sym (ap (λ (z : Ppu × Cart). rest_cart z.1) ka) ∙ al.1.0
+    ∙ ap (λ (z : Ppu × Cart). rest_cart z.1) xbk_eq ∙ ap (λ (z : Ppu × Cart). rest_cart z.1) kb in
+  let pa_keep : xa.1.prg_ram ≡ a.cart.prg_ram =
+    sym (ap (λ (z : Ppu × Cart). z.1.prg_ram) ka) ∙ al.1.1 in
+  let pb_keep : xb.1.prg_ram ≡ b.cart.prg_ram =
+    sym (ap (λ (z : Ppu × Cart). z.1.prg_ram) kb)
+    ∙ sym (ap (λ (z : Ppu × Cart). z.1.prg_ram) xbk_eq) ∙ al.1.2 in
+  let hm_a : Mmc1Cart xa.1 = subst Mmc1Cart (ap (λ (z : Ppu × Cart). z.1) ka) al.1.3 in
+  let pe_eq : keyed (write_ends a byte xa.0) ≡ keyed (write_ends b byte xb.0) =
+    sym (write-ends-rest a byte xa.0)
+    ∙ (λ t. keyed (write_ends (e t) byte (p0_eq t)))
+    ∙ write-ends-rest b byte xb.0 in
+  let cs_eq : rest_cart (record xa.1 { vram = cart_snoop_vram xa.1 addr byte })
+      ≡ rest_cart (record xb.1 { vram = cart_snoop_vram xb.1 addr byte }) =
+    ap (λ (c : Cart). record c { vram = cart_snoop_vram c addr byte }) c1_eq in
+  let r_eq : rest_work (write-by (PpuReg reg) a addr byte)
+      ≡ rest_work (write-by (PpuReg reg) b addr byte) =
+    λ t. record (e t) { bus = byte; internal_bus = byte; ppu = pe_eq t; cart = cs_eq t } in
+  (r_eq, pa_keep, pb_keep, hm_a)
+
+read-ppu-work-step :
+  (a b : Nes) (addr : ℕ) → rest_work a ≡ rest_work b → Mmc1Cart a.cart
+  → let reg = bit_and addr 7 in
+    let ra = read-by (PpuReg reg) a addr [] in
+    let rb = read-by (PpuReg reg) b addr [] in
+    (rest_work ra.0 ≡ rest_work rb.0)
+    × (ra.1 ≡ rb.1)
+    × (ra.0.cart.prg_ram ≡ a.cart.prg_ram)
+    × (rb.0.cart.prg_ram ≡ b.cart.prg_ram)
+    × Mmc1Cart ra.0.cart
+read-ppu-work-step a b addr e hm =
+  let reg = bit_and addr 7 in
+  let xa = reg_read_after (dma_replaced a.dma) a.ppu reg (ppu_moment a.region a.clock) a.cart in
+  let xak = reg_read_after (dma_replaced a.dma) (keyed a.ppu) reg
+    (ppu_moment a.region a.clock) a.cart in
+  let xb = reg_read_after (dma_replaced b.dma) b.ppu reg (ppu_moment b.region b.clock) b.cart in
+  let xbk = reg_read_after (dma_replaced b.dma) (keyed b.ppu) reg
+    (ppu_moment b.region b.clock) b.cart in
+  let xbk0 = reg_read_after (dma_replaced a.dma) (keyed a.ppu) reg
+    (ppu_moment a.region a.clock) b.cart in
+  let ka = read_after_keyed (dma_replaced a.dma) a.ppu reg (ppu_moment a.region a.clock) a.cart in
+  let kb = read_after_keyed (dma_replaced b.dma) b.ppu reg (ppu_moment b.region b.clock) b.cart in
+  let sw0 : SameWork a.cart.prg_ram b.cart.prg_ram a.cart b.cart =
+    (ap (λ (n : Nes). n.cart) e, refl, refl, hm) in
+  let al = read-after-alike (SameWork a.cart.prg_ram b.cart.prg_ram)
+    (work-alike a.cart.prg_ram b.cart.prg_ram) (dma_replaced a.dma) (keyed a.ppu) reg
+    (ppu_moment a.region a.clock) a.cart b.cart sw0 in
+  let xbk_eq : xbk0 ≡ xbk =
+    ap (λ (n : Nes). reg_read_after (dma_replaced n.dma) n.ppu reg
+        (ppu_moment n.region n.clock) b.cart) e in
+  let p0_eq : keyed xa.0 ≡ keyed xb.0 =
+    sym (ap (λ (z : Ppu × Cart × ℕ). z.0) ka) ∙ al.0
+    ∙ ap (λ (z : Ppu × Cart × ℕ). z.0) xbk_eq ∙ ap (λ (z : Ppu × Cart × ℕ). z.0) kb in
+  let c1_eq : rest_cart xa.1 ≡ rest_cart xb.1 =
+    sym (ap (λ (z : Ppu × Cart × ℕ). rest_cart z.1) ka) ∙ al.1.0
+    ∙ ap (λ (z : Ppu × Cart × ℕ). rest_cart z.1) xbk_eq
+    ∙ ap (λ (z : Ppu × Cart × ℕ). rest_cart z.1) kb in
+  let v_eq : xa.2 ≡ xb.2 =
+    sym (ap (λ (z : Ppu × Cart × ℕ). z.2) ka) ∙ al.2
+    ∙ ap (λ (z : Ppu × Cart × ℕ). z.2) xbk_eq ∙ ap (λ (z : Ppu × Cart × ℕ). z.2) kb in
+  let pa_keep : xa.1.prg_ram ≡ a.cart.prg_ram =
+    sym (ap (λ (z : Ppu × Cart × ℕ). z.1.prg_ram) ka) ∙ al.1.1 in
+  let pb_keep : xb.1.prg_ram ≡ b.cart.prg_ram =
+    sym (ap (λ (z : Ppu × Cart × ℕ). z.1.prg_ram) kb)
+    ∙ sym (ap (λ (z : Ppu × Cart × ℕ). z.1.prg_ram) xbk_eq) ∙ al.1.2 in
+  let hm_a : Mmc1Cart xa.1 = subst Mmc1Cart (ap (λ (z : Ppu × Cart × ℕ). z.1) ka) al.1.3 in
+  let pe_eq : keyed (read_ends a reg xa.0) ≡ keyed (read_ends b reg xb.0) =
+    sym (read-ends-rest a reg xa.0)
+    ∙ (λ t. keyed (read_ends (e t) reg (p0_eq t)))
+    ∙ read-ends-rest b reg xb.0 in
+  let r_eq : rest_work (read-by (PpuReg reg) a addr []).0
+      ≡ rest_work (read-by (PpuReg reg) b addr []).0 =
+    λ t. record (e t) { ppu = pe_eq t; cart = c1_eq t; bus = v_eq t } in
+  (r_eq, v_eq, pa_keep, pb_keep, hm_a)
+
+write-work-twins :
+  (known known_work : ℕ → ℕ) (a b : Nes) (addr byte : ℕ) (i j : Input)
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → length a.cart.prg_ram ≡ 8192 → length b.cart.prg_ram ≡ 8192
+  → Mmc1Cart a.cart → TwinWork known known_work a b
+  → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → let wa = write_spec a addr byte i in
+    let wb = write_spec b addr byte j in
+    TwinWork (after_ram known true addr)
+      (after_work_mask known_work true (mmc1_writes_work a.cart) addr) wa wb
+    × Mmc1Cart wa.cart × (wa.apu ≡ a.apu) × (wb.apu ≡ b.apu)
+write-work-twins known known_work a b addr byte i j hla hlb hlaw hlbw hm tw off =
+  let kw' = after_work_mask known_work true (mmc1_writes_work a.cart) addr in
+  let kr' = after_ram known true addr in
+  elim_bool (ltb addr 8192)
+    (λ low.
+      let hdec : decode_cpu_write addr ≡ Ram (addr % 2048) = decode-write-ram addr low in
+      let ha : write_spec a addr byte i ≡ write_ram_nes a addr byte =
+        ap (λ t. write-by t a addr byte) hdec in
+      let hb : write_spec b addr byte j ≡ write_ram_nes b addr byte =
+        ap (λ t. write-by t b addr byte) hdec in
+      let mask_r : kr' ≡ (λ k. cond (eqb k (addr % 2048)) 255 (known k)) =
+        ap (λ (c : Bool). cond c (λ k. cond (eqb k (addr % 2048)) 255 (known k)) known) low in
+      let lt16 : ltb addr 16384 ≡ true =
+        (ltb-eq-true_iff addr 16384).1 (omega ((ltb-eq-true_iff addr 8192).0 low)) in
+      let mask_w : kw' ≡ known_work =
+        mask-work-below-16384 known_work (mmc1_writes_work a.cart) addr lt16 in
+      let r_eq : rest_work (write_ram_nes a addr byte) ≡ rest_work (write_ram_nes b addr byte) =
+        ap (λ (m : Nes). record m {
+            bus = byte;
+            internal_bus = byte;
+            cart = record m.cart { vram = cart_snoop_vram m.cart addr byte };
+          }) tw.0 in
+      let ram_tw : RamTwin kr' (write_ram_nes a addr byte).ram (write_ram_nes b addr byte).ram =
+        subst (λ (k : ℕ → ℕ). RamTwin k (set a.ram (addr % 2048) byte) (set b.ram (addr % 2048) byte))
+          (sym mask_r) (ram-twin-set known a.ram b.ram addr byte hla hlb tw.1) in
+      let work_tw : WorkTwin kw' a.cart.prg_ram b.cart.prg_ram =
+        subst (λ (k : ℕ → ℕ). WorkTwin k a.cart.prg_ram b.cart.prg_ram) (sym mask_w) tw.2 in
+      subst (λ (z : Nes × Nes).
+          TwinWork kr' kw' z.0 z.1 × Mmc1Cart z.0.cart × (z.0.apu ≡ a.apu) × (z.1.apu ≡ b.apu))
+        (λ t. (sym ha t, sym hb t)) ((r_eq, ram_tw, work_tw), hm, refl, refl))
+    (λ nlow.
+      let mask_r : kr' ≡ known =
+        ap (λ (c : Bool). cond c (λ k. cond (eqb k (addr % 2048)) 255 (known k)) known) nlow in
+      elim_bool (ltb addr 16384)
+        (λ lt.
+          let reg = bit_and addr 7 in
+          let hdec : decode_cpu_write addr ≡ PpuReg reg = decode-write-ppu addr nlow lt in
+          let ha : write_spec a addr byte i ≡ write-by (PpuReg reg) a addr byte =
+            ap (λ t. write-by t a addr byte) hdec in
+          let hb : write_spec b addr byte j ≡ write-by (PpuReg reg) b addr byte =
+            ap (λ t. write-by t b addr byte) hdec in
+          let mask_w : kw' ≡ known_work =
+            mask-work-below-16384 known_work (mmc1_writes_work a.cart) addr lt in
+          let st = write-ppu-work-step a b addr byte tw.0 hm in
+          let ram_tw : RamTwin kr' a.ram b.ram =
+            subst (λ (k : ℕ → ℕ). RamTwin k a.ram b.ram) (sym mask_r) tw.1 in
+          let work_tw : WorkTwin kw' (write-by (PpuReg reg) a addr byte).cart.prg_ram
+                (write-by (PpuReg reg) b addr byte).cart.prg_ram =
+            subst (λ (z : (ℕ → ℕ) × List ℕ × List ℕ). WorkTwin z.0 z.1 z.2)
+              (λ t. (sym mask_w t, sym st.1 t, sym st.2 t)) tw.2 in
+          subst (λ (z : Nes × Nes).
+              TwinWork kr' kw' z.0 z.1 × Mmc1Cart z.0.cart × (z.0.apu ≡ a.apu) × (z.1.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t)) ((st.0, ram_tw, work_tw), st.3, refl, refl))
+        (λ nlt.
+          let ge : leb 16416 addr ≡ true =
+            sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+          let hdec : decode_cpu_write addr ≡ CartSpace addr = decode-write-cart addr ge in
+          let ha : write_spec a addr byte i ≡ write_cart_nes a addr byte =
+            ap (λ t. write-by t a addr byte) hdec in
+          let hb : write_spec b addr byte j ≡ write_cart_nes b addr byte =
+            ap (λ t. write-by t b addr byte) hdec in
+          let cw = mmc1-cart-write-twins known_work a.cart b.cart addr byte
+            (ap (λ (n : Nes). n.cart) tw.0) hm hlaw hlbw tw.2 in
+          let r_eq : rest_work (write_cart_nes a addr byte) ≡ rest_work (write_cart_nes b addr byte) =
+            λ t. record (tw.0 t) { bus = byte; internal_bus = byte; cart = cw.0 t } in
+          let ram_tw : RamTwin kr' a.ram b.ram =
+            subst (λ (k : ℕ → ℕ). RamTwin k a.ram b.ram) (sym mask_r) tw.1 in
+          subst (λ (z : Nes × Nes).
+              TwinWork kr' kw' z.0 z.1 × Mmc1Cart z.0.cart × (z.0.apu ≡ a.apu) × (z.1.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t)) ((r_eq, ram_tw, cw.1), cw.2, refl, refl)))
+
+read-work-twins :
+  (known known_work : ℕ → ℕ) (a b : Nes) (addr : ℕ) (i j : Input)
+  → ByteList a.ram → ByteList b.ram
+  → length a.cart.prg_ram ≡ 8192 → length b.cart.prg_ram ≡ 8192
+  → ByteList a.cart.prg_ram → ByteList b.cart.prg_ram
+  → Mmc1Cart a.cart → TwinWork known known_work a b
+  → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → cond (ltb addr 8192) (eqb (known (addr % 2048)) 255) true ≡ true
+  → cond (leb 24576 addr && ltb addr 32768) (eqb (known_work (addr - 24576)) 255) true ≡ true
+  → let ra = read_cpu_spec a addr i in
+    let rb = read_cpu_spec b addr j in
+    (rest_work ra.0 ≡ rest_work rb.0) × (ra.1 ≡ rb.1)
+    × (ra.0.ram ≡ a.ram) × (rb.0.ram ≡ b.ram)
+    × (ra.0.cart.prg_ram ≡ a.cart.prg_ram) × (rb.0.cart.prg_ram ≡ b.cart.prg_ram)
+    × Mmc1Cart ra.0.cart
+    × (ra.0.apu ≡ a.apu) × (rb.0.apu ≡ b.apu)
+read-work-twins known known_work a b addr i j hba hbb hlaw hlbw hbaw hbbw hm tw off ram_ok work_ok =
+  elim_bool (ltb addr 8192)
+    (λ low.
+      let hdec : decode_cpu_read addr ≡ Ram (addr % 2048) = decode-read-ram addr low in
+      let ha : read_cpu_spec a addr i ≡ (read_ram_nes a addr, read_ram_val a addr, 0) =
+        ap (λ t. read-by t a addr i.pads) hdec in
+      let hb : read_cpu_spec b addr j ≡ (read_ram_nes b addr, read_ram_val b addr, 0) =
+        ap (λ t. read-by t b addr j.pads) hdec in
+      let k = addr % 2048 in
+      let hk : k < 2048 = mod-lt addr {m = 2048} omega in
+      let h255 : known k ≡ 255 =
+        (eqb-eq-true_iff (known k) 255).0
+          (sym (ap (λ (c : Bool). cond c (eqb (known k) 255) true) low) ∙ ram_ok) in
+      let hand : bit_and (get_or a.ram k 0) 255 ≡ bit_and (get_or b.ram k 0) 255 =
+        subst (λ (m : ℕ). bit_and (get_or a.ram k 0) m ≡ bit_and (get_or b.ram k 0) m)
+          h255 (tw.1 k hk) in
+      let hv : read_ram_val a addr ≡ read_ram_val b addr =
+        byte-eq-255 (get_or a.ram k 0) (get_or b.ram k 0) (hba k) (hbb k) hand in
+      let hr : rest_work (read_ram_nes a addr) ≡ rest_work (read_ram_nes b addr) =
+        λ t. record (tw.0 t) { bus = hv t } in
+      subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+          (rest_work z.0.0 ≡ rest_work z.1.0) × (z.0.1 ≡ z.1.1)
+          × (z.0.0.ram ≡ a.ram) × (z.1.0.ram ≡ b.ram)
+          × (z.0.0.cart.prg_ram ≡ a.cart.prg_ram) × (z.1.0.cart.prg_ram ≡ b.cart.prg_ram)
+          × Mmc1Cart z.0.0.cart × (z.0.0.apu ≡ a.apu) × (z.1.0.apu ≡ b.apu))
+        (λ t. (sym ha t, sym hb t)) (hr, hv, refl, refl, refl, refl, hm, refl, refl))
+    (λ nlow.
+      elim_bool (ltb addr 16384)
+        (λ lt.
+          let reg = bit_and addr 7 in
+          let hdec : decode_cpu_read addr ≡ PpuReg reg = decode-read-ppu addr nlow lt in
+          let ha : read_cpu_spec a addr i ≡ read-by (PpuReg reg) a addr [] =
+            ap (λ t. read-by t a addr i.pads) hdec in
+          let hb : read_cpu_spec b addr j ≡ read-by (PpuReg reg) b addr [] =
+            ap (λ t. read-by t b addr j.pads) hdec in
+          let st = read-ppu-work-step a b addr tw.0 hm in
+          subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+              (rest_work z.0.0 ≡ rest_work z.1.0) × (z.0.1 ≡ z.1.1)
+              × (z.0.0.ram ≡ a.ram) × (z.1.0.ram ≡ b.ram)
+              × (z.0.0.cart.prg_ram ≡ a.cart.prg_ram) × (z.1.0.cart.prg_ram ≡ b.cart.prg_ram)
+              × Mmc1Cart z.0.0.cart × (z.0.0.apu ≡ a.apu) × (z.1.0.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t))
+            (st.0, st.1, refl, refl, st.2, st.3, st.4, refl, refl))
+        (λ nlt.
+          let ge : leb 16416 addr ≡ true =
+            sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+          let hdec : decode_cpu_read addr ≡ CartSpace addr = decode-read-cart addr ge in
+          let ha : read_cpu_spec a addr i ≡ (read_cart_nes a addr, read_cart_val a addr, 0) =
+            ap (λ t. read-by t a addr i.pads) hdec in
+          let hb : read_cpu_spec b addr j ≡ (read_cart_nes b addr, read_cart_val b addr, 0) =
+            ap (λ t. read-by t b addr j.pads) hdec in
+          let hopt : cart_cpu_read a.cart addr ≡ cart_cpu_read b.cart addr =
+            mmc1-cart-read-eq known_work a.cart b.cart addr (ap (λ (n : Nes). n.cart) tw.0) hm
+              hlaw hlbw hbaw hbbw tw.2 work_ok in
+          let hbus : a.bus ≡ b.bus = ap (λ (n : Nes). n.bus) tw.0 in
+          let hv : read_cart_val a addr ≡ read_cart_val b addr =
+            λ t. elim (hopt t) [ Some v ↦ v | None ↦ hbus t ] in
+          let hr : rest_work (read_cart_nes a addr) ≡ rest_work (read_cart_nes b addr) =
+            λ t. record (tw.0 t) {
+              cart = cart_cpu_read_ack (tw.0 t).cart addr (hv t);
+              bus = hv t;
+            } in
+          let hm_ack : Mmc1Cart (cart_cpu_read_ack a.cart addr (read_cart_val a addr)) =
+            ( hm.0
+            , ap (λ (bd : Board).
+                (cart_cpu_read_ack (record a.cart { board = bd }) addr (read_cart_val a addr)).board)
+                hm.1 ) in
+          subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+              (rest_work z.0.0 ≡ rest_work z.1.0) × (z.0.1 ≡ z.1.1)
+              × (z.0.0.ram ≡ a.ram) × (z.1.0.ram ≡ b.ram)
+              × (z.0.0.cart.prg_ram ≡ a.cart.prg_ram) × (z.1.0.cart.prg_ram ≡ b.cart.prg_ram)
+              × Mmc1Cart z.0.0.cart × (z.0.0.apu ≡ a.apu) × (z.1.0.apu ≡ b.apu))
+            (λ t. (sym ha t, sym hb t))
+            (hr, hv, refl, refl, refl, refl, hm_ack, refl, refl)))
+
+access-work-twins :
+  (known known_work : ℕ → ℕ) (a b : Nes) (pins : Pins) (i j : Input)
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → ByteList a.ram → ByteList b.ram
+  → length a.cart.prg_ram ≡ 8192 → length b.cart.prg_ram ≡ 8192
+  → ByteList a.cart.prg_ram → ByteList b.cart.prg_ram
+  → Mmc1Cart a.cart → TwinWork known known_work a b
+  → (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+  → cond (not pins.write && ltb pins.addr 8192) (eqb (known (pins.addr % 2048)) 255) true ≡ true
+  → cond (not pins.write && leb 24576 pins.addr && ltb pins.addr 32768)
+      (eqb (known_work (pins.addr - 24576)) 255) true ≡ true
+  → let ra = perform_bus_access_lines_spec a BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+    let rb = perform_bus_access_lines_spec b BusOwner.Cpu pins.addr pins.«data» pins.write j no_lines in
+    WorkAccessOk (after_ram known pins.write pins.addr)
+      (after_work_mask known_work pins.write (mmc1_writes_work a.cart) pins.addr) a b ra rb
+access-work-twins known known_work a b pins i j hla hlb hba hbb hlaw hlbw hbaw hbbw hm tw off ram_ok
+    work_ok =
+  let za = perform_bus_access_lines_zero a BusOwner.Cpu pins.addr pins.«data» pins.write i in
+  let zb = perform_bus_access_lines_zero b BusOwner.Cpu pins.addr pins.«data» pins.write j in
+  let addr = pins.addr in
+  let byte = pins.«data» in
+  let writable = mmc1_writes_work a.cart in
+  let main : WorkAccessOk (after_ram known pins.write addr)
+        (after_work_mask known_work pins.write writable addr) a b
+        (perform_bus_access_spec a BusOwner.Cpu addr byte pins.write i)
+        (perform_bus_access_spec b BusOwner.Cpu addr byte pins.write j) =
+    elim_bool pins.write
+      (λ w.
+        let wt = write-work-twins known known_work a b addr byte i j hla hlb hlaw hlbw hm tw off in
+        let wa = write_spec a addr byte i in
+        let wb = write_spec b addr byte j in
+        let ata = ppu_moment a.region a.clock in
+        let atb = ppu_moment b.region b.clock in
+        let st : stored_by a.ppu ata addr ≡ stored_by b.ppu atb addr =
+          ap (λ (m : Nes). stored_by m.ppu (ppu_moment m.region m.clock) addr) tw.0 in
+        let ent : entered_by a.ppu ata addr ≡ entered_by b.ppu atb addr =
+          ap (λ (m : Nes). entered_by m.ppu (ppu_moment m.region m.clock) addr) tw.0 in
+        let rest_eq :
+            rest_work (record wa {
+              dma = dma_note_place
+                (dma_note_store (dma_record_bus wa.dma addr true) (stored_by a.ppu ata addr))
+                (entered_by a.ppu ata addr);
+              ports = ports_finish_bus wa.ports 0 i.pads;
+            })
+            ≡ rest_work (record wb {
+              dma = dma_note_place
+                (dma_note_store (dma_record_bus wb.dma addr true) (stored_by b.ppu atb addr))
+                (entered_by b.ppu atb addr);
+              ports = ports_finish_bus wb.ports 0 j.pads;
+            }) =
+          λ t. record (wt.0.0 t) {
+            dma = dma_note_place (dma_note_store (dma_record_bus (wt.0.0 t).dma addr true) (st t))
+              (ent t);
+          } in
+        subst (λ (c : Bool). WorkAccessOk (after_ram known c addr)
+            (after_work_mask known_work c writable addr) a b
+            (perform_bus_access_spec a BusOwner.Cpu addr byte c i)
+            (perform_bus_access_spec b BusOwner.Cpu addr byte c j))
+          (sym w) (rest_eq, refl, wt.0.1, wt.0.2, wt.1, wt.2, wt.3))
+      (λ nw.
+        let r_ok : cond (ltb addr 8192) (eqb (known (addr % 2048)) 255) true ≡ true =
+          subst (λ (c : Bool).
+              cond (not c && ltb addr 8192) (eqb (known (addr % 2048)) 255) true ≡ true)
+            nw ram_ok in
+        let w_ok : cond (leb 24576 addr && ltb addr 32768)
+              (eqb (known_work (addr - 24576)) 255) true ≡ true =
+          subst (λ (c : Bool).
+              cond (not c && leb 24576 addr && ltb addr 32768)
+                (eqb (known_work (addr - 24576)) 255) true ≡ true)
+            nw work_ok in
+        let rt = read-work-twins known known_work a b addr i j hba hbb hlaw hlbw hbaw hbbw hm tw
+          off r_ok w_ok in
+        let ra = read_cpu_spec a addr i in
+        let rb = read_cpu_spec b addr j in
+        let rest_eq :
+            rest_work (record ra.0 {
+              internal_bus = ra.1;
+              dma = dma_record_bus ra.0.dma addr false;
+              ports = ports_finish_bus ra.0.ports ra.2 i.pads;
+            })
+            ≡ rest_work (record rb.0 {
+              internal_bus = rb.1;
+              dma = dma_record_bus rb.0.dma addr false;
+              ports = ports_finish_bus rb.0.ports rb.2 j.pads;
+            }) =
+          λ t. record (rt.0 t) {
+            internal_bus = rt.1 t;
+            dma = dma_record_bus (rt.0 t).dma addr false;
+          } in
+        let ram_tw : RamTwin known ra.0.ram rb.0.ram =
+          subst (λ (p : List ℕ × List ℕ). RamTwin known p.0 p.1)
+            (λ t. (sym rt.2 t, sym rt.3 t)) tw.1 in
+        let work_tw : WorkTwin known_work ra.0.cart.prg_ram rb.0.cart.prg_ram =
+          subst (λ (p : List ℕ × List ℕ). WorkTwin known_work p.0 p.1)
+            (λ t. (sym rt.4 t, sym rt.5 t)) tw.2 in
+        subst (λ (c : Bool). WorkAccessOk (after_ram known c addr)
+            (after_work_mask known_work c writable addr) a b
+            (perform_bus_access_spec a BusOwner.Cpu addr byte c i)
+            (perform_bus_access_spec b BusOwner.Cpu addr byte c j))
+          (sym nw) (rest_eq, rt.1, ram_tw, work_tw, rt.6, rt.7, rt.8)) in
+  subst (λ (z : (Nes × ℕ) × (Nes × ℕ)).
+      WorkAccessOk (after_ram known pins.write addr)
+        (after_work_mask known_work pins.write writable addr) a b z.0 z.1)
+    (λ t. (sym za t, sym zb t)) main
+
+-- ---- Settling, cycle end, and `twins_work` ----
+
+abbrev seen_work_byte : (Nes × ℕ) → (Nes × ℕ)
+seen_work_byte r = (rest_work r.0, r.1)
+
+take-work :
+  (n : Nes) (owner : BusOwner)
+  → seen_work_byte (take_pins (rest_work n) owner) ≡ seen_work_byte (take_pins n owner)
+take-work n owner =
+  ap {B = Nes × ℕ} (λ (p : Ppu × ℕ).
+      let ibus : ℕ = elim owner [ BusOwner.Cpu ↦ p.1 | _ ↦ n.internal_bus ] in
+      (record (rest_work n) { bus = p.1; internal_bus = ibus; ppu = keyed p.0 }, p.1))
+    (take_pins_keyed n.ppu (pins_settled n))
+
+settle-work-self :
+  (n : Nes) (owner : BusOwner) (byte : ℕ) (status again : Bool)
+  → seen_work_byte (settle_read_lines 0 (rest_work n) owner byte status again)
+    ≡ seen_work_byte (settle_read_lines 0 n owner byte status again)
+settle-work-self _ _ _ true _ = refl
+settle-work-self n owner _ false true = take-work n owner
+settle-work-self _ _ _ false false = refl
+
+same-settle-work :
+  (owner : BusOwner) (status : Bool) (a b : Nes) (v w : ℕ) (g h : Bool)
+  → rest_work a ≡ rest_work b → v ≡ w → g ≡ h
+  → seen_work_byte (settle_read_lines 0 a owner v status g)
+    ≡ seen_work_byte (settle_read_lines 0 b owner w status h)
+same-settle-work owner status a b v w g h e byte again =
+  alike rest_work (λ (n : Nes). seen_work_byte (settle_read_lines 0 n owner v status g))
+    (λ n. settle-work-self n owner v status g) a b e
+  ∙ ap (λ (x : ℕ). seen_work_byte (settle_read_lines 0 b owner x status g)) byte
+  ∙ ap (λ (x : Bool). seen_work_byte (settle_read_lines 0 b owner w status x)) again
+
+settle-keeps-cart :
+  (ppu : ℕ) (n : Nes) (owner : BusOwner) (byte : ℕ) (status again : Bool)
+  → (settle_read_lines ppu n owner byte status again).0.cart ≡ n.cart
+settle-keeps-cart _ _ _ _ true _ = refl
+settle-keeps-cart _ _ _ _ false true = refl
+settle-keeps-cart _ _ _ _ false false = refl
+
+end-work-twins :
+  (n5a n5b : Nes) (ta tb : Timing) (i j : Input) (known known_work : ℕ → ℕ)
+  → i.reset ≡ false → j.reset ≡ false → ta ≡ tb
+  → TwinWork known known_work n5a n5b → Hush n5a.apu → Hush n5b.apu
+  → let end_of : Nes → Timing → Input → Nes = λ n5 t input.
+      let n6 = record n5 {
+        clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+        counters = record n5.counters {
+          master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+          cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+        };
+      } in
+      let n7 = update_dmc_after_apu_spec
+        (record n6 {
+          ports = ports_end n6.ports false n6.apu.odd_cycle input.pads;
+          apu = apu_clock n6.apu;
+        })
+        (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining in
+      let c_clocked = cart_cpu_clock n7.cart in
+      let do_reset = input.reset && not n7.reset_held in
+      record n7 {
+        cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+        ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+        apu = cond do_reset (apu_reset n7.apu) n7.apu;
+        dma = cond do_reset (dma_reset n7.dma) n7.dma;
+        reset_held = input.reset;
+      } in
+    let ea = end_of n5a ta i in
+    let eb = end_of n5b tb j in
+    TwinWork known known_work ea eb × Hush ea.apu × Hush eb.apu
+end-work-twins n5a n5b ta tb i j known known_work hi hj ht tw ha hb =
+  let n6a = record n5a {
+    clock = record n5a.clock { ppu_wait = n5a.clock.ppu_wait - ta.cpu_div };
+    counters = record n5a.counters {
+      master = (n5a.counters.master + ta.cpu_div) % 2 ^ 64;
+      cycles = (n5a.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let n6b = record n5b {
+    clock = record n5b.clock { ppu_wait = n5b.clock.ppu_wait - tb.cpu_div };
+    counters = record n5b.counters {
+      master = (n5b.counters.master + tb.cpu_div) % 2 ^ 64;
+      cycles = (n5b.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let m6a = record n6a {
+    ports = ports_end n6a.ports false n6a.apu.odd_cycle i.pads;
+    apu = apu_clock n6a.apu;
+  } in
+  let m6b = record n6b {
+    ports = ports_end n6b.ports false n6b.apu.odd_cycle j.pads;
+    apu = apu_clock n6b.apu;
+  } in
+  let hca : Hush m6a.apu = hush_clock n5a.apu ha in
+  let hcb : Hush m6b.apu = hush_clock n5b.apu hb in
+  let n7a = update_dmc_after_apu_spec m6a (apu_dmc_request n6a.apu)
+    (opt_is_some n6a.apu.dmc.sample_buffer) n6a.apu.dmc.bits_remaining in
+  let n7b = update_dmc_after_apu_spec m6b (apu_dmc_request n6b.apu)
+    (opt_is_some n6b.apu.dmc.sample_buffer) n6b.apu.dmc.bits_remaining in
+  let hu7a : n7a ≡ m6a = update-hushed m6a n5a.apu ha hca in
+  let hu7b : n7b ≡ m6b = update-hushed m6b n5b.apu hb hcb in
+  let done_of : Nes → Input → Nes = λ n7 input.
+    let c_clocked = cart_cpu_clock n7.cart in
+    let do_reset = input.reset && not n7.reset_held in
+    record n7 {
+      cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+      ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+      apu = cond do_reset (apu_reset n7.apu) n7.apu;
+      dma = cond do_reset (dma_reset n7.dma) n7.dma;
+      reset_held = input.reset;
+    } in
+  let fa : done_of n7a i ≡ record m6a { cart = cart_cpu_clock m6a.cart; reset_held = false } =
+    ap (λ m. done_of m i) hu7a
+    ∙ (λ t.
+        let c = cart_cpu_clock m6a.cart in
+        let dr = hi t && not m6a.reset_held in
+        record m6a {
+          cart = cond dr (cart_reset c m6a.ppu.reset_wired) c;
+          ppu = cond dr (ppu_reset m6a.ppu) m6a.ppu;
+          apu = cond dr (apu_reset m6a.apu) m6a.apu;
+          dma = cond dr (dma_reset m6a.dma) m6a.dma;
+          reset_held = hi t;
+        }) in
+  let fb : done_of n7b j ≡ record m6b { cart = cart_cpu_clock m6b.cart; reset_held = false } =
+    ap (λ m. done_of m j) hu7b
+    ∙ (λ t.
+        let c = cart_cpu_clock m6b.cart in
+        let dr = hj t && not m6b.reset_held in
+        record m6b {
+          cart = cond dr (cart_reset c m6b.ppu.reset_wired) c;
+          ppu = cond dr (ppu_reset m6b.ppu) m6b.ppu;
+          apu = cond dr (apu_reset m6b.apu) m6b.apu;
+          dma = cond dr (dma_reset m6b.dma) m6b.dma;
+          reset_held = hj t;
+        }) in
+  let r_eq : rest_work (record m6a { cart = cart_cpu_clock m6a.cart; reset_held = false })
+      ≡ rest_work (record m6b { cart = cart_cpu_clock m6b.cart; reset_held = false }) =
+    λ t. record (tw.0 t) {
+      clock = record (tw.0 t).clock { ppu_wait = (tw.0 t).clock.ppu_wait - (ht t).cpu_div };
+      cart = cart_cpu_clock (tw.0 t).cart;
+      reset_held = false;
+    } in
+  subst (λ (z : Nes × Nes). TwinWork known known_work z.0 z.1 × Hush z.0.apu × Hush z.1.apu)
+    (λ t. (sym fa t, sym fb t)) ((r_eq, tw.1, tw.2), hca, hcb)
+
+body-cpu-work-twins :
+  (known known_work : ℕ → ℕ) (a b : Nes) (pins : Pins) (i j : Input) (o u : Output)
+  → i.reset ≡ false → j.reset ≡ false
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → ByteList a.ram → ByteList b.ram
+  → length a.cart.prg_ram ≡ 8192 → length b.cart.prg_ram ≡ 8192
+  → ByteList a.cart.prg_ram → ByteList b.cart.prg_ram
+  → Mmc1Cart a.cart → TwinWork known known_work a b → Hush a.apu → Hush b.apu
+  → (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+  → cond (not pins.write && ltb pins.addr 8192) (eqb (known (pins.addr % 2048)) 255) true ≡ true
+  → cond (not pins.write && leb 24576 pins.addr && ltb pins.addr 32768)
+      (eqb (known_work (pins.addr - 24576)) 255) true ≡ true
+  → let ata = access_at (timing_spec a.region) BusOwner.Cpu pins.write pins.addr
+      (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+    let c1a = (run_ppu_spec a ata o).0.cart in
+    let ba = body_with_dma a pins i o (a.dma, BusOwner.Cpu) in
+    let bb = body_with_dma b pins j u (b.dma, BusOwner.Cpu) in
+    TwinWork (after_ram known pins.write pins.addr)
+      (after_work_mask known_work pins.write (mmc1_writes_work c1a) pins.addr) ba.0 bb.0
+    × (ba.2 ≡ bb.2) × (ba.3 ≡ bb.3) × Hush ba.0.apu × Hush bb.0.apu
+body-cpu-work-twins known known_work a b pins i j o u hi hj hla hlb hba hbb hlaw hlbw hbaw hbbw
+    hm tw ha hb off ram_ok work_ok =
+  let ta = timing_spec a.region in
+  let tb = timing_spec b.region in
+  let ht : ta ≡ tb = ap (λ (n : Nes). timing_spec n.region) tw.0 in
+  let ata = access_at ta BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+  let atb = access_at tb BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line b.ppu) (ppu_is_rendering b.ppu) in
+  let hat : ata ≡ atb =
+    ap (λ (n : Nes). access_at (timing_spec n.region) BusOwner.Cpu pins.write pins.addr
+        (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu)) tw.0 in
+  let r1a = run_ppu_spec a ata o in
+  let r1b = run_ppu_spec b atb u in
+  let sr1 = same-run-work ata a b o u tw.0 hm in
+  let e1 : (rest_work r1a.0 ≡ rest_work r1b.0)
+      × (r1a.0.cart.prg_ram ≡ a.cart.prg_ram)
+      × (r1b.0.cart.prg_ram ≡ b.cart.prg_ram)
+      × Mmc1Cart r1a.0.cart =
+    subst (λ (k : ℕ).
+        let rb = run_ppu_spec b k u in
+        (rest_work r1a.0 ≡ rest_work rb.0)
+        × (r1a.0.cart.prg_ram ≡ a.cart.prg_ram)
+        × (rb.0.cart.prg_ram ≡ b.cart.prg_ram)
+        × Mmc1Cart r1a.0.cart) hat sr1 in
+  let hlaw1 : length r1a.0.cart.prg_ram ≡ 8192 = ap length e1.1 ∙ hlaw in
+  let hlbw1 : length r1b.0.cart.prg_ram ≡ 8192 = ap length e1.2 ∙ hlbw in
+  let hbaw1 : ByteList r1a.0.cart.prg_ram = subst ByteList (sym e1.1) hbaw in
+  let hbbw1 : ByteList r1b.0.cart.prg_ram = subst ByteList (sym e1.2) hbbw in
+  let wtw1 : WorkTwin known_work r1a.0.cart.prg_ram r1b.0.cart.prg_ram =
+    subst (λ (p : List ℕ × List ℕ). WorkTwin known_work p.0 p.1)
+      (λ t. (sym e1.1 t, sym e1.2 t)) tw.2 in
+  let r2a = perform_bus_access_lines_spec r1a.0 BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+  let r2b = perform_bus_access_lines_spec r1b.0 BusOwner.Cpu pins.addr pins.«data» pins.write j no_lines in
+  let k' = after_ram known pins.write pins.addr in
+  let kw' = after_work_mask known_work pins.write (mmc1_writes_work r1a.0.cart) pins.addr in
+  let acc : WorkAccessOk k' kw' r1a.0 r1b.0 r2a r2b =
+    access-work-twins known known_work r1a.0 r1b.0 pins i j hla hlb hba hbb hlaw1 hlbw1 hbaw1 hbbw1
+      e1.3 (e1.0, tw.1, wtw1) off ram_ok work_ok in
+  let status = is_ppu_status_read_spec BusOwner.Cpu pins.write pins.addr in
+  let r3a = sample_ppu ta status ata r2a.0 r1a.1 in
+  let r3b = sample_ppu tb status atb r2b.0 r1b.1 in
+  let sr3 = same-sample-work ta status ata r2a.0 r2b.0 r1a.1 r1b.1 acc.0 acc.4 in
+  let e3 : (rest_work r3a.0 ≡ rest_work r3b.0)
+      × (r3a.0.cart.prg_ram ≡ r2a.0.cart.prg_ram)
+      × (r3b.0.cart.prg_ram ≡ r2b.0.cart.prg_ram)
+      × Mmc1Cart r3a.0.cart =
+    subst (λ (z : Timing × ℕ).
+        let rb = sample_ppu z.0 status z.1 r2b.0 r1b.1 in
+        (rest_work r3a.0 ≡ rest_work rb.0)
+        × (r3a.0.cart.prg_ram ≡ r2a.0.cart.prg_ram)
+        × (rb.0.cart.prg_ram ≡ r2b.0.cart.prg_ram)
+        × Mmc1Cart r3a.0.cart) (λ t. (ht t, hat t)) sr3 in
+  let ga = takes_again ta BusOwner.Cpu pins.write pins.addr r2a.0 in
+  let gb = takes_again tb BusOwner.Cpu pins.write pins.addr r2b.0 in
+  let hg : ga ≡ gb =
+    ap (λ (n : Nes). takes_again ta BusOwner.Cpu pins.write pins.addr n) acc.0
+    ∙ ap (λ (t : Timing). takes_again t BusOwner.Cpu pins.write pins.addr r2b.0) ht in
+  let r4a : Nes × ℕ = settle_read_lines 0 r3a.0 BusOwner.Cpu r2a.1 status ga in
+  let r4b : Nes × ℕ = settle_read_lines 0 r3b.0 BusOwner.Cpu r2b.1 status gb in
+  let e4 : seen_work_byte r4a ≡ seen_work_byte r4b =
+    same-settle-work BusOwner.Cpu status r3a.0 r3b.0 r2a.1 r2b.1 ga gb e3.0 acc.1 hg in
+  let e4n : rest_work r4a.0 ≡ rest_work r4b.0 = ap (λ (p : Nes × ℕ). p.0) e4 in
+  let e4v : r4a.1 ≡ r4b.1 = ap (λ (p : Nes × ℕ). p.1) e4 in
+  let ka = settle-keeps-ram-apu 0 r3a.0 BusOwner.Cpu r2a.1 status ga in
+  let kb = settle-keeps-ram-apu 0 r3b.0 BusOwner.Cpu r2b.1 status gb in
+  let ca4 : r4a.0.cart ≡ r3a.0.cart = settle-keeps-cart 0 r3a.0 BusOwner.Cpu r2a.1 status ga in
+  let cb4 : r4b.0.cart ≡ r3b.0.cart = settle-keeps-cart 0 r3b.0 BusOwner.Cpu r2b.1 status gb in
+  let hm4 : Mmc1Cart r4a.0.cart = subst Mmc1Cart (sym ca4) e3.3 in
+  let r5a = run_ppu_spec r4a.0 ta.cpu_div r3a.1 in
+  let r5b = run_ppu_spec r4b.0 tb.cpu_div r3b.1 in
+  let sr5 = same-run-work ta.cpu_div r4a.0 r4b.0 r3a.1 r3b.1 e4n hm4 in
+  let e5 : (rest_work r5a.0 ≡ rest_work r5b.0)
+      × (r5a.0.cart.prg_ram ≡ r4a.0.cart.prg_ram)
+      × (r5b.0.cart.prg_ram ≡ r4b.0.cart.prg_ram)
+      × Mmc1Cart r5a.0.cart =
+    subst (λ (t : Timing).
+        let rb = run_ppu_spec r4b.0 t.cpu_div r3b.1 in
+        (rest_work r5a.0 ≡ rest_work rb.0)
+        × (r5a.0.cart.prg_ram ≡ r4a.0.cart.prg_ram)
+        × (rb.0.cart.prg_ram ≡ r4b.0.cart.prg_ram)
+        × Mmc1Cart r5a.0.cart) ht sr5 in
+  let ram5 : RamTwin k' r5a.0.ram r5b.0.ram =
+    subst (λ (p : List ℕ × List ℕ). RamTwin k' p.0 p.1) (λ t. (sym ka.0 t, sym kb.0 t)) acc.2 in
+  let pa5 : r5a.0.cart.prg_ram ≡ r2a.0.cart.prg_ram =
+    e5.1 ∙ ap (λ (c : Cart). c.prg_ram) ca4 ∙ e3.1 in
+  let pb5 : r5b.0.cart.prg_ram ≡ r2b.0.cart.prg_ram =
+    e5.2 ∙ ap (λ (c : Cart). c.prg_ram) cb4 ∙ e3.2 in
+  let work5 : WorkTwin kw' r5a.0.cart.prg_ram r5b.0.cart.prg_ram =
+    subst (λ (p : List ℕ × List ℕ). WorkTwin kw' p.0 p.1) (λ t. (sym pa5 t, sym pb5 t)) acc.3 in
+  let ha5 : Hush r5a.0.apu = subst Hush (sym (ka.1 ∙ acc.5)) ha in
+  let hb5 : Hush r5b.0.apu = subst Hush (sym (kb.1 ∙ acc.6)) hb in
+  let ended_ok = end-work-twins r5a.0 r5b.0 ta tb i j k' kw' hi hj ht (e5.0, ram5, work5) ha5 hb5 in
+  let nmi_eq : ppu_nmi r4a.0.ppu ≡ ppu_nmi r4b.0.ppu =
+    ap (λ (n : Nes). ppu_nmi n.ppu) e4n in
+  let cirq_eq : cart_irq r4a.0.cart ≡ cart_irq r4b.0.cart =
+    ap (λ (n : Nes). cart_irq n.cart) e4n in
+  let irq_eq : (apu_irq r5a.0.apu || cart_irq r4a.0.cart)
+      ≡ (apu_irq r5b.0.apu || cart_irq r4b.0.cart) =
+    ap (λ (b0 : Bool). b0 || cart_irq r4a.0.cart) (hush_irq r5a.0.apu ha5)
+    ∙ cirq_eq
+    ∙ sym (ap (λ (b0 : Bool). b0 || cart_irq r4b.0.cart) (hush_irq r5b.0.apu hb5)) in
+  let la : Lines = record {
+    irq = apu_irq r5a.0.apu || cart_irq r4a.0.cart;
+    nmi = ppu_nmi r4a.0.ppu;
+    rdy = true;
+    reset = i.reset;
+  } in
+  let lb : Lines = record {
+    irq = apu_irq r5b.0.apu || cart_irq r4b.0.cart;
+    nmi = ppu_nmi r4b.0.ppu;
+    rdy = true;
+    reset = j.reset;
+  } in
+  let lines_eq : la ≡ lb =
+    λ t. record { irq = irq_eq t; nmi = nmi_eq t; rdy = true; reset = (hi ∙ sym hj) t } in
+  (ended_ok.0, e4v, lines_eq, ended_ok.1, ended_ok.2)
+
+-- ---- Main theorem (Part 2) ----
+
+-- Two MMC1 consoles that differ only in unknown internal RAM bits, unknown 8 KiB cartridge work
+-- RAM bits, hushed APUs, ports, counters and unkeyed PPU fields stay that way after one cycle
+-- (`nes_cycle_lines_fn` with `no_lines`), with `after` and `after_work` marking any written byte
+-- as known (for work RAM, if the board lets the write through), even if pads and outputs differ.
+-- https://www.nesdev.org/wiki/MMC1
+-- https://www.nesdev.org/wiki/MMC1#SNROM
+pub twins_work :
+  (known known_work : ℕ → ℕ) (a b : Nes) (i j : Input) (o u : Output)
+  → i.reset ≡ false → j.reset ≡ false
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → ByteList a.ram → ByteList b.ram
+  → length a.cart.prg_ram ≡ 8192 → length b.cart.prg_ram ≡ 8192
+  → ByteList a.cart.prg_ram → ByteList b.cart.prg_ram
+  → Mmc1Cart a.cart
+  → TwinWork known known_work a b → Hush a.apu → Hush b.apu
+  → allowed_work known known_work a ≡ true
+  → let x = (nes_cycle_lines_fn a o i no_lines).0 in
+    let y = (nes_cycle_lines_fn b u j no_lines).0 in
+    TwinWork (after known a) (after_work known_work a) x y × Hush x.apu × Hush y.apu
+unfolding nes_cycle_lines_fn
+twins_work known known_work a b i j o u hi hj hla hlb hba hbb hlaw hlbw hbaw hbbw hm tw ha hb ok =
+  let pins = cpu_pins_fn a.cpu in
+  let ok_w = and-true-parts _ _ ok in
+  let a3 = and-true-parts _ _ ok_w.0 in
+  let a2 = and-true-parts _ _ a3.0 in
+  let a1 = and-true-parts _ _ a2.0 in
+  let ha_idle : DmaIdle a.dma = dma-idle-ok a.dma a2.1 in
+  let hdma_eq : a.dma ≡ b.dma = ap (λ (n : Nes). n.dma) tw.0 in
+  let hb_idle : DmaIdle b.dma = subst DmaIdle hdma_eq ha_idle in
+  let hpins : cpu_pins_fn b.cpu ≡ pins = ap (λ (n : Nes). cpu_pins_fn n.cpu) (sym tw.0) in
+  let dsa : dma_step a.dma (runs_on a pins.write) a.apu.odd_cycle ≡ (a.dma, BusOwner.Cpu) =
+    dma-rests a.dma (runs_on a pins.write) a.apu.odd_cycle ha_idle in
+  let dsb : dma_step b.dma (runs_on b pins.write) b.apu.odd_cycle ≡ (b.dma, BusOwner.Cpu) =
+    dma-rests b.dma (runs_on b pins.write) b.apu.odd_cycle hb_idle in
+  let ba = body_with_dma a pins i o (a.dma, BusOwner.Cpu) in
+  let bb = body_with_dma b pins j u (b.dma, BusOwner.Cpu) in
+  let hba_body : nes_cycle_lines_body a pins pins.write i no_lines o ≡ ba =
+    ap (body_with_dma a pins i o) dsa in
+  let hbb_body : nes_cycle_lines_body b pins pins.write j no_lines u ≡ bb =
+    ap (body_with_dma b pins j u) dsb in
+  let res = body-cpu-work-twins known known_work a b pins i j o u hi hj hla hlb hba hbb hlaw hlbw
+    hbaw hbbw hm tw ha hb a1.0 a1.1 ok_w.1 in
+  let ata = access_at (timing_spec a.region) BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+  let c1a_eq : (run_ppu_spec a ata o).0.cart ≡ cart_at_access a =
+    ap (λ (z : Ppu × Cart × ℕ). z.1)
+      (dots-unread 5 a.ppu a.cart o.video empty_video a.clock.ppu_wait (ppu_div a.region) ata) in
+  let kw_eq : after_work_mask known_work pins.write (mmc1_writes_work (run_ppu_spec a ata o).0.cart)
+        pins.addr
+      ≡ after_work known_work a =
+    ap (λ (c : Cart). after_work_mask known_work pins.write (mmc1_writes_work c) pins.addr) c1a_eq in
+  let work_fin : WorkTwin (after_work known_work a) ba.0.cart.prg_ram bb.0.cart.prg_ram =
+    subst (λ (k : ℕ → ℕ). WorkTwin k ba.0.cart.prg_ram bb.0.cart.prg_ram) kw_eq res.0.2 in
+  let hcpu : cpu_cycle ba.0.cpu ba.2 ba.3 ≡ cpu_cycle bb.0.cpu bb.2 bb.3 =
+    λ t. cpu_cycle (res.0.0 t).cpu (res.1 t) (res.2 t) in
+  let xa : (cycle_with pins a o i no_lines).0
+      ≡ record ba.0 {
+          cpu = cpu_cycle ba.0.cpu ba.2 ba.3;
+          counters = record {
+            master = (a.counters.master + cpu_div a.region) % 2 ^ 64;
+            cycles = (a.counters.cycles + 1) % 2 ^ 64;
+            frames = (a.counters.frames + ba.4) % 2 ^ 64;
+            vblanks = (a.counters.vblanks + ba.5) % 2 ^ 64;
+          };
+        } =
+    ap (λ (z : Nes × Output × ℕ × Lines × ℕ × ℕ). record z.0 {
+        cpu = cpu_cycle z.0.cpu z.2 z.3;
+        counters = record {
+          master = (a.counters.master + cpu_div a.region) % 2 ^ 64;
+          cycles = (a.counters.cycles + 1) % 2 ^ 64;
+          frames = (a.counters.frames + z.4) % 2 ^ 64;
+          vblanks = (a.counters.vblanks + z.5) % 2 ^ 64;
+        };
+      }) hba_body in
+  let yb : (cycle_with (cpu_pins_fn b.cpu) b u j no_lines).0
+      ≡ record bb.0 {
+          cpu = cpu_cycle bb.0.cpu bb.2 bb.3;
+          counters = record {
+            master = (b.counters.master + cpu_div b.region) % 2 ^ 64;
+            cycles = (b.counters.cycles + 1) % 2 ^ 64;
+            frames = (b.counters.frames + bb.4) % 2 ^ 64;
+            vblanks = (b.counters.vblanks + bb.5) % 2 ^ 64;
+          };
+        } =
+    ap (λ (p : Pins). (cycle_with p b u j no_lines).0) hpins
+    ∙ ap (λ (z : Nes × Output × ℕ × Lines × ℕ × ℕ). record z.0 {
+        cpu = cpu_cycle z.0.cpu z.2 z.3;
+        counters = record {
+          master = (b.counters.master + cpu_div b.region) % 2 ^ 64;
+          cycles = (b.counters.cycles + 1) % 2 ^ 64;
+          frames = (b.counters.frames + z.4) % 2 ^ 64;
+          vblanks = (b.counters.vblanks + z.5) % 2 ^ 64;
+        };
+      }) hbb_body in
+  let fin_rest :
+      rest_work (record ba.0 {
+        cpu = cpu_cycle ba.0.cpu ba.2 ba.3;
+        counters = record {
+          master = (a.counters.master + cpu_div a.region) % 2 ^ 64;
+          cycles = (a.counters.cycles + 1) % 2 ^ 64;
+          frames = (a.counters.frames + ba.4) % 2 ^ 64;
+          vblanks = (a.counters.vblanks + ba.5) % 2 ^ 64;
+        };
+      })
+      ≡ rest_work (record bb.0 {
+        cpu = cpu_cycle bb.0.cpu bb.2 bb.3;
+        counters = record {
+          master = (b.counters.master + cpu_div b.region) % 2 ^ 64;
+          cycles = (b.counters.cycles + 1) % 2 ^ 64;
+          frames = (b.counters.frames + bb.4) % 2 ^ 64;
+          vblanks = (b.counters.vblanks + bb.5) % 2 ^ 64;
+        };
+      }) =
+    λ t. record (res.0.0 t) { cpu = hcpu t } in
+  subst (λ (z : Nes × Nes).
+      TwinWork (after known a) (after_work known_work a) z.0 z.1 × Hush z.0.apu × Hush z.1.apu)
+    (λ t. (sym xa t, sym yb t)) ((fin_rest, res.0.1, work_fin), res.3, res.4)
+
+-- ---- Preservation of `Mmc1Cart`, `prg_ram` length and `ByteList` ----
+
+abbrev WorkStep : Cart → ℕ → Cart → Type 0
+WorkStep c byte c' =
+  Mmc1Cart c'
+  × (length c'.prg_ram ≡ length c.prg_ram)
+  × (ByteList c.prg_ram → byte < 256 → ByteList c'.prg_ram)
+
+run-ppu-keeps-mmc1 :
+  (n : Nes) (until : ℕ) (out : Output) → Mmc1Cart n.cart
+  → ((run_ppu_spec n until out).0.cart.prg_ram ≡ n.cart.prg_ram)
+    × Mmc1Cart (run_ppu_spec n until out).0.cart
+run-ppu-keeps-mmc1 n until out hm =
+  let al = dots-alike (KeepsPrgRam n.cart.prg_ram) (keeps-alike n.cart.prg_ram)
+    5 (ppu_div n.region) until n.ppu out.video n.clock.ppu_wait n.cart n.cart (refl, refl, hm) in
+  (al.1.1, al.1.2)
+
+read-ext-keeps-mmc1 :
+  (n : Nes) (addr : ℕ) → Mmc1Cart n.cart
+  → ((read_external_spec n addr).0.cart.prg_ram ≡ n.cart.prg_ram)
+    × Mmc1Cart (read_external_spec n addr).0.cart
+read-ext-keeps-mmc1 n addr hm =
+  elim (decode_external addr) as (λ t.
+      ((external-by t n addr).0.cart.prg_ram ≡ n.cart.prg_ram)
+      × Mmc1Cart (external-by t n addr).0.cart) [
+    Ram _ ↦ (refl, hm)
+    | PpuReg reg ↦
+      let al = read-after-alike (KeepsPrgRam n.cart.prg_ram) (keeps-alike n.cart.prg_ram)
+        (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart n.cart (refl, refl, hm) in
+      (al.1.1, al.1.2)
+    | OamDma ↦ (refl, hm) | JoyPort _ ↦ (refl, hm) | ApuStatus ↦ (refl, hm)
+    | ApuReg _ ↦ (refl, hm) | OpenBus ↦ (refl, hm)
+    | CartSpace a ↦
+      ( refl
+      , ( hm.0
+        , ap (λ (bd : Board).
+            (cart_cpu_read_ack (record n.cart { board = bd }) a (read_cart_val n a)).board)
+            hm.1 ) )
+  ]
+
+read-cpu-keeps-mmc1 :
+  (n : Nes) (addr : ℕ) (input : Input) → Mmc1Cart n.cart
+  → ((read_cpu_spec n addr input).0.cart.prg_ram ≡ n.cart.prg_ram)
+    × Mmc1Cart (read_cpu_spec n addr input).0.cart
+read-cpu-keeps-mmc1 n addr input hm =
+  elim (decode_cpu_read addr) as (λ t.
+      ((read-by t n addr input.pads).0.cart.prg_ram ≡ n.cart.prg_ram)
+      × Mmc1Cart (read-by t n addr input.pads).0.cart) [
+    Ram _ ↦ (refl, hm)
+    | PpuReg reg ↦
+      let al = read-after-alike (KeepsPrgRam n.cart.prg_ram) (keeps-alike n.cart.prg_ram)
+        (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart n.cart (refl, refl, hm) in
+      (al.1.1, al.1.2)
+    | OamDma ↦ (refl, hm) | JoyPort _ ↦ (refl, hm) | ApuStatus ↦ (refl, hm)
+    | ApuReg _ ↦ (refl, hm) | OpenBus ↦ (refl, hm)
+    | CartSpace a ↦
+      ( refl
+      , ( hm.0
+        , ap (λ (bd : Board).
+            (cart_cpu_read_ack (record n.cart { board = bd }) a (read_cart_val n a)).board)
+            hm.1 ) )
+  ]
+
+dma-read-cart :
+  (status port is_dmc : Bool) (a : ℕ) (pads : List ℕ) (re : Nes × ℕ)
+  → (dma-read status port is_dmc a pads re).0.cart ≡ re.0.cart
+dma-read-cart true _ true _ _ _ = refl
+dma-read-cart true _ false _ _ _ = refl
+dma-read-cart false true _ _ _ _ = refl
+dma-read-cart false false _ _ _ _ = refl
+
+dma-lines-keeps-mmc1 :
+  (n : Nes) (a addr : ℕ) (input : Input) (is_dmc : Bool) (lines : Wires) → Mmc1Cart n.cart
+  → ((read_dma_bus_lines n a addr input is_dmc lines).0.cart.prg_ram ≡ n.cart.prg_ram)
+    × Mmc1Cart (read_dma_bus_lines n a addr input is_dmc lines).0.cart
+dma-lines-keeps-mmc1 n a addr input is_dmc _ hm =
+  let apu_active = leb 16384 addr && leb addr 16415 in
+  let reg = bit_and a 31 in
+  let heq = dma-read-cart (apu_active && eqb reg 21)
+    (apu_active && (eqb reg 22 || eqb reg 23)) is_dmc a input.pads (read_external_spec n a) in
+  let ext = read-ext-keeps-mmc1 n a hm in
+  (ap (λ (c : Cart). c.prg_ram) heq ∙ ext.0, subst Mmc1Cart (sym heq) ext.1)
+
+mmc1-write-step :
+  (c : Cart) (addr byte : ℕ) → Mmc1Cart c → WorkStep c byte (cart_cpu_write c addr byte)
+mmc1-write-step c addr byte (m, hm) =
+  let lc = ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram) in
+  let en = mmc1_prg_ram_enabled_for m (cart_is_snrom c) (eqb c.rom.header.mapper 155) in
+  let cond_w = leb 24576 addr && ltb addr 32768 && en && not (eqb (length c.prg_ram) 0) in
+  let idx = mmc1_prg_ram_offset m (length c.prg_ram) lc addr in
+  let hram : (cart_cpu_write c addr byte).prg_ram
+      ≡ cond cond_w (set c.prg_ram idx byte) c.prg_ram =
+    ap (λ (bd : Board). (cart_cpu_write (record c { board = bd }) addr byte).prg_ram) hm in
+  let hm' : Mmc1Cart (cart_cpu_write c addr byte) =
+    ( mmc1_cpu_write_board m addr byte
+    , ap (λ (bd : Board). (cart_cpu_write (record c { board = bd }) addr byte).board) hm ) in
+  let hlen : length (cond cond_w (set c.prg_ram idx byte) c.prg_ram) ≡ length c.prg_ram =
+    cond_holds (λ (xs : List ℕ). length xs ≡ length c.prg_ram) cond_w _ _
+      (length-set c.prg_ram idx byte) refl in
+  let hbl : ByteList c.prg_ram → byte < 256
+      → ByteList (cond cond_w (set c.prg_ram idx byte) c.prg_ram) =
+    λ hb hlt. cond_holds ByteList cond_w _ _ (byte_list_set c.prg_ram idx byte hb hlt) hb in
+  ( hm'
+  , ap length hram ∙ hlen
+  , λ hb hlt. subst ByteList (sym hram) (hbl hb hlt) )
+
+write-work-step :
+  (n : Nes) (addr byte : ℕ) (input : Input) → Mmc1Cart n.cart
+  → WorkStep n.cart byte (write_spec n addr byte input).cart
+write-work-step n addr byte _ hm =
+  elim (decode_cpu_write addr) as (λ t. WorkStep n.cart byte (write-by t n addr byte).cart) [
+    Ram _ ↦ (hm, refl, λ hbl _. hbl)
+    | PpuReg reg ↦
+      let al = write-after-alike (KeepsPrgRam n.cart.prg_ram) (keeps-alike n.cart.prg_ram)
+        (dma_replaced n.dma) n.ppu reg byte n.bus (ppu_moment n.region n.clock) n.cart n.cart
+        (refl, refl, hm) in
+      (al.1.2, ap length al.1.1, λ hbl _. subst ByteList (sym al.1.1) hbl)
+    | OamDma ↦ (hm, refl, λ hbl _. hbl)
+    | JoyPort _ ↦
+      let hm' : Mmc1Cart (write-by (JoyPort 0) n addr byte).cart =
+        ( hm.0
+        , ap (λ (bd : Board). (write-by (JoyPort 0) (record n { cart = record n.cart { board = bd } })
+            addr byte).cart.board) hm.1 ) in
+      (hm', refl, λ hbl _. hbl)
+    | ApuStatus ↦ (hm, refl, λ hbl _. hbl)
+    | ApuReg _ ↦ (hm, refl, λ hbl _. hbl)
+    | CartSpace a ↦ mmc1-write-step n.cart a byte hm
+    | OpenBus ↦ (hm, refl, λ hbl _. hbl)
+  ]
+
+access-work-step :
+  (n : Nes) (owner : BusOwner) (addr byte : ℕ) (write : Bool) (input : Input) (lines : Wires)
+  → Mmc1Cart n.cart
+  → WorkStep n.cart byte
+      (perform_bus_access_lines_spec n owner addr byte write input lines).0.cart
+access-work-step n BusOwner.Cpu addr byte true input lines hm =
+  write-work-step n (wired_register addr lines.ppu) byte input hm
+access-work-step n BusOwner.Cpu addr _ false input _ hm =
+  let rc = read-cpu-keeps-mmc1 n addr input hm in
+  (rc.1, ap length rc.0, λ hbl _. subst ByteList (sym rc.0) hbl)
+access-work-step n BusOwner.HaltRepeat addr _ _ input _ hm =
+  let rc = read-cpu-keeps-mmc1 n addr input hm in
+  (rc.1, ap length rc.0, λ hbl _. subst ByteList (sym rc.0) hbl)
+access-work-step n (BusOwner.OamRead a) addr _ _ input lines hm =
+  let rc = dma-lines-keeps-mmc1 n a addr input false lines hm in
+  (rc.1, ap length rc.0, λ hbl _. subst ByteList (sym rc.0) hbl)
+access-work-step n (BusOwner.OamWrite b) _ _ _ _ _ hm =
+  let al = write-with-bus-alike (KeepsPrgRam n.cart.prg_ram) (keeps-alike n.cart.prg_ram)
+    n.ppu 4 b n.bus (ppu_moment n.region n.clock) n.cart n.cart (refl, refl, hm) in
+  (al.1.2, ap length al.1.1, λ hbl _. subst ByteList (sym al.1.1) hbl)
+access-work-step n (BusOwner.DmcRead a) addr _ _ input lines hm =
+  let rc = dma-lines-keeps-mmc1 n a addr input true lines hm in
+  (rc.1, ap length rc.0, λ hbl _. subst ByteList (sym rc.0) hbl)
+
+update-by-cart :
+  (before now : Option ℕ) (late off last empty again : Bool) (n : Nes)
+  → (update-by before now late off last empty again n).cart ≡ n.cart
+update-by-cart None (Some _) true _ _ _ _ _ = refl
+update-by-cart None (Some _) false _ _ _ _ _ = refl
+update-by-cart None None _ true true _ _ _ = refl
+update-by-cart None None _ true false _ _ _ = refl
+update-by-cart None None _ false _ true _ _ = refl
+update-by-cart None None _ false _ false _ _ = refl
+update-by-cart (Some _) (Some _) _ _ _ _ true _ = refl
+update-by-cart (Some _) (Some _) _ _ _ _ false _ = refl
+update-by-cart (Some _) None _ _ _ _ true _ = refl
+update-by-cart (Some _) None _ _ _ _ false _ = refl
+
+update-cart :
+  (n : Nes) (before : Option ℕ) (full : Bool) (bits : ℕ)
+  → (update_dmc_after_apu_spec n before full bits).cart ≡ n.cart
+update-cart n before full bits =
+  let empty = full && opt_is_none n.apu.dmc.sample_buffer in
+  let reloaded = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+  update-by-cart before (apu_dmc_request n.apu)
+    (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+    (empty && not (eqb n.dma.dmc_disable_delay 0))
+    (eqb n.dma.dmc_disable_delay 1)
+    empty
+    (reloaded && not n.dma.unexpected_dmc_reload)
+    n
+
+rest-keeps-mmc1 :
+  (old : Nes) (pins : Pins) (input : Input) (lines : Wires) (o1 : Output) (r2 : Nes × ℕ)
+  → Mmc1Cart r2.0.cart
+  → ((nes_cycle_rest old pins input lines o1 r2).0.cart.prg_ram ≡ r2.0.cart.prg_ram)
+    × Mmc1Cart (nes_cycle_rest old pins input lines o1 r2).0.cart
+rest-keeps-mmc1 old pins input lines o1 r2 hm2 =
+  let t = timing_spec old.region in
+  let owner = (dma_step old.dma (runs_on old pins.write) old.apu.odd_cycle).1 in
+  let status = is_ppu_status_read_spec owner pins.write pins.addr in
+  let at = access_instant old pins lines in
+  let r3 = sample_ppu t status at r2.0 o1 in
+  let k3 = run-ppu-keeps-mmc1 r2.0 (lines_moment t status (ppu_vblank_ends_next r2.0.ppu) at) o1 hm2 in
+  let again = takes_again t owner pins.write pins.addr r2.0 in
+  let r4 : Nes × ℕ = settle_read_lines lines.ppu r3.0 owner r2.1 status again in
+  let c4 : r4.0.cart ≡ r3.0.cart = settle-keeps-cart lines.ppu r3.0 owner r2.1 status again in
+  let hm4 : Mmc1Cart r4.0.cart = subst Mmc1Cart (sym c4) k3.1 in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let k5 = run-ppu-keeps-mmc1 r4.0 t.cpu_div r3.1 hm4 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let m6 = record n6 {
+    ports = ports_end n6.ports lines.gated n6.apu.odd_cycle input.pads;
+    apu = apu_clock n6.apu;
+  } in
+  let n7 = update_dmc_after_apu_spec m6 (apu_dmc_request n6.apu)
+    (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining in
+  let c7 : n7.cart ≡ n5.cart =
+    update-cart m6 (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer)
+      n6.apu.dmc.bits_remaining in
+  let hm7 : Mmc1Cart n7.cart = subst Mmc1Cart (sym c7) k5.1 in
+  let c_clk = cart_cpu_clock n7.cart in
+  let hm_clk : Mmc1Cart c_clk =
+    ( mmc1_cpu_clock hm7.0
+    , ap (λ (bd : Board). (cart_cpu_clock (record n7.cart { board = bd })).board) hm7.1 ) in
+  let hm_rst : Mmc1Cart (cart_reset c_clk n7.ppu.reset_wired) =
+    ( hm_clk.0
+    , ap (λ (bd : Board). (cart_reset (record c_clk { board = bd }) n7.ppu.reset_wired).board)
+        hm_clk.1 ) in
+  let p7 : n7.cart.prg_ram ≡ r2.0.cart.prg_ram =
+    ap (λ (c : Cart). c.prg_ram) c7 ∙ k5.0 ∙ ap (λ (c : Cart). c.prg_ram) c4 ∙ k3.0 in
+  let do_reset = input.reset && not n7.reset_held in
+  ( cond_holds (λ (c : Cart). c.prg_ram ≡ r2.0.cart.prg_ram) do_reset
+      (cart_reset c_clk n7.ppu.reset_wired) c_clk p7 p7
+  , cond_holds Mmc1Cart do_reset (cart_reset c_clk n7.ppu.reset_wired) c_clk hm_rst hm_clk )
+
+cycle-mmc1-step :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires) → Mmc1Cart n.cart
+  → WorkStep n.cart (cpu_pins_fn n.cpu).«data» (nes_cycle_lines_fn n out input lines).0.cart
+unfolding nes_cycle_lines_fn
+cycle-mmc1-step n out input lines hm =
+  let pins = cpu_pins_fn n.cpu in
+  let ds = dma_step n.dma (runs_on n pins.write) n.apu.odd_cycle in
+  let at = access_instant n pins lines in
+  let r1 = run_ppu_spec (record n { dma = ds.0 }) at out in
+  let k1 = run-ppu-keeps-mmc1 (record n { dma = ds.0 }) at out hm in
+  let r2 = perform_bus_access_lines_spec r1.0 ds.1 pins.addr pins.«data» pins.write input lines in
+  let st2 = access-work-step r1.0 ds.1 pins.addr pins.«data» pins.write input lines k1.1 in
+  let k8 = rest-keeps-mmc1 n pins input lines r1.1 r2 st2.0 in
+  ( k8.1
+  , ap length k8.0 ∙ st2.1 ∙ ap length k1.0
+  , λ hb hlt. subst ByteList (sym k8.0) (st2.2 (subst ByteList (sym k1.0) hb) hlt) )
+
+-- Every cycle keeps an MMC1 cartridge on `Board.Mmc1`.
+pub cycle_mmc1_board :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → Mmc1Cart n.cart → Mmc1Cart (nes_cycle_lines_fn n out input lines).0.cart
+cycle_mmc1_board n out input lines hm = (cycle-mmc1-step n out input lines hm).0
+
+-- Every cycle preserves the length of an MMC1 cartridge's `prg_ram` (8192 bytes).
+pub cycle_mmc1_prg_ram_length :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → Mmc1Cart n.cart
+  → length (nes_cycle_lines_fn n out input lines).0.cart.prg_ram ≡ length n.cart.prg_ram
+cycle_mmc1_prg_ram_length n out input lines hm = (cycle-mmc1-step n out input lines hm).1
+
+-- Every cycle whose CPU data pin is a byte (< 256) preserves `ByteList` on MMC1 `prg_ram`.
+pub cycle_mmc1_prg_ram_bytes :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → Mmc1Cart n.cart → ByteList n.cart.prg_ram → (cpu_pins_fn n.cpu).«data» < 256
+  → ByteList (nes_cycle_lines_fn n out input lines).0.cart.prg_ram
+cycle_mmc1_prg_ram_bytes n out input lines hm hbl hdata =
+  (cycle-mmc1-step n out input lines hm).2 hbl hdata
+
+-- The same when the CPU's core is byte-valid (`Rattle.cpu.specs.Range.CoreByteValid`).
+pub cycle_mmc1_prg_ram_bytes_core :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → Mmc1Cart n.cart → ByteList n.cart.prg_ram → CoreByteValid (abs_cpu n.cpu)
+  → ByteList (nes_cycle_lines_fn n out input lines).0.cart.prg_ram
+cycle_mmc1_prg_ram_bytes_core n out input lines hm hbl hcore =
+  cycle_mmc1_prg_ram_bytes n out input lines hm hbl (core_pins_data_exact_lt (abs_cpu n.cpu) hcore)
