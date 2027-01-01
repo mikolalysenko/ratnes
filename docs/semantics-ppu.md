@@ -706,6 +706,8 @@ sprite on a line) was already fixed on `main` (`3dba8949`).
   [Errata#Video](https://www.nesdev.org/wiki/Errata#Video),
   [PPU_registers#PPUDATA](https://www.nesdev.org/wiki/PPU_registers#PPUDATA))
 - **1.9 `$2004` write during rendering clears low 2 bits of `oam_addr`:**
+  **Closed**: a pulse some dots after the write makes the address step, and the low two bits go, as AccuracyCoin's
+  "Address $2004 behavior" asks (`sprites::step_late`). As it was:
   `reg_write_oam_data` computes `(oam_addr + 4) & 0xFC` instead of preserving `oam_addr & 3`
   (pinned to `& 0xFC` by `tests/test_ppu.py:394`).
   ([PPU_registers#OAMDATA](https://www.nesdev.org/wiki/PPU_registers#OAMDATA))
@@ -723,6 +725,8 @@ sprite on a line) was already fixed on `main` (`3dba8949`).
   dummy nametable fetch.
   ([PPU_frame_timing#Even/Odd_Frames](https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames))
 - **1.13 Attribute shift registers shift in `0` and select quadrant at dot 4:**
+  **Closed**: the registers repeat their lowest bit (`background::shift`), and the palette is picked in the tile's last dot
+  (`background::tile_palette`). As it was:
   `shift_at_lo`/`shift_at_hi` shift in `0` instead of repeating the 1-bit attribute latches, and
   `bg_fetch_step` step 4 muxes the attribute quadrant at dot 4 rather than dot 8.
   ([PPU_rendering#Picture_region](https://www.nesdev.org/wiki/PPU_rendering#Picture_region))
@@ -858,8 +862,8 @@ Two mismatches between `Ppu`'s `ghost` invariants in
 `state::load` were found and fixed:
 
 1. **`Ppu::mask_delay_ok` was too weak.** It stated `mask_delay ≤ 5`, while
-   `MASK_RENDER_DELAY_DOTS` is `2` and `state::load` rejects `mask_delay > 2`.
-   Tightened to `mask_delay ≤ 2`.
+   `MASK_RENDER_DELAY_DOTS` was `2` and `state::load` rejects `mask_delay > 2`.
+   Tightened to `mask_delay ≤ 2`. (The constant is gone since: the position of the clocks gives the delay.)
 2. **`Ppu::out_pipe` had no `ghost` invariant.** `state::load` rejects
    `out_pipe[0] > 31 || out_pipe[1] > 31`. Added
    `ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) }`
