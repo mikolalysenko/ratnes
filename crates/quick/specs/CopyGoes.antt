@@ -29,7 +29,7 @@ from Rattle.nes.specs.Blocks use louder_more, pins_of
 from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
 from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_spec, lines_moment, runs_on
 from Rattle.nes.specs.Dma use
-    dma_advance_dmc_trigger, dma_note_dmc_output_empty, dma_step, dmc_phase_eq
+    dma_advance_dmc_trigger, dma_note_dmc_output_empty, dma_note_place, dma_step, dmc_phase_eq
 from Rattle.nes.specs.Lines use
     nes_cycle_lines_post_oam_read, nes_cycle_lines_post_oam_write, nes_cycle_wired_step
 from Rattle.nes.specs.MemoryMap use core_of, ppu_moment
@@ -42,14 +42,14 @@ from Rattle.nes.specs.Ports use ports_finish_bus, ports_tick
 from Rattle.nes.types use
     Input, Nes, Output, clock-Clock as Clock, dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as DmcPhase,
     dma-LastAccess as LastAccess, ports-Ports as Ports
-from Rattle.ppu.specs.Choice use cond_holds, elim_bool, eqb_no, leb_no, ltb_no, ltb_yes
+from Rattle.ppu.specs.Choice use and_false, cond_holds, elim_bool, eqb_no, leb_no, ltb_no, ltb_yes
 from Rattle.ppu.specs.Many use with_latch
 from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_nmi, ppu_vblank_ends_next
 from Rattle.ppu.specs.Registers use
-    reg_enters, reg_replaced, reg_step_wait, reg_write_oam_data, reg_write_with_bus
+    reg_enters, reg_place, reg_replaced, reg_step_wait, reg_write_oam_data, reg_write_with_bus
 from Rattle.ppu.specs.Stretches use fades
 from Rattle.ppu.specs.Timing use ppu_is_rendering, region_timing
-from Rattle.ppu.types use Ppu, registers-Moment as Moment
+from Rattle.ppu.types use Ppu, registers-Moment as Moment, registers-Place as Place
 from Rattle.quick.specs.Behind use Went, WentWired, last-step, last-step-by, told, wire_at
 from Rattle.quick.specs.Blank use
     Rests, Stays, aged, aged_more, blank_end, due, due_more, due_next, fades_long, late_dots, late_is,
@@ -490,6 +490,17 @@ open-for-writes Dendy line dot m on hd few h1 h2 =
   let b : eqb at 311 ≡ false = eqb_no at 311 (λ e. omega (e, place.1)) in
   (λ i. past i || (other i && eqb dot 0), λ i. ((a i || b i) && on) || false)
 
+-- Nor does such a write store in dot 0 of the pre-render line.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+no-entry :
+  (r : Region) (line dot m : ℕ) (on : Bool)
+  → m ≤ 2
+  → line * 341 + dot + 3 < blank_end r * 341
+  → (on && (eqb (line + 1) (region_timing r).pre_render_line && eqb (dot + 1 + m) 341)) ≡ false
+no-entry Ntsc line dot m on few h = grind (few, h)
+no-entry Pal line dot m on few h = grind (few, h)
+no-entry Dendy line dot m on few h = grind (few, h)
+
 -- No more than two dots reach their middle before M2 falls.
 few-middles : (r : Region) (k : Clock) → (ppu_moment r k).middles ≤ 2
 few-middles r k =
@@ -538,20 +549,26 @@ lands :
          ports = ports_finish_bus n.ports 0 input.pads;
        }, byte)
 lands n byte own other w input hs hl ht =
-  let note : Option ℕ → Dma = λ b.
-    record n.dma { last_access = elim b [ None ↦ LastAccess.Nothing | Some v ↦ LastAccess.Stored v ] } in
+  let note : Option ℕ → Option Place → Dma = λ b place.
+    dma_note_place
+      (record n.dma { last_access = elim b [ None ↦ LastAccess.Nothing | Some v ↦ LastAccess.Stored v ] }) place in
   let at = ppu_moment n.region n.clock in
   let few = few-middles n.region n.clock in
   let byte0 = get_or n.ppu.oam n.ppu.oam_addr 0 in
   let free = open-for-writes n.ppu.region n.ppu.scanline n.ppu.dot at.middles n.ppu.rendering_active
     hs.0 few hs.1 hs.2 in
   let was : reg_replaced n.ppu at ≡ Some byte0 = λ i. cond (free.1 i) None (Some byte0) in
+  let entry = no-entry n.ppu.region n.ppu.scanline n.ppu.dot at.middles n.ppu.rendering_active few hs.2 in
+  let there : Place = record { addr = n.ppu.oam_addr; row = n.ppu.spr.oam2_addr } in
+  let nowhere : reg_place n.ppu at ≡ None =
+    (λ i. cond (at.lasts && entry i) (Some there) None)
+    ∙ ap (λ (b : Bool). cond b (Some there) None) (and_false at.lasts) in
   let done : (Ppu × Cart) → (Nes × ℕ) = λ rp.
     (record n {
        bus = byte;
        ppu = rp.0;
        cart = record rp.1 { vram = cart_snoop_vram rp.1 8196 byte };
-       dma = note (reg_replaced n.ppu at);
+       dma = note (reg_replaced n.ppu at) (reg_place n.ppu at);
        ports = ports_finish_bus n.ports 0 input.pads;
      }, byte) in
   let leaves = snoop_leaves n.cart 8196 byte ht refl in
@@ -560,7 +577,7 @@ lands n byte own other w input hs hl ht =
        bus = byte;
        ppu = stored byte n.ppu;
        cart = record n.cart { vram = leaves i };
-       dma = note (was i);
+       dma = note (was i) (nowhere i);
        ports = ports_finish_bus n.ports 0 input.pads;
      }, byte))
 
