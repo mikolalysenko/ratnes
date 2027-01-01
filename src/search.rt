@@ -13,7 +13,7 @@ use exact::{Query, Verdict};
 use exact::rules::{CmpOp, Cond};
 use movie::{ExpansionDevice, Frame, Movie, PortDevice};
 use nes::{Input, Nes, Output};
-use quick::Quick;
+use crate::vt::{self, Fast};
 use search::table::SeenTable;
 use search::tree::SearchTree;
 
@@ -112,7 +112,7 @@ fn standard(device: PortDevice) -> bool {
 
 /// Only frame inputs, power and reset can be reproduced by this loader.
 /// An explicit zero takes the power-on settings without playing the movie.
-fn replayable(m: &Movie, count: usize, whole: bool) -> bool {
+fn replayable(m: &Movie, count: usize, whole: bool, wired: bool) -> bool {
     if !whole && count == 0 {
         return true;
     }
@@ -124,7 +124,7 @@ fn replayable(m: &Movie, count: usize, whole: bool) -> bool {
             return false;
         }
     }
-    if h.savestate.is_some() || h.fourscore || h.microphone || h.fds
+    if h.savestate.is_some() || h.fourscore || (h.microphone && !wired) || h.fds
         || h.expansion != ExpansionDevice::None
         || !standard(h.ports[0]) || !standard(h.ports[1]) {
         return false;
@@ -160,15 +160,43 @@ fn entries(start_movie: &Movie, start_frames: usize) -> Vec<Entry> {
     frames
 }
 
+/// A beam makes no claim about the shortest path. Run its prefix by the
+/// same accelerated frame operation as the search itself, including both
+/// pads, padded idle rows and the lag marker reset in exact::prefix::step.
+fn beam_prefix(nes: &mut Nes, out: &mut Output, movie: &Movie, count: usize, opts: &Options) {
+    let boot = nes.clone();
+    let mut fast = Fast::new(opts.pads());
+    for i in 0..count {
+        let fr = if i < movie.frames.len() { movie.frames[i] } else { Frame::empty() };
+        if fr.power {
+            *nes = boot.clone();
+            *out = Output::new();
+            fast = Fast::new(opts.pads());
+        }
+        let input = Input { pads: fr.pads, reset: fr.reset };
+        vt::run_frame(nes, &mut fast, input, out);
+        nes.ports.polled = false;
+    }
+}
+
 fn build_start_state(
     rom: cart::Rom,
+    image: &[u8],
     revision: Option<Mmc3Revision>,
     palette: Option<u8>,
     start_movie: &Movie,
     start_frames: usize,
+    opts: &Options,
 ) -> Result<(Nes, Output, bool), ()> {
     let po = crate::run::to_nes_power_on(start_movie.header.power_on);
-    let mut nes = match Nes::power_on(rom, po) {
+    // The host loader maps a one-bus console's graphics into its program
+    // space and configures the PlayChoice PPU. Keep exact's boot unchanged.
+    let start = if opts.beam.is_some() {
+        crate::vs::power_on(image, rom, po)
+    } else {
+        Nes::power_on(rom, po)
+    };
+    let mut nes = match start {
         Ok(n) => n,
         Err(CartError::UnsupportedMapper(_)) => {
             crate::say("ratnes: this cartridge board is not supported yet\n");
@@ -182,14 +210,296 @@ fn build_start_state(
     crate::run::apply_board_revision(&mut nes, revision);
     crate::run::apply_power_on_palette(&mut nes, palette);
     let mut out = Output::new();
+    if let Some(model) = opts.console {
+        // Match run and pipe, including the delayed CPU start and reset wiring
+        // of a Famicom. https://www.nesdev.org/wiki/PPU_power_up_state
+        crate::run::apply_ppu_warmup(&mut nes, model.warmup);
+        crate::run::apply_reset_overrides(&mut nes, model);
+        beam_prefix(&mut nes, &mut out, start_movie, start_frames, opts);
+        return Ok((nes, out, false));
+    }
     let frames = entries(start_movie, start_frames);
     let trace = exact::prefix::inspect(&mut nes, &mut out, &frames, start_frames);
     Ok((nes, out, trace.official))
 }
 
+/// A worker owns one console and keeps a contiguous run of edges in the
+/// original parent/input order. Only the main thread changes the frontier.
+#[derive(Clone, Copy)]
+enum End {
+    Live,
+    Avoid,
+    Goal,
+    Broken,
+}
+
+#[derive(Clone, Copy)]
+struct Played {
+    end: End,
+    frames: u64,
+}
+
+fn play(
+    nes: &mut Nes, fast: &mut Fast, out: &mut Output, parent: &[u8],
+    pad: u8, limit: u64, opts: &Options,
+) -> Played {
+    if nes.restore(parent).is_err() {
+        return Played { end: End::Broken, frames: 0 };
+    }
+    let input = Input { pads: [pad, 0], reset: false };
+    let mut h = 0;
+    while h < limit {
+        vt::run_frame(nes, fast, input, out);
+        h += 1;
+        if is_avoided(&nes.ram, &opts.avoids) {
+            return Played { end: End::Avoid, frames: h };
+        }
+        if is_goal(&nes.ram, &opts.goals) {
+            return Played { end: End::Goal, frames: h };
+        }
+    }
+    Played { end: End::Live, frames: h }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    played: Played,
+    key: usize,
+    state: usize,
+    end: usize,
+    hash: (u64, u64),
+    score: u64,
+}
+
+struct Batch {
+    first: usize,
+    rows: Vec<Candidate>,
+    data: Vec<u8>,
+}
+
+/// Both encoders append to a byte arena. Even candidates with the same hash
+/// have their entire keys compared, in order, when the batches come back.
+fn record(nes: &Nes, played: Played, data: &mut Vec<u8>, opts: &Options) -> Candidate {
+    let key = data.len();
+    let mut state = key;
+    let mut hash = (0, 0);
+    let mut score = 0;
+    if let End::Live = played.end {
+        nes.key(data);
+        state = data.len();
+        hash = hash::murmur3::hash128(&data[key..state]);
+        nes.save(data);
+        score = eval_addrs(&nes.ram, &opts.score_addrs);
+    }
+    Candidate { played, key, state, end: data.len(), hash, score }
+}
+
+/// While both strobes are low, reads only shift already latched bits. An
+/// instruction block cannot write an I/O register. Stop before the first
+/// possible $4016 write and settle both chips before saving the fork.
+/// If the strobe was already set, run every input from the original state.
+/// https://www.nesdev.org/wiki/Controller_reading
+fn common(
+    nes: &mut Nes, fast: &mut Fast, out: &mut Output, parent: &[u8],
+    limit: u64, opts: &Options, fork: &mut Vec<u8>,
+) -> Played {
+    fork.clear();
+    if nes.restore(parent).is_err() {
+        return Played { end: End::Broken, frames: 0 };
+    }
+    let original = Played { end: End::Live, frames: 0 };
+    if nes.ports.strobe || nes.ports.out_strobe || nes.cart.one_bus() { return original; }
+    let mut frames = 0;
+    while frames < limit {
+        if !shared_frame(nes, fast, out) {
+            if nes.ports.strobe || nes.ports.out_strobe { return original; }
+            nes.save(fork);
+            return Played { end: End::Live, frames };
+        }
+        frames += 1;
+        if is_avoided(&nes.ram, &opts.avoids) { return Played { end: End::Avoid, frames }; }
+        if is_goal(&nes.ram, &opts.goals) { return Played { end: End::Goal, frames }; }
+    }
+    Played { end: End::Live, frames }
+}
+
+/// Finish a frame if it needs no choice. Settle at either exit.
+fn shared_frame(nes: &mut Nes, fast: &mut Fast, out: &mut Output) -> bool {
+    let (input, wiring) = vt::wired(fast, Input::none());
+    let frame = nes.counters.vblanks;
+    quick::begin(nes, &mut fast.quick, input, &wiring);
+    while nes.counters.vblanks == frame {
+        let pins = nes.cpu.pins();
+        if pins.write && pins.addr == 0x4016 {
+            quick::finish(nes, &mut fast.quick, input, &wiring, out);
+            return false;
+        }
+        quick::advance_wired(nes, &mut fast.quick, input, &wiring, out);
+        if nes.ports.strobe || nes.ports.out_strobe {
+            quick::finish(nes, &mut fast.quick, input, &wiring, out);
+            return false;
+        }
+    }
+    quick::finish(nes, &mut fast.quick, input, &wiring, out);
+    true
+}
+
+fn candidates(root: &Nes, cur: &Layer, opts: &Options, first: usize, end: usize, limit: u64) -> Batch {
+    let mut nes = root.clone();
+    let mut fast = Fast::new(opts.pads());
+    let mut out = Output::new();
+    let mut fork = Vec::new();
+    let mut data = Vec::with_capacity(2 * cur.state(0).len() * (end - first));
+    let mut rows = Vec::with_capacity(end - first);
+    let mut i = first;
+    let moves = opts.moves.len();
+    while i < end {
+        let p = i / moves;
+        let parent = cur.state(p);
+        let stop = end.min((p + 1) * moves);
+        let mut done = 0;
+        let mut start = parent;
+        if stop - i > 1 {
+            let prefix = common(&mut nes, &mut fast, &mut out, parent, limit, opts, &mut fork);
+            done = prefix.frames;
+            let complete = match prefix.end {
+                End::Live => done == limit,
+                _ => true,
+            };
+            if complete {
+                let row = record(&nes, prefix, &mut data, opts);
+                while i < stop {
+                    rows.push(row);
+                    i += 1;
+                }
+                continue;
+            }
+            if !fork.is_empty() { start = &fork[..]; }
+        }
+        while i < stop {
+            let pad = opts.moves[i % moves].bits;
+            let mut played = play(&mut nes, &mut fast, &mut out, start, pad, limit - done, opts);
+            played.frames += done;
+            rows.push(record(&nes, played, &mut data, opts));
+            i += 1;
+        }
+    }
+    Batch { first, rows, data }
+}
+
+/// The calling thread takes the last range. On a failed spawn it also
+/// takes the remainder, so a system thread limit cannot truncate a layer.
+fn batches(
+    root: &Nes, cur: &Layer, opts: &Options, first: usize, end: usize, limit: u64, count: usize,
+) -> Vec<Batch> {
+    std::thread::scope(move |scope| {
+        let mut tasks = Vec::new();
+        let mut start = first;
+        for k in 1..count {
+            let stop = first + (end - first) * k / count;
+            let begin = start;
+            let builder = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+            match builder.spawn_scoped(scope, move || { candidates(root, cur, opts, begin, stop, limit) }) {
+                Ok(task) => tasks.push(task),
+                Err(_) => break,
+            }
+            start = stop;
+        }
+        let last = candidates(root, cur, opts, start, end, limit);
+        let mut result = Vec::new();
+        for task in tasks {
+            result.push(task.join().unwrap());
+        }
+        result.push(last);
+        result
+    })
+}
+
+fn add_batch(
+    batch: &Batch, cur: &Layer, next: &mut Layer, seen: &mut SeenTable, tree: &mut SearchTree,
+    opts: &Options, stats: &mut LayerStats,
+) -> bool {
+    let mut i = batch.first;
+    for row in &batch.rows {
+        let parent = cur.node_ids[i / opts.moves.len()];
+        let pad = opts.moves[i % opts.moves.len()].bits;
+        i += 1;
+        // A preceding candidate may already have won partway through a
+        // hold. Count only the frames a serial search would have needed.
+        if stats.found_node.is_some() && row.played.frames >= stats.found_hold {
+            stats.expanded += (stats.found_hold - 1) as usize;
+            continue;
+        }
+        stats.expanded += row.played.frames as usize;
+        match row.played.end {
+            End::Broken => {
+                stats.broken = true;
+                return false;
+            }
+            End::Goal => {
+                stats.found_node = Some(tree.push(parent, pad));
+                stats.found_hold = row.played.frames;
+                if stats.found_hold == 1 { return false; }
+            }
+            End::Avoid => stats.avoided += 1,
+            End::Live => {
+                if stats.found_node.is_some() { continue; }
+                if !seen.insert_with_hash(&batch.data[row.key..row.state], row.hash) {
+                    stats.duplicates += 1;
+                    continue;
+                }
+                if next.len() >= opts.max_states {
+                    stats.stopped = true;
+                    return false;
+                }
+                next.push(&batch.data[row.state..row.end], tree.push(parent, pad), row.score);
+            }
+        }
+    }
+    true
+}
+
+/// Keep temporary keys and states near 32 MiB, even for a wide frontier.
+/// The limit affects only scheduling. Every accepted child still goes
+/// through the same table and the same state cap before pruning.
+fn expand_parallel(
+    root: &Nes, cur: &Layer, next: &mut Layer, seen: &mut SeenTable, tree: &mut SearchTree,
+    opts: &Options, workers: usize, edges: usize,
+) -> LayerStats {
+    let mut stats = LayerStats::new();
+    next.clear();
+    seen.clear();
+    let room = 16 * 1024 * 1024 / cur.state(0).len();
+    let window = room.max(1).min(4096);
+    let mut start = 0;
+    while start < edges {
+        let end = start + window.min(edges - start);
+        let limit = if stats.found_node.is_some() { stats.found_hold - 1 } else { opts.hold };
+        let part = batches(root, cur, opts, start, end, limit, workers.min(end - start));
+        for batch in &part {
+            if !add_batch(batch, cur, next, seen, tree, opts, &mut stats) {
+                stats.states = next.len();
+                return stats;
+            }
+        }
+        start = end;
+    }
+    stats.states = next.len();
+    stats
+}
+
+fn beam_workers(opts: &Options) -> usize {
+    if opts.beam.is_none() { return 1; }
+    if opts.threads != 0 { return opts.threads; }
+    match std::thread::available_parallelism() {
+        Ok(n) => n.get().min(16),
+        Err(_) => 1,
+    }
+}
+
 fn step_transition(
     nes: &mut Nes,
-    quick: &mut Quick,
+    fast: &mut Fast,
     out: &mut Output,
     parent_bytes: &[u8],
     parent_node: usize,
@@ -204,25 +514,20 @@ fn step_transition(
     key_buf: &mut Vec<u8>,
     stats: &mut LayerStats,
 ) -> StepOutcome {
-    if nes.restore(parent_bytes).is_err() {
-        // A state that this program saved does not load: a bug, not a verdict.
-        stats.broken = true;
-        return StepOutcome::Broken;
-    }
-    let input = Input { pads: [opts.moves[move_idx].bits, 0], reset: false };
-    let mut h: u64 = 1;
-    while h <= limit_h {
-        quick::run_frame(nes, quick, input, out);
-        stats.expanded += 1;
-        if is_avoided(&nes.ram, &opts.avoids) {
+    let pad = opts.moves[move_idx].bits;
+    let played = play(nes, fast, out, parent_bytes, pad, limit_h, opts);
+    stats.expanded += played.frames as usize;
+    match played.end {
+        End::Broken => {
+            stats.broken = true;
+            return StepOutcome::Broken;
+        }
+        End::Avoid => {
             stats.avoided += 1;
             return StepOutcome::Done;
         }
-        if is_goal(&nes.ram, &opts.goals) {
-            let goal_node = tree.push(parent_node, input.pads[0]);
-            return StepOutcome::Goal(goal_node, h);
-        }
-        h += 1;
+        End::Goal => return StepOutcome::Goal(tree.push(parent_node, pad), played.frames),
+        End::Live => {}
     }
     if already_found {
         return StepOutcome::Done;
@@ -239,7 +544,7 @@ fn step_transition(
     }
     save_buf.clear();
     nes.save(save_buf);
-    let child_node = tree.push(parent_node, input.pads[0]);
+    let child_node = tree.push(parent_node, pad);
     let score = if opts.beam.is_some() {
         eval_addrs(&nes.ram, &opts.score_addrs)
     } else {
@@ -251,7 +556,7 @@ fn step_transition(
 
 fn expand_layer(
     nes: &mut Nes,
-    quick: &mut Quick,
+    fast: &mut Fast,
     out: &mut Output,
     cur: &Layer,
     next: &mut Layer,
@@ -278,7 +583,7 @@ fn expand_layer(
             };
             let already_found = stats.found_node.is_some();
             match step_transition(
-                nes, quick, out, parent_bytes, parent_node, m, limit_h, already_found,
+                nes, fast, out, parent_bytes, parent_node, m, limit_h, already_found,
                 next, seen, tree, opts, save_buf, key_buf, &mut stats,
             ) {
                 StepOutcome::Done => {}
@@ -361,7 +666,7 @@ fn write_solution_movie(
         m.header.savestate = None;
         m.header.extras.clear();
         m.header.fourscore = false;
-        m.header.microphone = false;
+        m.header.microphone = opts.pads().wired;
         m.header.fds = false;
         m.header.expansion = ExpansionDevice::None;
         if !standard(m.header.ports[1]) {
@@ -551,7 +856,7 @@ fn finish_found(
 
 /// Entry point for `ratnes search ...`.
 pub fn command(args: &[String]) -> ExitCode {
-    let opts = match parse_args(args) {
+    let mut opts = match parse_args(args) {
         Some(o) => o,
         None => {
             crate::say("ratnes: invalid search arguments\n");
@@ -583,13 +888,15 @@ pub fn command(args: &[String]) -> ExitCode {
         crate::say("ratnes: search: images for the Vs. System are not supported\n");
         return ExitCode::FAILURE;
     }
-    // Nor one of these, which start on a Famicom only.
-    if crate::console::needed_by(&image) {
+    // Only the beam uses the extra console wiring of run and pipe.
+    // Keep the checked solver and exhaustive holds on the bare console.
+    if opts.beam.is_none() && crate::console::needed_by(&image) {
         crate::say("ratnes: search: games that need a Famicom are not supported\n");
         return ExitCode::FAILURE;
     }
     // Nor one of these, whose registers are at other addresses (`nes::vt`).
-    if cart::board::exp_onebus::exp_onebus_kind(rom.header.mapper, rom.header.submapper).is_some() {
+    if opts.beam.is_none()
+        && cart::board::exp_onebus::exp_onebus_kind(rom.header.mapper, rom.header.submapper).is_some() {
         crate::say("ratnes: search: images for a console with one bus are not supported\n");
         return ExitCode::FAILURE;
     }
@@ -624,7 +931,14 @@ pub fn command(args: &[String]) -> ExitCode {
         Some(n) => n as usize,
         None => start_movie.frames.len(),
     };
-    if !replayable(&start_movie, start_frames, opts.start_frames.is_none()) {
+    if opts.beam.is_some() {
+        let microphone = opts.start_frames != Some(0) && start_movie.header.microphone;
+        opts.console = match crate::run::parse_reset_overrides(&image, None, microphone, None, None) {
+            Ok(model) => Some(model),
+            Err(()) => return ExitCode::FAILURE,
+        };
+    }
+    if !replayable(&start_movie, start_frames, opts.start_frames.is_none(), opts.pads().wired) {
         crate::say("ratnes: search: unsupported input or initial state in movie prefix; no verdict\n");
         return ExitCode::from(3);
     }
@@ -658,7 +972,7 @@ fn run_search(
         && start_movie.events.is_empty() && blank {
         return image_search(image, rom.header.region, po, &start_movie, start_frames, &opts);
     }
-    let (mut nes, mut out, prefix_ok) = match build_start_state(rom, revision, palette, &start_movie, start_frames) {
+    let (mut nes, mut out, prefix_ok) = match build_start_state(rom, image, revision, palette, &start_movie, start_frames, &opts) {
         Ok(pair) => pair,
         Err(()) => return ExitCode::FAILURE,
     };
@@ -790,6 +1104,7 @@ fn replay_held(mut n: Nes, opts: &Options, path: &[u8], last: u64) -> bool {
         return false;
     }
     let mut out = Output::new();
+    let mut fast = Fast::new(opts.pads());
     let mut j = 0;
     while j < path.len() {
         let mut allowed = false;
@@ -805,7 +1120,12 @@ fn replay_held(mut n: Nes, opts: &Options, path: &[u8], last: u64) -> bool {
         j += 1;
         let mut left = if j == path.len() { last } else { opts.hold };
         while left > 0 {
-            n.run_frame(input, &mut out);
+            // Independent replay, one CPU cycle at a time, with the same
+            // wiring as the search. No saved states or shared input prefix.
+            let frame = n.frames();
+            while n.frames() == frame {
+                vt::cycle(&mut n, &mut fast, input, &mut out);
+            }
             left -= 1;
             if is_avoided(&n.ram, &opts.avoids)
                 || is_goal(&n.ram, &opts.goals) != (j == path.len() && left == 0) {
@@ -835,14 +1155,21 @@ fn run_bfs(
     let mut scratch = Layer::new();
     let mut tree = SearchTree::new();
     let mut seen = SeenTable::new();
-    let mut quick = Quick::new();
+    let mut fast = Fast::new(opts.pads());
     cur.push(&save_buf, 0, 0);
 
+    let workers = beam_workers(opts);
     let mut depth: u64 = 1;
     while depth <= max_depth {
-        let mut stats = expand_layer(
-            nes, &mut quick, out, &cur, &mut next, &mut seen, &mut tree, opts, &mut save_buf, &mut key_buf,
-        );
+        let edges = cur.len().saturating_mul(opts.moves.len());
+        let count = workers.min(edges / 8);
+        let mut stats = if count > 1 && opts.hold <= 64 {
+            expand_parallel(&root, &cur, &mut next, &mut seen, &mut tree, opts, count, edges)
+        } else {
+            expand_layer(
+                nes, &mut fast, out, &cur, &mut next, &mut seen, &mut tree, opts, &mut save_buf, &mut key_buf,
+            )
+        };
         if stats.broken {
             crate::say(&format!("ratnes: search: a saved state did not load at depth {}; no verdict\n", depth));
             return ExitCode::from(3);

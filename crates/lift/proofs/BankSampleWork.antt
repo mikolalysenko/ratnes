@@ -1,0 +1,179 @@
+-- Every cycle in which one of the two DMA units holds the CPU takes at least one off the work that
+-- they still have (`R1Load.burden`), as long as the sample channel asks for nothing more. The cases
+-- are those of `R1Arbiter`, with a measure that counts a cycle of a sprite DMA once.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Contention use Pair
+from Rattle.lift.crate.proofs.R1Dmc use distance
+from Rattle.lift.crate.proofs.R1Load use burden, either, load, steps, still
+from Rattle.lift.crate.proofs.R1Oam use left, next, running
+from Rattle.lift.crate.proofs.R1Trigger use prior
+from Rattle.nes.specs.Dma use
+    dma_advance_dmc_trigger, dma_step, dma_step_oam, dma_step_unhalted, dmc_phase_eq
+from Rattle.nes.types use dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as Phase
+from RattleGenerated.Prelude use Bool, false, not, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+
+-- The byte on the bus may be any `v`.
+abbrev pub Eased : ℕ → Bool → Pair → Type 0
+Eased amount g pair = (v : ℕ) →
+    1 + load (next pair g v) pair.0.oam_active pair.0.dmc_phase (not g) ≤ amount
+
+abbrev pub Worked : ℕ → Bool → Pair → Type 0
+Worked amount g pair = (pair.1 ≡ BusOwner.Cpu) ⊎ Eased amount g pair
+
+oam-phase : (d : Dma) (g : Bool) → (dma_step_oam d g).0.dmc_phase ≡ d.dmc_phase
+oam-phase d true = elim (cases-bit d.oam_have_byte) [
+    inl align ↦ rw align refl
+  | inr get ↦ rw get refl ]
+oam-phase d false = elim (cases-bit d.oam_have_byte) [
+    inl put ↦ rw put refl
+  | inr align ↦ rw align refl ]
+
+-- A cycle of a sprite DMA.
+service : (d : Dma) (p : Phase) (g : Bool) → d.oam_active ≡ true → d.oam_offset < 256 →
+    ((on : Bool) → still on d.dmc_phase (not g) ≤ steps p) →
+    Eased (load (left d g) true p g) g (dma_step_oam d g)
+service d p g active byte enough v =
+    let r = dma_step_oam d g in
+    let paid : 1 + next r g v ≡ left d g = running d g v active byte in
+    let room : still r.0.oam_active r.0.dmc_phase (not g) ≤ steps p =
+        subst (λ q. still r.0.oam_active q (not g) ≤ steps p) (sym (oam-phase d g))
+            (enough r.0.oam_active) in
+    omega only (paid, room)
+
+-- The sample channel takes the GET of a sprite DMA.
+steal : (d : Dma) → d.oam_active ≡ true →
+    Eased (load (left d true) true Phase.Read true) true
+        (record d { dmc_phase = Phase.Idle }, BusOwner.DmcRead d.dmc_addr)
+steal d active v =
+    let loss : left d false ≤ left d true + 1 = elim (cases-bit d.oam_have_byte) [
+        inl align ↦ rw (active, align) omega
+      | inr ready ↦ rw (active, ready) omega ] in
+    let ok : 1 + load (left d false) true Phase.Idle false ≤ load (left d true) true Phase.Read true =
+        omega only loss in
+    rw active (rw active at ok)
+
+-- The CPU is halted for a sprite DMA.
+begin : (d : Dma) (p : Phase) (g : Bool) → d.oam_active ≡ true →
+    steps d.dmc_phase ≤ distance p g → Eased (load 514 false p g) g (d, BusOwner.HaltRepeat)
+begin d p g active tiny v =
+    let low : left d (not g) ≤ 513 = elim (cases-bit g) [
+        inr put ↦ rw (active, put) omega
+      | inl get ↦ elim (cases-bit d.oam_have_byte) [
+            inl hold ↦ rw (active, get, hold) omega
+          | inr wait ↦ rw (active, get, wait) omega ] ] in
+    let ok : 1 + load (left d (not g)) true d.dmc_phase (not g) ≤ load 514 false p g =
+        omega only (low, tiny) in
+    rw active (rw active at ok)
+
+-- No sprite DMA runs.
+count : (d : Dma) (p : Phase) (g : Bool) → d.oam_active ≡ false →
+    1 + distance d.dmc_phase (not g) ≤ distance p g →
+    Eased (load (left d g) false p g) g (d, BusOwner.HaltRepeat)
+count d p g idle earlier v = rw idle (omega only earlier)
+
+finish-read : (d : Dma) → d.oam_active ≡ false →
+    Eased (load (left d true) false Phase.Read true) true
+        (record d { dmc_phase = Phase.Idle }, BusOwner.DmcRead d.dmc_addr)
+finish-read d idle v = rw idle omega
+
+finish-abort : (d : Dma) → d.oam_active ≡ false →
+    Eased (load (left d false) false Phase.Abort false) false
+        (record d { dmc_phase = Phase.Idle }, BusOwner.HaltRepeat)
+finish-abort d idle v = rw idle omega
+
+abbrev at : Dma → Phase → Bool → Dma
+at d p active = record d { dmc_phase = p; oam_active = active }
+
+abbrev start : Dma → Phase → Dma
+start d p = record d { dmc_phase = p; oam_active = true; oam_have_byte = false }
+
+abbrev Result : Dma → Dma → Phase → Bool → Bool → Bool → Type 0
+Result a d p active write g =
+    dma_advance_dmc_trigger a g ≡ at d p active →
+    Worked (burden (at d p active) g) g (dma_step a write g)
+
+active : (a d : Dma) (p : Phase) (write g : Bool) → d.oam_offset < 256 → Result a d p true write g
+active a d Phase.Idle w g h eq =
+    rw eq (inr (service (at d Phase.Idle true) Phase.Idle g refl h
+        (either Phase.Idle (not g) 0 omega omega)))
+active a d Phase.Delay w g h eq =
+    rw eq (inr (service (at d Phase.Delay true) Phase.Delay g refl h
+        (either Phase.Delay (not g) 4 omega omega)))
+active a d Phase.Halt w g h eq =
+    rw eq (inr (service (at d Phase.Halt true) Phase.Halt g refl h
+        (either Phase.Halt (not g) 4 omega omega)))
+active a d Phase.HaltNow w g h eq =
+    rw eq (inr (service (at d Phase.Dummy true) Phase.HaltNow g refl h
+        (either Phase.Dummy (not g) 4 omega omega)))
+active a d Phase.Dummy w true h eq =
+    rw eq (inr (service (at d Phase.Read true) Phase.Dummy true refl h
+        (either Phase.Read false 3 omega omega)))
+active a d Phase.Dummy w false h eq =
+    rw eq (inr (service (at d Phase.Read true) Phase.Dummy false refl h
+        (either Phase.Read true 3 omega omega)))
+active a d Phase.Read w true h eq = rw eq (inr (steal (at d Phase.Read true) refl))
+active a d Phase.Read w false h eq =
+    rw eq (inr (service (at d Phase.Read true) Phase.Read false refl h
+        (either Phase.Read true 2 omega omega)))
+active a d Phase.Abort w true h eq =
+    rw eq (inr (service (at d Phase.Abort true) Phase.Abort true refl h
+        (either Phase.Abort false 1 omega omega)))
+active a d Phase.Abort w false h eq =
+    rw eq (inr (service (at d Phase.Idle true) Phase.Abort false refl h
+        (either Phase.Idle true 1 omega omega)))
+
+normal : (d : Dma) (p : Phase) (write g : Bool) →
+    dmc_phase_eq p Phase.HaltNow ≡ false → steps p ≤ distance p g →
+    Worked (burden (at d p false) g) g (dma_step_unhalted (at d p false) write)
+normal d p w g quiet tiny = elim (cases-bit d.oam_pending) [
+    inr off ↦ inl (rw (quiet, off) refl)
+  | inl pending ↦ elim (cases-bit w) [
+        inl write ↦ inl (rw (quiet, pending, write) refl)
+      | inr read ↦ rw (quiet, pending, read) (inr (begin (start d p) p g refl tiny)) ] ]
+
+halting : (d : Dma) (w g : Bool) →
+    Worked (burden (at d Phase.HaltNow false) g) g (dma_step_unhalted (at d Phase.HaltNow false) w)
+halting d true g = inl refl
+halting d false g = elim (cases-bit d.oam_pending) [
+    inl pending ↦ rw pending (inr (begin (start d Phase.Dummy) Phase.HaltNow g refl omega))
+  | inr off ↦
+        let hold = count (at d Phase.Dummy false) Phase.HaltNow g refl omega in
+        rw off (inr (rw off at hold)) ]
+
+inactive : (a d : Dma) (p : Phase) (w g : Bool) → Result a d p false w g
+inactive a d Phase.Idle w g eq = rw eq (normal d Phase.Idle w g refl omega)
+inactive a d Phase.Delay w g eq = rw eq (normal d Phase.Delay w g refl omega)
+inactive a d Phase.Halt w g eq = rw eq (normal d Phase.Halt w g refl omega)
+inactive a d Phase.HaltNow w g eq = rw eq (halting d w g)
+inactive a d Phase.Dummy w true eq =
+    rw eq (inr (count (at d Phase.Read false) Phase.Dummy true refl omega))
+inactive a d Phase.Dummy w false eq =
+    rw eq (inr (count (at d Phase.Read false) Phase.Dummy false refl omega))
+inactive a d Phase.Read w true eq = rw eq (inr (finish-read (at d Phase.Read false) refl))
+inactive a d Phase.Read w false eq =
+    rw eq (inr (count (at d Phase.Read false) Phase.Read false refl omega))
+inactive a d Phase.Abort w true eq = rw eq (normal d Phase.Abort w true refl omega)
+inactive a d Phase.Abort true false eq = rw eq (inl refl)
+inactive a d Phase.Abort false false eq = elim (cases-bit d.oam_pending) [
+    inl pending ↦ rw (eq, pending) (inr (begin (start d Phase.Idle) Phase.Abort false refl omega))
+  | inr off ↦
+        let last = finish-abort (at d Phase.Abort false) refl in
+        rw (eq, off) (inr (rw off at last)) ]
+
+split : (a d : Dma) (p : Phase) (running w g : Bool) → d.oam_offset < 256 → Result a d p running w g
+split a d p true w g byte = active a d p w g byte
+split a d p false w g byte = inactive a d p w g
+
+pub works : (a : Dma) (w g : Bool) → a.oam_offset < 256 → Worked (burden a g) g (dma_step a w g)
+works a w g byte =
+    let d = dma_advance_dmc_trigger a g in
+    let before = prior a g 0 in
+    let cases : Worked (burden d g) g (dma_step a w g) =
+        split a d d.dmc_phase d.oam_active w g (omega only (byte, before.0)) refl in
+    elim cases [
+      inl cpu ↦ inl cpu
+    | inr other ↦ inr (λ v. omega only (before.4, other v)) ]

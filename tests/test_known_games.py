@@ -198,6 +198,24 @@ class KnownGames(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(b"games that need a Famicom are not supported", done.stderr)
 
+    def test_beam_uses_the_famicom_of_run_and_pipe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            game = self.early(folder, MAGIC_JOHN)
+            movie = os.path.join(folder, "start.rnm")
+            record = ratnes("run", game, "--frames", 2, "--record", movie)
+            self.assertEqual(record.returncode, 0, record.stderr)
+            for start in (0, 2):
+                out = os.path.join(folder, f"winner-{start}.rnm")
+                done = ratnes("search", game, "--start-movie", movie, "--start-frames", start,
+                              "--buttons", "-,R,L,D,U,B,RB,LB,UB,DB,A,RA,LA,UA,DA,AB",
+                              "--goal", "eq:0010:2A", "--beam", 8, "--threads", 2,
+                              "--score", "0010", "--max-depth", 2, "--write-movie", out)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn(b"found depth 1" if start == 0 else b"found depth 0", done.stdout)
+                again = ratnes("run", game, "--movie", out, "--peek", "0010")
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertIn(b"0010=2A", again.stdout)
+
     def test_the_games_that_need_a_famicom(self):
         """The list in the source is that of tools/boards/famicom.txt."""
         with open(os.path.join(ROOT, "src", "known.rt"), encoding="utf-8") as source:
