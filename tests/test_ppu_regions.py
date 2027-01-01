@@ -15,6 +15,7 @@ from harness import PPUCHECK, ines
 PAL_FRAME_DOTS = 312 * 341  # 106,392
 VBL_LINE = {"ntsc": 241, "pal": 241, "dendy": 291}
 PRE_RENDER_LINE = {"ntsc": 261, "pal": 311, "dendy": 311}
+REFRESH_LINE = 265      # the first on which the PAL PPU refreshes OAM by itself
 
 
 def run_ppucheck(region, *cmds, chr_data=b""):
@@ -158,6 +159,16 @@ class VblankSuppressionTests(unittest.TestCase):
             self.assertEqual(out[1], f"{pre_line} 1 0")
             self.assertEqual(parse_state(out[2])["vbl"], "1", f"{region} VBL should stay 1 until ({pre_line}, 1)")
             self.assertEqual(parse_state(out[3])["vbl"], "0", f"{region} VBL should clear at ({pre_line}, 1)")
+
+    def test_only_ntsc_leaves_out_a_dot(self):
+        """Three frames with the background on. https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames"""
+        for region in ("ntsc", "pal", "dendy"):
+            frame = (PRE_RENDER_LINE[region] + 1) * 341
+            for frames in (1, 2, 3):
+                with self.subTest(region=region, frames=frames):
+                    out = run_ppucheck(region, "warmup 0", "w 1 0x08", f"t {frames * frame}", "pos")
+                    left_out = frames // 2 if region == "ntsc" else 0
+                    self.assertEqual(out[-1], f"0 {left_out} {frames}")
 
 
 class PalForcedOamRefreshTests(unittest.TestCase):

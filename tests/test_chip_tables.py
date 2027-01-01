@@ -1,4 +1,4 @@
-"""The sound chip's tables of periods, as they are on the chips, against the numbers that the other tests use.
+"""The chips' own tables of periods, lines and dots, as photographs show them, against the numbers that the other tests use.
 
 The timers of the noise, the samples and the frame counter are shift registers, and each has a table of switches beside it that says
 where it starts or ends. The tables below were read from photographs of an RP2A03G (NTSC) and a 2A07 (PAL) by the authors of
@@ -6,10 +6,14 @@ https://github.com/emu-russia/breaks (BreakingNESWiki_DeepL/APU/noise.md, dpcm.m
 0 is none, and the rows stand as they do on the chip. Here they are turned into cycles of the CPU by stepping the registers.
 
 That ratnes takes just these numbers of cycles is what tests/test_pin_apu.py and tests/test_apu.py measure.
+
+The picture chip of a PAL console, the 2C07, has two such tables too, which tell it where a line and a frame begin and end
+(BreakingNESWiki_DeepL/PPU/pal.md). tests/test_ppu_regions.py measures those places in ratnes.
 """
 import unittest
 
 from test_apu import FRAME_STEPS
+from test_ppu_regions import PRE_RENDER_LINE, REFRESH_LINE, VBL_LINE
 from test_pin_apu import DMC_RATE_NTSC, DMC_RATE_PAL, NOISE_PERIOD_NTSC, NOISE_PERIOD_PAL
 
 # A row for each of the timer's 11 bits, the highest on top; a column for each period, rate 15 on the left.
@@ -36,6 +40,21 @@ FRAME_NTSC = """
 FRAME_PAL = """
     000010 111101 101000 010111 000010 111101 011110 100001 110010 001101 000110 111001 100110 011001 100100 011011
     100100 011011 110110 001001 101000 010111 101100 010011 000000 111111 011000 100111 010000 101111"""
+
+
+# Outputs of the 2C07's decoders of the line and the dot: two places for each bit of the counter, the highest on the left. A switch in the
+# first asks for a 0 and one in the second for a 1. What the output does is the name that the project gives it.
+LINES_PAL = {
+    "VSYNC on": "011010100110101010", "VSYNC off": "011010101001011001", "picture on": "101010101010101001",
+    "picture off": "000101010110101010", "/VSET": "000101010110101001", "VB off": "101010101010101010",
+    "VB on, BLNK on": "000101010110101010", "BLNK off": "011010010110010101", "VCLR": "011010010110010101",
+    "even/odd": "011010101001101001"}
+DOT_CLEARS_PAL = "01100110011001101000"     # its last two places belong to other lines than the dot's
+
+
+def place(mask, bits):
+    """The lowest number that this output of a decoder answers to."""
+    return sum(1 << (bits - 1 - i) for i in range(bits) if mask[2 * i:2 * i + 2] == "01")
 
 
 def steps_to_one(value, bits, tap):
@@ -91,6 +110,16 @@ class ChipTableTests(unittest.TestCase):
             for bit in range(15):
                 for k in range(5):
                     self.assertNotEqual(rows[2 * bit][k], rows[2 * bit + 1][k])
+
+    def test_lines_of_the_2c07(self):
+        line = {name: place(mask, 9) for name, mask in LINES_PAL.items()}
+        self.assertEqual(line["/VSET"], VBL_LINE["pal"])
+        self.assertEqual(line["VCLR"], PRE_RENDER_LINE["pal"])      # the last line of the frame
+        self.assertEqual(line["BLNK off"], PRE_RENDER_LINE["pal"])
+        self.assertEqual(line["VB on, BLNK on"], 240)
+        self.assertEqual((line["picture on"], line["picture off"]), (1, 240))   # line 0 is black
+        self.assertEqual(line["even/odd"], REFRESH_LINE)
+        self.assertEqual(place(DOT_CLEARS_PAL, 9), 340)             # the last dot of a line
 
 
 if __name__ == "__main__":
