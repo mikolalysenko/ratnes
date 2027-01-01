@@ -845,7 +845,8 @@ its RAM equals Mesen's neither at the same sample point nor at the one a dot ear
 
 **The matching start.** Mesen at `25/8/8/1016` (`--mesen-start`) is ratnes at `power-on.dot-offset 1`, and ratnes's own
 default start is Mesen's `24/8/8/1016`. Four numbers are needed: the CPU's and the PPU's clock, the half of the APU's
-cycle, and the count of the DMC's timer. On PAL it is `power-on.alignment 3` against the default.
+cycle, and the count of the DMC's timer. On PAL the picture of Mesen begins elsewhere, and the pair is `27/8/8/1016` and
+`power-on.alignment 3` with `power-on.dot-offset 1` (Section 0.12).
 
 **A soft reset** puts both of Mesen's clocks back to its own start, whatever the start was. For ratnes that is
 `--reset-dot-offset 1` with the reset in the first half of an APU cycle. On a console both are chance.
