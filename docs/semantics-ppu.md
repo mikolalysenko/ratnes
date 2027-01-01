@@ -1558,6 +1558,13 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    is lost, but for dot 0: there it gets into OAM at OAMADDR and into the secondary byte of the same row,
    and OAMADDR moves on by four. A sprite DMA that runs into the picture or out of it meets these dots.
 
+   In positions 0, 1 and 2 that dot 0 lasts until M2 has risen in the CPU's next cycle. If that cycle accesses one of
+   the PPU's registers, the cell takes that register's byte in the end, as in the vertical blank. Dot 0 also copies the
+   row at OAMADDR (`turn_rows`), and both rows are open, so the copy gets the byte as well. `Ppu::place` keeps the two
+   places, `LastAccess::Entered` carries them into the next cycle, and `Ppu::end_store` stores there. In position 3
+   the pulse may come in the last dot before, and the next access only after dot 0. Then the byte is put right at
+   OAMADDR as ever, and `end_store` makes dot 0's copy once more.
+
    The wiki says that writes during rendering don't modify OAM. All of this but OAMADDR's step by four is
    read from the netlist, dot by dot, and no console's record of it is known. UNPINNED for the 2C07,
    which also moves OAMADDR in the lines in which it refreshes OAM, and for the UA6538.
@@ -1703,10 +1710,6 @@ What is known about the values that differ, and what is not modelled:
   positions than its author's console did ([nondeterminism.md](nondeterminism.md)).
 - **An access to `$2007` that starts in the vertical blank and ends on the pre-render line.**
 - **The picture's own byte** in the dot in which the first of two writes stores.
-- **Two accesses in neighbouring cycles at the start of the pre-render line.** When the first is a write to `$2004` whose
-  pulse comes in dot 0 of that line, and the clocks are in position 2, the chip stores the byte that the second one
-  puts on the PPU's bus, and ratnes the written one. Only a sprite DMA from the PPU's own registers and
-  opcodes like `INC $2004` can meet this. Two of the tests in `tools/hwtests` show it.
 - **`$2002`'s low bits** right after a write of 0 to `$2001`. In positions 2 and 3 the simulation puts bits
   of the sprite unit's bus into the I/O latch as rendering ends. For less than half a dot two switches join
   the two there, each 7 units wide, against drivers of 101. On a chip the latch wins by that ratio, and the

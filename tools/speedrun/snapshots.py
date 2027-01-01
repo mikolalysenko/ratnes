@@ -13,7 +13,7 @@ Snapshot = namedtuple("Snapshot", "boundary sha256 sections ram")
 def decode(raw, boundary, totals):
     """Read the outer framing and the RAM field of CONS in docs/savestate-format.md."""
     if raw[:6] != b"RNST\x1b\x00":
-        raise Unjudged("state comparison needs a version 27 ratnes save")
+        raise Unjudged("state comparison needs a version 28 ratnes save")
     pos = 6
     sections = {}
     for tag in (b"CONS", b"CPU\0", b"PPU\0", b"APU\0", b"CART"):

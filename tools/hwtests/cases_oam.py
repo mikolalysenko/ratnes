@@ -189,12 +189,18 @@ def oam_cuts():
 def dma_from_registers():
     """A sprite DMA from the PPU's own registers. Each write to $2004 is followed at once by a read of the next register, and what
     that puts on the PPU's bus is the byte that OAM gets. This goes over the ends of the picture, through its first
-    lines, and through the vertical blank. https://www.nesdev.org/wiki/PPU_registers#OAMDATA"""
-    for what, line, after in (("END", 237, 499), ("BEGIN", 258, 258), ("LINES", 2, 264), ("BLANK", 253, 253)):
+    lines, and through the vertical blank. Such a DMA writes every sixth dot. A frame that begins with the picture on loses
+    a dot, and with that the same DMA meets the dots between: BEGIN AGAIN comes after such a loss, END AGAIN without it.
+    https://www.nesdev.org/wiki/PPU_registers#OAMDATA"""
+    for what, line, after in (("END", 237, 499), ("BEGIN", 258, 258), ("LINES", 2, 264), ("BLANK", 253, 253),
+                              ("BEGIN AGAIN", 520, 520), ("END AGAIN", 237, 499)):
         for phase in range(12 if what != "BLANK" else 4):
             name = "%s %d" % (what, phase)
             r = random.Random("registers " + name)
-            s = Dots((line, phase), line < 241).sprites(crowded(r))
+            loses = what in ("END", "LINES", "BEGIN AGAIN")
+            s = Dots((line, phase), loses).sprites(crowded(r))
+            if what == "END AGAIN":
+                s.to(400, 0)        # in the middle of the picture
             if what != "BLANK":
                 s.on()
             s.to(after, phase).do("lda #%s\nsta $4014\n" % r.choice(("$20", "$3F")))

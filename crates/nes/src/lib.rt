@@ -213,6 +213,12 @@ fn wired_register(addr: u16, ppu: u8) -> u16
     }
 }
 
+/// The register whose instant an access takes: a write comes when that of the register which it lands in does.
+fn register_of(write: bool, addr: u16, ppu: u8) -> u16
+{
+    if write { wired_register(addr, ppu) } else { addr }
+}
+
 /// Whether an open-drain line is low, which either end can pull down.
 fn pulled(outside: bool, own: bool) -> bool
     ensures sem { result ≡ specs.pulled outside own }
@@ -507,7 +513,7 @@ impl Nes {
         // 2-4. The access, with the PPU run up to it and then to the cycle's end.
         let blank = self.ppu.blank_line();
         let renders = self.ppu.renders();
-        let at = access_at(timing, owner, pins.write, pins.addr, blank, renders);
+        let at = access_at(timing, owner, pins.write, register_of(pins.write, pins.addr, lines.ppu), blank, renders);
         let status_read = is_ppu_status_read(owner, pins.write, pins.addr);
         self.run_ppu(at, out);
         let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input, lines);
@@ -917,9 +923,11 @@ impl Nes {
                 if self.cpu.pins().write {
                     let register = wired_register(cpu_addr, lines.ppu);
                     let before = self.stored_by(register);
+                    let place = self.entered_by(register);
                     self.write(register, cpu_data, input);
                     self.dma.record_bus(cpu_addr, true);
                     self.dma.note_store(before);
+                    self.dma.note_place(place);
                     cpu_data
                 } else {
                     let (read, oe) = self.read_cpu(cpu_addr, input);
@@ -950,12 +958,14 @@ impl Nes {
             BusOwner::OamWrite(byte) => {
                 let moment = clock::moment(clock::timing(self.region), self.clock.ppu_wait);
                 let before = self.ppu.replaced(moment);
+                let place = self.ppu.place(moment);
                 let prev_bus = self.bus;
                 self.bus = byte;
                 self.ppu.write_with_bus(4, byte, prev_bus, moment, &mut self.cart);
                 self.cart.snoop(0x2004, byte);
                 self.dma.record_bus(0x2004, true);
                 self.dma.note_store(before);
+                self.dma.note_place(place);
                 byte
             }
             BusOwner::DmcRead(addr) => {
@@ -980,6 +990,16 @@ impl Nes {
     {
         if addr >= 0x2000 && addr < 0x4000 && addr & 7 == 4 {
             self.ppu.replaced(clock::moment(clock::timing(self.region), self.clock.ppu_wait))
+        } else {
+            None
+        }
+    }
+
+    /// Where a write to `addr` stores in dot 0 of the pre-render line, if it does (`ppu::Ppu::place`).
+    fn entered_by(&self, addr: u16) -> Option<ppu::Place>
+    {
+        if addr >= 0x2000 && addr < 0x4000 && addr & 7 == 4 {
+            self.ppu.place(clock::moment(clock::timing(self.region), self.clock.ppu_wait))
         } else {
             None
         }
@@ -1036,7 +1056,9 @@ impl Nes {
             self.ram[ram_index(addr)]
         } else if addr < 0x4000 {
             let moment = clock::moment(clock::timing(self.region), self.clock.ppu_wait);
-            self.ppu.read_after(self.dma.replaced(), addr & 7, moment, &mut self.cart)
+            let val = self.ppu.read_after(self.dma.replaced(), addr & 7, moment, &mut self.cart);
+            self.ppu.end_store(self.dma.replaced().is_some(), self.dma.entered());
+            val
         } else if addr < 0x4020 {
             self.bus
         } else {
@@ -1206,6 +1228,7 @@ impl Nes {
             let t = clock::timing(self.region);
             let moment = clock::moment(t, self.clock.ppu_wait);
             self.ppu.write_after(self.dma.replaced(), addr & 7, data, prev_bus, moment, &mut self.cart);
+            self.ppu.end_store(self.dma.replaced().is_some(), self.dma.entered());
             self.cart.snoop(addr, data);
         } else if addr == 0x4014 {
             self.dma.start_oam(data);

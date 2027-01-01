@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`27`** (`nes::FORMAT_VERSION`).
+Format version: **`28`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `28`: `dma.last_access` in `CONS` has a fourth case, in `save` and `key`: a write to `$2004` that stored in dot 0 of the pre-render line, where the next cycle's byte still gets in. Two bytes follow: OAMADDR, and the secondary address, which names the row that takes the copy.
 - Version `27`: `PPU\0` has `late_wait` and `nmi_on` (`bool`) after `out_wait`: dots until greyscale and the NMI's enable bit follow a write on a 2C07 or UA6538, and that bit as it has got to its output. Both are 0 on a 2C02. `mask_delay` can be up to 4.
 - Version `26`: `APU\0` has what the CPU wrote to a channel and the channel hasn't seen yet, in `save` and `key`: `start_pending` in `Envelope`, `reload_pending` in `Sweep`, `enabled_pending` in `LengthCounter` and `linear_reload_pending` in `Triangle`. `LengthCounter` lost `prev_counter`. New at the end of `Pulse` are `sum_before` (`Option<u16>`) and `gate` (`bool`), and at the end of `Noise` `gate`. The noise's `timer_counter` counts APU cycles now.
 - Version `25`: added `copy_lets` (`u16`) to `PPU\0` behind `v_copy_delay`, in `save` and `key`: what a second write to `$2006` in a row finds of the copy that has just ended. `latch_follows` goes up to 4, for what the PPU's latch follows, and bit 15 of the sprites' `fetch_row` says that the sprite isn't on the line.
@@ -72,8 +73,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `27` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `27` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `28` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `28` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -149,7 +150,7 @@ Owner: `crates/nes/src/state.rt`.
 12. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
 13. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read, `6` = Abort)
 14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`, `dmc_enable_delay`: `u8` (`<= 3`), `dmc_disable_delay`: `u8` (`<= 3`), `dmc_after_load`: `u8` (`<= 5`, over 3 only on a Dendy), `unexpected_dmc_reload`: `bool`
-15. `dma.last_access`: a tag, `u8`. `0`: nothing that matters. `1`: a read, and its address follows (`u16`). `2`: a write to `$2004` that stored, and the byte that it replaced follows (`u8`)
+15. `dma.last_access`: a tag, `u8`. `0`: nothing that matters. `1`: a read, and its address follows (`u16`). `2`: a write to `$2004` that stored, and the byte that it replaced follows (`u8`). `3`: one that stored in dot 0 of the pre-render line; OAMADDR (`u8`) and the secondary address (`u8`) in that dot follow
 16. `reset_held`: `bool`
 
 ### `CPU\0` (6502 Core)

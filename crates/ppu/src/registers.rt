@@ -44,6 +44,8 @@ pub struct Moment {
     pub row_turns: bool,
     /// Whether another dot begins while the PPU's latch still follows what it drives for the CPU.
     pub follows: bool,
+    /// Whether the dot in which a write to `$2004` stores lasts until M2 has risen in the CPU's next cycle.
+    pub lasts: bool,
 
     ghost starts_ok: { starts ≤ 2 },
     ghost copies_ok: { copies ≤ 2 },
@@ -55,7 +57,16 @@ pub struct Moment {
 pub fn some_moment() -> Moment
     ensures sem { result ≡ specs.some_moment }
 {
-    Moment { starts: 2, copies: 2, middles: 2, late: 2, missed: 1, open_at_rise: false, open_at_value: false, open_at_high: false, row_turns: false, follows: false }
+    Moment { starts: 2, copies: 2, middles: 2, late: 2, missed: 1, open_at_rise: false, open_at_value: false, open_at_high: false, row_turns: false, follows: false, lasts: false }
+}
+
+/// Where a write to `$2004` stores in dot 0 of the pre-render line, while the PPU renders (`place`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// OAMADDR in that dot.
+    pub addr: u8,
+    /// The secondary address in that dot: the row that takes the copy (`sprites::turn_rows`).
+    pub row: u8,
 }
 
 /// Advances the per-bit I/O latch decay timers by one dot.
@@ -563,6 +574,34 @@ pub fn replaced(ppu: &Ppu, moment: Moment) -> Option<u8>
     if steps_only(ppu, moment) { None } else { Some(ppu.oam[ppu.oam_addr as usize]) }
 }
 
+/// Where a write to `$2004` at `moment` stores in dot 0 of the pre-render line (`enters`), if that dot lasts so
+/// long that the CPU's next access can still put its own byte on the PPU's bus (`Moment::lasts`). OAMADDR moves on in
+/// between, so the place has to be kept.
+/// Read from the 2C02's netlist (`tools/hwtests`, `REGISTERS TO OAM/BEGIN` and `BEGIN AGAIN`, in all four positions).
+/// UNPINNED for the 2C07 and the UA6538.
+/// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+pub fn place(ppu: &Ppu, moment: Moment) -> Option<Place>
+{
+    if moment.lasts && enters(ppu, moment) {
+        Some(Place { addr: ppu.oam_addr, row: ppu.spr.oam2_addr })
+    } else {
+        None
+    }
+}
+
+/// Stores there what the access of the cycle after has put on the PPU's bus. Where that dot copies a row
+/// (`sprites::turn_rows`), both rows are open, and the copy takes the byte as well.
+pub fn enter_late(ppu: &mut Ppu, at: Place)
+{
+    let addr = at.addr;
+    let byte = ppu.io_latch;
+    ppu.oam[addr as usize] = if (addr & 3) == 2 { byte & 0xE3 } else { byte };
+    ppu.spr.secondary_oam[(addr >> 3) as usize] = byte;
+    if ppu.oam_prerender_copy {
+        super::sprites::copy_row(ppu, addr >> 3, at.row);
+    }
+}
+
 /// Undoes the last write to `$2004`, which replaced `byte`.
 pub fn take_back(ppu: &mut Ppu, byte: u8)
     ensures keeps_pos {
@@ -591,6 +630,18 @@ pub fn store_late(ppu: &mut Ppu, byte: u8)
     let val = if (ppu.oam_addr & 3) == 2 { byte & 0xE3 } else { byte };
     ppu.oam[ppu.oam_addr as usize] = val;
     ppu.oam_addr = ppu.oam_addr.wrapping_add(1);
+}
+
+/// Whether dot 0 of the pre-render line has copied a row since the write of the cycle before. That write stored in
+/// the last dot of the line before then, and the copy has to be made again from what it stored in the end
+/// (`Ppu::end_store`). The secondary address is still that of dot 0: it counts in dot 2 first, and the next cycle's
+/// access comes before.
+/// Read from the 2C02's netlist (`tools/hwtests`, `REGISTERS TO OAM/BEGIN AGAIN 3` and `BEGIN AGAIN 6`, position 3).
+/// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+pub fn row_copied(ppu: &Ppu) -> bool
+{
+    let line = timing::region_timing(ppu.region).pre_render_line;
+    ppu.rendering_active && ppu.scanline == line && (ppu.dot == 1 || ppu.dot == 2)
 }
 
 fn write_scroll(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
