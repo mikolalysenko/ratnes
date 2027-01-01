@@ -8,6 +8,7 @@ here holds only what is true of one game.
 | A made-up one | [`example`](example/) | 44 frames at least to the goal, and a run that takes as many |
 | Karnov (USA) | [`karnov`](karnov/) | No ending within 222 frames of Start, whatever is pressed; 3,639 frames at least by the ordinary way through stage 9; a run of 1,485 that jumps from stage 3 to the ending, and one of 4,889 by the ordinary way. Tested, not proved |
 | Mike Tyson's Punch-Out!! (Japan, USA) (Rev 1) | [`punchout`](punchout/) | The staff credits in frame 926, by their password, and no input gets there sooner; Tyson beaten in frame 5,856, without a lower bound so far |
+| Castlevania III (USA) | [`castlevania3`](castlevania3/) | A run of 17,306 frames that jumps from the Clock Tower to the staff credits, in 4 of 24 power-on phases. Tested, not proved; no lower bound so far |
 
 *Super Mario Bros.* 1-1 is older than this form and has a folder of its own, [`wip/smb-1-1`](../wip/smb-1-1/README.md). The
 fastest runs of all games are in [`runs`](../runs/README.md).

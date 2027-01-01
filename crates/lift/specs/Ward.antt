@@ -1,0 +1,193 @@
+-- A stretch of code that is proved once, for every RAM that it may be called with (src/ward.rt). It
+-- has a range of entries in a table of places. A ward names that range, and the cells of the
+-- console's RAM that the stretch may write. In every other cell the RAM stays as it was at the
+-- start, whatever that is: `pinned` is a place with those cells at the values of one such RAM, and
+-- what the checker finds of the places of the range it finds of all of them pinned, for every RAM.
+-- So the caller keeps what it knows of those cells, though the stretch says nothing of them.
+--
+-- The time of a stretch counts from its own start. So what is shown holds however many ticks have
+-- passed before that (`ago`), and the caller takes the number that it has counted.
+--
+-- A ward that is `whole` is none: every cell may be written, and the range is the whole table.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_nmi
+from Rattle.cpu.specs.Instructions use Instr, Mem, Mode, Regs, decode_official
+from Rattle.lift.specs.Act use Acted, Tagged
+from Rattle.lift.specs.Aim use way_of
+from Rattle.lift.specs.Cert use regs_in_abs
+from Rattle.lift.specs.Dock use Dock
+from Rattle.lift.specs.Machine use LState, cpu_trace_instr, is_ram_addr
+from Rattle.lift.specs.Spot use In, Sees
+from Rattle.lift.specs.Table use Entry
+from Rattle.lift.specs.Trail use reach
+from Rattle.lift.specs.Vector use Interrupted
+from Rattle.lift.specs.Walk use
+    Entering, Good, Held, Inside, Linked, Paused, Proved, Shared, Shelf, Stepped, Ticked, Went
+from Rattle.lift.types use
+    abs-AbsByte as Byte, act-Act as Act, hour-Hour as Hour, spot-Spot as Spot,
+    table-Table as Table, walk-Claim as Claim, walk-Node as Node,
+    ward-Ward as Ward
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, ltb, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_or
+from std.Option use some
+
+-- ============================================================================
+-- Cells that stay
+-- ============================================================================
+
+-- The stretch may not write cell `i` of the console's RAM.
+abbrev pub Shut : Ward → ℕ → Type 0
+Shut w i = (w.whole ≡ false) × (i < 2048) × (get_or w.open i 0 ≡ 0)
+
+abbrev pub Open : Ward → ℕ → Type 0
+Open w i = Shut w i → ⊥
+
+-- All such cells of `ram` are as in `f`.
+abbrev pub Keeps : Ward → List ℕ → List ℕ → Type 0
+Keeps w f ram = (i : ℕ) → Shut w i → get_or ram i 0 ≡ get_or f i 0
+
+-- Every store in this row that meets the console's RAM meets an open cell.
+abbrev pub Clean : Ward → List BusOp → Type 0
+Clean w [] = ⊤
+Clean w (Read a ∷ xs) = Clean w xs
+Clean w (Write a v ∷ xs) = (is_ram_addr a ≡ true → Open w (a % 2048)) × Clean w xs
+
+-- A store to this address leaves every shut cell alone.
+abbrev pub Freed : Ward → ℕ → Type 0
+Freed w a = is_ram_addr a ≡ true → Open w (a % 2048)
+
+-- So does one to the stack, `deep` bytes below its top.
+-- https://www.nesdev.org/wiki/Stack
+abbrev pub Piled : Ward → Spot → ℕ → Type 0
+Piled w p deep = (r : Regs) → regs_in_abs p.regs r → Open w (256 + (r.s + (256 - deep)) % 256)
+
+-- The address that a store by this way goes to, if it is in the console's RAM, is an open cell.
+abbrev pub Dropping : List ℕ → Ward → Spot → ℕ → Type 0
+Dropping img w p way =
+    (r : Regs) (m : Mem) (md : Mode) → regs_in_abs p.regs r → Sees p img m → way_of md ≡ way →
+    Freed w (reach r m md)
+
+-- The modes, by their numbers in the decoder, in which no instruction stores anything.
+-- https://www.nesdev.org/6502_cpu.txt
+abbrev pub Mute : ℕ → Type 0
+Mute n = ((n < 2) ⊎ (25 ≤ n)) × (n ≢ 28) × (n ≢ 31) × (n ≢ 33)
+
+-- The stores of an instruction with this mode, by its number in the decoder, meet open cells.
+abbrev pub Tidy : List ℕ → Ward → Spot → ℕ → Type 0
+Tidy img w p mode =
+    (s : LState) (r : Dock) (m : Mem) (k : Instr) → In p s r → Sees p img m → Tagged mode k →
+    Clean w (cpu_trace_instr s.regs m k)
+
+-- So do those of the instruction at this place.
+abbrev pub Spares : List ℕ → Ward → Spot → Type 0
+Spares img w p =
+    (s : LState) (r : Dock) (m : Mem) (k : Instr) → In p s r → Sees p img m →
+    decode_official (m s.regs.pc) ≡ some k → Clean w (cpu_trace_instr s.regs m k)
+
+-- And those of the entry to an NMI, which are on the stack.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub Pushes : Ward → Spot → Type 0
+Pushes w p = (s : LState) (r : Dock) → In p s r → Clean w (trace_nmi s.regs)
+
+-- ============================================================================
+-- Places with the other cells pinned
+-- ============================================================================
+
+abbrev pub listed : (ℕ → ℕ) → ℕ → List ℕ
+listed g zero = []
+listed g (suc n) = g 0 ∷ listed (λ i. g (suc i)) n
+
+abbrev pub shut : Ward → ℕ → Bool
+shut w i = ltb i 2048 && eqb (get_or w.open i 0) 0
+
+-- The byte of `f`, if the place allows it. No byte is 256.
+abbrev pub allowed : List ℕ → Spot → ℕ → ℕ
+allowed f p i =
+    cond (eqb (bit_and (get_or f i 0) (get_or p.mask i 0)) (get_or p.val i 0)) (get_or f i 0) 256
+
+abbrev pub pinned : Ward → List ℕ → Spot → Spot
+pinned w f p = record p {
+    val = cond w.whole p.val
+        (listed (λ i. cond (shut w i) (allowed f p i) (get_or p.val i 0)) (length p.val));
+    mask = cond w.whole p.mask
+        (listed (λ i. cond (shut w i) 255 (get_or p.mask i 0)) (length p.mask))
+}
+
+-- The same time, `ago` ticks later.
+abbrev pub later : ℕ → Hour → Hour
+later ago h = record h { ticks = h.ticks + ago }
+
+abbrev pub pin : Ward → List ℕ → ℕ → Node → Node
+pin w f ago c = record { spot = pinned w f c.spot; hour = later ago c.hour }
+
+-- An instruction, and the entry to an NMI, between places that are pinned alike.
+abbrev pub ActedBy : List ℕ → Ward → Spot → Byte → Spot → Act → Type 0
+ActedBy img w p eye q k = (f : List ℕ) → Acted img (pinned w f p) eye (pinned w f q) k
+
+abbrev pub TakenBy : List ℕ → Ward → Spot → Spot → Type 0
+TakenBy img w p q = (f : List ℕ) → Interrupted img (pinned w f p) (pinned w f q)
+
+-- ============================================================================
+-- The entries of a stretch
+-- ============================================================================
+
+abbrev pub Among : Ward → ℕ → Type 0
+Among w i = (w.whole ≡ true) ⊎ ((w.from ≤ i) × (i < w.upto))
+
+abbrev pub shelf : Ward → List ℕ → ℕ → Table → Shelf
+shelf w f ago nodes i x = (y : Node) × Entry nodes i y × Among w i × (x ≡ pin w f ago y)
+
+-- ============================================================================
+-- What src/walk.rt finds, for every RAM and every number of ticks before
+-- ============================================================================
+
+abbrev pub Over : Ward → Table → (Shelf → (Node → Node) → Type 0) → Type 0
+Over w nodes say = (f : List ℕ) (ago : ℕ) → say (shelf w f ago nodes) (pin w f ago)
+
+abbrev pub InsideBy : List ℕ → Claim → Ward → Table → ℕ → Node → Type 0
+InsideBy img q w nodes to c = Over w nodes (λ n at. Inside img q n to (at c))
+
+abbrev pub SharedBy : List ℕ → Claim → Ward → Table → ℕ → Node → Node → Type 0
+SharedBy img q w nodes to c z = Over w nodes (λ n at. Shared img q n to (at c) (at z))
+
+abbrev pub SteppedBy : List ℕ → Claim → Ward → Table → Node → Node → Type 0
+SteppedBy img q w nodes c z = Over w nodes (λ n at. Stepped img q n (at c) (at z))
+
+abbrev pub TickedBy : List ℕ → Claim → Ward → Table → Node → Type 0
+TickedBy img q w nodes c = Over w nodes (λ n at. Ticked img q n (at c))
+
+abbrev pub PausedBy : List ℕ → Claim → Ward → Table → Node → Type 0
+PausedBy img q w nodes c = Over w nodes (λ n at. Paused img q n (at c))
+
+abbrev pub EnteringBy : List ℕ → Claim → Ward → Table → Node → Type 0
+EnteringBy img q w nodes c = Over w nodes (λ n at. Entering img q n (at c))
+
+abbrev pub LinkedBy : List ℕ → Claim → Ward → Table → ℕ → Node → Bool → Node → Bool → Type 0
+LinkedBy img q w nodes me c old z new =
+    Over w nodes (λ n at. Linked img q n me (at c) old (at z) new)
+
+abbrev pub ProvedBy : List ℕ → Claim → Ward → Table → ℕ → Type 0
+ProvedBy img q w nodes me = Over w nodes (λ n at. Proved img q n me)
+
+-- Every entry of row `r` is proved.
+abbrev pub ColumnBy : List ℕ → Claim → Ward → Table → ℕ → Type 0
+ColumnBy img q w nodes r =
+    Over w nodes (λ n at. (i : ℕ) (x : Node) → i / 128 ≡ r → n i x → Proved img q n i)
+
+abbrev pub WentBy : List ℕ → Claim → Ward → Node → ℕ → Bool → Node → Type 0
+WentBy img q w c bit followed z =
+    (f : List ℕ) (ago : ℕ) → Went img q (pin w f ago c) bit followed (pin w f ago z)
+
+-- What is good for `z` is good for `c`.
+abbrev pub Same : Ward → Node → Node → Type 0
+Same w c z =
+    (img : List ℕ) (q : Claim) (f : List ℕ) (ago n : ℕ) → Good img q n (pin w f ago z) →
+    Good img q n (pin w f ago c)
+
+-- The stretch: its entries from number `exit` on are the ways out, and if they are good for so many
+-- windows, then so is each entry.
+abbrev pub Stretch : List ℕ → Claim → Ward → Table → ℕ → Type 0
+Stretch img q w nodes exit = Over w nodes (λ n at.
+    (k : ℕ) → ((i : ℕ) → exit ≤ i → Held img q n i k) → (i : ℕ) → Held img q n i k)

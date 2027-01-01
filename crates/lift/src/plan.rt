@@ -1,0 +1,147 @@
+//! Guesses for src/chain.rt: which deal a rider can take, or which seat it has come to. A plan is a
+//! tree of questions. Each asks for one byte of the rider's page or for where it stands, and the
+//! answer leads to the next. Nothing here is trusted: a wrong guess makes a check fail, and no more.
+#![dialect(Rust)]
+
+use crate::deal::{Deal, Mark, Rider, Roll, Seat};
+use crate::fact::knows;
+use crate::socket::Socket;
+
+/// What to do with a rider: leave by this way out; take this deal, its start so many ticks later;
+/// go on with every row of this mark; add a mark, for this row; or the claim's time is over.
+#[derive(Copy, Clone)]
+pub enum Move {
+    Leave(u32),
+    Through(u32, u32),
+    Fan(u32),
+    Join(Mark, u32),
+    Done,
+    Stop,
+}
+
+/// The same as it stands in the plan. The start of a deal and the row of a mark are found by
+/// looking at the rider.
+#[derive(Copy, Clone)]
+pub enum Hint {
+    Leave(u32),
+    Through(u32),
+    Fan(u32),
+    Join(Mark),
+    Done,
+}
+
+/// Asks for cell `ask`, and looks for the answer among the keys from `from` up to `upto`, which
+/// are in order. With `HINT` the walk ends at hint number `from`.
+#[derive(Copy, Clone)]
+pub struct Knot {
+    pub ask: u16,
+    pub from: u32,
+    pub upto: u32,
+}
+
+/// `tos` says for each key to which knot it leads. Every chain has a tree of its own: first those of
+/// the deals, then one for each leg of the route.
+pub struct Plan {
+    pub roots: Vec<u32>,
+    pub knots: Vec<Knot>,
+    pub keys: Vec<u32>,
+    pub tos: Vec<u32>,
+    pub hints: Vec<Hint>,
+}
+
+pub const HINT: u16 = 0xFFFF;
+/// Asks for the program counter and the first register of the board.
+pub const PLACE: u16 = 0x800;
+/// Asks whether a tick has gone by.
+pub const TICKS: u16 = 0x801;
+/// Asks how many marks the rider has.
+pub const MARKS: u16 = 0x802;
+const DEPTH: u32 = 4096;
+
+fn bank(c: &Socket) -> u32 {
+    match c {
+        Socket::Serial(m) => m.prg_bank as u32,
+        Socket::Eight(_) => 0,
+    }
+}
+
+fn answer(z: &Rider, ask: u16) -> u32 {
+    if ask < 2048 {
+        let b = z.page.byte(ask as usize);
+        return b.val as u32 | (b.mask as u32) << 8;
+    }
+    if ask == PLACE { return z.stand.regs.pc as u32 | bank(&z.stand.chip) << 16; }
+    if ask == MARKS { return z.marks.len() as u32; }
+    if z.stand.hour.ticks > 0 { 1 } else { 0 }
+}
+
+/// The place of a key among those from `from` up to `upto`, or `keys.len()`.
+fn seek(keys: &[u32], from: u32, upto: u32, key: u32) -> usize {
+    let mut lo = from as usize;
+    let mut hi = upto as usize;
+    if hi > keys.len() { return keys.len(); }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if keys[mid] == key { return mid; }
+        if keys[mid] < key { lo = mid + 1; } else { hi = mid; }
+    }
+    keys.len()
+}
+
+fn find(plan: &Plan, tree: usize, z: &Rider) -> Option<Hint> {
+    if tree >= plan.roots.len() { return None; }
+    let mut at = plan.roots[tree] as usize;
+    let mut left = DEPTH;
+    while left > 0 {
+        left -= 1;
+        if at >= plan.knots.len() { return None; }
+        let k = plan.knots[at];
+        if k.ask == HINT {
+            if k.from as usize >= plan.hints.len() { return None; }
+            return Some(plan.hints[k.from as usize]);
+        }
+        let i = seek(&plan.keys, k.from, k.upto, answer(z, k.ask));
+        if i >= plan.tos.len() { return None; }
+        at = plan.tos[i] as usize;
+    }
+    None
+}
+
+/// How much later than the rider's mark for the same roll the seat's first mark counts. Without a
+/// mark it is the same for what has gone by since the start.
+fn delay(z: &Rider, e: &Seat) -> u32 {
+    if e.marks.len() == 0 { return z.since.saturating_sub(e.since); }
+    let m = e.marks[0];
+    let mut i: usize = 0;
+    while i < z.marks.len() {
+        if z.marks[i].roll == m.roll { return z.marks[i].late.saturating_sub(m.late); }
+        i += 1;
+    }
+    0
+}
+
+fn row(rolls: &[Roll], z: &Rider, m: &Mark) -> u32 {
+    if m.roll as usize >= rolls.len() { return m.upto; }
+    let rows = &rolls[m.roll as usize].rows;
+    let mut i = m.from;
+    while i < m.upto && (i as usize) < rows.len() {
+        let w = &rows[i as usize];
+        if w.time <= z.since && m.late <= z.since - w.time && knows(&z.page, &w.facts) { return i; }
+        i += 1;
+    }
+    m.upto
+}
+
+pub(crate) fn guess(plan: &Plan, tree: usize, rolls: &[Roll], deals: &[Deal], z: &Rider) -> Move {
+    let Some(h) = find(plan, tree, z) else { return Move::Stop };
+    match h {
+        Hint::Leave(j) => Move::Leave(j),
+        Hint::Through(j) => {
+            if j as usize >= deals.len() { return Move::Stop; }
+            Move::Through(j, delay(z, &deals[j as usize].entry))
+        }
+        Hint::Fan(j) => Move::Fan(j),
+        Hint::Join(m) => Move::Join(m, row(rolls, z, &m)),
+        Hint::Done => Move::Done,
+    }
+}

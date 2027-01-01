@@ -1,0 +1,177 @@
+//! From a stretch of the walker's table (src/walk.rt) to a deal (src/deal.rt). The deal's entry has
+//! to be in the first entry of the stretch, and each way out of the stretch in one of the deal's.
+//! The meaning is in specs/Deal.antt.
+#![dialect(Rust)]
+
+use crate::abs::AbsByte;
+use crate::chain::follows;
+use crate::deal::{Deal, Roll, Seat, Stand, above};
+use crate::fact::{Fact, Page, knows, learn, marked, within};
+use crate::hour::{Hour, spans};
+use crate::plan::Plan;
+use crate::spot::{CELLS, Spot};
+use crate::table::{DEPTHS, Table, load};
+use crate::walk::{Claim, Line, Node, Script, stretch};
+use crate::ward::Ward;
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// Entries of a table and their scripts.
+pub struct Part {
+    pub nodes: Table,
+    pub scripts: Vec<Script>,
+    pub lines: Vec<Line>,
+}
+
+/// How a deal is shown: it is the stretch of rows `from` up to `upto` of this part, where the ways
+/// out begin at row `exit`, or it follows from the deals before it.
+#[derive(Copy, Clone)]
+pub enum How {
+    Stretch(u32, u32, u32, u32),
+    Chain,
+}
+
+fn standing(c: &Node) -> Stand
+    ensures sem { result ≡ specs.seal.standing c.now }
+{
+    let p = &c.spot;
+    Stand {
+        regs: p.regs, chip: p.chip, on: p.on, up: p.up, due: p.due, held: p.held, loud: p.loud,
+        hour: c.hour,
+    }
+}
+
+/// What a place knows of the console's RAM.
+pub(crate) fn paged(p: &Spot) -> Page
+    ensures sem { specs.seal.Paged p.now result }
+{
+    let mut out = Page::blank();
+    let mut i: usize = 0;
+    while i < 2048 {
+        let b = p.byte(i);
+        out.val[i] = b.val;
+        out.mask[i] = b.mask;
+        i += 1;
+    }
+    out
+}
+
+/// The place allows every memory that the page allows, and any RAM in the cartridge.
+fn roomy(p: &Spot, page: &Page) -> bool
+    ensures sem { result ≡ true → specs.seal.Roomy p.now page.now }
+{
+    let mut i: usize = 0;
+    while i < CELLS {
+        let b = if i < 2048 { page.byte(i) } else { AbsByte { val: 0, mask: 0 } };
+        if !p.byte(i).subsumes(b) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Every run at the entry of the deal is in this place.
+pub(crate) fn opens(c: &Node, d: &Deal) -> bool
+    ensures sem { result ≡ true → specs.seal.Opens c.now d.now }
+{
+    let mut page = Page::blank();
+    if !learn(&mut page, &d.ground) || !learn(&mut page, &d.entry.facts) { return true; }
+    above(&standing(c), &d.entry.stand) && spans(&c.hour, &d.entry.stand.hour) && roomy(&c.spot, &page)
+}
+
+/// Every run in this place is at the seat, with this time in place of its own. The seat asks for no
+/// marks.
+pub(crate) fn lands(c: &Node, page: &Page, ground: &[Fact], x: &Seat, h: &Hour) -> bool
+    ensures sem {
+        result ≡ true → specs.seal.Paged c.now.spot page.now → specs.seal.Lands c.now ground.now x.now h.now
+    }
+{
+    x.since == 0 && x.marks.len() == 0 && above(&x.stand, &standing(c))
+        && spans(h, &c.hour) && knows(page, ground) && knows(page, &x.facts)
+}
+
+fn leads(c: &Node, d: &Deal) -> bool
+    ensures sem { result ≡ true → specs.seal.Heads c.now d.now }
+{
+    let page = paged(&c.spot);
+    let mut j: usize = 0;
+    while j < d.exits.len() {
+        if lands(c, &page, &d.ground, &d.exits[j], &d.exits[j].stand.hour) { return true; }
+        j += 1;
+    }
+    false
+}
+
+/// So for every way out in row `r` of the table.
+fn row_leads(nodes: &Table, d: &Deal, r: usize) -> bool
+    requires inside { r < length nodes.now.rows }
+    requires few { length nodes.now.rows < 16777216 }
+    ensures sem { result ≡ true → specs.seal.RowLeads nodes.now d.now r }
+{
+    let high = nodes.rows[r].high as usize;
+    if high > DEPTHS { return false; }
+    let mut at = nodes.rows[r].low as usize;
+    while at < high {
+        let Some(c) = load(nodes, r * DEPTHS + at) else { return false };
+        if !leads(&c, d) { return false; }
+        at += 1;
+    }
+    true
+}
+
+/// So for every way out of the stretch. Its rows begin with `exit`.
+pub(crate) fn all_lead(nodes: &Table, d: &Deal, exit: usize, upto: usize) -> bool
+    ensures sem { result ≡ true → specs.seal.AllLead nodes.now d.now exit upto }
+{
+    if nodes.rows.len() >= 0x100_0000 || upto > nodes.rows.len() { return false; }
+    let mut r = exit;
+    while r < upto {
+        if !row_leads(nodes, d, r) { return false; }
+        r += 1;
+    }
+    true
+}
+
+/// Whether the deal is this stretch of the table.
+fn sealed(img: &[u8], q: &Claim, a: &Part, d: &Deal, from: u32, exit: u32, upto: u32) -> bool
+    ensures sem { result ≡ true → specs.seal.Sealed img.now q.now d.now }
+{
+    if from >= exit || exit > upto || upto >= 0x100_0000 { return false; }
+    let ward = Ward { whole: false, from: from * 128, upto: upto * 128, open: marked(&d.open) };
+    if !within(&d.open, &ward.open) { return false; }
+    if !stretch(img, q, &ward, &a.nodes, &a.scripts, &a.lines, exit) { return false; }
+    let Some(c) = load(&a.nodes, ward.from as usize) else { return false };
+    opens(&c, d) && all_lead(&a.nodes, d, exit as usize, upto as usize)
+}
+
+/// Whether deal number `k` holds if those before it do.
+pub(crate) fn shown(
+    img: &[u8], q: &Claim, parts: &[Part], rolls: &[Roll], deals: &[Deal], plan: &Plan, k: usize,
+    how: How,
+) -> bool
+    ensures sem { result ≡ true → specs.seal.Shown img.now q.now rolls.now deals.now k }
+{
+    match how {
+        How::Chain => follows(rolls, deals, plan, q.ticks, k),
+        How::Stretch(part, from, exit, upto) => {
+            let i = part as usize;
+            if i >= parts.len() || k >= deals.len() { return false; }
+            sealed(img, q, &parts[i], &deals[k], from, exit, upto)
+        }
+    }
+}
+
+/// Whether all deals hold.
+pub(crate) fn all_shown(
+    img: &[u8], q: &Claim, parts: &[Part], rolls: &[Roll], deals: &[Deal], plan: &Plan, how: &[How],
+) -> bool
+    ensures sem { result ≡ true → specs.seal.AllShown img.now q.now rolls.now deals.now (length deals.now) }
+{
+    if how.len() != deals.len() { return false; }
+    let mut k: usize = 0;
+    while k < deals.len() {
+        if !shown(img, q, parts, rolls, deals, plan, k, how[k]) { return false; }
+        k += 1;
+    }
+    true
+}
