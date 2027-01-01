@@ -3,12 +3,19 @@
 Uses synthetic ROM images built in memory so no external ROM files are needed.
 """
 import os
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 import harness
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tools.compare.subframe import bk2
+from tools.sentar import game_lift
+from tools.speedrun import snapshots
 
 
 def statecheck(*args, timeout=120):
@@ -247,6 +254,17 @@ class StateTests(unittest.TestCase):
         self.assertNotEqual(key_a, key_c)
         # Only the length of `dma.last_access` can differ here: nothing, an address or a byte.
         self.assertLessEqual(abs(len(key_c) - len(key_a)), 2)
+
+    def test_the_tools_that_read_states_know_this_version(self):
+        state = os.path.join(self.tmpdir.name, "tools.rnst")
+        proc = harness.ratnes("run", self.nrom_path, "--frames", "3", "--save-state", state)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(state, "rb") as f:
+            data = f.read()
+        version = int.from_bytes(data[4:6], "little")
+        self.assertEqual((bk2.RNST_VERSION, game_lift.VERSION), (version, version))
+        master, cycles = struct.unpack_from("<QQ", data, 6 + 8 + 9)
+        self.assertEqual(len(snapshots.decode(data, 3, {"master": master, "cycles": cycles}).ram), 2048)
 
     def test_roundtrip_into_dirty_machine(self):
         # 400 checkpoints * 300 cycles = 120,000 cycles (~4 NTSC frames, covering

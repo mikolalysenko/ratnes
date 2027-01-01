@@ -321,7 +321,10 @@ and passed separately to `load(rom, data)`.
 - `load` has no `requires` and returns `Result<(Cart, usize), CartStateError>`:
   - On `Ok (cart, pos)`: `pos ≤ length data.now` and
     `decode_cart_body cart.rom cart.board (length cart.prg_ram) (length cart.chr_ram) (length cart.vram) data.now ≡ Ok (cart, drop pos data.now)`.
-  - (`Cart::new` has no `ensures` clause in `lib.rt`, so `load`'s `Err` arm is left as `⊤`.)
+  - This clause takes the board and the lengths from the result, and it says nothing about `Err`.
+- `load_like`, which `load` and the console's `restore` go through, has a second clause, `asked`: on `Ok (cart, pos)` the
+  bytes decode with the ROM, the kind of board and the lengths that were asked for. Its `Err` arm is `⊤` too, so no theorem
+  rules out that a good state is refused. Tests cover that (`tests/test_board_m34.py`).
 - `decode-encode-cart`: for any `t_rom`, any `t_board` with `same_board t_board c.board ≡ true`,
   any trailing bytes `rest`, and `CartMutableValid c`:
   `decode_cart_body t_rom t_board (length c.prg_ram) (length c.chr_ram) (length c.vram) (encode_cart c ++ rest) ≡ Ok (record c { rom = t_rom }, rest)`.

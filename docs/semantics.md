@@ -41,7 +41,7 @@ Each spec function is marked `abbrev pub` so both contracts and tactics see
 through it. Composite specs call the specs of their parts rather than repeating
 their logic: `apu_clock` calls `triangle_clock_timer`, `noise_clock_timer`,
 `dmc_clock_timer`, `pulse_clock_timer`, `frame_clock`, `*_clock_quarter_frame`,
-`*_clock_half_frame`, and `length_flush_pending`.
+`*_clock_half_frame`, and `apu_settle`, which calls `*_settle` of the channels.
 
 ## How a method is tied to its spec
 
@@ -94,15 +94,15 @@ is necessary.
 | Component | Required equal by `ObsEq` | Other fields |
 |---|---|---|
 | `Apu` (3) | `pal`, `odd_cycle` | `swapped_duty` |
-| `pulse1`, `pulse2` (2 × 23) | `length` (all 6 fields each) | `duty`, `duty_pos`, `timer_period`, `timer_counter`, `envelope` (6), `sweep` (7) |
-| `triangle` (13) | `length` (all 6 fields) | `control_flag`, `linear_reload_value`, `linear_counter`, `linear_reload_flag`, `timer_period`, `timer_counter`, `step` |
-| `noise` (17) | `length` (all 6 fields) | `pal`, `mode`, `period_index`, `timer_counter`, `shift`, `envelope` (6) |
+| `pulse1`, `pulse2` (2 × 27) | `length` (all 6 fields each) | `duty`, `duty_pos`, `timer_period`, `timer_counter`, `envelope` (7), `sweep` (8), `sum_before`, `gate` |
+| `triangle` (14) | `length` (all 6 fields) | `control_flag`, `linear_reload_value`, `linear_counter`, `linear_reload_flag`, `linear_reload_pending`, `timer_period`, `timer_counter`, `step` |
+| `noise` (19) | `length` (all 6 fields) | `pal`, `mode`, `period_index`, `timer_counter`, `shift`, `envelope` (7), `gate` |
 | `dmc` (17) | `pal`, `irq_enable`, `irq_flag`, `loop_flag`, `rate_index`, `timer_counter`, `sample_address`, `sample_length`, `current_address`, `bytes_remaining`, `bits_remaining`, `last_byte`, `unseen`, and `is_some sample_buffer` | `output_level`, `shift_register`, `silence`, and the byte inside `sample_buffer` |
 | `frame` (8) | all 8 fields | — |
 
-Of the 104 flattened fields of `Apu`, `ObsEq` requires equality on **47**
+Of the 115 flattened fields of `Apu`, `ObsEq` requires equality on **47**
 and equal occupancy on **1** (`dmc.sample_buffer`). It need not compare the
-remaining **56** fields. The type's own invariants still apply.
+remaining **67** fields. The type's own invariants still apply.
 
 A stop during a pending fetch sets `bytes_remaining` to zero. Whether
 supplying that byte raises IRQ can still depend on `last_byte`. At a buffer

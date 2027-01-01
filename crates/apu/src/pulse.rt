@@ -28,6 +28,14 @@ pub struct Pulse {
     pub envelope: Envelope,
     pub sweep: Sweep,
     pub length: LengthCounter,
+    /// The sum of the sweep unit's adder from before a write in this cycle to one of its inputs.
+    /// The chip latches the sum on PUT cycles, so a half-frame clock in the write's own cycle
+    /// still takes the old one.
+    pub sum_before: Option<u16>,
+    /// Whether the envelope's level reaches the output. The chip latches this on PUT cycles,
+    /// one cycle after the sequencer's steps.
+    pub gate: bool,
+    pub ghost sum_bound: { specs.SumValid sum_before },
     pub ghost duty_bound: { duty ≤ 3 },
     pub ghost duty_pos_bound: { duty_pos ≤ 7 },
     pub ghost period_bound: { timer_period ≤ 2047 },
@@ -46,11 +54,13 @@ impl Pulse {
             envelope: Envelope::power_on(),
             sweep: Sweep::power_on(ones_complement),
             length: LengthCounter::power_on(),
+            sum_before: None,
+            gate: false,
         }
     }
 
     /// The reset line was asserted: the period and all counters are empty, and the other settings stay
-    /// (`Apu::reset`). The length counter is `Apu::write_status`'s.
+    /// (`Apu::reset`).
     pub fn reset(&mut self)
         ensures sem { self.new ≡ specs.pulse_reset self.old }
     {
@@ -59,11 +69,15 @@ impl Pulse {
         self.timer_counter = 0;
         self.envelope.reset();
         self.sweep.divider = 0;
+        self.length.reset();
+        self.gate = false;
     }
 
-    /// Writes register offset 0-3 ($4000-$4003 or $4004-$4007).
-    pub fn write(&mut self, reg: u16, data: u8)
-        ensures sem { self.new ≡ specs.pulse_write self.old reg «data» }
+    /// Writes register offset 0-3 ($4000-$4003 or $4004-$4007). `get`: on a GET cycle, in which
+    /// the timer runs. A step of the sequencer in the same cycle starts from the latched position,
+    /// so it undoes the restart by $4003.
+    pub fn write(&mut self, reg: u16, data: u8, get: bool)
+        ensures sem { self.new ≡ specs.pulse_write self.old reg «data» get }
     {
         match reg {
             0 => {
@@ -72,16 +86,21 @@ impl Pulse {
                 self.envelope.write_control(data);
             }
             1 => {
+                self.sum_before = Some(self.sweep.sum(self.timer_period));
                 self.sweep.write(data);
             }
             2 => {
+                self.sum_before = Some(self.sweep.sum(self.timer_period));
                 self.timer_period = (self.timer_period & 0x0700) | (data as u16);
             }
             3 => {
+                self.sum_before = Some(self.sweep.sum(self.timer_period));
                 let high = ((data as u16) & 0x07) << 8;
                 self.timer_period = (self.timer_period & 0x00FF) | high;
                 self.length.load(data);
-                self.duty_pos = 0;
+                if !(get && self.timer_counter == 0) {
+                    self.duty_pos = 0;
+                }
                 self.envelope.restart();
             }
             _ => {}
@@ -111,23 +130,40 @@ impl Pulse {
     pub fn clock_half_frame(&mut self)
         ensures sem { self.new ≡ specs.pulse_clock_half_frame self.old }
     {
+        let plays = self.length.is_active();
         self.length.clock();
-        if let Some(new_period) = self.sweep.clock(self.timer_period) {
-            self.timer_period = new_period & 0x07FF;
+        let sum = match self.sum_before {
+            Some(before) => before,
+            None => self.sweep.sum(self.timer_period),
+        };
+        if self.sweep.clock(self.timer_period, plays) {
+            self.timer_period = sum;
         }
     }
 
-    /// Current DAC input level (0-15). When `swapped_duty` is true, swaps
+    /// The end of a CPU cycle. On PUT cycles the output's latch opens.
+    pub fn settle(&mut self, get: bool, swapped_duty: bool)
+        ensures sem { self.new ≡ specs.pulse_settle self.old get swapped_duty }
+    {
+        self.length.settle(get);
+        self.envelope.settle();
+        self.sweep.settle();
+        self.sum_before = None;
+        if !get {
+            self.gate = self.is_open(swapped_duty);
+        }
+    }
+
+    /// Whether the channel plays and its wave is at the high level. When `swapped_duty` is true, swaps
     /// duty 1 (25%) and duty 2 (50%), modelling UMC clone CPUs such as
     /// UA6527 / UA6527P / UA6540.
     /// https://www.nesdev.org/wiki/APU_Pulse
     /// https://www.nesdev.org/wiki/CPU_variants
-    pub fn output_for(&self, swapped_duty: bool) -> u8
-        ensures { result ≤ 15 }
-        ensures sem { result ≡ specs.pulse_output_for self.now swapped_duty }
+    pub fn is_open(&self, swapped_duty: bool) -> bool
+        ensures sem { result ≡ specs.pulse_is_open self.now swapped_duty }
     {
         if !self.length.is_active() || self.sweep.is_muting(self.timer_period) {
-            return 0;
+            return false;
         }
         let eff_duty = if swapped_duty {
             match self.duty {
@@ -139,19 +175,16 @@ impl Pulse {
             self.duty
         };
         let index = ((eff_duty as usize) << 3) | (self.duty_pos as usize);
-        if DUTY_TABLE[index] == 0 {
-            0
-        } else {
-            self.envelope.output()
-        }
+        DUTY_TABLE[index] != 0
     }
 
-    /// Current DAC input level (0-15) with standard Ricoh 2A03/2A07 duty cycles.
+    /// Current DAC input level (0-15). The envelope goes straight to the output; everything else
+    /// waits at the latch.
     /// https://www.nesdev.org/wiki/APU_Pulse
     pub fn output(&self) -> u8
         ensures { result ≤ 15 }
         ensures sem { result ≡ specs.pulse_output self.now }
     {
-        self.output_for(false)
+        if self.gate { self.envelope.output() } else { 0 }
     }
 }

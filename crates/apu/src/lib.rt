@@ -147,27 +147,18 @@ impl Apu {
     }
 
     /// Runs one CPU cycle.
-    /// Pulse timers run on every GET cycle (`odd_cycle == true`, every 2 CPU
-    /// cycles). Triangle, noise, and DMC timers decrement every CPU cycle;
-    /// noise and DMC start at an odd `timer_counter` (with `odd_cycle = false`
-    /// at power-on) and use even CPU-cycle tables, so their reloads occur on GET
-    /// cycles (`odd_cycle == true`).
+    /// Pulse and noise timers run on every GET cycle (`odd_cycle == true`, every 2 CPU
+    /// cycles). Triangle and DMC timers decrement every CPU cycle; the DMC's starts at an odd
+    /// `timer_counter` (with `odd_cycle = false` at power-on) and uses even CPU-cycle tables, so
+    /// its reloads occur on GET cycles (`odd_cycle == true`).
     /// https://www.nesdev.org/wiki/APU
     pub fn clock(&mut self)
         ensures valid { specs.ApuValid self.new }
         ensures sem { self.new ≡ specs.apu_clock self.old }
     {
-        // Triangle, noise, and DMC timers tick every CPU cycle (noise and DMC
-        // reload on GET cycles).
+        // The triangle steps before the frame counter's clocks change what lets it.
         self.triangle.clock_timer();
-        self.noise.clock_timer();
         self.dmc.clock_timer();
-
-        // Pulse timers tick on GET cycles (every other CPU cycle).
-        if self.odd_cycle {
-            self.pulse1.clock_timer();
-            self.pulse2.clock_timer();
-        }
 
         // Advance the frame counter and dispatch quarter/half-frame clocks.
         let tick = self.frame.clock(self.odd_cycle);
@@ -184,13 +175,28 @@ impl Apu {
             self.noise.clock_half_frame();
         }
 
-        // Flush staged length-counter halt and reload updates.
-        self.pulse1.length.flush_pending(tick.half);
-        self.pulse2.length.flush_pending(tick.half);
-        self.triangle.length.flush_pending(tick.half);
-        self.noise.length.flush_pending(tick.half);
+        // After them, so that a pulse timer that reloads now takes the period that a sweep gives.
+        if self.odd_cycle {
+            self.pulse1.clock_timer();
+            self.pulse2.clock_timer();
+            self.noise.clock_timer();
+        }
 
+        self.settle();
         self.odd_cycle = !self.odd_cycle;
+    }
+
+    /// The end of a cycle: what the CPU wrote in it gets to the units' latches, and on PUT cycles
+    /// the pulse channels' and the noise's output latches open.
+    /// Read off the 2A03's transistor netlist (docs/pinning.md, "When a channel starts and stops").
+    fn settle(&mut self)
+        ensures sem { self.new ≡ specs.apu_settle self.old }
+    {
+        let get = self.odd_cycle;
+        self.pulse1.settle(get, self.swapped_duty);
+        self.pulse2.settle(get, self.swapped_duty);
+        self.triangle.settle(get);
+        self.noise.settle(get);
     }
 
     /// The CPU reads $4015 (`IF-D NT21`) and clears the frame interrupt flag.
@@ -235,9 +241,9 @@ impl Apu {
         ensures sem { self.new ≡ specs.apu_write self.old addr «data» }
     {
         if addr >= 0x4000 && addr <= 0x4003 {
-            self.pulse1.write(addr.wrapping_sub(0x4000), data);
+            self.pulse1.write(addr.wrapping_sub(0x4000), data, self.odd_cycle);
         } else if addr >= 0x4004 && addr <= 0x4007 {
-            self.pulse2.write(addr.wrapping_sub(0x4004), data);
+            self.pulse2.write(addr.wrapping_sub(0x4004), data, self.odd_cycle);
         } else if addr >= 0x4008 && addr <= 0x400B {
             self.triangle.write(addr.wrapping_sub(0x4008), data);
         } else if addr >= 0x400C && addr <= 0x400F {
@@ -297,8 +303,8 @@ impl Apu {
         ensures sem { result ≡ specs.apu_levels self.now }
     {
         Levels {
-            pulse1: self.pulse1.output_for(self.swapped_duty),
-            pulse2: self.pulse2.output_for(self.swapped_duty),
+            pulse1: self.pulse1.output(),
+            pulse2: self.pulse2.output(),
             triangle: self.triangle.output(),
             noise: self.noise.output(),
             dmc: self.dmc.output(),

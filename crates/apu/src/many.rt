@@ -85,11 +85,24 @@ fn buffer_lasts(d: &Dmc) -> u32
     d.timer_counter as u32 + (bits - 1) * d.rate_value() as u32
 }
 
-/// Whether no write to the length counter is on its way.
+/// Whether no write to the length counter is on its way, and no stop.
 fn settled(length: &LengthCounter) -> bool
     ensures sem { result ≡ true → specs.Settled length.now }
 {
-    length.reload_pending == 0 && length.halt == length.halt_pending
+    length.reload_pending == 0
+        && length.halt == length.halt_pending
+        && length.enabled == length.enabled_pending
+        && (length.enabled || length.counter == 0)
+}
+
+/// The same for a pulse channel.
+fn pulse_settled(p: &Pulse) -> bool
+    ensures sem { result ≡ true → specs.PulseSettled p.now }
+{
+    settled(&p.length)
+        && !p.envelope.start_pending
+        && !p.sweep.reload_pending
+        && p.sum_before.is_none()
 }
 
 /// For how many cycles only the timers run.
@@ -98,8 +111,9 @@ pub(crate) fn calm_cycles(apu: &Apu) -> u32
 {
     let f = &apu.frame;
     if f.irq_clear_pending || f.pending_mode.is_some()
-        || !settled(&apu.pulse1.length) || !settled(&apu.pulse2.length)
-        || !settled(&apu.triangle.length) || !settled(&apu.noise.length)
+        || !pulse_settled(&apu.pulse1) || !pulse_settled(&apu.pulse2)
+        || !settled(&apu.triangle.length) || apu.triangle.linear_reload_pending
+        || !settled(&apu.noise.length) || apu.noise.envelope.start_pending
     {
         return 0;
     }
@@ -130,6 +144,7 @@ fn next_step(pal: bool, five: bool, now: u32) -> u32
 
 /// `n` cycles in which only the timers run.
 pub(crate) fn run_timers(apu: &mut Apu, n: u32)
+    requires some { 0 < n }
     requires {
         apu.old.frame.cycle + n
             < specs.frame_next apu.old.frame.pal apu.old.frame.five_step apu.old.frame.cycle
@@ -137,12 +152,25 @@ pub(crate) fn run_timers(apu: &mut Apu, n: u32)
     ensures sem { apu.new ≡ specs.apu_run n apu.old }
 {
     run_triangle(&mut apu.triangle, n);
-    run_noise(&mut apu.noise, n);
     run_dmc(&mut apu.dmc, n);
-    // The pulse channels' timers run in each second cycle.
-    let half = if apu.odd_cycle { (n + 1) >> 1 } else { n >> 1 };
-    run_pulse(&mut apu.pulse1, half);
-    run_pulse(&mut apu.pulse2, half);
+    // The timers of the pulse channels and the noise run on GET cycles, and their output latches
+    // open on PUT cycles. So if the last cycle is a GET cycle, its steps come after the latch.
+    let gets = if apu.odd_cycle { (n + 1) >> 1 } else { n >> 1 };
+    let late = if (n & 1 == 1) == apu.odd_cycle { 1 } else { 0 };
+    let opens = n > late;
+    run_pulse(&mut apu.pulse1, gets - late);
+    run_pulse(&mut apu.pulse2, gets - late);
+    run_noise(&mut apu.noise, gets - late);
+    if opens {
+        apu.pulse1.gate = apu.pulse1.is_open(apu.swapped_duty);
+        apu.pulse2.gate = apu.pulse2.is_open(apu.swapped_duty);
+        apu.noise.gate = apu.noise.shift & 1 == 0;
+    }
+    if late == 1 {
+        apu.pulse1.clock_timer();
+        apu.pulse2.clock_timer();
+        apu.noise.clock_timer();
+    }
     apu.frame.cycle += n;
     if n & 1 == 1 {
         apu.odd_cycle = !apu.odd_cycle;
@@ -194,7 +222,7 @@ fn run_triangle(t: &mut Triangle, n: u32)
 fn run_noise(noise: &mut Noise, n: u32)
     ensures sem { noise.new ≡ specs.times specs.noise_clock_timer n noise.old }
 {
-    let c = count_down(noise.timer_counter as u32, noise.period_value() as u32 - 1, n);
+    let c = count_down(noise.timer_counter as u32, (noise.period_value() as u32 >> 1) - 1, n);
     noise.timer_counter = c.1 as u16;
     noise.shift = shifted(noise.shift as u32, noise.mode, c.0) as u16;
 }

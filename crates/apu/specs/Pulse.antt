@@ -2,13 +2,13 @@
 -- Reference: https://www.nesdev.org/wiki/APU_Pulse
 
 from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Rattle.apu.specs.Envelope use envelope_clock, envelope_output, envelope_power_on, envelope_reset, envelope_restart, envelope_write_control
-from Rattle.apu.specs.Length use length_clock, length_is_active, length_load, length_power_on, length_set_halt
-from Rattle.apu.specs.Sweep use sweep_clock, sweep_is_muting, sweep_power_on, sweep_write
+from Rattle.apu.specs.Envelope use envelope_clock, envelope_output, envelope_power_on, envelope_reset, envelope_restart, envelope_settle, envelope_write_control
+from Rattle.apu.specs.Length use length_clock, length_is_active, length_load, length_power_on, length_reset, length_set_halt, length_settle
+from Rattle.apu.specs.Sweep use sweep_clock, sweep_is_muting, sweep_power_on, sweep_settle, sweep_sum, sweep_write
 from Rattle.apu.types use pulse-Pulse
 from native.Bool use eqb
 from native.List use get_or
-from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, ◌∷◌, []
 from std.Option use none as None, some as Some
 
@@ -32,6 +32,8 @@ pulse_power_on ones_complement = record {
   envelope = envelope_power_on;
   sweep = sweep_power_on ones_complement;
   length = length_power_on;
+  sum_before = None;
+  gate = false;
 }
 
 -- The reset line empties the period and the counters, and the other settings stay.
@@ -42,12 +44,16 @@ pulse_reset p = record p {
   timer_counter = 0;
   envelope = envelope_reset p.envelope;
   sweep = record p.sweep { divider = 0 };
+  length = length_reset p.length;
+  gate = false;
 }
 
--- Writes register offset 0-3 ($4000-$4003 or $4004-$4007).
+-- Writes register offset 0-3 ($4000-$4003 or $4004-$4007). `get`: on a GET cycle, in
+-- which the timer runs. A step of the sequencer in the same cycle starts from the
+-- latched position, so it undoes the restart by $4003.
 -- https://www.nesdev.org/wiki/APU_Pulse
-abbrev pub pulse_write : pulse-Pulse → ℕ → ℕ → pulse-Pulse
-pulse_write p reg val =
+abbrev pub pulse_write : pulse-Pulse → ℕ → ℕ → Bool → pulse-Pulse
+pulse_write p reg val get =
   cond (eqb reg 0)
     (record p {
       duty = bit_and (val / 2 ^ 6) 3;
@@ -55,15 +61,19 @@ pulse_write p reg val =
       envelope = envelope_write_control p.envelope val;
     })
     (cond (eqb reg 1)
-      (record p { sweep = sweep_write p.sweep val })
+      (record p { sweep = sweep_write p.sweep val; sum_before = Some (sweep_sum p.sweep p.timer_period) })
       (cond (eqb reg 2)
-        (record p { timer_period = bit_or (bit_and p.timer_period 1792) val })
+        (record p {
+          timer_period = bit_or (bit_and p.timer_period 1792) val;
+          sum_before = Some (sweep_sum p.sweep p.timer_period);
+        })
         (cond (eqb reg 3)
           (record p {
             timer_period = bit_or (bit_and p.timer_period 255) ((bit_and val 7) * (2 ^ 8));
             length = length_load p.length val;
-            duty_pos = 0;
+            duty_pos = cond (get && eqb p.timer_counter 0) p.duty_pos 0;
             envelope = envelope_restart p.envelope;
+            sum_before = Some (sweep_sum p.sweep p.timer_period);
           })
           p)))
 
@@ -82,18 +92,22 @@ pulse_clock_timer p =
 abbrev pub pulse_clock_quarter_frame : pulse-Pulse → pulse-Pulse
 pulse_clock_quarter_frame p = record p { envelope = envelope_clock p.envelope }
 
--- Half-frame clock (length counter and sweep).
+-- Half-frame clock (length counter and sweep). The period takes the sum that the
+-- chip's latch holds: the one from before a write in the same cycle.
 -- https://www.nesdev.org/wiki/APU_Pulse
 abbrev pub pulse_clock_half_frame : pulse-Pulse → pulse-Pulse
 pulse_clock_half_frame p =
-  let sw = sweep_clock p.sweep p.timer_period in
+  let sw = sweep_clock p.sweep p.timer_period (length_is_active p.length) in
   record p {
     length = length_clock p.length;
     sweep = sw.0;
-    timer_period = elim sw.1 [
-      None ↦ p.timer_period
-    | Some new_period ↦ bit_and new_period 2047
-    ];
+    timer_period =
+      cond sw.1
+        (elim p.sum_before [
+          None ↦ sweep_sum p.sweep p.timer_period
+        | Some before ↦ before
+        ])
+        p.timer_period;
   }
 
 -- Effective duty cycle index after optional clone duty swap (swaps 1 <-> 2,
@@ -104,18 +118,28 @@ abbrev pub effective_duty : ℕ → Bool → ℕ
 effective_duty d false = d
 effective_duty d true = cond (eqb d 1) 2 (cond (eqb d 2) 1 d)
 
--- Current DAC input level (0-15) for a given `swapped_duty` setting.
+-- Whether the channel plays and its wave is at the high level.
 -- https://www.nesdev.org/wiki/APU_Pulse
-abbrev pub pulse_output_for : pulse-Pulse → Bool → ℕ
-pulse_output_for p swapped_duty =
+abbrev pub pulse_is_open : pulse-Pulse → Bool → Bool
+pulse_is_open p swapped_duty =
   cond (not (length_is_active p.length) || sweep_is_muting p.sweep p.timer_period)
-    0
+    false
     (let idx = bit_or (effective_duty p.duty swapped_duty * 2 ^ 3) p.duty_pos in
-     cond (eqb (get_or duty_table idx 0) 0)
-       0
-       (envelope_output p.envelope))
+     not (eqb (get_or duty_table idx 0) 0))
 
--- Current DAC input level (0-15) with standard Ricoh 2A03/2A07 duty cycles.
+-- The end of a cycle. On PUT cycles the output's latch opens.
+abbrev pub pulse_settle : pulse-Pulse → Bool → Bool → pulse-Pulse
+pulse_settle p get swapped_duty =
+  let q = record p {
+    length = length_settle p.length get;
+    envelope = envelope_settle p.envelope;
+    sweep = sweep_settle p.sweep;
+    sum_before = None;
+  } in
+  record q { gate = cond get p.gate (pulse_is_open q swapped_duty) }
+
+-- Current DAC input level (0-15). The envelope goes straight to the output;
+-- everything else waits at the latch.
 -- https://www.nesdev.org/wiki/APU_Pulse
 abbrev pub pulse_output : pulse-Pulse → ℕ
-pulse_output p = pulse_output_for p false
+pulse_output p = cond p.gate (envelope_output p.envelope) 0

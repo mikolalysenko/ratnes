@@ -42,6 +42,18 @@ fn put_option_u8(out: &mut Vec<u8>, v: Option<u8>)
     }
 }
 
+fn put_option_u16(out: &mut Vec<u8>, v: Option<u16>)
+    ensures codec { out.new ≡ out.old ++ specs.encode_option_u16 v }
+{
+    match v {
+        None => out.push(0),
+        Some(word) => {
+            out.push(1);
+            put_u16(out, word);
+        }
+    }
+}
+
 fn put_u16(out: &mut Vec<u8>, v: u16)
     ensures codec { out.new ≡ out.old ++ specs.encode_u16 v }
 {
@@ -106,10 +118,24 @@ fn get_u32(data: &[u8], pos: &mut usize) -> Result<u32, ApuStateError>
     Ok(v)
 }
 
+fn get_option_u16(data: &[u8], pos: &mut usize) -> Result<Option<u16>, ApuStateError>
+    requires { pos.old ≤ length «data».now }
+    ensures { pos.new ≤ length «data».now }
+    ensures codec { specs.decode_step specs.apu_get_option_u16 «data».now pos.old pos.new result }
+{
+    let tag = get_u8(data, pos)?;
+    match tag {
+        0 => Ok(None),
+        1 => Ok(Some(get_u16(data, pos)?)),
+        _ => Err(ApuStateError::InvalidEnumTag(tag)),
+    }
+}
+
 fn save_envelope(env: &Envelope, out: &mut Vec<u8>)
     ensures codec { out.new ≡ out.old ++ specs.encode_envelope env.now }
 {
     put_bool(out, env.start);
+    put_bool(out, env.start_pending);
     put_bool(out, env.loop_flag);
     put_bool(out, env.constant_volume);
     out.push(env.volume);
@@ -123,6 +149,7 @@ fn load_envelope(data: &[u8], pos: &mut usize) -> Result<Envelope, ApuStateError
     ensures codec { specs.decode_step specs.decode_envelope «data».now pos.old pos.new result }
 {
     let start = get_bool(data, pos)?;
+    let start_pending = get_bool(data, pos)?;
     let loop_flag = get_bool(data, pos)?;
     let constant_volume = get_bool(data, pos)?;
     let volume = get_u8(data, pos)?;
@@ -131,18 +158,18 @@ fn load_envelope(data: &[u8], pos: &mut usize) -> Result<Envelope, ApuStateError
     if volume > 15 || divider > 15 || decay_level > 15 {
         return Err(ApuStateError::InvalidValue);
     }
-    Ok(Envelope { start, loop_flag, constant_volume, volume, divider, decay_level })
+    Ok(Envelope { start, start_pending, loop_flag, constant_volume, volume, divider, decay_level })
 }
 
 fn save_length(len: &LengthCounter, out: &mut Vec<u8>)
     ensures codec { out.new ≡ out.old ++ specs.encode_length len.now }
 {
     put_bool(out, len.enabled);
+    put_bool(out, len.enabled_pending);
     out.push(len.counter);
     put_bool(out, len.halt);
     put_bool(out, len.halt_pending);
     out.push(len.reload_pending);
-    out.push(len.prev_counter);
 }
 
 fn load_length(data: &[u8], pos: &mut usize) -> Result<LengthCounter, ApuStateError>
@@ -151,12 +178,12 @@ fn load_length(data: &[u8], pos: &mut usize) -> Result<LengthCounter, ApuStateEr
     ensures codec { specs.decode_step specs.decode_length «data».now pos.old pos.new result }
 {
     let enabled = get_bool(data, pos)?;
+    let enabled_pending = get_bool(data, pos)?;
     let counter = get_u8(data, pos)?;
     let halt = get_bool(data, pos)?;
     let halt_pending = get_bool(data, pos)?;
     let reload_pending = get_u8(data, pos)?;
-    let prev_counter = get_u8(data, pos)?;
-    Ok(LengthCounter { enabled, counter, halt, halt_pending, reload_pending, prev_counter })
+    Ok(LengthCounter { enabled, enabled_pending, counter, halt, halt_pending, reload_pending })
 }
 
 fn save_sweep(s: &Sweep, out: &mut Vec<u8>)
@@ -168,6 +195,7 @@ fn save_sweep(s: &Sweep, out: &mut Vec<u8>)
     out.push(s.shift);
     out.push(s.divider);
     put_bool(out, s.reload);
+    put_bool(out, s.reload_pending);
     put_bool(out, s.ones_complement);
 }
 
@@ -182,11 +210,12 @@ fn load_sweep(data: &[u8], pos: &mut usize, expect_ones: bool) -> Result<Sweep, 
     let shift = get_u8(data, pos)?;
     let divider = get_u8(data, pos)?;
     let reload = get_bool(data, pos)?;
+    let reload_pending = get_bool(data, pos)?;
     let ones_complement = get_bool(data, pos)?;
     if period > 7 || shift > 7 || divider > 7 || ones_complement != expect_ones {
         return Err(ApuStateError::InvalidValue);
     }
-    Ok(Sweep { enabled, period, negate, shift, divider, reload, ones_complement })
+    Ok(Sweep { enabled, period, negate, shift, divider, reload, reload_pending, ones_complement })
 }
 
 fn save_pulse(p: &Pulse, out: &mut Vec<u8>)
@@ -199,6 +228,8 @@ fn save_pulse(p: &Pulse, out: &mut Vec<u8>)
     save_envelope(&p.envelope, out);
     save_sweep(&p.sweep, out);
     save_length(&p.length, out);
+    put_option_u16(out, p.sum_before);
+    put_bool(out, p.gate);
 }
 
 fn load_pulse(data: &[u8], pos: &mut usize, expect_ones: bool) -> Result<Pulse, ApuStateError>
@@ -216,7 +247,14 @@ fn load_pulse(data: &[u8], pos: &mut usize, expect_ones: bool) -> Result<Pulse, 
     let envelope = load_envelope(data, pos)?;
     let sweep = load_sweep(data, pos, expect_ones)?;
     let length = load_length(data, pos)?;
-    Ok(Pulse { duty, duty_pos, timer_period, timer_counter, envelope, sweep, length })
+    let sum_before = get_option_u16(data, pos)?;
+    let gate = get_bool(data, pos)?;
+    if let Some(sum) = sum_before {
+        if sum > 0x07FF {
+            return Err(ApuStateError::InvalidValue);
+        }
+    }
+    Ok(Pulse { duty, duty_pos, timer_period, timer_counter, envelope, sweep, length, sum_before, gate })
 }
 
 fn save_triangle(t: &Triangle, out: &mut Vec<u8>)
@@ -226,6 +264,7 @@ fn save_triangle(t: &Triangle, out: &mut Vec<u8>)
     out.push(t.linear_reload_value);
     out.push(t.linear_counter);
     put_bool(out, t.linear_reload_flag);
+    put_bool(out, t.linear_reload_pending);
     put_u16(out, t.timer_period);
     put_u16(out, t.timer_counter);
     out.push(t.step);
@@ -241,6 +280,7 @@ fn load_triangle(data: &[u8], pos: &mut usize) -> Result<Triangle, ApuStateError
     let linear_reload_value = get_u8(data, pos)?;
     let linear_counter = get_u8(data, pos)?;
     let linear_reload_flag = get_bool(data, pos)?;
+    let linear_reload_pending = get_bool(data, pos)?;
     let timer_period = get_u16(data, pos)?;
     let timer_counter = get_u16(data, pos)?;
     let step = get_u8(data, pos)?;
@@ -258,6 +298,7 @@ fn load_triangle(data: &[u8], pos: &mut usize) -> Result<Triangle, ApuStateError
         linear_reload_value,
         linear_counter,
         linear_reload_flag,
+        linear_reload_pending,
         timer_period,
         timer_counter,
         step,
@@ -275,6 +316,7 @@ fn save_noise(n: &Noise, out: &mut Vec<u8>)
     put_u16(out, n.shift);
     save_envelope(&n.envelope, out);
     save_length(&n.length, out);
+    put_bool(out, n.gate);
 }
 
 fn load_noise(data: &[u8], pos: &mut usize, expect_pal: bool) -> Result<Noise, ApuStateError>
@@ -295,7 +337,8 @@ fn load_noise(data: &[u8], pos: &mut usize, expect_pal: bool) -> Result<Noise, A
     }
     let envelope = load_envelope(data, pos)?;
     let length = load_length(data, pos)?;
-    Ok(Noise { pal, mode, period_index, timer_counter, shift, envelope, length })
+    let gate = get_bool(data, pos)?;
+    Ok(Noise { pal, mode, period_index, timer_counter, shift, envelope, length, gate })
 }
 
 fn save_dmc(d: &Dmc, out: &mut Vec<u8>)

@@ -332,15 +332,16 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
 8. **2C02 high pattern shifter fills with `1`** (`crates/ppu/src/background.rt:55`):
    `shift_pat_hi = (shift_pat_hi << 1) | 1`, modelling the 2C02 hardware quirk noted in the
    code comment ([PPU rendering](https://www.nesdev.org/wiki/PPU_rendering)).
-9. **PAL/Dendy timing placeholders** (`crates/ppu/src/timing.rt:54-79`): marked `UNPINNED`;
-   follow the NESdev clock tables with `odd_frame_skip = false` and
-   `vblank_suppress_enabled = false`.
+9. **PAL and Dendy lines** (`region_timing` in `crates/ppu/src/timing.rt`): PAL's are in the tables on the
+   2C07's own die, which `tests/test_chip_tables.py` reads; Dendy's follow the
+   [Cycle reference chart](https://www.nesdev.org/wiki/Cycle_reference_chart) and are marked `UNPINNED`.
+   Neither leaves out a dot (`odd_frame_skip = false`).
 10. **`Ppu::vblanks` wraps at `2^64`** (`crates/ppu/src/lib.rt:299`): uses `wrapping_add(1)`
     so `tick` stays unconditionally total without a precondition on frame count.
-11. **`$2002` read suppression window** (`crates/ppu/src/registers.rt:123-133`): enabled only
-    on NTSC at `scanline == 241`: dot 1 reads VBL as `0` and sets
-    `suppress_vbl = true, suppress_nmi = true`; dots 2–3 read VBL normally, clear it, and set
-    `suppress_nmi = true` (because CPU reads happen before `tick` for the current `ppu.dot`).
+11. **`$2002` read suppression window** (`registers::read_status` and its spec `reg_read_status`): on the line
+    on which vertical blank starts, on all three consoles. A read during which dot 1 comes returns VBL as `0`, and
+    sets `suppress_vbl` and `suppress_nmi`; one on the next two dots reads VBL as usual, clears it and sets
+    `suppress_nmi`. Test ROMs pin it on NTSC only; on PAL and Dendy the width is marked `UNPINNED`.
 12. **Two accesses to `$2007` in neighbouring cycles outside rendering**
     follow the same rule as while the PPU renders (`registers::begin_access`, `finish_access`): what
     the second one returns, and whether it counts, follows from the position of the
@@ -706,6 +707,8 @@ sprite on a line) was already fixed on `main` (`3dba8949`).
   [Errata#Video](https://www.nesdev.org/wiki/Errata#Video),
   [PPU_registers#PPUDATA](https://www.nesdev.org/wiki/PPU_registers#PPUDATA))
 - **1.9 `$2004` write during rendering clears low 2 bits of `oam_addr`:**
+  **Closed**: a pulse some dots after the write makes the address step, and the low two bits go, as AccuracyCoin's
+  "Address $2004 behavior" asks (`sprites::step_late`). As it was:
   `reg_write_oam_data` computes `(oam_addr + 4) & 0xFC` instead of preserving `oam_addr & 3`
   (pinned to `& 0xFC` by `tests/test_ppu.py:394`).
   ([PPU_registers#OAMDATA](https://www.nesdev.org/wiki/PPU_registers#OAMDATA))
@@ -723,6 +726,8 @@ sprite on a line) was already fixed on `main` (`3dba8949`).
   dummy nametable fetch.
   ([PPU_frame_timing#Even/Odd_Frames](https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames))
 - **1.13 Attribute shift registers shift in `0` and select quadrant at dot 4:**
+  **Closed**: the registers repeat their lowest bit (`background::shift`), and the palette is picked in the tile's last dot
+  (`background::tile_palette`). As it was:
   `shift_at_lo`/`shift_at_hi` shift in `0` instead of repeating the 1-bit attribute latches, and
   `bg_fetch_step` step 4 muxes the attribute quadrant at dot 4 rather than dot 8.
   ([PPU_rendering#Picture_region](https://www.nesdev.org/wiki/PPU_rendering#Picture_region))
@@ -858,8 +863,8 @@ Two mismatches between `Ppu`'s `ghost` invariants in
 `state::load` were found and fixed:
 
 1. **`Ppu::mask_delay_ok` was too weak.** It stated `mask_delay ≤ 5`, while
-   `MASK_RENDER_DELAY_DOTS` is `2` and `state::load` rejects `mask_delay > 2`.
-   Tightened to `mask_delay ≤ 2`.
+   `MASK_RENDER_DELAY_DOTS` was `2` and `state::load` rejects `mask_delay > 2`.
+   Tightened to `mask_delay ≤ 2`. (The constant is gone since: the position of the clocks gives the delay.)
 2. **`Ppu::out_pipe` had no `ghost` invariant.** `state::load` rejects
    `out_pipe[0] > 31 || out_pipe[1] > 31`. Added
    `ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) }`

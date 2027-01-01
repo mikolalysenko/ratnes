@@ -14,10 +14,8 @@ const NOISE_PERIOD_NTSC: [u16; 16] = [
 
 /// PAL timer periods in CPU cycles, indexed by bits 3-0 of $400E.
 /// https://www.nesdev.org/wiki/APU_Noise
-/// UNPINNED: no hardware test ROM in the suite writes `$400E` (confirmed in
-/// `pal_apu_tests/source`); entries 0, 8 and 15 ±1 pass every hardware test.
-/// `tests/test_pin_apu.py::PalTablePinTests::test_noise_period_table_pal_all_16`
-/// checks all 16 entries against the NESdev table (docs/pinning.md).
+/// They are on the chip: `tests/test_chip_tables.py` works all 16 out from the 2A07's
+/// own table, and `tests/test_pin_apu.py` measures them (docs/pinning.md).
 const NOISE_PERIOD_PAL: [u16; 16] = [
     4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778,
 ];
@@ -33,19 +31,23 @@ pub struct Noise {
     pub shift: u16,
     pub envelope: Envelope,
     pub length: LengthCounter,
+    /// Whether the envelope's level reaches the output: bit 0 of the register is clear. The chip
+    /// latches it on PUT cycles, one cycle after the register's shifts.
+    /// Read off the 2A03's transistor netlist (docs/pinning.md, "When a channel starts and stops").
+    pub gate: bool,
     pub ghost period_index_bound: { period_index ≤ 15 },
     pub ghost timer_counter_bound: { timer_counter < 65536 },
     pub ghost shift_bound: { shift ≤ 32767 },
 }
 
-/// CPU cycles left on the timer when reset lets go of the APU on a PUT cycle.
+/// APU cycles left on the timer when reset lets go of the APU on a PUT cycle.
 /// Reset empties the timer's 11-bit LFSR to 0, and from there it is 2,048 APU
 /// cycles from its reload, so the first shift comes with the 4,096th cycle.
-/// Read off the 2A03's transistor netlist (docs/pinning.md); the reloads fall
-/// on GET cycles, as the pulse channels' and the DMC's do.
+/// Read off the 2A03's transistor netlist (docs/pinning.md); the timer runs
+/// on GET cycles, as the pulse channels' do.
 /// https://www.nesdev.org/wiki/Visual_2A03
 /// UNPINNED otherwise: no test ROM can see it.
-pub const NOISE_RESET_TIMER: u16 = 4095;
+pub const NOISE_RESET_TIMER: u16 = 2047;
 
 impl Noise {
     pub fn power_on(pal: bool) -> Noise
@@ -63,6 +65,7 @@ impl Noise {
             shift: 0,
             envelope: Envelope::power_on(),
             length: LengthCounter::power_on(),
+            gate: true,
         }
     }
 
@@ -74,9 +77,11 @@ impl Noise {
     {
         self.period_index = 0;
         self.envelope.reset();
+        self.length.reset();
         self.timer_counter = if odd_cycle { NOISE_RESET_TIMER + 1 } else { NOISE_RESET_TIMER };
     }
 
+    /// The timer's period in CPU cycles.
     pub fn period_value(&self) -> u16
         ensures sem { result ≡ specs.noise_period_value self.now }
     {
@@ -109,15 +114,15 @@ impl Noise {
         }
     }
 
-    /// Clocks the noise timer (called once every CPU cycle).
-    /// Period table values are exact CPU cycles between LFSR shifts.
+    /// Clocks the noise timer (called once every APU cycle = 2 CPU cycles).
+    /// Period table values are exact CPU cycles between LFSR shifts, all of them even.
     /// https://www.nesdev.org/wiki/APU_Noise
     pub fn clock_timer(&mut self)
         ensures sem { self.new ≡ specs.noise_clock_timer self.old }
     {
         if self.timer_counter == 0 {
             let period = self.period_value();
-            self.timer_counter = period.wrapping_sub(1);
+            self.timer_counter = (period >> 1).wrapping_sub(1);
             self.clock_lfsr();
         } else {
             self.timer_counter = self.timer_counter.wrapping_sub(1);
@@ -155,17 +160,24 @@ impl Noise {
         self.length.clock();
     }
 
-    /// Current DAC input level (0-15). Silenced when LFSR bit 0 is 1 or the
-    /// length counter is 0.
+    /// The end of a CPU cycle. On PUT cycles the output's latch opens.
+    pub fn settle(&mut self, get: bool)
+        ensures sem { self.new ≡ specs.noise_settle self.old get }
+    {
+        self.length.settle(get);
+        self.envelope.settle();
+        if !get {
+            self.gate = (self.shift & 1) == 0;
+        }
+    }
+
+    /// Current DAC input level (0-15). Silenced when LFSR bit 0 was 1 at the latch, or as soon as
+    /// the length counter is 0.
     /// https://www.nesdev.org/wiki/APU_Noise
     pub fn output(&self) -> u8
         ensures { result ≤ 15 }
         ensures sem { result ≡ specs.noise_output self.now }
     {
-        if !self.length.is_active() || (self.shift & 1) != 0 {
-            0
-        } else {
-            self.envelope.output()
-        }
+        if self.length.is_active() && self.gate { self.envelope.output() } else { 0 }
     }
 }

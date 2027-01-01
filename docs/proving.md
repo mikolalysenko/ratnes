@@ -208,8 +208,8 @@ Examples from the codebase:
   `cycle` at `29830` / `37282` / `33254` / `41566`.
   Starting at `cycle = 41566` with `pal = false, five_step = false` stepped to `41567`, so the
   bound was not preserved by `clock()` without tightening `load_frame`.
-- `Rom` non-empty PRG (`0 < length prg`): `crates/nes/src/state.rt:517` constructs a `stub_rom`
-  with empty `prg` and `chr`. `crates/cart` kept `is_empty()` checks instead so public `Cart`
+- `Rom` non-empty PRG (`0 < length prg`): `restore` in `crates/nes/src/state.rt` decodes with a ROM whose
+  `prg` and `chr` are empty, and takes the board from the console that is there. `crates/cart` kept `is_empty()` checks instead so public `Cart`
   methods need no precondition.
 - Cross-struct invariants (like `noise.pal ≡ pal`): because callers do not see callee bodies,
   stating `a.x ≡ b.y` on a parent struct forces every `&mut self` method on the child struct to

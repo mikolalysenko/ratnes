@@ -31,7 +31,7 @@ pub fn record(apu: &mut Apu, cycles: u32, out: &mut Vec<Held>)
     let mut left = cycles;
     while left > 0 {
         let calm = calm_cycles(apu);
-        if calm == 0 {
+        if calm == 0 || !latched(apu) {
             apu.clock();
             add(out, apu.levels(), 1);
             left -= 1;
@@ -41,6 +41,18 @@ pub fn record(apu: &mut Apu, cycles: u32, out: &mut Vec<Held>)
             left -= n;
         }
     }
+}
+
+/// Whether the next cycle shows each channel's level as its sequencer has it now. On a PUT cycle
+/// the output latches open. On a GET cycle they hold what was there in the cycle before, and only
+/// a write since then can have changed that.
+fn latched(apu: &Apu) -> bool
+    ensures { result ≡ true → specs.Latched apu.now }
+{
+    !apu.odd_cycle
+        || (apu.pulse1.gate == apu.pulse1.is_open(apu.swapped_duty)
+            && apu.pulse2.gate == apu.pulse2.is_open(apu.swapped_duty)
+            && apu.noise.gate == (apu.noise.shift & 1 == 0))
 }
 
 /// Another `cycles` with these levels.
@@ -78,14 +90,16 @@ fn same(a: Levels, b: Levels) -> bool
 fn timers(apu: &mut Apu, cycles: u32, out: &mut Vec<Held>)
     requires short { cycles < 65536 }
     requires calm { specs.Calm cycles apu.old }
+    requires some { 0 < cycles }
+    requires latched { specs.Latched apu.old }
     ensures sem { apu.new ≡ specs.apu_clocks cycles apu.old }
     ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.levels_each cycles apu.old }
 {
-    let mut levels = apu.levels();
+    let mut levels = live(apu);
     let mut pulse1 = wave(&apu.pulse1, apu.swapped_duty, apu.odd_cycle);
     let mut pulse2 = wave(&apu.pulse2, apu.swapped_duty, apu.odd_cycle);
     let mut triangle = slope(&apu.triangle);
-    let mut noise = hiss(&apu.noise);
+    let mut noise = hiss(&apu.noise, apu.odd_cycle);
     let mut dmc = play(&apu.dmc);
     let mut at = first(pulse1.next, pulse2.next, noise.next, dmc.next, cycles);
     let mut told = climb(&mut triangle, &mut levels, 0, at, out);
@@ -116,6 +130,17 @@ fn timers(apu: &mut Apu, cycles: u32, out: &mut Vec<Held>)
     run_timers(apu, cycles);
 }
 
+/// The levels as they come out while the output latches are open.
+fn live(apu: &Apu) -> Levels
+    ensures { result ≡ specs.live_levels apu.now }
+{
+    let pulse1 = if apu.pulse1.is_open(apu.swapped_duty) { apu.pulse1.envelope.output() } else { 0 };
+    let pulse2 = if apu.pulse2.is_open(apu.swapped_duty) { apu.pulse2.envelope.output() } else { 0 };
+    let plays = apu.noise.length.is_active() && apu.noise.shift & 1 == 0;
+    let noise = if plays { apu.noise.envelope.output() } else { 0 };
+    Levels { pulse1, pulse2, triangle: apu.triangle.output(), noise, dmc: apu.dmc.output() }
+}
+
 fn first(pulse1: u32, pulse2: u32, noise: u32, dmc: u32, cycles: u32) -> u32
     ensures { result ≡ min (min pulse1 pulse2) (min noise (min dmc cycles)) }
 {
@@ -140,7 +165,8 @@ struct Wave {
     rest: u32,
 }
 
-/// The channel's timer runs in each second cycle, the next one if `odd`.
+/// The channel's timer runs in each second cycle, the next one if `odd`, and its steps come out
+/// one cycle later.
 /// https://www.nesdev.org/wiki/APU_Pulse
 fn wave(p: &Pulse, swapped: bool, odd: bool) -> Wave
     ensures { result ≡ specs.wave_from p.now swapped odd }
@@ -154,7 +180,7 @@ fn wave(p: &Pulse, swapped: bool, odd: bool) -> Wave
     let second = second_change(p.duty, swapped);
     let within = place > 0 && place < second;
     let ahead = if within { second - place } else if place == 0 { 1 } else { 9 - place };
-    let next = p.timer_counter as u32 * 2 + (if odd { 0 } else { 1 }) + (ahead - 1) * step;
+    let next = p.timer_counter as u32 * 2 + (if odd { 1 } else { 2 }) + (ahead - 1) * step;
     let inner = if p.duty == 3 { 0 } else { volume };
     let outer = if p.duty == 3 { volume } else { 0 };
     if within {
@@ -300,26 +326,30 @@ struct Hiss {
     noise: Noise,
 }
 
-fn hiss(noise: &Noise) -> Hiss
-    ensures { specs.Hisses noise.now 0 (specs.noise_output noise.now) result }
+/// The register shifts in each second cycle at most, in the next one if `odd`, and its bits come
+/// out one cycle later.
+fn hiss(noise: &Noise, odd: bool) -> Hiss
+    ensures { specs.Hisses noise.now odd 0 (specs.noise_live noise.now) result }
 {
     let shifts = alike(noise.shift);
-    let wait = noise.timer_counter as u32 + (shifts - 1) * noise.period_value() as u32;
+    let wait = noise.timer_counter as u32 * 2 + (if odd { 1 } else { 2 })
+        + (shifts - 1) * noise.period_value() as u32;
     let hisses = noise.length.is_active() && noise.envelope.output() != 0;
     Hiss { next: if hisses { wait } else { u32::MAX }, shifts, noise: *noise }
 }
 
 fn shift(h: &mut Hiss) -> u8
     requires { h.old.next < 65536 }
+    requires plays { specs.length_is_active h.old.noise.length ≡ true }
     ensures noise { h.new.noise ≡ specs.times specs.noise_clock_lfsr h.old.shifts h.old.noise }
     ensures shifts { specs.Alike h.new.shifts h.new.noise.shift }
     ensures next { h.new.next ≡ h.old.next + h.new.shifts * specs.noise_period_value h.new.noise }
-    ensures level { result ≡ specs.noise_output h.new.noise }
+    ensures level { result ≡ specs.noise_live h.new.noise }
 {
     h.noise.shift = shifted(h.noise.shift as u32, h.noise.mode, h.shifts) as u16;
     h.shifts = alike(h.noise.shift);
     h.next += h.shifts * h.noise.period_value() as u32;
-    h.noise.output()
+    if h.noise.shift & 1 == 0 { h.noise.envelope.output() } else { 0 }
 }
 
 /// How many of the register's digits, from the lowest on, are the same: they

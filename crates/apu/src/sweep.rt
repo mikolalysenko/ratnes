@@ -13,6 +13,9 @@ pub struct Sweep {
     pub shift: u8,
     pub divider: u8,
     pub reload: bool,
+    /// A reload written in this cycle, which a clock in the same cycle doesn't see yet.
+    /// Read off the 2A03's transistor netlist (docs/pinning.md, "When a channel starts and stops").
+    pub reload_pending: bool,
     /// True for Pulse 1 (ones' complement negation), false for Pulse 2.
     pub ones_complement: bool,
     pub ghost period_bound: { period ≤ 7 },
@@ -31,6 +34,7 @@ impl Sweep {
             shift: 0,
             divider: 0,
             reload: false,
+            reload_pending: false,
             ones_complement,
         }
     }
@@ -43,7 +47,7 @@ impl Sweep {
         self.period = (data >> 4) & 0x07;
         self.negate = (data & 0x08) != 0;
         self.shift = data & 0x07;
-        self.reload = true;
+        self.reload_pending = true;
     }
 
     /// Computes the target timer period as a signed integer so overflow past
@@ -76,28 +80,56 @@ impl Sweep {
         current < 8 || self.target_period(current) > 0x07FF
     }
 
-    /// Half-frame clock. Returns `Some(new_period)` when the channel's timer
-    /// period should be updated.
+    /// What the unit's adder makes of a period: eleven bits, without the carry.
     /// https://www.nesdev.org/wiki/APU_Pulse#Sweep_unit
-    pub fn clock(&mut self, current: u16) -> Option<u16>
-        ensures sem { (self.new, result) ≡ specs.sweep_clock self.old current }
+    pub fn sum(&self, current: u16) -> u16
+        requires { current ≤ 2047 }
+        ensures sem { result ≡ specs.sweep_sum self.now current }
+        ensures bound { result ≤ 2047 }
     {
-        let mut new_period = None;
-        if self.divider == 0
+        let change = current >> self.shift;
+        if self.negate {
+            let less = if self.ones_complement { change + 1 } else { change };
+            current.wrapping_sub(less) & 0x07FF
+        } else {
+            current.wrapping_add(change) & 0x07FF
+        }
+    }
+
+    /// Half-frame clock. Returns whether the channel's timer period takes the adder's sum, which
+    /// it doesn't if the length counter is empty (`plays`). The CPU's settings act at once here,
+    /// but a reload only counts if it was asked for before this cycle.
+    /// https://www.nesdev.org/wiki/APU_Pulse#Sweep_unit
+    /// That the length counter has a say was read off the 2A03's transistor netlist
+    /// (docs/pinning.md, "When a channel starts and stops"). **Not checked on a console.**
+    pub fn clock(&mut self, current: u16, plays: bool) -> bool
+        ensures sem { (self.new, result) ≡ specs.sweep_clock self.old current plays }
+    {
+        let takes = self.divider == 0
             && self.enabled
             && self.shift != 0
-            && !self.is_muting(current)
-        {
-            new_period = Some(self.target_period(current) as u16);
-        }
+            && plays
+            && !self.is_muting(current);
 
         if self.divider == 0 || self.reload {
             self.divider = self.period;
-            self.reload = false;
         } else {
             self.divider = self.divider.wrapping_sub(1);
         }
+        if self.reload {
+            self.reload = false;
+            self.reload_pending = false;
+        }
+        takes
+    }
 
-        new_period
+    /// The end of a CPU cycle.
+    pub fn settle(&mut self)
+        ensures sem { self.new ≡ specs.sweep_settle self.old }
+    {
+        if self.reload_pending {
+            self.reload = true;
+            self.reload_pending = false;
+        }
     }
 }

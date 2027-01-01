@@ -15,6 +15,10 @@ LATCH = (11434, 13947, 13907)
 # none for A1, so that a read of $4017 gives the sound chip's status, and clears the frame interrupt. On a console that
 # read gives the second controller. All other decoders have an input for each of the five lines.
 MISSING = ("_ab1", 10975)
+# And it has one too many, in the noise's table of periods: the row of rate 12 (node 11646) pulls bit 10 of the timer's new value
+# down (11534), which gives 964 cycles in place of 762 (https://www.nesdev.org/wiki/APU_Noise). The other fifteen rows are right, and
+# so are all sixteen in the table that emu-russia/breaks read from another chip (tests/test_chip_tables.py).
+SURPLUS = (11646, 11534)
 
 
 def read(folder):
@@ -26,6 +30,7 @@ def read(folder):
         pulled.setdefault(int(m[1]), m[2] == "+")
     switches = [tuple(map(int, m.groups())) for m in re.finditer(
         r"^\s*\[\s*'[^']+'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,", text("transdefs.js"), re.M)]
+    switches = [s for s in switches if not (s[0] == SURPLUS[0] and SURPLUS[1] in s[1:])]
     switches.append((names[MISSING[0]], MISSING[1], names["gnd"]))
     return names, pulled, switches
 
