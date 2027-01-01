@@ -2,18 +2,14 @@
  * layer.h: one step of the search for one state, for the processor and for the graphics card.
  *
  * `expand` plays one state on with every input and judges what comes out. It keeps no machines: a judged
- * child is 16 bytes, so millions of them fit anywhere. When the best are chosen, `follow` plays those
+ * child is 16 bytes, or 20 with `share`, so millions of them fit anywhere. When the best are chosen, `follow` plays those
  * again to have their machines. goal.h (route.py) has what the user wants: seek_score, seek_goal, seek_dead,
- * seek_niche, seek_on, which counts the stages of the way in STAGE, and SEEK_HOLD, the number of frames an input is held.
+ * seek_niche, seek_on, which counts the stages of the way in STAGE, SEEK_HOLD, the number of frames an input is held, and
+ * SEEK_SHARE, the question's `share`, or 0.
  */
 #ifndef ROUTE_LAYER_H
 #define ROUTE_LAYER_H
 
-typedef struct {
-    u32 key[2]; /* equal for states that the search takes for the same */
-    i32 score;
-    u32 info;   /* bits 0-15 the niche, 16-19 below, 24-31 the machine's error */
-} Child;
 enum { CHILD_DROP = 1 << 16, CHILD_GOAL = 1 << 17, CHILD_SAME = 1 << 18 /* as the first child: not computed */,
        CHILD_WON = 1 << 19 /* it reached the goal and left the race */ };
 
@@ -47,7 +43,30 @@ FN u32 niche_of(const RtState *s, u32 pad) {
 }
 #endif
 
+typedef struct {
+    u32 key[2]; /* equal for states that the search takes for the same */
+    i32 score;
+    u32 info;   /* bits 0-15 the niche, 16-19 above, 24-31 the machine's error */
+#if SEEK_SHARE
+    u32 niche;  /* all of it: 16 bits tell the niches of a layer apart, but not those of all layers */
+#endif
+} Child;
+
 FN u32 mixed(u32 h) { h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; return h ^ h >> 16; }
+
+#if SEEK_SHARE
+/* `share`: which states go on when a niche counts over all layers. A niche that has given `had` states to earlier layers offers
+ * its best ones in levels. Up to level k that are at most quota * 2^k in this layer, and share * 2^k in all layers together.
+ * The levels go on one after another until the layer is full. So every niche gets as much as the others, a new one before one
+ * that was full long ago, and nobody is shut out while there is room. beam.c and choose.cl have the same rule. */
+enum { LEVELS = 32 };
+FN u32 offered(u32 had, u32 quota, u32 level) {
+    const u64 now = (u64)quota << level, ever = (u64)SEEK_SHARE << level, left = ever > had ? ever - had : 0u, n = now < left ? now : left;
+    return n < 0xFFFFFFFFu ? (u32)n : 0xFFFFFFFFu;
+}
+/* What stands for a niche in the table over all layers: never 0. */
+FN u32 niche_key(u32 niche) { return mixed(niche) | 1u; }
+#endif
 
 /* 64 bits of the memory that the search looks at, of the board and of the picture's settings. Each 8 bytes are
  * multiplied half by half and added up in one of eight sums, as XXH3 does it, so nothing has to wait for the step
@@ -150,16 +169,26 @@ FN u32 came_out(RtState *s, u32 pad, FROM Child *said) {
 FN void no_children(u32 n, INTO Child *out) {
     Child v;
     v.key[0] = v.key[1] = 0; v.score = 0; v.info = CHILD_DROP | CHILD_SAME;
+#if SEEK_SHARE
+    v.niche = 0;
+#endif
     for (u32 i = 0; i < n; i++) out[i] = v;
 }
 
 FN void judge(const RtState *s, u32 pad, u32 e, INTO Child *out) {
     Child v;
     v.key[0] = v.key[1] = 0; v.score = 0; v.info = CHILD_DROP | e << 24;
+#if SEEK_SHARE
+    v.niche = 0;
+#endif
     if (!e && !seek_dead(s, pad)) {
         key_of(s, v.key);
         v.score = seek_score(s, pad);
-        v.info = (niche_of(s, pad) & 0xFFFFu) | (seek_goal(s, pad) ? CHILD_GOAL : 0u);
+        const u32 niche = niche_of(s, pad);
+        v.info = (niche & 0xFFFFu) | (seek_goal(s, pad) ? CHILD_GOAL : 0u);
+#if SEEK_SHARE
+        v.niche = niche;
+#endif
     }
     *out = v;
 }

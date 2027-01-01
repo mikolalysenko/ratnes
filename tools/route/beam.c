@@ -23,10 +23,10 @@
  *
  * Status: 0 the goal is reached, 4 and nothing was left out before; 1 it isn't, 5 and nothing was left out; 3 above; 2 a mistake.
  *
- * Each layer has two passes. The first plays every state on with every input and keeps 16 bytes of each
+ * Each layer has two passes. The first plays every state on with every input and keeps 16 bytes (20 with `share`) of each
  * child (layer.h). Children with equal keys are one, those with a key of an earlier layer are dropped, no
- * niche gets more than its quota as long as others have some, and the best `width` win, by score and then
- * by key (choose.cl has the same for the graphics card). The second pass plays the winners again, to have their machines.
+ * niche gets more than its quota as long as others have some (with `share`, layer.h: it depends on earlier layers too), and the
+ * best `width` win, by score and then by key (choose.cl has the same for the graphics card). The second pass plays the winners again, to have their machines.
  */
 #include "machine.h"
 #include "layer.h"
@@ -39,7 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
-typedef struct { u64 key; i32 score; u32 at, niche; } Cand; /* at: the child's place in the layer */
+typedef struct { u64 key; i32 score; u32 at, niche, had; } Cand; /* at: the child's place in the layer; had: with `share`, below */
 typedef struct { u32 parent, input; } Pick;
 
 static RtRom rom, entire, blocks; /* the program to search on; the whole one, or the same; and that with the numbers of its blocks */
@@ -155,9 +155,16 @@ typedef struct {
     size_t seen_mask, seen_n;
     u32 quota;
     size_t twins, old, lost;
-    u8 *win;                    /* for each child: bit 0 it wins, bit 1 its niche is full */
+    u8 *win;                    /* for each child: bit 0 it wins, bit 1 its niche is full, bit 2 it is in the last level that fits */
+#if SEEK_SHARE
+    u64 *had;                   /* for each niche: its key in the upper half, how many of it went on so far below; 0 is empty */
+    size_t had_n;
+    size_t had_new;             /* those that the last layer brought; -1 in had_n: no room for more */
+    u64 offers[LEVELS];         /* how many the niches offer up to each level */
+    u32 level;                  /* the first at which that is enough */
+#endif
 } Choice;
-enum { BLOCK_ = 1 << 16 };
+enum { BLOCK_ = 1 << 16, NOTES = 1 << 12 }; /* children, winners that one thread takes at a time */
 
 static u64 key_at(const Child *c) { return (u64)c->key[1] << 32 | c->key[0]; }
 static u64 rank_of(const Cand *c) { return (u64)((u32)c->score ^ 0x80000000u) << 32 | c->key >> 32; }
@@ -185,7 +192,7 @@ static void deal_part(size_t k, void *arg) {
         const Child *v = &q->child[i];
         if (v->info & CHILD_DROP) continue;
         Cand *o = &q->a[c[v->key[0] & (PARTS - 1)]++];
-        o->key = key_at(v); o->score = v->score; o->at = (u32)i; o->niche = v->info & 0xFFFFu;
+        o->key = key_at(v); o->score = v->score; o->at = (u32)i; o->niche = v->info & 0xFFFFu; o->had = 0;
     }
 }
 static int was_seen(const Choice *q, u64 key) {
@@ -262,6 +269,67 @@ static void quota_part(size_t k, void *arg) {
     }
 }
 
+#if SEEK_SHARE
+/* `share`, as layer.h has it. The niches are counted over all layers in one table, for card and processor of the same size, and
+ * filled at most half. When it is full, new ones are no longer noted and stay new. */
+enum { HAD_SLOTS = 1 << 22 };
+static u32 had_of(const Choice *q, u32 niche) {
+    const u32 key = niche_key(niche);
+    for (size_t p = key >> 4 & (HAD_SLOTS - 1);; p = (p + 1) & (HAD_SLOTS - 1)) if (!q->had[p] || q->had[p] >> 32 == key) return (u32)q->had[p];
+}
+static void note_niches(size_t k, void *arg) {
+    Choice *q = arg;
+    const int new_ones = q->had_n != (size_t)-1;
+    size_t n = 0;
+    for (size_t i = k * NOTES; i < q->cands && i < (k + 1) * NOTES; i++) {
+        const u32 key = niche_key(q->child[(size_t)q->pick[i].parent * inputs + q->pick[i].input].niche);
+        for (size_t p = key >> 4 & (HAD_SLOTS - 1);; p = (p + 1) & (HAD_SLOTS - 1)) {
+            u64 v = __atomic_load_n(&q->had[p], __ATOMIC_RELAXED);
+            if (!v && !new_ones) break;
+            if (!v && __atomic_compare_exchange_n(&q->had[p], &v, (u64)key << 32, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { v = (u64)key << 32; n++; }
+            if (v >> 32 != key) continue;
+            __atomic_fetch_add(&q->had[p], 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    __atomic_fetch_add(&q->had_new, n, __ATOMIC_RELAXED);
+}
+/* The niches that fall in part k, each with its best first: how many they offer up to each level. */
+static void offer_part(size_t k, void *arg) {
+    Choice *q = arg;
+    Cand *b = q->b + q->count[k];
+    const size_t n = q->count[k + 1] - q->count[k];
+    u64 offers[LEVELS] = {0};
+    for (size_t i = 0; i < n; i++) b[i].had = had_of(q, q->child[b[i].at].niche);
+    qsort(b, n, sizeof *b, by_niche);
+    for (size_t i = 0, j; i < n; i = j) {
+        u32 had = 0;
+        for (j = i; j < n && b[j].niche == b[i].niche; j++) had = b[j].had > had ? b[j].had : had; /* two niches with the same 16 bits are one here */
+        for (size_t l = i; l < j; l++) b[l].had = had;
+        for (u32 l = 0; l < LEVELS; l++) { const u32 o = offered(had, q->quota, l); offers[l] += o < j - i ? o : j - i; }
+    }
+    for (u32 l = 0; l < LEVELS; l++) __atomic_fetch_add(&q->offers[l], offers[l], __ATOMIC_RELAXED);
+}
+/* From the states i to j of one niche, all but the best `want` get the mark. Equal ranks have it together. */
+static void behind(Choice *q, const Cand *b, size_t i, size_t j, u32 want, u8 mark) {
+    if (want >= j - i) return;
+    size_t k = i + want;
+    while (k > i && rank_of(&b[k - 1]) == rank_of(&b[i + want])) k--;
+    for (; k < j; k++) q->win[b[k].at] = mark;
+}
+/* Who is below the last level that fits, who is in it (4), and who waits (2). */
+static void level_part(size_t k, void *arg) {
+    Choice *q = arg;
+    const Cand *b = q->b + q->count[k];
+    const size_t n = q->count[k + 1] - q->count[k];
+    for (size_t i = 0, j; i < n; i = j) {
+        for (j = i; j < n && b[j].niche == b[i].niche; ) j++;
+        behind(q, b, i, j, q->level ? offered(b[i].had, q->quota, q->level - 1u) : 0u, 4);
+        behind(q, b, i, j, offered(b[i].had, q->quota, q->level), 2);
+    }
+}
+#endif
+
 /* The rank that `want` of the candidates reach, 16 bits of it at a time, or 8 if they are few. */
 typedef struct { const Cand *a; size_t n; const u8 *win; u8 must; int shift, bits; u64 prefix; u32 *hist; } Hist;
 static void hist_part(size_t k, void *arg) {
@@ -270,7 +338,7 @@ static void hist_part(size_t k, void *arg) {
     u32 *mine = calloc(size, 4);
     if (!mine) die("not enough memory");
     for (size_t i = k * BLOCK_; i < h->n && i < (k + 1) * BLOCK_; i++) {
-        if ((h->win[h->a[i].at] & 2) != h->must) continue;
+        if ((h->win[h->a[i].at] & 6) != h->must) continue;
         const u64 r = rank_of(&h->a[i]);
         if (h->shift + h->bits < 64 && r >> (h->shift + h->bits) != h->prefix) continue;
         mine[r >> h->shift & (size - 1u)]++;
@@ -283,7 +351,7 @@ static void mark_part(size_t k, void *arg) {
     Mark *m = arg;
     size_t won = 0;
     for (size_t i = k * BLOCK_; i < m->n && i < (k + 1) * BLOCK_; i++)
-        if ((m->win[m->a[i].at] & 2) == m->must && (m->all || rank_of(&m->a[i]) > m->cut)) { m->win[m->a[i].at] |= 1; won++; }
+        if ((m->win[m->a[i].at] & 6) == m->must && (m->all || rank_of(&m->a[i]) > m->cut)) { m->win[m->a[i].at] |= 1; won++; }
     __atomic_fetch_add(&m->won, won, __ATOMIC_RELAXED);
 }
 static size_t take(const Cand *a, size_t n, u8 *win, u8 must, size_t want) {
@@ -326,7 +394,6 @@ static void list_winners(size_t k, void *arg) {
     }
     for (i32 v = __atomic_load_n(&q->top, __ATOMIC_RELAXED); top > v && !__atomic_compare_exchange_n(&q->top, &v, top, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); ) {}
 }
-enum { NOTES = 1 << 12 };
 static void note_part(size_t k, void *arg) {
     Choice *q = arg;
     for (size_t i = k * NOTES; i < q->cands && i < (k + 1) * NOTES; i++) {
@@ -361,8 +428,16 @@ static size_t choose(Choice *q, Pick *pick, size_t width) {
         each(rows, count_niches, q);
         places(q, rows);
         each(rows, deal_niches, q);
+#if SEEK_SHARE
+        memset(q->offers, 0, sizeof q->offers);
+        each(PARTS, offer_part, q);
+        for (q->level = 0; q->level < LEVELS - 1 && q->offers[q->level] < width; ) q->level++;
+        each(PARTS, level_part, q);
+#else
         each(PARTS, quota_part, q);
+#endif
         won = take(q->b, n, q->win, 0, width);
+        if (SEEK_SHARE && won < width) won += take(q->b, n, q->win, 4, width - won);
         if (won < width) won += take(q->b, n, q->win, 2, width - won);
     }
     size_t m = 0;
@@ -375,6 +450,12 @@ static size_t choose(Choice *q, Pick *pick, size_t width) {
     q->lost = n - m;
     q->cands = m;
     if (q->seen && q->seen_n + m <= (q->seen_mask + 1) / 2) { q->seen_n += m; each((m + NOTES - 1) / NOTES, note_part, q); } /* else half full: this layer isn't noted */
+#if SEEK_SHARE
+    q->had_new = 0;
+    if (q->had_n != (size_t)-1 && q->had_n + m > HAD_SLOTS / 2) q->had_n = (size_t)-1;
+    each((m + NOTES - 1) / NOTES, note_niches, q);
+    if (q->had_n != (size_t)-1) q->had_n += q->had_new;
+#endif
     threads = all;
     return m;
 }
@@ -702,12 +783,14 @@ int main(int argc, char **argv) {
     fclose(f);
     (void)c; (void)dot; (void)get; (void)check; (void)known;
 #else
+    i32 hits = 0; /* for clock.h: how far behind the place of sprite 0 its last hit was */
     const int marked = run && road.marks && road.window; /* then the start was played before */
     if (!marked && rt_init(&c, &entire, &first, 0, dot, get)) die("the machine stops at power-on");
     for (size_t i = 1; i < before && !marked; i++) {
         rt_context(&c, &entire, &first, start[i][0], start[i][1]);
         const u32 e = rt_frame(&c);
         if (e) { fprintf(stderr, "beam: error %u at %08X in frame %zu of the start\n", e, c.err_at, i); return 2; }
+        if (hand && first.hit) hits = c.hit_dot - first.sprite[0] * (i32)LINE - first.sprite[3];
         if (check && i >= known) {
             const u32 pad = start[i][0] | (u32)start[i][1] << 8;
             seek_on(&first, pad);
@@ -720,7 +803,7 @@ int main(int argc, char **argv) {
     }
     if (hand) {
         static u8 given[RT_HAND];
-        rt_hand_out(&first, given);
+        rt_hand_out(&first, hits, given);
         if (!(f = fopen(hand, "wb")) || fwrite(given, sizeof given, 1, f) != 1 || fclose(f)) die("cannot write the --hand file");
         return 0;
     }
@@ -753,6 +836,9 @@ int main(int argc, char **argv) {
         q.to = room((width * inputs / BLOCK_ + 1) * sizeof(size_t));
         q.keys = room((width + 1) * 8);
         if (seen_mb) { q.seen = room(slots * 8); q.seen_mask = slots - 1; }
+#if SEEK_SHARE
+        q.had = room(HAD_SLOTS * sizeof(u64));
+#endif
     }
     if (!road.hold || (g && road.hold > 1)) die("bad --hold: it is for the processor");
     if (road.hold > 1 && !whole) l.kept = room(width * sizeof(RtState));
@@ -864,7 +950,7 @@ int main(int argc, char **argv) {
     }
     const double s = now() - t0, cs = cpu_now() - c0;
     printf("%zu layers, %llu frames in %.2f s: %.0f frames/s, %.0f per second of processor time (playing on %.2f s, choosing %.2f s, playing the winners again %.2f s)\n", depth, (unsigned long long)total, s, (double)total / s, (double)total / cs, t_expand, t_choose, t_follow);
-    if (errors) printf("%llu children were dropped because the machine doesn't model what they do%s\n", (unsigned long long)errors, RT_PLAIN ? ", or because their work doesn't fit into a frame" : "");
+    if (errors) printf("%llu children were dropped because the machine doesn't model what they do%s\n", (unsigned long long)errors, RT_TIMED ? "" : ", or because their work doesn't fit into a frame, which lift = clock would play (not on an MMC3)");
     if (others) printf("%zu of %zu winners came out otherwise in the whole program, which decided\n", others, played_again);
     if (stopped) printf("%zu winners were given up: the whole program stops there, or its work doesn't fit into the frame\n", stopped);
     if (!found) printf(l.n ? "no goal in %zu layers\n" : "no goal: nothing was left to try after %zu layers\n", depth);
