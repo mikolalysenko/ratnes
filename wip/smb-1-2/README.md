@@ -2,7 +2,7 @@
 
 Work in progress, 1 January 2027. This folder is about the lower bound for the part after
 [1-1](../smb-1-1/). Eight sections are checked so far, for every size of Mario: small, big and with
-fire. They are part of the [checked bound for the whole game](../../docs/optimality.md#the-2239-frame-check),
+fire. They are part of the [checked bound for the whole game](../../docs/optimality.md#the-2251-frame-check),
 and all of their 189 frames count there.
 
 ## In short
@@ -100,5 +100,5 @@ third section that goomba walks between two pillars, and the books have to know 
 ## What is not proved yet
 
 - What follows after a lost life in 1-2, once the player controls Mario again, and a fall there that isn’t
-  over 254 frames after the hit. That way comes to 2,288 frames and would limit a longer proof.
+  over 254 frames after the hit. That way comes to 2,300 frames and would limit a longer proof.
 - Anything behind x 512.

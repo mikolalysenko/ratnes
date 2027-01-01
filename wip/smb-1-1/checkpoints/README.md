@@ -3,9 +3,9 @@
 Each JSON file records a completed check of a lower bound **in frames from Start**.
 The [proof notes](../../../docs/optimality.md) describe the machine model, the
 goal and the limits of this result. The bound applies to the full game.
-The records for 2,239, 2,214, 2,192, 2,115, 2,051, 2,020, 1,965, 1,803, 1,421 and 769 are new
-certificates. The ones for 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 cover all of World 1-1 and
-the beginning of 1-2. The ones for
+The records for 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020, 1,965, 1,803, 1,421 and 769 are new
+certificates. The ones for 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 cover all of World
+1-1 and the beginning of 1-2. The ones for
 1,803 and 1,421 end where the player controls Mario in 1-2, and the one for 769 at
 the flagpole of 1-1.
 The [parent directory](../README.md) explains how they are put
@@ -13,6 +13,7 @@ together. The records from 424 to 435 belong to an older series of certificates.
 
 | Frames | Split | Inputs including controls | Bytes | Claim time |
 | ---: | ---: | ---: | ---: | ---: |
+| [2,251](2251.json) | 152 + 2,099 | 113 | 5,605,957,558 | 2,498.2 s |
 | [2,239](2239.json) | 152 + 2,087 | 112 | 5,549,802,978 | 2,777.8 s |
 | [2,214](2214.json) | 152 + 2,062 | 113 | 5,536,150,129 | 2,828.3 s |
 | [2,192](2192.json) | 152 + 2,040 | 104 | 4,708,381,809 | 2,016.4 s |
@@ -37,7 +38,8 @@ together. The records from 424 to 435 belong to an older series of certificates.
 | [425](425.json) | 152 + 273 | 67 | 5,307,945,465 | 2,078.54 s |
 | [424](424.json) | 152 + 272 | 65 | 5,184,871,380 | 2,022.58 s |
 
-The certificate inputs for 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 are in the releases
+The certificate inputs for 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 are in the releases
+[smb-proof-2251](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2251),
 [smb-proof-2239](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2239),
 [smb-proof-2214](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2214),
 [smb-proof-2192](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2192),
@@ -122,10 +124,10 @@ less than 9 GB, for 1,965 1,634.1 and 2,223.8 seconds and less than 14 GB, on a
 machine that had other work as well. For 2,020 it was 1,861.2 and 1,828.7 seconds with
 12 threads on a small server, and less than 12 GB.
 
-2,239, 2,214, 2,192 and 2,115 work the same way with a newer checker, the one of
+2,251, 2,239, 2,214, 2,192 and 2,115 work the same way with a newer checker, the one of
 [this run](https://github.com/mikolalysenko/ratnes/actions/runs/52926439037). It looks at all prices before it opens the
 books. Here **more** raises the promise of the first book as well (`more.rlg`), so it is refused within
-seconds. For 2,239 the claim took 2,777.8 seconds and **more** 1.8, with 6 threads on a small server
+seconds. For 2,251 the claim took 2,498.2 seconds and **more** 2.9, with 6 threads on a small server
 and less than 7 GB. The times of the ones before are in the table above.
 
 2,051 works the same way with the checker of
