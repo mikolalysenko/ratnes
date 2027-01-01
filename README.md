@@ -125,11 +125,6 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
       <b>Punch-Out!!, credits</b> — <code>926</code>f (<code>0:15.408</code>), proved to be the fastest<br>
       <a href="runs/punchout-926.rnm"><code>runs/punchout-926.rnm</code></a>
     </td>
-    <td align="center" width="25%">
-      <a href="runs/README.md#6-mike-tysons-punch-out"><img src="runs/media/punchout-5856.gif" alt="Mike Tyson's Punch-Out!!, Tyson beaten in frame 5,856" width="210"></a><br>
-      <b>Punch-Out!!, Tyson</b> — <code>5,856</code>f (<code>1:37.440</code>)<br>
-      <a href="runs/punchout-5856.rnm"><code>runs/punchout-5856.rnm</code></a>
-    </td>
   </tr>
 </table>
 
@@ -140,7 +135,7 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
 | **Battletoads** | [`runs/battletoads-3349.rnm`](runs/battletoads-3349.rnm) | `0:55.708` (`3,348f`) | proof-checked `ratnes`, `tools/clocked` | Needs `dot-offset 1` (set in `.rnm`); builds on [TASVideos #3528](https://tasvideos.org/3528M) |
 | **Contra** | [`runs/contra-4598.rnm`](runs/contra-4598.rnm) | `1:16.51` (`4,598f`) | `ratnes`, `tools/clocked`, Mesen 2.1.1 | 2-player Stage 1 warp; requires `dot-offset 0`, `get-first 0` (set in `.rnm`; use `--frames 10500` for credits) |
 | **Karnov** | [`runs/karnov-1485.rnm`](runs/karnov-1485.rnm) | `0:24.709` (`1,485f`) | `ratnes`, Mesen 2.1.1 | Stage select to stage 3, then a jump to the real ending. Works in 20 of 24 power-on phases. [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
-| **Mike Tyson's Punch-Out!!** | [`926`](runs/punchout-926.rnm) · [`5856`](runs/punchout-5856.rnm) | `0:15.408` / `1:37.440` | `ratnes`, Mesen 2.1.1, all 24 power-on phases | Staff credits by their password, [proved](games/punchout/README.md) to be the fastest for any input; Tyson beaten, by his password, without a lower bound so far |
+| **Mike Tyson's Punch-Out!!** | [`runs/punchout-926.rnm`](runs/punchout-926.rnm) | `0:15.408` (`926f`) | `ratnes`, Mesen 2.1.1, all 24 power-on phases | Staff credits by their password, [proved](games/punchout/README.md) to be the fastest for any input |
 | **Castlevania III** | [`runs/castlevania3-17306.rnm`](runs/castlevania3-17306.rnm) | `4:47.959` (`17,306f`) | `ratnes` | Clock Tower to the staff credits, by throwing a weapon that doesn't exist. Works in 4 of 24 power-on phases. [Not shortened yet](games/castlevania3/README.md), no lower bound so far |
 
 See **[runs/README.md](runs/README.md)** for contact sheets, ROM hashes, caveats, and exact replay commands.
