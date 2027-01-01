@@ -1,0 +1,2140 @@
+-- Unified mid-line and pre-render rest-of-line weaving (`2 ≤ p.dot < end`), bridging from any
+-- mid-line dot to the start of the next line (`(next_line, 0)` in `NormalEnd` when `skips_last`
+-- is false, or `(0, 0)` in `ShortEnd` when `skips_last` is true).
+--
+-- Handles arbitrary sprite evaluation and fetch state in `257..=320` without `SpriteAt`:
+-- during dots `4..=7` of each sprite slot, `fetch_row`, `fetch_tile`, `fetch_attr`, and `ctrl_out`
+-- are untouched, so A12 is constant across each sprite's pattern half and equal to `$2000` bit 3
+-- whenever 8x8 sprites are selected (`tall p ≡ false`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+-- - https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.specs.Range use ByteList
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Background use
+    access_lands, bg_ale_body, bg_names_ale, bg_names_ale_body, bg_names_read, bg_read_body,
+    bg_unused_body, bg_unused_nt_fetch, bus_only, nt_addr
+from Rattle.ppu.specs.Choice use
+    and_false, and_true, below_eight, cond_holds, cond_off, cond_on, elim_bool, eqb_no, eqb_yes,
+    leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Columns use
+    byte_on_bus, fetch_after, fetch_on_bus, fetch_place, fits_bus, latched, nt_addr_small, on_bus,
+    place_of
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add, iter_dot_suc, iter_dot_zero
+from Rattle.ppu.specs.Ends use
+    asked_at, awaits_restart, in_picture, restart_shots, restarted, skips_last
+from Rattle.ppu.specs.Forget use EightSlots
+from Rattle.ppu.specs.Front use Sized, sized_after
+from Rattle.ppu.specs.Levels use
+    Answers, a12_latched, a12_name, a12_sprite_high, bus_here, bus_level, byte_same, byte_small,
+    latched_small
+from Rattle.ppu.specs.Loads use shown_bits, sprite_place
+from Rattle.ppu.specs.Many use
+    advance_in_line, advance_over_line, advance_skipping, owned, ppu_dot, settled
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_choose, pixel_colored, pixel_only, pixel_own_address,
+    pixel_show, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Pipeline use shots_after
+from Rattle.ppu.specs.Ppu use
+    line_only, ppu_open_bus, ppu_pre_render_body, ppu_prefetch_body, ppu_reload_v,
+    ppu_sprite_fetch_body, ppu_sprite_latch_body, ppu_tick_prefetch, ppu_tick_sprite_fetch,
+    ppu_tick_sprite_latch, ppu_tick_visible, ppu_visible_body
+from Rattle.ppu.specs.Rises use tall
+from Rattle.ppu.specs.Scroll use turn_small
+from Rattle.ppu.specs.Sprites use
+    fetch_only, spr_apply_counting_reset, spr_clear_body, spr_clear_step, spr_close_eval,
+    spr_copy_step, spr_counting_reset_steps, spr_eval_body, spr_eval_step, spr_fetch_body,
+    spr_fetch_oam, spr_fetch_oam_body, spr_fetch_pattern, spr_in_range, spr_inc_oam2_addr,
+    spr_latch_row, spr_only, spr_pattern_addr, spr_pattern_body, spr_pre_render_body,
+    spr_pre_render_step, spr_primary_byte, spr_restart_secondary, spr_secondary_byte,
+    spr_show_secondary, spr_step_addr, spr_visible_step, sprite_pattern_addr
+from Rattle.ppu.specs.Tiles use Wide
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, finish_frame_ppu, finish_frame_video, region_timing, skip_last_dot
+from Rattle.ppu.specs.Units use
+    Fetches, ahead_dot, bus_still, chip, chip_settled, fetch_dot, follows_units, horizontal_v,
+    judge_dot, moved_on, not_reloaded, only_fetched, paint_dot, peek_step, picture_dot, pre_is_late,
+    pre_render_dot_reload, pre_render_tick, raise, reload_is, reloaded_v, row_from, row_settled,
+    settled_is_chip, shots_moved, shots_of, sprite_dot, take_row, unseen_dot, vertical_v, visible_dot_reload,
+    visible_tick, what_follows, window_of, within_line
+from Rattle.ppu.specs.Watch use
+    Watches, a12, dot_levels, dot_levels_add, dot_levels_suc, dot_levels_zero, line_level, see,
+    see_stays, tiles_high
+from Rattle.ppu.specs.Weave use
+    Fetching, InLine, Weaves, ahead_fetches, fetches_in_line, in_line, seen_fetches,
+    unseen_fetches, weaves_on
+from Rattle.ppu.specs.Whole use Ready
+from Rattle.ppu.specs.Woven use woven_dot, woven_dot_zero
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.PreRender use after-step-bounds
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, bit_xor, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-eq-zero, bit_and-le_left, bit_and-le_right,
+    bit_and-zero, bit_and_assoc, bit_and_comm, bit_or-lt-two-pow
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- State invariants across a rendering line and at the start of the next line
+-- ============================================================================
+
+abbrev pub MidState : Ppu → ℕ → Ppu → Type 0
+MidState p d q =
+  InLine p d q
+  × (q.oam ≡ p.oam)
+  × (q.t ≡ p.t)
+  × (q.v < 32768)
+  × Wide q
+  × (q.addr_latch < 256)
+  × (q.bg.latch_nt < 256)
+  × (q.bg.latch_lo < 256)
+  × (length q.spr.secondary_oam ≡ 32)
+  × ByteList q.spr.secondary_oam
+  × (q.spr.oam_read_latch < 256)
+  × (q.spr.fetch_tile < 256)
+  × (length q.pixel.out ≡ 2)
+  × EightSlots q
+
+abbrev pub next_scanline : Ppu → ℕ
+next_scanline p = cond (ltb p.scanline 240) (p.scanline + 1) 0
+
+abbrev pub NormalEnd : Ppu → Ppu → Type 0
+NormalEnd p q =
+  Ready q
+  × (q.scanline ≡ next_scanline p)
+  × (q.dot ≡ 0)
+  × (q.sprite_overflow_pending ≡ false)
+  × (q.oam ≡ p.oam)
+  × (q.ctrl_out ≡ p.ctrl_out)
+  × (q.ciram ≡ p.ciram)
+  × (q.v < 32768)
+  × Wide q
+  × (q.bg.latch_nt < 256)
+  × EightSlots q
+
+abbrev pub ShortEnd : Ppu → Ppu → Type 0
+ShortEnd p q =
+  (settled q ≡ true)
+  × (q.rendering_active ≡ true)
+  × (q.scanline ≡ 0)
+  × (q.dot ≡ 0)
+  × (q.oam_addr ≡ 0)
+  × (q.spr.counting_reset_pending ≡ true)
+  × (q.addr_latch < 256)
+  × (q.bg.latch_nt < 256)
+  × (length q.spr.secondary_oam ≡ 32)
+  × (length q.pixel.out ≡ 2)
+  × EightSlots q
+  × Wide q
+  × (q.v < 32768)
+  × (q.oam ≡ p.oam)
+  × (q.ctrl_out ≡ p.ctrl_out)
+  × (q.ciram ≡ p.ciram)
+
+abbrev pub MidEnd : Ppu → Ppu → Type 0
+MidEnd p q =
+  (skips_last p ≡ false → NormalEnd p q)
+  × (skips_last p ≡ true → ShortEnd p q)
+
+-- ============================================================================
+-- Small helper lemmas (bytes, A12 for 8x8 sprites, scroll bounds, lists)
+-- ============================================================================
+
+byte-set : (xs : List ℕ) (i v : ℕ) → ByteList xs → v < 256 → ByteList (set xs i v)
+byte-set xs i v hxs hv j =
+  elim (either (eqb i j)) [
+    inl eq ↦
+      let same : i ≡ j = (eqb-eq-true_iff i j).0 eq in
+      elim (either (ltb j (length xs))) [
+        inl inside ↦
+          let lt = (ltb-eq-true_iff j (length xs)).0 inside in
+          subst (λ k. get_or (set xs k v) j 0 < 256) (sym same)
+            (subst (λ x. x < 256) (sym (get_or-set_same xs j v 0 lt)) hv)
+        | inr out ↦
+          let ge = (ltb-eq-false_iff j (length xs)).0 out in
+          let out_eq : get_or (set xs i v) j 0 ≡ 0 =
+            get_or-eq_default (set xs i v) 0 (omega (ge, length-set xs i v)) in
+          omega (out_eq)
+      ]
+    | inr neq ↦
+      let ne : i ≢ j = (eqb-eq-false_iff i j).0 neq in
+      subst (λ x. x < 256) (sym (get_or-set-ne xs i j v 0 ne)) (hxs j)
+  ]
+
+below4096 : (a : ℕ) → a < 4096 → bit_and a 4096 ≡ 0
+below4096 a h = bit_and_comm a 4096 ∙ bit_and-eq-zero 12 4096 a refl h
+
+masked4096 : (x m : ℕ) → bit_and m 4096 ≡ 0 → bit_and (bit_and x m) 4096 ≡ 0
+masked4096 x m h = bit_and_assoc x m 4096 ∙ ap (bit_and x) h ∙ bit_and-zero x
+
+joined4096 : (a b x y : ℕ) → bit_and a 4096 ≡ x → bit_and b 4096 ≡ y → bit_and (bit_or a b) 4096 ≡ bit_or x y
+joined4096 a b x y ha hb = bit_and-bit_or_distrib_right a b 4096 ∙ (λ i. bit_or (ha i) (hb i))
+
+half4096 : (b : Bool) → bit_and (cond b 4096 0) 4096 ≡ cond b 4096 0
+half4096 true = refl
+half4096 false = refl
+
+halves4096 : (b : Bool) → not (eqb (bit_or (bit_or (cond b 4096 0) 0) 0) 0) ≡ b
+halves4096 true = refl
+halves4096 false = refl
+
+-- For 8x8 sprites (`tall = false`), `a12 (sprite_pattern_addr ...)` equals `$2000` bit 3 for ANY
+-- `row`, `attr`, and `tile < 256`.
+pub a12_short_pattern :
+  (ctrl row tile attr : ℕ) → not (eqb (bit_and ctrl 32) 0) ≡ false → tile < 256 →
+  a12 (sprite_pattern_addr ctrl row tile attr) ≡ not (eqb (bit_and ctrl 8) 0)
+a12_short_pattern ctrl row tile attr is_short htile =
+  let fine = cond (not (eqb (bit_and attr 128) 0)) (bit_xor row 15) row in
+  let h = not (eqb (bit_and ctrl 8) 0) in
+  let table = cond h 4096 0 in
+  let t16 = (tile * 16) % 65536 in
+  let e1 : bit_and (bit_or table t16) 4096 ≡ bit_or table 0 =
+    joined4096 table t16 table 0 (half4096 h) (below4096 t16 (omega (htile))) in
+  let e2 : bit_and (bit_or (bit_or table t16) (bit_and fine 7)) 4096 ≡ bit_or (bit_or table 0) 0 =
+    joined4096 (bit_or table t16) (bit_and fine 7) (bit_or table 0) 0 e1 (masked4096 fine 7 refl) in
+  ap a12 (cond_off (not (eqb (bit_and ctrl 32) 0)) _ _ is_short)
+  ∙ ap (λ x. not (eqb x 0)) e2
+  ∙ halves4096 h
+
+vertical-small : (t v : ℕ) → v < 32768 → vertical_v t v < 32768
+vertical-small t v hv =
+  let a : bit_and v 33823 < 32768 = omega (bit_and-le_left v 33823, hv) in
+  let b : bit_and t 31712 < 32768 = omega (bit_and-le_right t 31712) in
+  bit_or-lt-two-pow 15 (bit_and v 33823) (bit_and t 31712) a b
+
+reloaded-small : (pre : Bool) (d t v : ℕ) → v < 32768 → reloaded_v pre d t v < 32768
+reloaded-small pre d t v hv =
+  let v1 = cond (eqb d 257) (horizontal_v t v) v in
+  let hv1 : v1 < 32768 = cond_holds (λ x. x < 32768) (eqb d 257) (horizontal_v t v) v (turn_small t v hv) hv in
+  cond_holds (λ x. x < 32768) (pre && leb 280 d && leb d 304) (vertical_v t v1) v1 (vertical-small t v1 hv1) hv1
+
+counting-reset-len :
+  (n i : ℕ) (p : Ppu) → length (spr_counting_reset_steps n i p).spr.active ≡ length p.spr.active
+counting-reset-len zero _ _ = refl
+counting-reset-len (suc n) i p =
+  let act = eqb (get_or p.spr.x i 0) 0 in
+  counting-reset-len n (i + 1) (record p { spr = record p.spr { active = set p.spr.active i act } })
+  ∙ length-set p.spr.active i act
+
+counted-in-chip :
+  (n i : ℕ) (p : Ppu) (d : ℕ) (e f s : Ppu) →
+  spr_counting_reset_steps n i (chip p d e f s) ≡ chip p d e f (spr_counting_reset_steps n i s)
+counted-in-chip zero _ _ _ _ _ _ = refl
+counted-in-chip (suc n) i p d e f s =
+  let act = eqb (get_or s.spr.x i 0) 0 in
+  counted-in-chip n (i + 1) p d e f (record s { spr = record s.spr { active = set s.spr.active i act } })
+
+more-lines : (r : Region) → 241 ≤ (region_timing r).lines_per_frame
+more-lines Ntsc = omega
+more-lines Pal = omega
+more-lines Dendy = omega
+
+pre-is-last :
+  (r : Region) → leb (region_timing r).lines_per_frame (((region_timing r).pre_render_line + 1) % 65536) ≡ true
+pre-is-last Ntsc = refl
+pre-is-last Pal = refl
+pre-is-last Dendy = refl
+
+skip-dot-339 : (r : Region) → eqb 339 ((region_timing r).dots_per_line - 2) ≡ true
+skip-dot-339 Ntsc = refl
+skip-dot-339 Pal = refl
+skip-dot-339 Dendy = refl
+
+skips-at-339 : (p e f s : Ppu) → skip_last_dot (region_timing p.region) (chip p 339 e f s) ≡ skips_last p
+skips-at-339 p e f s =
+  let t = region_timing p.region in
+  let a = t.odd_frame_skip && p.odd_frame && eqb p.scanline t.pre_render_line in
+  (λ i. a && skip-dot-339 p.region i && (true && p.skips_dot)) ∙ (λ i. and_true a i && (true && p.skips_dot))
+
+-- ============================================================================
+-- Background fetch dots (2..=256 and 321..=336) preserve `MidState`
+-- ============================================================================
+
+after-latch-nt :
+  (q : Ppu) (d byte : ℕ) → q.bg.latch_nt < 256 → byte < 256 → (step : ℕ) → step < 8 →
+  (fetch_after step q d byte).bg.latch_nt < 256
+after-latch-nt q d byte hnt hbyte =
+  below_eight (λ step. (fetch_after step q d byte).bg.latch_nt < 256)
+    hnt hnt hbyte hnt hnt hnt hnt hnt
+
+fetch-dot-mid :
+  (here : Cart → Type 0) → (ciram : List ℕ) → Answers here ciram →
+  (q : Ppu) (d : ℕ) (c : Cart) → here c → q.ciram ≡ ciram →
+  settled q ≡ true → q.rendering_active ≡ true →
+  q.v < 32768 → Wide q → q.addr_latch < 256 → q.bg.latch_nt < 256 → q.bg.latch_lo < 256 →
+  let r = fetch_dot (chip q q.dot q q q) d c in
+  (r.0.v < 32768) × Wide r.0 × (r.0.addr_latch < 256) × (r.0.bg.latch_nt < 256) × (r.0.bg.latch_lo < 256)
+fetch-dot-mid here ciram answers q d c hc hram hs on hv hw ha hnt hlo =
+  let x = chip q q.dot q q q in
+  let step = bit_and d 7 in
+  let hstep : step < 8 = omega (bit_and-le_right d 7) in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step x in
+  let byte = byte_on_bus asks a x c in
+  let hbyte : byte < 256 = byte_small here ciram answers asks a x c hc hram (λ _. ha) in
+  let eq : fetch_dot x d c ≡ (fetch_after step x d byte, on_bus asks a x c) = fetch_on_bus q q d c in
+  let b1 = after-step-bounds q q d byte hv hw ha hlo hbyte step hstep in
+  let b2 = after-latch-nt x d byte hnt hbyte step hstep in
+  let q_eq : fetch_after step x d byte ≡ (fetch_dot x d c).0 = λ i. (sym eq i).0 in
+  ( subst (λ z. z.v < 32768) q_eq b1.0
+  , subst Wide q_eq b1.1
+  , subst (λ z. z.addr_latch < 256) q_eq b1.2
+  , subst (λ z. z.bg.latch_nt < 256) q_eq b2
+  , subst (λ z. z.bg.latch_lo < 256) q_eq b1.3
+  )
+
+take-row-mid :
+  (p q e : Ppu) (d : ℕ) →
+  e.oam ≡ p.oam → length e.spr.secondary_oam ≡ 32 → ByteList e.spr.secondary_oam →
+  e.spr.oam_read_latch < 256 → e.spr.fetch_tile < 256 →
+  let e1 = take_row q e d in
+  (e1.oam ≡ p.oam) × (length e1.spr.secondary_oam ≡ 32) × ByteList e1.spr.secondary_oam
+  × (e1.spr.oam_read_latch < 256) × (e1.spr.fetch_tile < 256)
+take-row-mid p q e d hoam h32 hbs hlatch htile =
+  let P : Ppu → Type 0 = λ z.
+    (z.oam ≡ p.oam) × (length z.spr.secondary_oam ≡ 32) × ByteList z.spr.secondary_oam
+    × (z.spr.oam_read_latch < 256) × (z.spr.fetch_tile < 256) in
+  cond_holds P (eqb (bit_and d 7) 2) (spr_latch_row e q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0))) e
+    (hoam, h32, hbs, hlatch, hlatch) (hoam, h32, hbs, hlatch, htile)
+
+spr-visible-mid :
+  (p q : Ppu) (d : ℕ) → ByteList p.oam →
+  q.oam ≡ p.oam → length q.spr.secondary_oam ≡ 32 → ByteList q.spr.secondary_oam →
+  q.spr.oam_read_latch < 256 → q.spr.fetch_tile < 256 →
+  let e = judge_dot (chip q q.dot q q q) d in
+  (e.oam ≡ p.oam) × (length e.spr.secondary_oam ≡ 32) × ByteList e.spr.secondary_oam
+  × (e.spr.oam_read_latch < 256) × (e.spr.fetch_tile < 256)
+unfolding spr_clear_body spr_eval_body
+spr-visible-mid p q d boam hoam h32 hbs hlatch htile =
+  let x = chip q q.dot q q q in
+  let r = raise x in
+  let P : Ppu → Type 0 = λ z.
+    (z.oam ≡ p.oam) × (length z.spr.secondary_oam ≡ 32) × ByteList z.spr.secondary_oam
+    × (z.spr.oam_read_latch < 256) × (z.spr.fetch_tile < 256) in
+  let clear_ok : P (spr_clear_step r d) =
+    let p1 = cond (eqb (bit_and d 1) 1)
+      (record r { spr = record r.spr { oam_read_latch = 255 } })
+      (spr_inc_oam2_addr (record r { spr = record r.spr {
+        secondary_oam = set r.spr.secondary_oam (bit_and r.spr.oam2_addr 31) 255;
+        oam_read_latch = 255;
+      } })) in
+    let hp1 : P p1 =
+      cond_holds P (eqb (bit_and d 1) 1) _ _
+        (hoam, h32, hbs, omega, htile)
+        (hoam, length-set q.spr.secondary_oam _ 255 ∙ h32, byte-set q.spr.secondary_oam _ 255 hbs omega, omega, htile) in
+    let p2 = record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } } in
+    let clear_body : P (spr_clear_body r d) = cond_holds P (eqb d 64) (spr_restart_secondary p2) p2 hp1 hp1 in
+    (hoam, clear_body.1, clear_body.2, clear_body.3, clear_body.4) in
+  let eval_ok : P (spr_eval_step r d) =
+    let judged = q.spr.oam_read_latch in
+    let at = bit_and q.spr.oam2_addr 31 in
+    let shows = q.spr.oam2_overflow || q.spr.eval_end in
+    let hit = eqb q.spr.eval_copy_step 0 && not q.spr.eval_end && spr_in_range q.scanline judged q.ctrl_out in
+    let copies = hit || not (eqb q.spr.eval_copy_step 0) in
+    let b_prim : spr_primary_byte r q.oam_addr < 256 =
+      let raw = get_or q.oam q.oam_addr 0 in
+      let hraw : raw < 256 = subst (λ xs. get_or xs q.oam_addr 0 < 256) (sym hoam) (boam q.oam_addr) in
+      cond_holds (λ n. n < 256) (eqb (bit_and q.oam_addr 3) 2) (bit_and raw 227) raw
+        (omega (bit_and-le_left raw 227, hraw)) hraw in
+    let odd_ok : P (spr_close_eval (record r { spr = record r.spr { oam_read_latch = spr_primary_byte r q.oam_addr } }) (ltb 65 d)) =
+      (hoam, h32, hbs, b_prim, htile) in
+    let p1 = record r { spr = record r.spr {
+      oam_read_latch = cond shows (get_or q.spr.secondary_oam at 0) judged;
+      secondary_oam = cond shows q.spr.secondary_oam (set q.spr.secondary_oam at judged);
+      sprite0_in_next = cond (eqb d 66) hit q.spr.sprite0_in_next;
+    } } in
+    let hp1 : P p1 =
+      ( hoam
+      , cond_holds (λ xs. length xs ≡ 32) shows q.spr.secondary_oam (set q.spr.secondary_oam at judged)
+          h32 (length-set q.spr.secondary_oam at judged ∙ h32)
+      , cond_holds ByteList shows q.spr.secondary_oam (set q.spr.secondary_oam at judged)
+          hbs (byte-set q.spr.secondary_oam at judged hbs hlatch)
+      , cond_holds (λ n. n < 256) shows (get_or q.spr.secondary_oam at 0) judged (hbs at) hlatch
+      , htile
+      ) in
+    let p2 = cond copies (spr_copy_step p1) p1 in
+    let hp2 : P p2 = cond_holds P copies (spr_copy_step p1) p1 hp1 hp1 in
+    let p3 = spr_step_addr (record p2 { spr = record p2.spr { eval_copies = copies } }) copies in
+    let even_ok : P (cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3) =
+      cond_holds P (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3 hp2 hp2 in
+    cond_holds P (eqb (bit_and d 1) 1) _ _ odd_ok even_ok in
+  let vis_ok : P (spr_visible_step r d) =
+    cond_holds P (leb d 64) (spr_clear_step r d) (spr_eval_step r d) clear_ok eval_ok in
+  take-row-mid p x (spr_visible_step r d) d vis_ok.0 vis_ok.1 vis_ok.2 vis_ok.3 vis_ok.4
+
+spr-pre-mid :
+  (p q : Ppu) (d : ℕ) →
+  q.oam ≡ p.oam → length q.spr.secondary_oam ≡ 32 → ByteList q.spr.secondary_oam →
+  q.spr.fetch_tile < 256 →
+  let e = sprite_dot spr_pre_render_step (chip q q.dot q q q) d in
+  (e.oam ≡ p.oam) × (length e.spr.secondary_oam ≡ 32) × ByteList e.spr.secondary_oam
+  × (e.spr.oam_read_latch < 256) × (e.spr.fetch_tile < 256)
+unfolding spr_pre_render_body
+spr-pre-mid p q d hoam h32 hbs htile =
+  let x = chip q q.dot q q q in
+  let r = raise x in
+  let P : Ppu → Type 0 = λ z.
+    (z.oam ≡ p.oam) × (length z.spr.secondary_oam ≡ 32) × ByteList z.spr.secondary_oam
+    × (z.spr.oam_read_latch < 256) × (z.spr.fetch_tile < 256) in
+  let Q : Ppu → Type 0 = λ z.
+    (z.oam ≡ p.oam) × (length z.spr.secondary_oam ≡ 32) × ByteList z.spr.secondary_oam × (z.spr.fetch_tile < 256) in
+  let p1 = cond (ltb d 64 && eqb (bit_and d 1) 0) (spr_inc_oam2_addr r) r in
+  let hq1 : Q p1 = cond_holds Q (ltb d 64 && eqb (bit_and d 1) 0) (spr_inc_oam2_addr r) r (hoam, h32, hbs, htile) (hoam, h32, hbs, htile) in
+  let p2 = cond (leb d 64) (record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } }) p1 in
+  let hq2 : Q p2 = cond_holds Q (leb d 64) (record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } }) p1 hq1 hq1 in
+  let p3 = record p2 { spr = record p2.spr { oam_read_latch = cond (leb d 64) 255 (spr_secondary_byte p2) } } in
+  let hp3 : P p3 =
+    ( hq2.0, hq2.1, hq2.2
+    , cond_holds (λ n. n < 256) (leb d 64) 255 (spr_secondary_byte p2) omega (hq2.2 (bit_and p2.spr.oam2_addr 31))
+    , hq2.3
+    ) in
+  let pre_body : P (spr_pre_render_body r d) =
+    cond_holds P (eqb d 64 || eqb d 256) (spr_restart_secondary p3) p3 hp3 hp3 in
+  let pre_ok : P (spr_pre_render_step r d) = (hoam, pre_body.1, pre_body.2, pre_body.3, pre_body.4) in
+  take-row-mid p x (spr_pre_render_step r d) d pre_ok.0 pre_ok.1 pre_ok.2 pre_ok.3 pre_ok.4
+
+mid-bg-step :
+  (here : Cart → Type 0) (p q : Ppu) (d : ℕ) (c : Cart) (vid : Video) →
+  here c → Answers here p.ciram → ByteList p.oam → Fetches p →
+  2 ≤ d → d ≤ 256 → MidState p d q →
+  MidState p (suc d) (ppu_dot q c vid).0
+unfolding shots_moved shots_after
+mid-bg-step here p q d c vid hc answers boam hl h2 h256 hm =
+  let line = hm.0 in
+  let x = chip q q.dot q q q in
+  let start : q ≡ chip q d q q q = settled_is_chip q line.0 line.1 ∙ (λ i. chip q (line.2 i) q q q) in
+  let f = fetch_dot x d c in
+  let fb = fetch-dot-mid here p.ciram answers q d c hc line.6 line.0 line.1 hm.3 hm.4 hm.5 hm.6 hm.7 in
+  elim hl [
+    inl vis ↦
+      let hlq : q.scanline < 240 = omega (line.3, vis) in
+      let quiet : (eqb d 1 && q.spr.counting_reset_pending) ≡ false =
+        λ i. eqb_no d 1 (λ e. omega (e, h2)) i && q.spr.counting_reset_pending in
+      let e = judge_dot x d in
+      let w = paint_dot (window_of q) x d vid in
+      let dot_eq : (ppu_dot q c vid).0 ≡ chip q (d + 1) e f.0 w.0 =
+        ap (λ z. (ppu_dot z c vid).0) start ∙ ap (λ (y : Ppu × Cart × Video). y.0) (picture_dot q q q q d c vid hlq (omega (h2)) h256 quiet) in
+      let eb = spr-visible-mid p q d boam hm.1 hm.8 hm.9 hm.10 hm.11 in
+      let out2 : length w.0.pixel.out ≡ 2 = length-set _ 1 _ ∙ length-set q.pixel.out 0 _ ∙ hm.12 in
+      let sz : Sized (shots_of w.0) = sized_after 1 (shots_of q) (hm.13.1, hm.13.2, hm.13.3, hm.13.4) in
+      let slots : EightSlots w.0 = (hm.13.0, sz.0, sz.1, sz.2, sz.3) in
+      let res : MidState p (suc d) (chip q (d + 1) e f.0 w.0) =
+        ( in_line p q d line e f.0 w.0, hm.1, hm.2, fb.0, fb.1, fb.2, fb.3, fb.4
+        , eb.1, eb.2, eb.3, eb.4, out2, slots ) in
+      subst (MidState p (suc d)) (sym dot_eq) res
+    | inr pre ↦
+      let hlq : q.scanline ≡ (region_timing q.region).pre_render_line =
+        line.3 ∙ pre ∙ ap (λ r. (region_timing r).pre_render_line) (sym line.4) in
+      let e = sprite_dot spr_pre_render_step x d in
+      let dot_eq : (ppu_dot q c vid).0 ≡ chip q (d + 1) e f.0 q =
+        ap (λ z. (ppu_dot z c vid).0) start ∙ ap (λ (y : Ppu × Cart × Video). y.0) (unseen_dot q hlq d h2 (omega (h256)) q q q c vid) in
+      let eb = spr-pre-mid p q d hm.1 hm.8 hm.9 hm.11 in
+      let res : MidState p (suc d) (chip q (d + 1) e f.0 q) =
+        ( in_line p q d line e f.0 q, hm.1, hm.2, fb.0, fb.1, fb.2, fb.3, fb.4
+        , eb.1, eb.2, eb.3, eb.4, hm.12, hm.13 ) in
+      subst (MidState p (suc d)) (sym dot_eq) res
+  ]
+
+mid-bg-iter :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (n x : ℕ) (p q : Ppu) (c : Cart) (vid : Video) →
+  here c → Answers here p.ciram → ByteList p.oam → Fetches p →
+  2 ≤ x → x + n ≤ 257 → MidState p x q →
+  MidState p (x + n) (iter_dot n q c vid).0
+unfolding iter_dot
+mid-bg-iter _ _ _ zero x p q _ _ _ _ _ _ _ _ hm =
+  let e0 : x ≡ x + zero = omega in
+  subst (λ k. MidState p k q) e0 hm
+mid-bg-iter here own ok (suc n) x p q c vid hc answers boam hl h2 hbound hm =
+  let step_m : MidState p (suc x) (ppu_dot q c vid).0 =
+    mid-bg-step here p q x c vid hc answers boam hl h2 (omega (hbound)) hm in
+  let r1 = ppu_dot q c vid in
+  let step = bit_and x 7 in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step (chip q q.dot q q q) in
+  let start : q ≡ chip q x q q q = settled_is_chip q hm.0.0 hm.0.1 ∙ (λ i. chip q (hm.0.2 i) q q q) in
+  let c1_eq : r1.1 ≡ on_bus asks a (chip q q.dot q q q) c =
+    elim hl [
+      inl vis ↦
+        let hlq : q.scanline < 240 = omega (hm.0.3, vis) in
+        let quiet : (eqb x 1 && q.spr.counting_reset_pending) ≡ false =
+          λ i. eqb_no x 1 (λ e. omega (e, h2)) i && q.spr.counting_reset_pending in
+        ap (λ z. (ppu_dot z c vid).1) start
+        ∙ ap (λ (y : Ppu × Cart × Video). y.1) (picture_dot q q q q x c vid hlq (omega (h2)) (omega (hbound)) quiet)
+        ∙ ap (λ (y : Ppu × Cart). y.1) (fetch_on_bus q q x c)
+      | inr pre ↦
+        let hlq : q.scanline ≡ (region_timing q.region).pre_render_line =
+          hm.0.3 ∙ pre ∙ ap (λ r. (region_timing r).pre_render_line) (sym hm.0.4) in
+        ap (λ z. (ppu_dot z c vid).1) start
+        ∙ ap (λ (y : Ppu × Cart × Video). y.1) (unseen_dot q hlq x h2 (omega (hbound)) q q q c vid)
+        ∙ ap (λ (y : Ppu × Cart). y.1) (fetch_on_bus q q x c)
+    ] in
+  let hc1 : here r1.1 = subst here (sym c1_eq) (bus_here here ok.0 asks a (chip q q.dot q q q) c hc) in
+  let rest = mid-bg-iter here own ok n (suc x) p r1.0 r1.1 r1.2 hc1 answers boam hl (omega (h2)) (omega (hbound)) step_m in
+  let es : suc x + n ≡ x + suc n = omega in
+  subst (λ k. MidState p k (iter_dot n r1.0 r1.1 r1.2).0) es rest
+
+-- ============================================================================
+-- Sprite fetch dots (257..=320) without `SpriteAt`, slot by slot
+-- ============================================================================
+
+row-dot : (i j d : ℕ) → j < 8 → d ≡ 8 * i + 257 + j → eqb (bit_and d 7) 2 ≡ eqb j 1
+row-dot i j d hj hd =
+  ap (λ n. eqb n 2) (place_of d ((j + 1) % 8) (omega (hd)))
+  ∙ below_eight (λ k. eqb ((k + 1) % 8) 2 ≡ eqb k 1) refl refl refl refl refl refl refl refl j hj
+
+-- Sprite OAM step (independent of cartridge `c`).
+abbrev mid-oam-at : ℕ → ℕ → Ppu → Ppu
+mid-oam-at i j q =
+  let d = 8 * i + 257 + j in
+  spr_only (raise q) (spr_fetch_oam (record (chip q d (raise q) q q) { oam_addr = 0 }) d)
+
+abbrev mid-oam-s : ℕ → ℕ → Ppu → Ppu → Ppu
+mid-oam-s i j q s_pre =
+  record s_pre { spr = record s_pre.spr {
+    attr = cond (eqb j 2) (set s_pre.spr.attr i (bit_and (spr_secondary_byte q) 227)) s_pre.spr.attr;
+    x = cond (eqb j 3) (set s_pre.spr.x i (spr_secondary_byte q)) s_pre.spr.x;
+  } }
+
+abbrev sprite-place-e : ℕ → Ppu → Ppu → ℕ
+sprite-place-e j q e =
+  let low = sprite_pattern_addr q.ctrl_out e.spr.fetch_row e.spr.fetch_tile e.spr.fetch_attr in
+  cond (ltb j 4) (nt_addr q.v) (cond (ltb j 6) low (low + 8))
+
+abbrev mid-f1-e : ℕ → Ppu → Ppu → Cart → Ppu
+mid-f1-e j q e c =
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite-place-e j q e in
+  let byte = byte_on_bus asks a q c in
+  record q {
+    addr_latch = cond asks (bit_and (bit_and a 16383) 255) q.addr_latch;
+    bus_data = cond asks q.bus_data byte;
+    bg = record q.bg {
+      addr_high = (cond asks (bit_and a 16383) (latched a q) / 256) % 256;
+      latch_nt = cond (eqb j 1) byte q.bg.latch_nt;
+    };
+  }
+
+abbrev mid-f1-at : ℕ → Ppu → Cart → Ppu
+mid-f1-at j q c = mid-f1-e j q q c
+
+abbrev mid-bus-after : ℕ → ℕ → Ppu → ℕ → Ppu
+mid-bus-after j v q byte =
+  let a = sprite_place j q in
+  let on = bit_and a 16383 in
+  let asks = eqb (bit_and j 1) 0 in
+  owned (pixel_own_address q) (record q {
+    v = v;
+    addr_latch = cond asks (bit_and on 255) q.addr_latch;
+    bus_data = cond asks q.bus_data byte;
+    bg = record q.bg {
+      addr_high = (cond asks on (latched a q) / 256) % 256;
+      latch_nt = cond (eqb j 1) byte q.bg.latch_nt;
+    };
+  })
+
+abbrev mid-pat-s : ℕ → ℕ → Ppu → ℕ → Ppu → Ppu
+mid-pat-s i j e byte s1 =
+  let bits = shown_bits (leb 16 e.spr.fetch_row) e.spr.fetch_attr byte in
+  record s1 { spr = record s1.spr {
+    is_zero = cond (eqb j 0 && eqb i 0) (set s1.spr.is_zero 0 e.spr.sprite0_in_next) s1.spr.is_zero;
+    pat_lo = cond (eqb j 5) (set s1.spr.pat_lo i bits) s1.spr.pat_lo;
+    pat_hi = cond (eqb j 7) (set s1.spr.pat_hi i bits) s1.spr.pat_hi;
+  } }
+
+abbrev mid-shots-at : ℕ → ℕ → Ppu → ℕ → Ppu → Ppu
+mid-shots-at i j q byte s_pre = mid-pat-s i j q byte (mid-oam-s i j q s_pre)
+
+-- Separate the OAM fetch step from the bus/pattern fetch step so neither has to unfold
+-- `spr_fetch_oam_body` inside `ppu_tick_sprite_fetch`.
+spr-oam-chip :
+  (i j : ℕ) (q s_pre : Ppu) → i < 8 → j < 8 →
+  let d = 8 * i + 257 + j in
+  spr_fetch_oam (record (chip q d (raise q) q s_pre) { oam_addr = 0 }) d
+    ≡ chip q d (mid-oam-at i j q) q (mid-oam-s i j q s_pre)
+unfolding spr_fetch_oam_body
+spr-oam-chip i j q s_pre hi hj =
+  let d = 8 * i + 257 + j in
+  let y_s = record (chip q d (raise q) q s_pre) { oam_addr = 0 } in
+  let y_q = record (chip q d (raise q) q q) { oam_addr = 0 } in
+  let byte = spr_secondary_byte q in
+  let p1_s = record y_s { spr = record y_s.spr { oam_read_latch = byte } } in
+  let p1_q = record y_q { spr = record y_q.spr { oam_read_latch = byte } } in
+  let b1 = not (eqb q.spr.eval_copy_step 0) && eqb (bit_and d 1) 0 in
+  let slot_raw = bit_and ((d - 1) / 8) 7 in
+  let step_raw = bit_and (d - 1) 7 in
+  let b2 = ltb step_raw 3 || eqb step_raw 7 in
+  let slot_eq : slot_raw ≡ i = place_of ((d - 1) / 8) i (omega (hi, hj)) in
+  let step_eq : step_raw ≡ j = place_of (d - 1) j (omega (hj)) in
+  let not2_3 : (not (eqb j 2) && eqb j 3) ≡ eqb j 3 =
+    below_eight (λ k. (not (eqb k 2) && eqb k 3) ≡ eqb k 3) refl refl refl refl refl refl refl refl j hj in
+  let fin : Ppu → ℕ → ℕ → Ppu = λ p2 sl st.
+    record p2 { spr = record p2.spr {
+      fetch_attr = cond (eqb st 2) (bit_and byte 227) p2.spr.fetch_attr;
+      attr = cond (eqb st 2) (set p2.spr.attr sl (bit_and byte 227)) p2.spr.attr;
+      x = cond (not (eqb st 2) && eqb st 3) (set p2.spr.x sl byte) p2.spr.x;
+    } } in
+  let check : (p2_s p2_q : Ppu) →
+      (spr_only y_s (fin p2_s i j) ≡ chip q d (spr_only y_q (fin p2_q i j)) q (mid-oam-s i j q s_pre)) →
+      spr_only y_s (fin p2_s slot_raw step_raw) ≡ chip q d (spr_only y_q (fin p2_q slot_raw step_raw)) q (mid-oam-s i j q s_pre) =
+    λ p2_s p2_q eq.
+      (λ k. spr_only y_s (fin p2_s (slot_eq k) (step_eq k)))
+      ∙ eq
+      ∙ (λ k. chip q d (spr_only y_q (fin p2_q (sym slot_eq k) (sym step_eq k))) q (mid-oam-s i j q s_pre)) in
+  let eq_copy : spr_only y_s (fin (spr_copy_step p1_s) i j) ≡ chip q d (spr_only y_q (fin (spr_copy_step p1_q) i j)) q (mid-oam-s i j q s_pre) =
+    λ k. record (chip q d (spr_only y_q (fin (spr_copy_step p1_q) i j)) q (mid-oam-s i j q s_pre)) {
+      spr = record (chip q d (spr_only y_q (fin (spr_copy_step p1_q) i j)) q (mid-oam-s i j q s_pre)).spr {
+        x = cond (not2_3 k) (set s_pre.spr.x i byte) s_pre.spr.x;
+      };
+    } in
+  let eq_inc : spr_only y_s (fin (spr_inc_oam2_addr p1_s) i j) ≡ chip q d (spr_only y_q (fin (spr_inc_oam2_addr p1_q) i j)) q (mid-oam-s i j q s_pre) =
+    λ k. record (chip q d (spr_only y_q (fin (spr_inc_oam2_addr p1_q) i j)) q (mid-oam-s i j q s_pre)) {
+      spr = record (chip q d (spr_only y_q (fin (spr_inc_oam2_addr p1_q) i j)) q (mid-oam-s i j q s_pre)).spr {
+        x = cond (not2_3 k) (set s_pre.spr.x i byte) s_pre.spr.x;
+      };
+    } in
+  let eq_id : spr_only y_s (fin p1_s i j) ≡ chip q d (spr_only y_q (fin p1_q i j)) q (mid-oam-s i j q s_pre) =
+    λ k. record (chip q d (spr_only y_q (fin p1_q i j)) q (mid-oam-s i j q s_pre)) {
+      spr = record (chip q d (spr_only y_q (fin p1_q i j)) q (mid-oam-s i j q s_pre)).spr {
+        x = cond (not2_3 k) (set s_pre.spr.x i byte) s_pre.spr.x;
+      };
+    } in
+  elim_bool b1
+    (λ on1.
+      (λ k. spr_only y_s (fin (cond_on b1 (spr_copy_step p1_s) (cond b2 (spr_inc_oam2_addr p1_s) p1_s) on1 k) slot_raw step_raw))
+      ∙ check (spr_copy_step p1_s) (spr_copy_step p1_q) eq_copy
+      ∙ (λ k. chip q d (spr_only y_q (fin (sym (cond_on b1 (spr_copy_step p1_q) (cond b2 (spr_inc_oam2_addr p1_q) p1_q) on1) k) slot_raw step_raw)) q (mid-oam-s i j q s_pre)))
+    (λ off1.
+      elim_bool b2
+        (λ on2.
+          (λ k. spr_only y_s (fin ((cond_off b1 (spr_copy_step p1_s) (cond b2 (spr_inc_oam2_addr p1_s) p1_s) off1 ∙ cond_on b2 (spr_inc_oam2_addr p1_s) p1_s on2) k) slot_raw step_raw))
+          ∙ check (spr_inc_oam2_addr p1_s) (spr_inc_oam2_addr p1_q) eq_inc
+          ∙ (λ k. chip q d (spr_only y_q (fin (sym (cond_off b1 (spr_copy_step p1_q) (cond b2 (spr_inc_oam2_addr p1_q) p1_q) off1 ∙ cond_on b2 (spr_inc_oam2_addr p1_q) p1_q on2) k) slot_raw step_raw)) q (mid-oam-s i j q s_pre)))
+        (λ off2.
+          (λ k. spr_only y_s (fin ((cond_off b1 (spr_copy_step p1_s) (cond b2 (spr_inc_oam2_addr p1_s) p1_s) off1 ∙ cond_off b2 (spr_inc_oam2_addr p1_s) p1_s off2) k) slot_raw step_raw))
+          ∙ check p1_s p1_q eq_id
+          ∙ (λ k. chip q d (spr_only y_q (fin (sym (cond_off b1 (spr_copy_step p1_q) (cond b2 (spr_inc_oam2_addr p1_q) p1_q) off1 ∙ cond_off b2 (spr_inc_oam2_addr p1_q) p1_q off2) k) slot_raw step_raw)) q (mid-oam-s i j q s_pre))))
+
+abbrev spr-fetch-after : Ppu → ℕ → Cart → (Ppu × Cart)
+spr-fetch-after p1 dot c =
+  let p2 = record p1 { spr = record p1.spr {
+    is_zero = cond (eqb dot 257) (set p1.spr.is_zero 0 p1.spr.sprite0_in_next) p1.spr.is_zero;
+  } } in
+  let step = bit_and (dot - 1) 7 in
+  let meets = eqb dot 257 && access_lands p2 in
+  let n = bg_names_ale p2 c in
+  cond (eqb step 0)
+    (record n.0 {
+       t = cond meets (bit_or (bit_and n.0.t 31712) (bit_and (bit_and n.0.v n.0.t) 1055)) n.0.t;
+     }, n.1)
+    (cond (eqb step 2)
+      n
+      (cond (eqb step 1)
+        (let r = bg_names_read p2 c in (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+        (cond (eqb step 3)
+          (let r = bg_names_read p2 c in (r.0, r.1))
+          (spr_fetch_pattern p2 dot c))))
+
+abbrev LoadedAfter : ℕ → ℕ → Type 0
+LoadedAfter i j =
+  (q e0 s_pre s0 : Ppu) (c : Cart) →
+  let d = 8 * i + 257 + j in
+  let e = spr_only (raise q) e0 in
+  let s1 = record s_pre { spr = s0.spr } in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite-place-e j q e in
+  let byte = byte_on_bus asks a q c in
+  let y = chip q d (raise q) q s_pre in
+  let r = spr-fetch-after (chip q d e q s1) d c in
+  let lhs : Ppu × Cart = (fetch_only y (fetch_only (record y { oam_addr = 0 }) r.0), r.1) in
+  lhs ≡ (chip q d e (mid-f1-e j q e c) (mid-pat-s i j e byte s1), on_bus asks a q c)
+
+load-after-0 : (i : ℕ) → i < 8 → LoadedAfter i 0
+unfolding bg_names_ale_body bg_ale_body
+load-after-0 = below_eight (λ i. LoadedAfter i 0)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-after-1 : (i : ℕ) → i < 8 → LoadedAfter i 1
+unfolding bg_read_body
+load-after-1 = below_eight (λ i. LoadedAfter i 1)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-after-2 : (i : ℕ) → i < 8 → LoadedAfter i 2
+unfolding bg_names_ale_body bg_ale_body
+load-after-2 = below_eight (λ i. LoadedAfter i 2)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-after-3 : (i : ℕ) → i < 8 → LoadedAfter i 3
+unfolding bg_read_body
+load-after-3 = below_eight (λ i. LoadedAfter i 3)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-after-4 : (i : ℕ) → i < 8 → LoadedAfter i 4
+unfolding spr_pattern_body bg_ale_body
+load-after-4 = below_eight (λ i. LoadedAfter i 4)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-after-5 : (i : ℕ) → i < 8 → LoadedAfter i 5
+unfolding spr_pattern_body bg_read_body
+load-after-5 = below_eight (λ i. LoadedAfter i 5)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-after-6 : (i : ℕ) → i < 8 → LoadedAfter i 6
+unfolding spr_pattern_body bg_ale_body
+load-after-6 = below_eight (λ i. LoadedAfter i 6)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-after-7 : (i : ℕ) → i < 8 → LoadedAfter i 7
+unfolding spr_pattern_body bg_read_body
+load-after-7 = below_eight (λ i. LoadedAfter i 7)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+spr-oam-keeps :
+  (i j : ℕ) (q : Ppu) → j < 8 →
+  let e1 = mid-oam-at i j q in
+  (e1.oam_addr ≡ 0)
+  × (e1.spr.sprite0_in_next ≡ q.spr.sprite0_in_next)
+  × (e1.spr.fetch_row ≡ q.spr.fetch_row)
+  × (e1.spr.fetch_tile ≡ q.spr.fetch_tile)
+  × (4 ≤ j → e1.spr.fetch_attr ≡ q.spr.fetch_attr)
+unfolding spr_fetch_oam_body
+spr-oam-keeps i j q hj =
+  let d0 = 8 * i + 257 + j in
+  let x0 = record (chip q d0 (raise q) q q) { oam_addr = 0 } in
+  let byte = spr_secondary_byte x0 in
+  let p1a = record x0 { spr = record x0.spr { oam_read_latch = byte } } in
+  let b1 = not (eqb q.spr.eval_copy_step 0) && eqb (bit_and d0 1) 0 in
+  let b2 = ltb (bit_and (d0 - 1) 7) 3 || eqb (bit_and (d0 - 1) 7) 7 in
+  let p1b = cond b1 (spr_copy_step p1a) (cond b2 (spr_inc_oam2_addr p1a) p1a) in
+  let koam : p1b.oam_addr ≡ 0 =
+    cond_holds (λ z. z.oam_addr ≡ 0) b1 (spr_copy_step p1a) _ refl
+      (cond_holds (λ z. z.oam_addr ≡ 0) b2 (spr_inc_oam2_addr p1a) p1a refl refl) in
+  let kz : p1b.spr.sprite0_in_next ≡ q.spr.sprite0_in_next =
+    cond_holds (λ z. z.spr.sprite0_in_next ≡ q.spr.sprite0_in_next) b1 (spr_copy_step p1a) _ refl
+      (cond_holds (λ z. z.spr.sprite0_in_next ≡ q.spr.sprite0_in_next) b2 (spr_inc_oam2_addr p1a) p1a refl refl) in
+  let kr : p1b.spr.fetch_row ≡ q.spr.fetch_row =
+    cond_holds (λ z. z.spr.fetch_row ≡ q.spr.fetch_row) b1 (spr_copy_step p1a) _ refl
+      (cond_holds (λ z. z.spr.fetch_row ≡ q.spr.fetch_row) b2 (spr_inc_oam2_addr p1a) p1a refl refl) in
+  let kt : p1b.spr.fetch_tile ≡ q.spr.fetch_tile =
+    cond_holds (λ z. z.spr.fetch_tile ≡ q.spr.fetch_tile) b1 (spr_copy_step p1a) _ refl
+      (cond_holds (λ z. z.spr.fetch_tile ≡ q.spr.fetch_tile) b2 (spr_inc_oam2_addr p1a) p1a refl refl) in
+  let ka : p1b.spr.fetch_attr ≡ q.spr.fetch_attr =
+    cond_holds (λ z. z.spr.fetch_attr ≡ q.spr.fetch_attr) b1 (spr_copy_step p1a) _ refl
+      (cond_holds (λ z. z.spr.fetch_attr ≡ q.spr.fetch_attr) b2 (spr_inc_oam2_addr p1a) p1a refl refl) in
+  let step_is : bit_and (d0 - 1) 7 ≡ j = place_of (d0 - 1) j (omega (hj)) in
+  ( koam, kz, kr, kt
+  , λ hj4.
+      let ne2 : eqb (bit_and (d0 - 1) 7) 2 ≡ false = ap (λ u. eqb u 2) step_is ∙ eqb_no j 2 (λ e. omega (e, hj4)) in
+      cond_off (eqb (bit_and (d0 - 1) 7) 2) (bit_and byte 227) p1b.spr.fetch_attr ne2 ∙ ka )
+
+spr-oam-mid :
+  (i j : ℕ) (p q : Ppu) → q.oam ≡ p.oam → ByteList q.spr.secondary_oam →
+  let e1 = mid-oam-at i j q in
+  (e1.oam ≡ p.oam) × (e1.spr.secondary_oam ≡ q.spr.secondary_oam) × (e1.spr.oam_read_latch < 256)
+unfolding spr_fetch_oam_body
+spr-oam-mid i j p q hoam hbs =
+  let d0 = 8 * i + 257 + j in
+  let x0 = record (chip q d0 (raise q) q q) { oam_addr = 0 } in
+  let byte = spr_secondary_byte x0 in
+  let hb : byte < 256 = hbs (bit_and q.spr.oam2_addr 31) in
+  let p1a = record x0 { spr = record x0.spr { oam_read_latch = byte } } in
+  let b1 = not (eqb q.spr.eval_copy_step 0) && eqb (bit_and d0 1) 0 in
+  let b2 = ltb (bit_and (d0 - 1) 7) 3 || eqb (bit_and (d0 - 1) 7) 7 in
+  ( cond_holds (λ z. z.oam ≡ p.oam) b1 (spr_copy_step p1a) _ hoam
+      (cond_holds (λ z. z.oam ≡ p.oam) b2 (spr_inc_oam2_addr p1a) p1a hoam hoam)
+  , cond_holds (λ z. z.spr.secondary_oam ≡ q.spr.secondary_oam) b1 (spr_copy_step p1a) _ refl
+      (cond_holds (λ z. z.spr.secondary_oam ≡ q.spr.secondary_oam) b2 (spr_inc_oam2_addr p1a) p1a refl refl)
+  , cond_holds (λ z. z.spr.oam_read_latch < 256) b1 (spr_copy_step p1a) _ hb
+      (cond_holds (λ z. z.spr.oam_read_latch < 256) b2 (spr_inc_oam2_addr p1a) p1a hb hb) )
+
+spr-fetch-step-any :
+  (d i j : ℕ) (q s_pre : Ppu) (c : Cart) →
+  i < 8 → j < 8 → d ≡ 8 * i + 257 + j →
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite_place j q in
+  let byte = byte_on_bus asks a q c in
+  ppu_tick_sprite_fetch (chip q d (raise q) q s_pre) d c
+    ≡ (chip q d (mid-oam-at i j q) (mid-f1-at j q c) (mid-shots-at i j q byte s_pre), on_bus asks a q c)
+unfolding ppu_sprite_fetch_body spr_fetch_body
+spr-fetch-step-any d i j q s_pre c hi hj place =
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite_place j q in
+  let byte = byte_on_bus asks a q c in
+  let d0 = 8 * i + 257 + j in
+  let e0 = spr_fetch_oam (record (chip q d0 (raise q) q q) { oam_addr = 0 }) d0 in
+  let e1 = mid-oam-at i j q in
+  let s1 = mid-oam-s i j q s_pre in
+  let y = chip q d0 (raise q) q s_pre in
+  let wrap : (Ppu × Cart) → (Ppu × Cart) = λ r. (fetch_only y (fetch_only (record y { oam_addr = 0 }) r.0), r.1) in
+  let oam_eq = spr-oam-chip i j q s_pre hi hj in
+  let at : LoadedAfter i j =
+    below_eight (LoadedAfter i)
+      (load-after-0 i hi) (load-after-1 i hi) (load-after-2 i hi) (load-after-3 i hi)
+      (load-after-4 i hi) (load-after-5 i hi) (load-after-6 i hi) (load-after-7 i hi)
+      j hj in
+  let ks = spr-oam-keeps i j q hj in
+  let a_e = sprite-place-e j q e1 in
+  let byte_e = byte_on_bus asks a_e q c in
+  let same_a : a_e ≡ a =
+    elim_bool (ltb j 4)
+      (λ lt4. cond_on (ltb j 4) _ _ lt4 ∙ sym (cond_on (ltb j 4) _ _ lt4))
+      (λ ge4.
+        let hj4 : 4 ≤ j = (ltb-eq-false_iff j 4).0 ge4 in
+        let low_eq : sprite_pattern_addr q.ctrl_out e1.spr.fetch_row e1.spr.fetch_tile e1.spr.fetch_attr
+            ≡ sprite_pattern_addr q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr =
+          λ k. sprite_pattern_addr q.ctrl_out (ks.2 k) (ks.3 k) (ks.4 hj4 k) in
+        cond_off (ltb j 4) _ _ ge4
+        ∙ (λ k. cond (ltb j 6) (low_eq k) (low_eq k + 8))
+        ∙ sym (cond_off (ltb j 4) _ _ ge4)) in
+  let same_b : byte_e ≡ byte = ap (λ u. byte_on_bus asks u q c) same_a in
+  let same_f1 : mid-f1-e j q e1 c ≡ mid-f1-at j q c =
+    ap (λ u. record q {
+      addr_latch = cond asks (bit_and (bit_and u 16383) 255) q.addr_latch;
+      bus_data = cond asks q.bus_data (byte_on_bus asks u q c);
+      bg = record q.bg {
+        addr_high = (cond asks (bit_and u 16383) (latched u q) / 256) % 256;
+        latch_nt = cond (eqb j 1) (byte_on_bus asks u q c) q.bg.latch_nt;
+      };
+    }) same_a in
+  let same_pat : mid-pat-s i j e1 byte_e s1 ≡ mid-pat-s i j q byte s1 =
+    elim_bool (ltb j 4)
+      (λ lt4_b.
+        let lt4 : j < 4 = (ltb-eq-true_iff j 4).0 lt4_b in
+        let ne5 : eqb j 5 ≡ false = eqb_no j 5 (λ e. omega (e, lt4)) in
+        let ne7 : eqb j 7 ≡ false = eqb_no j 7 (λ e. omega (e, lt4)) in
+        let bits_e = shown_bits (leb 16 e1.spr.fetch_row) e1.spr.fetch_attr byte_e in
+        let bits_q = shown_bits (leb 16 q.spr.fetch_row) q.spr.fetch_attr byte in
+        λ k. record s1 { spr = record s1.spr {
+          is_zero = cond (eqb j 0 && eqb i 0) (set s1.spr.is_zero 0 (ks.1 k)) s1.spr.is_zero;
+          pat_lo = (cond_off (eqb j 5) (set s1.spr.pat_lo i bits_e) s1.spr.pat_lo ne5 ∙ sym (cond_off (eqb j 5) (set s1.spr.pat_lo i bits_q) s1.spr.pat_lo ne5)) k;
+          pat_hi = (cond_off (eqb j 7) (set s1.spr.pat_hi i bits_e) s1.spr.pat_hi ne7 ∙ sym (cond_off (eqb j 7) (set s1.spr.pat_hi i bits_q) s1.spr.pat_hi ne7)) k;
+        } })
+      (λ ge4_b.
+        let hj4 : 4 ≤ j = (ltb-eq-false_iff j 4).0 ge4_b in
+        let bits_eq : shown_bits (leb 16 e1.spr.fetch_row) e1.spr.fetch_attr byte_e
+            ≡ shown_bits (leb 16 q.spr.fetch_row) q.spr.fetch_attr byte =
+          λ k. shown_bits (leb 16 (ks.2 k)) (ks.4 hj4 k) (same_b k) in
+        λ k. record s1 { spr = record s1.spr {
+          is_zero = cond (eqb j 0 && eqb i 0) (set s1.spr.is_zero 0 (ks.1 k)) s1.spr.is_zero;
+          pat_lo = cond (eqb j 5) (set s1.spr.pat_lo i (bits_eq k)) s1.spr.pat_lo;
+          pat_hi = cond (eqb j 7) (set s1.spr.pat_hi i (bits_eq k)) s1.spr.pat_hi;
+        } }) in
+  ap (λ u. ppu_tick_sprite_fetch (chip q u (raise q) q s_pre) u c) place
+  ∙ ap wrap (ap (λ p1. spr-fetch-after p1 d0 c) oam_eq)
+  ∙ at q e0 s_pre s1 c
+  ∙ (λ k. (chip q (sym place k) e1 (same_f1 k) (same_pat k), on_bus asks (same_a k) q c))
+
+-- One dot in `257..=320` on arbitrary `MidState`: preserves `MidState`, sets `oam_addr = 0`,
+-- leaves `spr_pattern_addr` untouched for `4 ≤ j < 8`, and puts `sprite_place j q` on the bus.
+mid-spr-dot :
+  (p q : Ppu) (d i j : ℕ) (vid : Video) →
+  Fetches p → i < 8 → j < 8 → d ≡ 8 * i + 257 + j → MidState p d q →
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite_place j q in
+  (after : ℕ → Ppu) × (out : Video)
+  × ((c : Cart) → ppu_dot q c vid ≡ (after (byte_on_bus asks a q c), on_bus asks a q c, out))
+  × ((byte : ℕ) → byte < 256 →
+      MidState p (suc d) (after byte)
+      × ((after byte).oam_addr ≡ 0)
+      × (4 ≤ j → spr_pattern_addr (after byte) ≡ spr_pattern_addr q))
+unfolding ppu_visible_body ppu_pre_render_body pixel_step_body
+mid-spr-dot p q d i j vid hl hi hj place hm =
+  let line = hm.0 in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite_place j q in
+  let e1 = mid-oam-at i j q in
+  let e2 = take_row q e1 d in
+  let start : q ≡ chip q d q q q = settled_is_chip q line.0 line.1 ∙ (λ k. chip q (line.2 k) q q q) in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e. omega (e, place)) in
+  let not256 : leb d 256 ≡ false = leb_no d 256 (omega (place)) in
+  let in320 : leb d 320 ≡ true = leb_yes d 320 (omega (hi, hj, place)) in
+  let ks = spr-oam-keeps i j q hj in
+  let om = spr-oam-mid i j p q hm.1 hm.9 in
+  let e2_oam_addr : e2.oam_addr ≡ 0 =
+    cond_holds (λ z. z.oam_addr ≡ 0) (eqb (bit_and d 7) 2)
+      (spr_latch_row e1 q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0))) e1 ks.0 ks.0 in
+  let e2_mid = take-row-mid p q e1 d om.0 (ap length om.1 ∙ hm.8) (subst ByteList (sym om.1) hm.9) om.2 (subst (λ u. u < 256) (sym ks.3) hm.11) in
+  let e2_pat : 4 ≤ j → sprite_pattern_addr q.ctrl_out e2.spr.fetch_row e2.spr.fetch_tile e2.spr.fetch_attr ≡ spr_pattern_addr q = λ hj4.
+    let ne1 : eqb (bit_and d 7) 2 ≡ false = row-dot i j d hj place ∙ eqb_no j 1 (λ e. omega (e, hj4)) in
+    let e2_is : e2 ≡ e1 = cond_off (eqb (bit_and d 7) 2) _ _ ne1 in
+    ap (λ z. sprite_pattern_addr q.ctrl_out z.spr.fetch_row z.spr.fetch_tile z.spr.fetch_attr) e2_is
+    ∙ (λ k. sprite_pattern_addr q.ctrl_out (ks.2 k) (ks.3 k) (ks.4 hj4 k)) in
+  let bus_mid : (v_fin byte : ℕ) → v_fin < 32768 → byte < 256 →
+      let f2 = mid-bus-after j v_fin q byte in
+      (f2.v < 32768) × Wide f2 × (f2.addr_latch < 256) × (f2.bg.latch_nt < 256) × (f2.bg.latch_lo < 256) =
+    λ v_fin byte hv hb.
+      ( hv, hm.4
+      , cond_holds (λ n. n < 256) asks (bit_and (bit_and a 16383) 255) q.addr_latch
+          (omega (bit_and-le_right (bit_and a 16383) 255)) hm.5
+      , cond_holds (λ n. n < 256) (eqb j 1) byte q.bg.latch_nt hb hm.6
+      , hm.7 ) in
+  let shots_mid : (byte : ℕ) (s_pre : Ppu) → length s_pre.pixel.out ≡ 2 → EightSlots s_pre →
+      let s2 = mid-shots-at i j q byte s_pre in
+      (length s2.pixel.out ≡ 2) × EightSlots s2 =
+    λ byte s_pre hout hsl.
+      ( hout
+      , ( cond_holds (λ xs. length xs ≡ 8) (eqb j 2) (set s_pre.spr.attr i _) s_pre.spr.attr (length-set _ _ _ ∙ hsl.0) hsl.0
+        , cond_holds (λ xs. length xs ≡ 8) (eqb j 3) (set s_pre.spr.x i _) s_pre.spr.x (length-set _ _ _ ∙ hsl.1) hsl.1
+        , hsl.2
+        , cond_holds (λ xs. length xs ≡ 8) (eqb j 5) (set s_pre.spr.pat_lo i _) s_pre.spr.pat_lo (length-set _ _ _ ∙ hsl.3) hsl.3
+        , cond_holds (λ xs. length xs ≡ 8) (eqb j 7) (set s_pre.spr.pat_hi i _) s_pre.spr.pat_hi (length-set _ _ _ ∙ hsl.4) hsl.4 ) ) in
+  elim hl [
+    inl vis ↦
+      let hlq : q.scanline < 240 = omega (line.3, vis) in
+      let y = chip q d (raise q) q q in
+      let p1y = pixel_colored y in
+      let adv = pixel_advance y d in
+      let adv_slots : EightSlots adv =
+        cond_holds (λ (z : Ppu × ℕ). EightSlots (record z.0 { pixel = record z.0.pixel { out = set z.0.pixel.out 1 z.1 } }))
+          (leb 2 d && leb d 257) (pixel_choose p1y (d - 2)) (p1y, 0) hm.13 hm.13 in
+      let adv_out : length adv.pixel.out ≡ 2 =
+        cond_holds (λ (z : Ppu × ℕ). length (set z.0.pixel.out 1 z.1) ≡ 2)
+          (leb 2 d && leb d 257) (pixel_choose p1y (d - 2)) (p1y, 0)
+          (length-set _ 1 _ ∙ length-set q.pixel.out 0 _ ∙ hm.12)
+          (length-set _ 1 _ ∙ length-set q.pixel.out 0 _ ∙ hm.12) in
+      let adv_only : pixel_only y adv ≡ chip q d (raise q) q adv =
+        cond_holds (λ (z : Ppu × ℕ).
+            pixel_only y (record z.0 { pixel = record z.0.pixel { out = set z.0.pixel.out 1 z.1 } })
+            ≡ chip q d (raise q) q (record z.0 { pixel = record z.0.pixel { out = set z.0.pixel.out 1 z.1 } }))
+          (leb 2 d && leb d 257) (pixel_choose p1y (d - 2)) (p1y, 0) refl refl in
+      let s_pre = cond (leb d 260) adv q in
+      let out = cond (leb d 260) (pixel_show y q.scanline (d - 5) vid) vid in
+      let s_slots : EightSlots s_pre = cond_holds EightSlots (leb d 260) adv q adv_slots hm.13 in
+      let s_out : length s_pre.pixel.out ≡ 2 = cond_holds (λ z. length z.pixel.out ≡ 2) (leb d 260) adv q adv_out hm.12 in
+      let px_step : cond (leb d 260) (pixel_step y q.scanline d vid) (y, vid) ≡ (chip q d (raise q) q s_pre, out) =
+        elim_bool (leb d 260)
+          (λ on.
+            cond_on (leb d 260) _ _ on
+            ∙ (λ k. (pixel_only y (cond (not256 k) (pixel_capture adv) adv), cond (leb_yes 5 d (omega (place)) k) (pixel_show y q.scanline (d - 5) vid) vid))
+            ∙ (λ k. (adv_only k, pixel_show y q.scanline (d - 5) vid))
+            ∙ (λ k. (chip q d (raise q) q (sym (cond_on (leb d 260) adv q on) k), sym (cond_on (leb d 260) (pixel_show y q.scanline (d - 5) vid) vid on) k)))
+          (λ off.
+            cond_off (leb d 260) _ _ off
+            ∙ (λ k. (chip q d (raise q) q (sym (cond_off (leb d 260) adv q off) k), sym (cond_off (leb d 260) (pixel_show y q.scanline (d - 5) vid) vid off) k))) in
+      let vf = reloaded_v false d q.t q.v in
+      let after : ℕ → Ppu = λ byte. chip q (d + 1) e2 (mid-bus-after j vf q byte) (mid-shots-at i j q byte s_pre) in
+      let step_dot : (c : Cart) → ppu_dot q c vid ≡ (after (byte_on_bus asks a q c), on_bus asks a q c, out) = λ c.
+        let byte = byte_on_bus asks a q c in
+        let f1 = mid-f1-at j q c in
+        let own_v : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (line_only y r.0, r.1, r.2) in
+        let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ g. (let r = ppu_tick_sprite_fetch g.0 d c in (r.0, r.1, g.1)) in
+        let part : ppu_tick_visible y d c vid ≡ (chip q d e1 f1 (mid-shots-at i j q byte s_pre), on_bus asks a q c, out) =
+          ap own_v
+            (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_on (leb d 320) _ _ in320
+             ∙ ap fetch px_step
+             ∙ (λ k. let r = spr-fetch-step-any d i j q s_pre c hi hj place k in (r.0, r.1, out))) in
+        ap (λ z. ppu_dot z c vid) start
+        ∙ visible_dot_reload q q q q e1 f1 (mid-shots-at i j q byte s_pre) d c (on_bus asks a q c) vid out
+            hlq (row_settled q line.0) (omega (hi, hj, place)) part in
+      let keeps : (byte : ℕ) → byte < 256 → MidState p (suc d) (after byte) × ((after byte).oam_addr ≡ 0) × (4 ≤ j → spr_pattern_addr (after byte) ≡ spr_pattern_addr q) =
+        λ byte hb.
+          let fb = bus_mid vf byte (reloaded-small false d q.t q.v hm.3) hb in
+          let sb = shots_mid byte s_pre s_out s_slots in
+          ( ( in_line p q d line e2 (mid-bus-after j vf q byte) (mid-shots-at i j q byte s_pre)
+            , hm.1, hm.2, fb.0, fb.1, fb.2, fb.3, fb.4, e2_mid.1, e2_mid.2, e2_mid.3, e2_mid.4, sb.0, sb.1 )
+          , e2_oam_addr
+          , e2_pat ) in
+      (after, out, step_dot, keeps)
+    | inr pre_l ↦
+      let hlq : q.scanline ≡ (region_timing q.region).pre_render_line =
+        line.3 ∙ pre_l ∙ ap (λ r. (region_timing r).pre_render_line) (sym line.4) in
+      let y = chip q d (raise q) q q in
+      let vt = reloaded_v true d q.t q.v in
+      let after : ℕ → Ppu = λ byte. chip q (d + 1) e2 (mid-bus-after j vt q byte) (mid-shots-at i j q byte q) in
+      let step_dot : (c : Cart) → ppu_dot q c vid ≡ (after (byte_on_bus asks a q c), on_bus asks a q c, vid) = λ c.
+        let byte = byte_on_bus asks a q c in
+        let f1 = mid-f1-at j q c in
+        let part : only_fetched y (ppu_pre_render_body y d c) ≡ (chip q d e1 f1 (mid-shots-at i j q byte q), on_bus asks a q c) =
+          ap (only_fetched y)
+            (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_on (leb d 320) _ _ in320
+             ∙ spr-fetch-step-any d i j q q c hi hj place) in
+        ap (λ z. ppu_dot z c vid) start
+        ∙ pre_render_dot_reload q q q q e1 f1 (mid-shots-at i j q byte q) d c (on_bus asks a q c) vid
+            hlq (row_settled q line.0) (omega (place)) (omega (hi, hj, place)) part in
+      let keeps : (byte : ℕ) → byte < 256 → MidState p (suc d) (after byte) × ((after byte).oam_addr ≡ 0) × (4 ≤ j → spr_pattern_addr (after byte) ≡ spr_pattern_addr q) =
+        λ byte hb.
+          let fb = bus_mid vt byte (reloaded-small true d q.t q.v hm.3) hb in
+          let sb = shots_mid byte q hm.12 hm.13 in
+          ( ( in_line p q d line e2 (mid-bus-after j vt q byte) (mid-shots-at i j q byte q)
+            , hm.1, hm.2, fb.0, fb.1, fb.2, fb.3, fb.4, e2_mid.1, e2_mid.2, e2_mid.3, e2_mid.4, sb.0, sb.1 )
+          , e2_oam_addr
+          , e2_pat ) in
+      (after, vid, step_dot, keeps)
+  ]
+
+place-high-mid : (j : ℕ) → j < 8 → (q : Ppu) → a12 (sprite_place j q) ≡ (leb 4 j && a12 (spr_pattern_addr q))
+place-high-mid =
+  let both : (q : Ppu) → a12 (spr_pattern_addr q + 8) ≡ a12 (spr_pattern_addr q) = λ q.
+    a12_sprite_high q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr in
+  below_eight (λ j. (q : Ppu) → a12 (sprite_place j q) ≡ (leb 4 j && a12 (spr_pattern_addr q)))
+    (λ q. a12_name q.v) (λ q. a12_name q.v) (λ q. a12_name q.v) (λ q. a12_name q.v)
+    (λ _. refl) (λ _. refl) both both
+
+-- Single dot in `257..=320` as a `Weaves` step with level `lv`.
+mid-spr-weave-one :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (lv : ℕ → Bool) (p q : Ppu) (d i j : ℕ) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  i < 8 → j < 8 → d ≡ 8 * i + 257 + j → MidState p d q →
+  a12 (sprite_place j q) ≡ lv d →
+  Weaves here own lv d 1 q c d0 vid
+  × MidState p (suc d) (ppu_dot q c vid).0
+  × ((ppu_dot q c vid).0.oam_addr ≡ 0)
+  × (4 ≤ j → spr_pattern_addr (ppu_dot q c vid).0 ≡ spr_pattern_addr q)
+unfolding iter_dot woven_dot dot_levels
+mid-spr-weave-one here own ok lv p q d i j c d0 vid hc hd0 answers hl hi hj place hm hlv =
+  let step = mid-spr-dot p q d i j vid hl hi hj place hm in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite_place j q in
+  let after = step.0 in
+  let out = step.1 in
+  let held : asks ≡ false → q.addr_latch < 256 = λ _. hm.5 in
+  let d_step = own d d0 in
+  let hd_step : here d_step = ok.3 d0 d hd0 in
+  let byte = byte_on_bus asks a q c in
+  let hbyte : byte < 256 = byte_small here p.ciram answers asks a q c hc hm.0.6 held in
+  let one_c : ppu_dot q c vid ≡ (after byte, on_bus asks a q c, out) = step.2 c in
+  let same_b : byte_on_bus asks a q d_step ≡ byte = byte_same here ok.0 asks a q c d_step hc hd_step held in
+  let sees : on_bus asks a q d_step ≡ see (lv d) d_step =
+    bus_level here own ok asks a q d_step hd_step held ∙ ap (λ b. see b d_step) hlv in
+  let one_d : ppu_dot q d_step vid ≡ (after byte, see (lv d) d_step, out) =
+    step.2 d_step ∙ (λ k. (after (same_b k), sees k, out)) in
+  let d_zero : d + 0 ≡ d = omega in
+  let w_eq : ppu_dot q (own (d + 0) d0) vid ≡ ((ppu_dot q c vid).0, see (lv d) d_step, (ppu_dot q c vid).2) =
+    ap (λ u. ppu_dot q (own u d0) vid) d_zero ∙ one_d ∙ (λ k. ((sym one_c k).0, see (lv d) d_step, (sym one_c k).2)) in
+  let hc1 : here (ppu_dot q c vid).1 =
+    subst here (ap (λ (y : Ppu × Cart × Video). y.1) (sym one_c)) (bus_here here ok.0 asks a q c hc) in
+  let hd1 : here (see (lv d) d_step) = see_stays here own ok (lv d) d_step hd_step in
+  let k_info = step.3 byte hbyte in
+  let q_eq : after byte ≡ (ppu_dot q c vid).0 = ap (λ (y : Ppu × Cart × Video). y.0) (sym one_c) in
+  ( (w_eq, hc1, hd1)
+  , subst (MidState p (suc d)) q_eq k_info.0
+  , subst (λ z. z.oam_addr ≡ 0) q_eq k_info.1
+  , λ hj4. ap spr_pattern_addr (sym q_eq) ∙ k_info.2 hj4
+  )
+
+-- Dots `j..=3` (low half) of sprite `i` (`j ≤ 4`).
+mid-spr-low-half :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (lv : ℕ → Bool) (p : Ppu) (i n j : ℕ) (q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  i < 8 → j + n ≡ 4 → MidState p (8 * i + 257 + j) q →
+  ((d : ℕ) → 8 * i + 257 + j ≤ d → d < 8 * i + 261 → lv d ≡ false) →
+  Weaves here own lv (8 * i + 257 + j) n q c d0 vid
+  × MidState p (8 * i + 261) (iter_dot n q c vid).0
+  × (0 < n → (iter_dot n q c vid).0.oam_addr ≡ 0)
+mid-spr-low-half here own _ lv p i zero j q c d0 vid hc hd0 _ _ _ e hm _ =
+  let d = 8 * i + 257 + j in
+  let d_eq : d ≡ 8 * i + 261 = omega (e) in
+  let w0_eq : woven_dot (λ k. own (d + k)) 0 q d0 vid ≡ ((iter_dot 0 q c vid).0, dot_levels own lv d 0 d0, (iter_dot 0 q c vid).2) =
+    woven_dot_zero (λ k. own (d + k)) q d0 vid
+    ∙ sym (ap (λ (y : Ppu × Cart × Video). (y.0, dot_levels own lv d 0 d0, y.2)) (iter_dot_zero q c vid)
+           ∙ (λ k. (q, dot_levels_zero own lv d d0 k, vid))) in
+  let hc0 : here (iter_dot 0 q c vid).1 = subst here (sym (ap (λ (y : Ppu × Cart × Video). y.1) (iter_dot_zero q c vid))) hc in
+  let hd_z : here (dot_levels own lv d 0 d0) = subst here (sym (dot_levels_zero own lv d d0)) hd0 in
+  ( (w0_eq, hc0, hd_z)
+  , subst (λ u. MidState p u (iter_dot 0 q c vid).0) d_eq
+      (subst (MidState p d) (sym (ap (λ (y : Ppu × Cart × Video). y.0) (iter_dot_zero q c vid))) hm)
+  , λ bad. absurd (omega (bad)) )
+mid-spr-low-half here own ok lv p i (suc n) j q c d0 vid hc hd0 answers hl hi e hm hlv =
+  let d = 8 * i + 257 + j in
+  let hj : j < 8 = omega (e) in
+  let a12_eq : a12 (sprite_place j q) ≡ lv d =
+    place-high-mid j hj q ∙ (λ k. leb_no 4 j (omega (e)) k && a12 (spr_pattern_addr q)) ∙ sym (hlv d omega (omega (e))) in
+  let one = mid-spr-weave-one here own ok lv p q d i j c d0 vid hc hd0 answers hl hi hj refl hm a12_eq in
+  let r1 = ppu_dot q c vid in
+  let e1 = dot_levels own lv d 1 d0 in
+  let r1_iter : iter_dot 1 q c vid ≡ r1 = iter_dot_suc 0 q c vid ∙ iter_dot_zero r1.0 r1.1 r1.2 in
+  let hc1 : here r1.1 = subst (λ (y : Ppu × Cart × Video). here y.1) r1_iter one.0.1 in
+  let next_d : suc d ≡ 8 * i + 257 + suc j = omega in
+  let next_d1 : d + 1 ≡ 8 * i + 257 + suc j = omega in
+  let rest = mid-spr-low-half here own ok lv p i n (suc j) r1.0 r1.1 e1 r1.2 hc1 one.0.2 answers hl hi (omega (e))
+    (subst (λ u. MidState p u r1.0) next_d one.1) (λ u a b. hlv u (omega (a)) b) in
+  let split : 1 + n ≡ suc n = omega in
+  let w_rest : Weaves here own lv (d + 1) n (iter_dot 1 q c vid).0 (iter_dot 1 q c vid).1 e1 (iter_dot 1 q c vid).2 =
+    subst (λ (y : Ppu × Cart × Video). Weaves here own lv (d + 1) n y.0 y.1 e1 y.2) (sym r1_iter)
+      (subst (λ u. Weaves here own lv u n r1.0 r1.1 e1 r1.2) (sym next_d1) rest.0) in
+  let w_all : Weaves here own lv d (suc n) q c d0 vid =
+    subst (λ u. Weaves here own lv d u q c d0 vid) split (weaves_on here own lv d 1 n q c d0 vid one.0 w_rest) in
+  let q_end : iter_dot (suc n) q c vid ≡ iter_dot n r1.0 r1.1 r1.2 = iter_dot_suc n q c vid in
+  let oam0 : (iter_dot (suc n) q c vid).0.oam_addr ≡ 0 =
+    elim n as (λ m.
+      (iter_dot (suc m) q c vid ≡ iter_dot m r1.0 r1.1 r1.2) →
+      (0 < m → (iter_dot m r1.0 r1.1 r1.2).0.oam_addr ≡ 0) →
+      (iter_dot (suc m) q c vid).0.oam_addr ≡ 0) [
+      zero ↦ λ eq _. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) (eq ∙ iter_dot_zero r1.0 r1.1 r1.2) ∙ one.2
+      | suc m ↦ λ eq hr. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) eq ∙ hr omega
+    ] q_end rest.2 in
+  ( w_all
+  , subst (MidState p (8 * i + 261)) (sym (ap (λ (y : Ppu × Cart × Video). y.0) q_end)) rest.1
+  , λ _. oam0 )
+
+-- Dots `j..=7` (pattern half, constant A12 = `hi_b`) of sprite `i` (`4 ≤ j ≤ 8`).
+mid-spr-high-half :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (lv : ℕ → Bool) (hi_b : Bool) (p : Ppu) (i n j : ℕ) (q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  i < 8 → 4 ≤ j → j + n ≡ 8 → MidState p (8 * i + 257 + j) q →
+  a12 (spr_pattern_addr q) ≡ hi_b →
+  ((d : ℕ) → 8 * i + 257 + j ≤ d → d < 8 * (i + 1) + 257 → lv d ≡ hi_b) →
+  Weaves here own lv (8 * i + 257 + j) n q c d0 vid
+  × MidState p (8 * (i + 1) + 257) (iter_dot n q c vid).0
+  × (0 < n → (iter_dot n q c vid).0.oam_addr ≡ 0)
+mid-spr-high-half here own _ lv _ p i zero j q c d0 vid hc hd0 _ _ _ _ e hm _ _ =
+  let d = 8 * i + 257 + j in
+  let d_eq : d ≡ 8 * (i + 1) + 257 = omega (e) in
+  let w0_eq : woven_dot (λ k. own (d + k)) 0 q d0 vid ≡ ((iter_dot 0 q c vid).0, dot_levels own lv d 0 d0, (iter_dot 0 q c vid).2) =
+    woven_dot_zero (λ k. own (d + k)) q d0 vid
+    ∙ sym (ap (λ (y : Ppu × Cart × Video). (y.0, dot_levels own lv d 0 d0, y.2)) (iter_dot_zero q c vid)
+           ∙ (λ k. (q, dot_levels_zero own lv d d0 k, vid))) in
+  let hc0 : here (iter_dot 0 q c vid).1 = subst here (sym (ap (λ (y : Ppu × Cart × Video). y.1) (iter_dot_zero q c vid))) hc in
+  let hd_z : here (dot_levels own lv d 0 d0) = subst here (sym (dot_levels_zero own lv d d0)) hd0 in
+  ( (w0_eq, hc0, hd_z)
+  , subst (λ u. MidState p u (iter_dot 0 q c vid).0) d_eq
+      (subst (MidState p d) (sym (ap (λ (y : Ppu × Cart × Video). y.0) (iter_dot_zero q c vid))) hm)
+  , λ bad. absurd (omega (bad)) )
+mid-spr-high-half here own ok lv hi_b p i (suc n) j q c d0 vid hc hd0 answers hl hi hj4 e hm ha12 hlv =
+  let d = 8 * i + 257 + j in
+  let hj : j < 8 = omega (e) in
+  let a12_eq : a12 (sprite_place j q) ≡ lv d =
+    place-high-mid j hj q ∙ (λ k. leb_yes 4 j hj4 k && ha12 k) ∙ sym (hlv d omega (omega (e))) in
+  let one = mid-spr-weave-one here own ok lv p q d i j c d0 vid hc hd0 answers hl hi hj refl hm a12_eq in
+  let r1 = ppu_dot q c vid in
+  let e1 = dot_levels own lv d 1 d0 in
+  let r1_iter : iter_dot 1 q c vid ≡ r1 = iter_dot_suc 0 q c vid ∙ iter_dot_zero r1.0 r1.1 r1.2 in
+  let hc1 : here r1.1 = subst (λ (y : Ppu × Cart × Video). here y.1) r1_iter one.0.1 in
+  let next_d : suc d ≡ 8 * i + 257 + suc j = omega in
+  let next_d1 : d + 1 ≡ 8 * i + 257 + suc j = omega in
+  let ha12_next : a12 (spr_pattern_addr r1.0) ≡ hi_b = ap a12 (one.3 hj4) ∙ ha12 in
+  let rest = mid-spr-high-half here own ok lv hi_b p i n (suc j) r1.0 r1.1 e1 r1.2 hc1 one.0.2 answers hl hi (omega (hj4)) (omega (e))
+    (subst (λ u. MidState p u r1.0) next_d one.1) ha12_next (λ u a b. hlv u (omega (a)) b) in
+  let split : 1 + n ≡ suc n = omega in
+  let w_rest : Weaves here own lv (d + 1) n (iter_dot 1 q c vid).0 (iter_dot 1 q c vid).1 e1 (iter_dot 1 q c vid).2 =
+    subst (λ (y : Ppu × Cart × Video). Weaves here own lv (d + 1) n y.0 y.1 e1 y.2) (sym r1_iter)
+      (subst (λ u. Weaves here own lv u n r1.0 r1.1 e1 r1.2) (sym next_d1) rest.0) in
+  let w_all : Weaves here own lv d (suc n) q c d0 vid =
+    subst (λ u. Weaves here own lv d u q c d0 vid) split (weaves_on here own lv d 1 n q c d0 vid one.0 w_rest) in
+  let q_end : iter_dot (suc n) q c vid ≡ iter_dot n r1.0 r1.1 r1.2 = iter_dot_suc n q c vid in
+  let oam0 : (iter_dot (suc n) q c vid).0.oam_addr ≡ 0 =
+    elim n as (λ m.
+      (iter_dot (suc m) q c vid ≡ iter_dot m r1.0 r1.1 r1.2) →
+      (0 < m → (iter_dot m r1.0 r1.1 r1.2).0.oam_addr ≡ 0) →
+      (iter_dot (suc m) q c vid).0.oam_addr ≡ 0) [
+      zero ↦ λ eq _. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) (eq ∙ iter_dot_zero r1.0 r1.1 r1.2) ∙ one.2
+      | suc m ↦ λ eq hr. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) eq ∙ hr omega
+    ] q_end rest.2 in
+  ( w_all
+  , subst (MidState p (8 * (i + 1) + 257)) (sym (ap (λ (y : Ppu × Cart × Video). y.0) q_end)) rest.1
+  , λ _. oam0 )
+
+-- Replace `level` in `Weaves` when two level functions agree on `[x, x + n)`.
+dot-levels-ext :
+  (own : ℕ → Cart → Cart) (f g : ℕ → Bool) (n x : ℕ) (d : Cart) →
+  ((u : ℕ) → x ≤ u → u < x + n → f u ≡ g u) →
+  dot_levels own f x n d ≡ dot_levels own g x n d
+unfolding dot_levels
+dot-levels-ext _ _ _ zero _ _ _ = refl
+dot-levels-ext own f g (suc n) x d eq =
+  (λ k. dot_levels own f (suc x) n (see (eq x omega omega k) (own x d)))
+  ∙ dot-levels-ext own f g n (suc x) (see (g x) (own x d)) (λ u a b. eq u (omega (a)) (omega (b)))
+
+weaves-ext :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) (f g : ℕ → Bool) (x n : ℕ)
+  (p : Ppu) (c d : Cart) (vid : Video) →
+  ((u : ℕ) → x ≤ u → u < x + n → f u ≡ g u) →
+  Weaves here own f x n p c d vid → Weaves here own g x n p c d vid
+weaves-ext here own f g x n p c d vid eq w =
+  let deq = dot-levels-ext own f g n x d eq in
+  (w.0 ∙ (λ k. ((iter_dot n p c vid).0, deq k, (iter_dot n p c vid).2)), w.1, subst here deq w.2)
+
+-- One slot `i` from dot `8*i + 257 + j` (`j < 8`) to dot `8*(i + 1) + 257`.
+mid-spr-slot :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (i j : ℕ) (q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  i < 8 → j < 8 → MidState p (8 * i + 257 + j) q →
+  (hi_b : Bool)
+  × (tall p ≡ false → hi_b ≡ not (eqb (bit_and p.ctrl_out 8) 0))
+  × Weaves here own (line_level (tiles_high p) (λ _. hi_b)) (8 * i + 257 + j) (8 - j) q c d0 vid
+  × MidState p (8 * (i + 1) + 257) (iter_dot (8 - j) q c vid).0
+  × ((iter_dot (8 - j) q c vid).0.oam_addr ≡ 0)
+mid-spr-slot here own ok p i j q c d0 vid hc hd0 answers hl hi hj hm =
+  let d = 8 * i + 257 + j in
+  let short_ok : (z : Ppu) → MidState p (8 * i + 257 + 4) z → tall p ≡ false →
+      a12 (spr_pattern_addr z) ≡ not (eqb (bit_and p.ctrl_out 8) 0) = λ z hz hsh.
+    let ctrl_sh : not (eqb (bit_and z.ctrl_out 32) 0) ≡ false =
+      ap (λ x. not (eqb (bit_and x 32) 0)) hz.0.5 ∙ hsh in
+    a12_short_pattern z.ctrl_out z.spr.fetch_row z.spr.fetch_tile z.spr.fetch_attr ctrl_sh hz.11
+    ∙ ap (λ x. not (eqb (bit_and x 8) 0)) hz.0.5 in
+  let level_low_eq : (b : Bool) (u : ℕ) → d ≤ u → u < 8 * i + 261 → line_level (tiles_high p) (λ _. b) u ≡ false =
+    λ b u a1 b1.
+      let e : leb 4 ((u - 1) % 8) ≡ false = leb_no 4 ((u - 1) % 8) (omega (a1, b1)) in
+      λ k. e k && cond (leb 257 u && leb u 320) b (tiles_high p) in
+  let level_hi_eq : (b : Bool) (u : ℕ) → 8 * i + 261 ≤ u → u < 8 * (i + 1) + 257 → line_level (tiles_high p) (λ _. b) u ≡ b =
+    λ b u a1 b1.
+      let e1 : leb 4 ((u - 1) % 8) ≡ true = leb_yes 4 ((u - 1) % 8) (omega (a1, b1)) in
+      let e2 : leb 257 u ≡ true = leb_yes 257 u (omega (a1)) in
+      let e3 : leb u 320 ≡ true = leb_yes u 320 (omega (b1, hi)) in
+      λ k. e1 k && cond (e2 k && e3 k) b (tiles_high p) in
+  elim (either (ltb j 4)) [
+    inl lt4_b ↦
+      let lt4 : j < 4 = (ltb-eq-true_iff j 4).0 lt4_b in
+      let n1 = 4 - j in
+      let r1 = iter_dot n1 q c vid in
+      let lv0 = line_level (tiles_high p) (λ _. false) in
+      let lo = mid-spr-low-half here own ok lv0 p i n1 j q c d0 vid hc hd0 answers hl hi (omega (lt4)) hm (level_low_eq false) in
+      let hi_b = a12 (spr_pattern_addr r1.0) in
+      let lv = line_level (tiles_high p) (λ _. hi_b) in
+      let lo_lv : Weaves here own lv d n1 q c d0 vid =
+        weaves-ext here own lv0 lv d n1 q c d0 vid
+          (λ u a1 b1. level_low_eq false u a1 (omega (b1, lt4)) ∙ sym (level_low_eq hi_b u a1 (omega (b1, lt4)))) lo.0 in
+      let e1 = dot_levels own lv d n1 d0 in
+      let eq261 : 8 * i + 261 ≡ 8 * i + 257 + 4 = omega in
+      let m_at4 : MidState p (8 * i + 257 + 4) r1.0 = subst (λ u. MidState p u r1.0) eq261 lo.1 in
+      let hi_w = mid-spr-high-half here own ok lv hi_b p i 4 4 r1.0 r1.1 e1 r1.2 lo_lv.1 lo_lv.2 answers hl hi omega refl
+        m_at4 refl (λ u a1 b1. level_hi_eq hi_b u (omega (a1)) b1) in
+      let split : n1 + 4 ≡ 8 - j = omega (lt4) in
+      let at4 : d + n1 ≡ 8 * i + 257 + 4 = omega (lt4) in
+      let w_all = subst (λ u. Weaves here own lv d u q c d0 vid) split
+        (weaves_on here own lv d n1 4 q c d0 vid lo_lv (subst (λ u. Weaves here own lv u 4 r1.0 r1.1 e1 r1.2) (sym at4) hi_w.0)) in
+      let r_eq : iter_dot (8 - j) q c vid ≡ iter_dot 4 r1.0 r1.1 r1.2 =
+        ap (λ u. iter_dot u q c vid) (sym split) ∙ iter_dot_add n1 4 q c vid in
+      ( hi_b
+      , short_ok r1.0 m_at4
+      , w_all
+      , subst (MidState p (8 * (i + 1) + 257)) (sym (ap (λ (y : Ppu × Cart × Video). y.0) r_eq)) hi_w.1
+      , ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) r_eq ∙ hi_w.2 omega )
+    | inr ge4_b ↦
+      let ge4 : 4 ≤ j = (ltb-eq-false_iff j 4).0 ge4_b in
+      let hi_b = a12 (spr_pattern_addr q) in
+      let lv = line_level (tiles_high p) (λ _. hi_b) in
+      let hi_w = mid-spr-high-half here own ok lv hi_b p i (8 - j) j q c d0 vid hc hd0 answers hl hi ge4 (omega (hj)) hm refl
+        (λ u a1 b1. level_hi_eq hi_b u (omega (a1, ge4)) b1) in
+      let short_h : tall p ≡ false → hi_b ≡ not (eqb (bit_and p.ctrl_out 8) 0) = λ hsh.
+        let ctrl_sh : not (eqb (bit_and q.ctrl_out 32) 0) ≡ false =
+          ap (λ x. not (eqb (bit_and x 32) 0)) hm.0.5 ∙ hsh in
+        a12_short_pattern q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr ctrl_sh hm.11
+        ∙ ap (λ x. not (eqb (bit_and x 8) 0)) hm.0.5 in
+      ( hi_b, short_h, hi_w.0, hi_w.1, hi_w.2 (omega (hj)) )
+  ]
+
+-- Remaining `k` full slots (`i .. 8`, `i + k ≡ 8`) from dot `8*i + 257` to dot `321`.
+mid-spr-slots :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (k i : ℕ) (q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  i + k ≡ 8 → MidState p (8 * i + 257) q →
+  (sp : ℕ → Bool)
+  × (tall p ≡ false → (m : ℕ) → m < 8 → sp m ≡ not (eqb (bit_and p.ctrl_out 8) 0))
+  × Weaves here own (line_level (tiles_high p) sp) (8 * i + 257) (8 * k) q c d0 vid
+  × MidState p 321 (iter_dot (8 * k) q c vid).0
+  × (0 < k → (iter_dot (8 * k) q c vid).0.oam_addr ≡ 0)
+mid-spr-slots here own _ p zero i q c d0 vid hc hd0 _ _ e hm =
+  let d = 8 * i + 257 in
+  let d_eq : d ≡ 321 = omega (e) in
+  let sh : Bool = not (eqb (bit_and p.ctrl_out 8) 0) in
+  let lv = line_level (tiles_high p) (λ _. sh) in
+  let z8 : 8 * 0 ≡ 0 = omega in
+  let w0_eq : woven_dot (λ u. own (d + u)) 0 q d0 vid ≡ ((iter_dot 0 q c vid).0, dot_levels own lv d 0 d0, (iter_dot 0 q c vid).2) =
+    woven_dot_zero (λ u. own (d + u)) q d0 vid
+    ∙ sym (ap (λ (y : Ppu × Cart × Video). (y.0, dot_levels own lv d 0 d0, y.2)) (iter_dot_zero q c vid)
+           ∙ (λ u. (q, dot_levels_zero own lv d d0 u, vid))) in
+  let hc0 : here (iter_dot 0 q c vid).1 = subst here (sym (ap (λ (y : Ppu × Cart × Video). y.1) (iter_dot_zero q c vid))) hc in
+  let hd_z : here (dot_levels own lv d 0 d0) = subst here (sym (dot_levels_zero own lv d d0)) hd0 in
+  let w0 : Weaves here own lv d 0 q c d0 vid = (w0_eq, hc0, hd_z) in
+  ( (λ _. sh)
+  , (λ _ _ _. refl)
+  , subst (λ n. Weaves here own lv d n q c d0 vid) (sym z8) w0
+  , subst (λ u. MidState p u (iter_dot (8 * 0) q c vid).0) d_eq
+      (subst (MidState p d) (sym (ap (λ (y : Ppu × Cart × Video). y.0) (ap (λ n. iter_dot n q c vid) z8 ∙ iter_dot_zero q c vid))) hm)
+  , λ bad. absurd (omega (bad)) )
+mid-spr-slots here own ok p (suc k) i q c d0 vid hc hd0 answers hl e hm =
+  let hi : i < 8 = omega (e) in
+  let d = 8 * i + 257 in
+  let e_d0 : d ≡ 8 * i + 257 + 0 = omega in
+  let hm0 : MidState p (8 * i + 257 + 0) q = subst (λ u. MidState p u q) e_d0 hm in
+  let one = mid-spr-slot here own ok p i 0 q c d0 vid hc hd0 answers hl hi omega hm0 in
+  let hi_b = one.0 in
+  let r1 = iter_dot 8 q c vid in
+  let e1 = dot_levels own (line_level (tiles_high p) (λ _. hi_b)) d 8 d0 in
+  let w1 : Weaves here own (line_level (tiles_high p) (λ _. hi_b)) d 8 q c d0 vid =
+    subst (λ u. Weaves here own (line_level (tiles_high p) (λ _. hi_b)) u 8 q c d0 vid) (sym e_d0) one.2 in
+  let rest = mid-spr-slots here own ok p k (i + 1) r1.0 r1.1 e1 r1.2 w1.1 w1.2 answers hl (omega (e)) one.3 in
+  let sp : ℕ → Bool = λ m. cond (eqb m i) hi_b (rest.0 m) in
+  let sp_sh : tall p ≡ false → (m : ℕ) → m < 8 → sp m ≡ not (eqb (bit_and p.ctrl_out 8) 0) = λ hsh m hm8.
+    cond_holds (λ b. b ≡ not (eqb (bit_and p.ctrl_out 8) 0)) (eqb m i) hi_b (rest.0 m) (one.1 hsh) (rest.1 hsh m hm8) in
+  let eq_one : (u : ℕ) → d ≤ u → u < d + 8 → line_level (tiles_high p) (λ _. hi_b) u ≡ line_level (tiles_high p) sp u =
+    λ u a1 b1.
+      let idx : (u - 257) / 8 ≡ i = omega (a1, b1) in
+      let at_i : sp ((u - 257) / 8) ≡ hi_b = ap sp idx ∙ ap (λ b. cond b hi_b (rest.0 i)) (eqb_yes i i refl) in
+      λ l. leb 4 ((u - 1) % 8) && cond (leb 257 u && leb u 320) (sym at_i l) (tiles_high p) in
+  let eq_rest : (u : ℕ) → 8 * (i + 1) + 257 ≤ u → u < 8 * (i + 1) + 257 + 8 * k →
+      line_level (tiles_high p) rest.0 u ≡ line_level (tiles_high p) sp u =
+    λ u a1 _.
+      let ne_i : eqb ((u - 257) / 8) i ≡ false = eqb_no ((u - 257) / 8) i (λ bad. omega (bad, a1)) in
+      let at_u : sp ((u - 257) / 8) ≡ rest.0 ((u - 257) / 8) =
+        cond_off (eqb ((u - 257) / 8) i) hi_b (rest.0 ((u - 257) / 8)) ne_i in
+      λ l. leb 4 ((u - 1) % 8) && cond (leb 257 u && leb u 320) (sym at_u l) (tiles_high p) in
+  let w1_sp = weaves-ext here own (line_level (tiles_high p) (λ _. hi_b)) (line_level (tiles_high p) sp) d 8 q c d0 vid eq_one w1 in
+  let e1_eq : e1 ≡ dot_levels own (line_level (tiles_high p) sp) d 8 d0 = dot-levels-ext own _ _ 8 d d0 eq_one in
+  let e_next : 8 * (i + 1) + 257 ≡ d + 8 = omega in
+  let w2_sp : Weaves here own (line_level (tiles_high p) sp) (d + 8) (8 * k) r1.0 r1.1 (dot_levels own (line_level (tiles_high p) sp) d 8 d0) r1.2 =
+    subst (λ z. Weaves here own (line_level (tiles_high p) sp) (d + 8) (8 * k) r1.0 r1.1 z r1.2) e1_eq
+      (subst (λ u. Weaves here own (line_level (tiles_high p) sp) u (8 * k) r1.0 r1.1 e1 r1.2) e_next
+        (weaves-ext here own (line_level (tiles_high p) rest.0) (line_level (tiles_high p) sp) (8 * (i + 1) + 257) (8 * k) r1.0 r1.1 e1 r1.2 eq_rest rest.2)) in
+  let split : 8 + 8 * k ≡ 8 * suc k = omega in
+  let w_all = subst (λ n. Weaves here own (line_level (tiles_high p) sp) d n q c d0 vid) split
+    (weaves_on here own (line_level (tiles_high p) sp) d 8 (8 * k) q c d0 vid w1_sp w2_sp) in
+  let r_eq : iter_dot (8 * suc k) q c vid ≡ iter_dot (8 * k) r1.0 r1.1 r1.2 =
+    ap (λ n. iter_dot n q c vid) (sym split) ∙ iter_dot_add 8 (8 * k) q c vid in
+  let z8 : 8 * 0 ≡ 0 = omega in
+  let oam0 : (iter_dot (8 * suc k) q c vid).0.oam_addr ≡ 0 =
+    elim k as (λ m.
+      (iter_dot (8 * suc m) q c vid ≡ iter_dot (8 * m) r1.0 r1.1 r1.2) →
+      (0 < m → (iter_dot (8 * m) r1.0 r1.1 r1.2).0.oam_addr ≡ 0) →
+      (iter_dot (8 * suc m) q c vid).0.oam_addr ≡ 0) [
+      zero ↦ λ eq _. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) (eq ∙ ap (λ n. iter_dot n r1.0 r1.1 r1.2) z8 ∙ iter_dot_zero r1.0 r1.1 r1.2) ∙ one.4
+      | suc m ↦ λ eq hr. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) eq ∙ hr omega
+    ] r_eq rest.4 in
+  ( sp, sp_sh, w_all
+  , subst (MidState p 321) (sym (ap (λ (y : Ppu × Cart × Video). y.0) r_eq)) rest.3
+  , λ _. oam0 )
+
+-- All remaining sprite dots from any `257 ≤ d ≤ 320` to dot `321`.
+mid-spr-all :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (d : ℕ) (q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  257 ≤ d → d ≤ 320 → MidState p d q →
+  (sp : ℕ → Bool)
+  × (tall p ≡ false → (m : ℕ) → m < 8 → sp m ≡ not (eqb (bit_and p.ctrl_out 8) 0))
+  × Weaves here own (line_level (tiles_high p) sp) d (321 - d) q c d0 vid
+  × MidState p 321 (iter_dot (321 - d) q c vid).0
+  × ((iter_dot (321 - d) q c vid).0.oam_addr ≡ 0)
+mid-spr-all here own ok p d q c d0 vid hc hd0 answers hl h257 h320 hm =
+  let i = (d - 257) / 8 in
+  let j = (d - 257) % 8 in
+  let hi : i < 8 = omega (h257, h320) in
+  let hj : j < 8 = omega in
+  let place : d ≡ 8 * i + 257 + j = omega (h257) in
+  let one = mid-spr-slot here own ok p i j q c d0 vid hc hd0 answers hl hi hj (subst (λ u. MidState p u q) place hm) in
+  let hi_b = one.0 in
+  let n1 = 8 - j in
+  let k = 7 - i in
+  let r1 = iter_dot n1 q c vid in
+  let e1 = dot_levels own (line_level (tiles_high p) (λ _. hi_b)) d n1 d0 in
+  let w1 : Weaves here own (line_level (tiles_high p) (λ _. hi_b)) d n1 q c d0 vid =
+    subst (λ u. Weaves here own (line_level (tiles_high p) (λ _. hi_b)) u n1 q c d0 vid) (sym place) one.2 in
+  let rest = mid-spr-slots here own ok p k (i + 1) r1.0 r1.1 e1 r1.2 w1.1 w1.2 answers hl (omega (hi)) one.3 in
+  let sp : ℕ → Bool = λ m. cond (eqb m i) hi_b (rest.0 m) in
+  let sp_sh : tall p ≡ false → (m : ℕ) → m < 8 → sp m ≡ not (eqb (bit_and p.ctrl_out 8) 0) = λ hsh m hm8.
+    cond_holds (λ b. b ≡ not (eqb (bit_and p.ctrl_out 8) 0)) (eqb m i) hi_b (rest.0 m) (one.1 hsh) (rest.1 hsh m hm8) in
+  let eq_one : (u : ℕ) → d ≤ u → u < d + n1 → line_level (tiles_high p) (λ _. hi_b) u ≡ line_level (tiles_high p) sp u =
+    λ u a1 b1.
+      let idx : (u - 257) / 8 ≡ i = omega (place, hj, a1, b1) in
+      let at_i : sp ((u - 257) / 8) ≡ hi_b = ap sp idx ∙ ap (λ b. cond b hi_b (rest.0 i)) (eqb_yes i i refl) in
+      λ l. leb 4 ((u - 1) % 8) && cond (leb 257 u && leb u 320) (sym at_i l) (tiles_high p) in
+  let eq_rest : (u : ℕ) → 8 * (i + 1) + 257 ≤ u → u < 8 * (i + 1) + 257 + 8 * k →
+      line_level (tiles_high p) rest.0 u ≡ line_level (tiles_high p) sp u =
+    λ u a1 _.
+      let ne_i : eqb ((u - 257) / 8) i ≡ false = eqb_no ((u - 257) / 8) i (λ bad. omega (bad, a1)) in
+      let at_u : sp ((u - 257) / 8) ≡ rest.0 ((u - 257) / 8) =
+        cond_off (eqb ((u - 257) / 8) i) hi_b (rest.0 ((u - 257) / 8)) ne_i in
+      λ l. leb 4 ((u - 1) % 8) && cond (leb 257 u && leb u 320) (sym at_u l) (tiles_high p) in
+  let w1_sp = weaves-ext here own (line_level (tiles_high p) (λ _. hi_b)) (line_level (tiles_high p) sp) d n1 q c d0 vid eq_one w1 in
+  let e1_eq : e1 ≡ dot_levels own (line_level (tiles_high p) sp) d n1 d0 = dot-levels-ext own _ _ n1 d d0 eq_one in
+  let e_next : 8 * (i + 1) + 257 ≡ d + n1 = omega (place, hj) in
+  let w2_sp : Weaves here own (line_level (tiles_high p) sp) (d + n1) (8 * k) r1.0 r1.1 (dot_levels own (line_level (tiles_high p) sp) d n1 d0) r1.2 =
+    subst (λ z. Weaves here own (line_level (tiles_high p) sp) (d + n1) (8 * k) r1.0 r1.1 z r1.2) e1_eq
+      (subst (λ u. Weaves here own (line_level (tiles_high p) sp) u (8 * k) r1.0 r1.1 e1 r1.2) e_next
+        (weaves-ext here own (line_level (tiles_high p) rest.0) (line_level (tiles_high p) sp) (8 * (i + 1) + 257) (8 * k) r1.0 r1.1 e1 r1.2 eq_rest rest.2)) in
+  let split : n1 + 8 * k ≡ 321 - d = omega (place, hi, hj) in
+  let w_all = subst (λ n. Weaves here own (line_level (tiles_high p) sp) d n q c d0 vid) split
+    (weaves_on here own (line_level (tiles_high p) sp) d n1 (8 * k) q c d0 vid w1_sp w2_sp) in
+  let r_eq : iter_dot (321 - d) q c vid ≡ iter_dot (8 * k) r1.0 r1.1 r1.2 =
+    ap (λ n. iter_dot n q c vid) (sym split) ∙ iter_dot_add n1 (8 * k) q c vid in
+  let z8 : 8 * 0 ≡ 0 = omega in
+  let oam0 : (iter_dot (321 - d) q c vid).0.oam_addr ≡ 0 =
+    elim k as (λ m.
+      (iter_dot (321 - d) q c vid ≡ iter_dot (8 * m) r1.0 r1.1 r1.2) →
+      (0 < m → (iter_dot (8 * m) r1.0 r1.1 r1.2).0.oam_addr ≡ 0) →
+      (iter_dot (321 - d) q c vid).0.oam_addr ≡ 0) [
+      zero ↦ λ eq _. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) (eq ∙ ap (λ n. iter_dot n r1.0 r1.1 r1.2) z8 ∙ iter_dot_zero r1.0 r1.1 r1.2) ∙ one.4
+      | suc m ↦ λ eq hr. ap (λ (y : Ppu × Cart × Video). y.0.oam_addr) eq ∙ hr omega
+    ] r_eq rest.4 in
+  ( sp, sp_sh, w_all
+  , subst (MidState p 321) (sym (ap (λ (y : Ppu × Cart × Video). y.0) r_eq)) rest.3
+  , oam0 )
+
+-- ============================================================================
+-- Prefetch dots (321..=336) preserve `MidState` and `oam_addr ≡ 0`
+-- ============================================================================
+
+mid-ahead-step :
+  (here : Cart → Type 0) (p q : Ppu) (d : ℕ) (c : Cart) (vid : Video) →
+  here c → Answers here p.ciram → Fetches p →
+  321 ≤ d → d < 337 → MidState p d q → q.oam_addr ≡ 0 →
+  MidState p (suc d) (ppu_dot q c vid).0 × ((ppu_dot q c vid).0.oam_addr ≡ 0)
+mid-ahead-step here p q d c vid hc answers hl h321 h337 hm hoam =
+  let line = hm.0 in
+  let x = chip q q.dot q q q in
+  let start : q ≡ chip q d q q q = settled_is_chip q line.0 line.1 ∙ (λ i. chip q (line.2 i) q q q) in
+  let f = fetch_dot x d c in
+  let fb = fetch-dot-mid here p.ciram answers q d c hc line.6 line.0 line.1 hm.3 hm.4 hm.5 hm.6 hm.7 in
+  let e = sprite_dot peek_step x d in
+  let dot_eq : (ppu_dot q c vid).0 ≡ chip q (d + 1) e f.0 q =
+    ap (λ z. (ppu_dot z c vid).0) start
+    ∙ ap (λ (y : Ppu × Cart × Video). y.0) (ahead_dot q (fetches_in_line p q d line hl) d h321 h337 q q q c vid) in
+  let eb = take-row-mid p x (spr_show_secondary (raise x)) d hm.1 hm.8 hm.9 (hm.9 (bit_and q.spr.oam2_addr 31)) hm.11 in
+  let e_oam : e.oam_addr ≡ 0 =
+    cond_holds (λ z. z.oam_addr ≡ 0) (eqb (bit_and d 7) 2)
+      (spr_latch_row (spr_show_secondary (raise x)) x.spr.oam_read_latch (not (eqb x.spr.eval_copy_step 0)))
+      (spr_show_secondary (raise x)) hoam hoam in
+  let res : MidState p (suc d) (chip q (d + 1) e f.0 q) × ((chip q (d + 1) e f.0 q).oam_addr ≡ 0) =
+    ( ( in_line p q d line e f.0 q, hm.1, hm.2, fb.0, fb.1, fb.2, fb.3, fb.4
+      , eb.1, eb.2, eb.3, eb.4, hm.12, hm.13 )
+    , e_oam ) in
+  subst (λ z. MidState p (suc d) z × (z.oam_addr ≡ 0)) (sym dot_eq) res
+
+mid-ahead-iter :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (n x : ℕ) (p q : Ppu) (c : Cart) (vid : Video) →
+  here c → Answers here p.ciram → Fetches p →
+  321 ≤ x → x + n ≤ 337 → MidState p x q → q.oam_addr ≡ 0 →
+  MidState p (x + n) (iter_dot n q c vid).0 × ((iter_dot n q c vid).0.oam_addr ≡ 0)
+unfolding iter_dot
+mid-ahead-iter _ _ _ zero x p q _ _ _ _ _ _ _ hm hoam =
+  let e0 : x ≡ x + zero = omega in
+  (subst (λ k. MidState p k q) e0 hm, hoam)
+mid-ahead-iter here own ok (suc n) x p q c vid hc answers hl h321 h337 hm hoam =
+  let one = mid-ahead-step here p q x c vid hc answers hl h321 (omega (h337)) hm hoam in
+  let r1 = ppu_dot q c vid in
+  let step = bit_and x 7 in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step (chip q q.dot q q q) in
+  let start : q ≡ chip q x q q q = settled_is_chip q hm.0.0 hm.0.1 ∙ (λ i. chip q (hm.0.2 i) q q q) in
+  let c1_eq : r1.1 ≡ on_bus asks a (chip q q.dot q q q) c =
+    ap (λ z. (ppu_dot z c vid).1) start
+    ∙ ap (λ (y : Ppu × Cart × Video). y.1) (ahead_dot q (fetches_in_line p q x hm.0 hl) x h321 (omega (h337)) q q q c vid)
+    ∙ ap (λ (y : Ppu × Cart). y.1) (fetch_on_bus q q x c) in
+  let hc1 : here r1.1 = subst here (sym c1_eq) (bus_here here ok.0 asks a (chip q q.dot q q q) c hc) in
+  let rest = mid-ahead-iter here own ok n (suc x) p r1.0 r1.1 r1.2 hc1 answers hl (omega (h321)) (omega (h337)) one.0 one.1 in
+  let es : suc x + n ≡ x + suc n = omega in
+  (subst (λ k. MidState p k (iter_dot n r1.0 r1.1 r1.2).0) es rest.0, rest.1)
+
+-- ============================================================================
+-- End-of-line dots (337..=340 normal, 337..=339 short)
+-- ============================================================================
+
+abbrev asking-mid : ℕ → Ppu → Ppu
+asking-mid a f = record f {
+  addr_latch = bit_and a 255;
+  bg = record f.bg { addr_high = (a / 256) % 256 };
+}
+
+abbrev answering-mid : ℕ → ℕ → Bool → Ppu → Ppu
+answering-mid a byte keeps f = record f {
+  bus_data = byte;
+  bg = record f.bg { addr_high = (a / 256) % 256; latch_nt = cond keeps byte f.bg.latch_nt };
+}
+
+abbrev answered-mid : ℕ → ℕ → Bool → Ppu → Ppu
+answered-mid a byte keeps f = owned (pixel_own_address f) (answering-mid a byte keeps f)
+
+shown-raw-mid :
+  (p e f s : Ppu) (d : ℕ) (c : Cart) → eqb (bit_and d 1) 1 ≡ true →
+  let a = bit_and (nt_addr f.v) 16383 in
+  bg_unused_nt_fetch (chip p d e f s) d c ≡ (chip p d e (asking-mid a f) s, cart_ppu_addr c a)
+unfolding bg_unused_body bg_names_ale_body bg_ale_body
+shown-raw-mid p e f s d c h =
+  let x = chip p d e f s in
+  ap (λ (r : Ppu × Cart). (bus_only x r.0, r.1)) (cond_on (eqb (bit_and d 1) 1) _ _ h)
+
+read-raw-mid :
+  (p e f s : Ppu) (d : ℕ) (c : Cart) → eqb (bit_and d 1) 1 ≡ false →
+  let at = latched (nt_addr f.v) f in
+  bg_unused_nt_fetch (chip p d e f s) d c
+    ≡ (chip p d e (answering-mid at (cart_ppu_read_val c at p.ciram) (eqb d 338) f) s,
+       cart_ppu_read_state c (bit_and at 16383))
+unfolding bg_unused_body bg_read_body
+read-raw-mid p e f s d c h =
+  let x = chip p d e f s in
+  ap (λ (r : Ppu × Cart). (bus_only x r.0, r.1)) (cond_off (eqb (bit_and d 1) 1) _ _ h)
+
+end-part-mid :
+  (p e f s f1 : Ppu) (d : ℕ) (c c1 : Cart) → leb d 336 ≡ false → f.pixel.own ≡ f1.pixel.own →
+  bg_unused_nt_fetch (chip p d e f s) d c ≡ (chip p d e f1 s, c1) →
+  ppu_tick_prefetch (chip p d e f s) d c ≡ (chip p d (spr_show_secondary e) f1 s, c1)
+unfolding ppu_prefetch_body
+end-part-mid p e f s f1 d c c1 h own names =
+  let x = chip p d e f s in
+  let whole : (Ppu × Cart) → (Ppu × Cart) = λ y. (fetch_only x (spr_show_secondary y.0), y.1) in
+  ap whole (cond_off (leb d 336) _ _ h ∙ names)
+  ∙ (λ i. (chip p d (spr_show_secondary e) (record f1 { pixel = record f1.pixel { own = own i } }) s, c1))
+
+follows-338-mid :
+  (p e q f s : Ppu) (d : ℕ) (c : Cart) (pre : Bool) →
+  row_from q ≡ (p.scanline, p.ctrl_out) → 337 ≤ d → d < 339 →
+  what_follows e d c pre (chip p d q f s) ≡ (chip p d (take_row e q d) f s, c)
+follows-338-mid p e q f s d c pre hs h1 h2 =
+  let not257 : eqb d 257 ≡ false = eqb_no d 257 (λ e1. omega (e1, h1)) in
+  let late : (pre && leb 280 d && leb d 304) ≡ false =
+    (λ i. pre && leb 280 d && leb_no d 304 (omega (h1)) i) ∙ and_false (pre && leb 280 d) in
+  follows_units p e q f s d c pre hs h2
+  ∙ (λ i. (chip p d (take_row e q d) (record f { v = not_reloaded pre d p.t f.v not257 late i }) s, c))
+
+follows-339-mid :
+  (p e q f s : Ppu) (c : Cart) (pre : Bool) →
+  what_follows e 339 c pre (chip p 339 q f s) ≡ (chip p 339 (awaits_restart q) f s, c)
+unfolding ppu_sprite_latch_body
+follows-339-mid p e q f s c pre =
+  let x = chip p 339 q f s in
+  let rest : Ppu → (Ppu × Cart) = λ y.
+    ppu_open_bus (ppu_tick_sprite_latch y 339 e.spr.oam_read_latch (not (eqb e.spr.eval_copy_step 0))
+      e.oam_addr e.spr.oam2_addr) 339 c in
+  let late : (pre && leb 280 339 && leb 339 304) ≡ false = and_false (pre && leb 280 339) in
+  ap rest (reload_is x 339 pre refl refl refl)
+  ∙ (λ i. rest (record x { v = not_reloaded pre 339 p.t f.v refl late i }))
+  ∙ bus_still (chip p 339 (awaits_restart q) f s) 339 c refl
+
+follows-340-mid :
+  (p e q f s : Ppu) (c : Cart) (pre : Bool) → q.spr.counting_reset_pending ≡ true →
+  what_follows e 340 c pre (chip p 340 q f s) ≡ (chip p 340 (restarted q) f (restart_shots s), c)
+unfolding ppu_sprite_latch_body
+follows-340-mid p e q f s c pre waits =
+  let x = chip p 340 q f s in
+  let rest : Ppu → (Ppu × Cart) = λ y.
+    ppu_open_bus (ppu_tick_sprite_latch y 340 e.spr.oam_read_latch (not (eqb e.spr.eval_copy_step 0))
+      e.oam_addr e.spr.oam2_addr) 340 c in
+  let late : (pre && leb 280 340 && leb 340 304) ≡ false = and_false (pre && leb 280 340) in
+  let started : Ppu → (Ppu × Cart) = λ y.
+    let y1 = spr_restart_secondary y in
+    ppu_open_bus (spr_only x (record y1 { spr = record y1.spr { counting_reset_pending = false } })) 340 c in
+  ap rest (reload_is x 340 pre refl refl refl)
+  ∙ (λ i. rest (record x { v = not_reloaded pre 340 p.t f.v refl late i }))
+  ∙ (λ i. ppu_open_bus (spr_only x (cond (waits i) (spr_apply_counting_reset x) x)) 340 c)
+  ∙ ap started (counted-in-chip 8 0 p 340 q f s)
+  ∙ bus_still (chip p 340 (restarted q) f (restart_shots s)) 340 c refl
+
+end-dot-mid :
+  (p : Ppu) → Fetches p →
+  (e f s f1 q2 s2 : Ppu) (d : ℕ) (c c1 : Cart) (vid : Video) → 337 ≤ d → f.pixel.own ≡ f1.pixel.own →
+  bg_unused_nt_fetch (chip p d (raise e) f s) d c ≡ (chip p d (raise e) f1 s, c1) →
+  ((pre : Bool) →
+    what_follows e d c1 pre (chip p d (spr_show_secondary (raise e)) f1 s) ≡ (chip p d q2 f1 s2, c1)) →
+  ppu_dot (chip p d e f s) c vid ≡ moved_on (chip p d q2 (owned (pixel_own_address f) f1) s2) c1 vid
+unfolding ppu_visible_body ppu_pre_render_body
+end-dot-mid p hl e f s f1 q2 s2 d c c1 vid h own names follows =
+  let x = chip p d (raise e) f s in
+  let q = spr_show_secondary (raise e) in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e1. omega (e1, h)) in
+  let not256 : leb d 256 ≡ false = leb_no d 256 (omega (h)) in
+  let not320 : leb d 320 ≡ false = leb_no d 320 (omega (h)) in
+  let part = end-part-mid p (raise e) f s f1 d c c1 (leb_no d 336 (omega (h))) own names in
+  elim hl [
+    inl visible ↦
+      let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (line_only x y.0, y.1, y.2) in
+      visible_tick p e f s q f1 s q2 f1 s2 d c c1 vid vid visible
+        (ap whole
+          (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_off (leb d 320) _ _ not320
+           ∙ ap (λ (y : Ppu × Cart). (y.0, y.1, vid)) part))
+        (follows false)
+    | inr pre ↦
+      pre_render_tick p e f s q f1 s q2 f1 s2 d c c1 vid pre (omega (h))
+        (ap (only_fetched x)
+          (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_off (leb d 320) _ _ not320
+           ∙ part)
+         ∙ (λ i. (chip p d q (record f1 { pixel = record f1.pixel { own = own i } }) s, c1)))
+        (follows true)
+  ]
+
+-- Dot 337 (works for both normal and short lines).
+end-mid-337 :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Fetches p → MidState p 337 q → q.oam_addr ≡ 0 →
+  Weaves here own (line_level (tiles_high p) sp) 337 1 q c d0 vid
+  × MidState p 338 (ppu_dot q c vid).0 × ((ppu_dot q c vid).0.oam_addr ≡ 0)
+unfolding iter_dot woven_dot dot_levels
+end-mid-337 here own ok sp p q c d0 vid hc hd0 hl hm hoam =
+  let line = hm.0 in
+  let level = line_level (tiles_high p) sp in
+  let a = nt_addr q.v in
+  let a_on = bit_and a 16383 in
+  let ha : a_on < 16384 = omega (bit_and-le_right a 16383) in
+  let hlq = fetches_in_line p q 337 line hl in
+  let e1 = spr_show_secondary (raise q) in
+  let f1 = asked_at a_on q in
+  let start : q ≡ chip q 337 q q q = settled_is_chip q line.0 line.1 ∙ (λ k. chip q (line.2 k) q q q) in
+  let step_dot : (k : Cart) → ppu_dot q k vid ≡ (chip q 338 e1 f1 q, cart_ppu_addr k a_on, vid) = λ k.
+    ap (λ z. ppu_dot z k vid) start
+    ∙ end-dot-mid q hlq q q q (asking-mid a_on q) e1 q 337 k (cart_ppu_addr k a_on) vid omega refl
+        (shown-raw-mid q (raise q) q q 337 k refl)
+        (λ pre. follows-338-mid q q e1 (asking-mid a_on q) q 337 (cart_ppu_addr k a_on) pre (row_settled q line.0) omega omega)
+    ∙ within_line q e1 f1 q 337 (cart_ppu_addr k a_on) vid omega in
+  let d_step = own 337 d0 in
+  let hd_step : here d_step = ok.3 d0 337 hd0 in
+  let a12_eq : a12 a_on ≡ level 337 = ap a12 (fits_bus a (nt_addr_small q.v)) ∙ a12_name q.v in
+  let sees : cart_ppu_addr d_step a_on ≡ see (level 337) d_step =
+    ok.1 d_step a_on ha hd_step ∙ ap (λ b. see b d_step) a12_eq in
+  let one_c = step_dot c in
+  let one_d = step_dot d_step ∙ (λ k. (chip q 338 e1 f1 q, sees k, vid)) in
+  let w_eq : ppu_dot q (own (337 + 0) d0) vid ≡ ((ppu_dot q c vid).0, see (level 337) d_step, (ppu_dot q c vid).2) =
+    one_d ∙ (λ k. ((sym one_c k).0, see (level 337) d_step, (sym one_c k).2)) in
+  let hc1 : here (ppu_dot q c vid).1 =
+    subst here (ap (λ (y : Ppu × Cart × Video). y.1) (sym one_c)) (ok.0.0 c a_on ha hc) in
+  let hd1 : here (see (level 337) d_step) = see_stays here own ok (level 337) d_step hd_step in
+  let ms : MidState p 338 (chip q 338 e1 f1 q) =
+    ( in_line p q 337 line e1 f1 q, hm.1, hm.2, hm.3, hm.4
+    , omega (bit_and-le_right a_on 255), hm.6, hm.7, hm.8, hm.9, hm.9 (bit_and q.spr.oam2_addr 31), hm.11, hm.12, hm.13 ) in
+  let q_eq = ap (λ (y : Ppu × Cart × Video). y.0) (sym one_c) in
+  ( (w_eq, hc1, hd1), subst (MidState p 338) q_eq ms, subst (λ z. z.oam_addr ≡ 0) q_eq hoam )
+
+-- Dot 338 (works for both normal and short lines).
+end-mid-338 :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p → MidState p 338 q → q.oam_addr ≡ 0 →
+  Weaves here own (line_level (tiles_high p) sp) 338 1 q c d0 vid
+  × MidState p 339 (ppu_dot q c vid).0 × ((ppu_dot q c vid).0.oam_addr ≡ 0)
+unfolding iter_dot woven_dot dot_levels
+end-mid-338 here own ok sp p q c d0 vid hc hd0 answers hl hm hoam =
+  let line = hm.0 in
+  let level = line_level (tiles_high p) sp in
+  let a = nt_addr q.v in
+  let at = latched a q in
+  let hlq = fetches_in_line p q 338 line hl in
+  let shown = spr_show_secondary (raise q) in
+  let e2 = take_row q shown 338 in
+  let f2 : ℕ → Ppu = λ b. answered-mid at b true q in
+  let start : q ≡ chip q 338 q q q = settled_is_chip q line.0 line.1 ∙ (λ k. chip q (line.2 k) q q q) in
+  let step_dot : (k : Cart) → ppu_dot q k vid ≡ (chip q 339 e2 (f2 (cart_ppu_read_val k at q.ciram)) q, cart_ppu_read_state k (bit_and at 16383), vid) =
+    λ k.
+      let b = cart_ppu_read_val k at q.ciram in
+      let c1 = cart_ppu_read_state k (bit_and at 16383) in
+      let g = answering-mid at b true q in
+      ap (λ z. ppu_dot z k vid) start
+      ∙ end-dot-mid q hlq q q q g e2 q 338 k c1 vid omega refl
+          (read-raw-mid q (raise q) q q 338 k refl)
+          (λ pre. follows-338-mid q q shown g q 338 c1 pre (row_settled q line.0) omega omega)
+      ∙ within_line q e2 (f2 b) q 338 c1 vid omega in
+  let byte = cart_ppu_read_val c at q.ciram in
+  let hbyte : byte < 256 =
+    subst (λ l. cart_ppu_read_val c at l < 256) (sym line.6) (answers c at hc (latched_small a q.addr_latch hm.5)) in
+  let d_step = own 338 d0 in
+  let hd_step : here d_step = ok.3 d0 338 hd0 in
+  let same_b : cart_ppu_read_val d_step at q.ciram ≡ byte =
+    ok.0.2 d_step c at q.ciram (latched_small a q.addr_latch hm.5) hd_step hc in
+  let sees : cart_ppu_read_state d_step (bit_and at 16383) ≡ see (level 338) d_step =
+    ok.2 d_step (bit_and at 16383) (omega (bit_and-le_right at 16383)) hd_step
+    ∙ ap (λ b. see b d_step) (a12_latched a q.addr_latch hm.5 ∙ a12_name q.v) in
+  let one_c = step_dot c in
+  let one_d = step_dot d_step ∙ (λ k. (chip q 339 e2 (f2 (same_b k)) q, sees k, vid)) in
+  let w_eq : ppu_dot q (own (338 + 0) d0) vid ≡ ((ppu_dot q c vid).0, see (level 338) d_step, (ppu_dot q c vid).2) =
+    one_d ∙ (λ k. ((sym one_c k).0, see (level 338) d_step, (sym one_c k).2)) in
+  let hc1 : here (ppu_dot q c vid).1 =
+    subst here (ap (λ (y : Ppu × Cart × Video). y.1) (sym one_c)) (ok.0.1 c (bit_and at 16383) (omega (bit_and-le_right at 16383)) hc) in
+  let hd1 : here (see (level 338) d_step) = see_stays here own ok (level 338) d_step hd_step in
+  let eb = take-row-mid p q shown 338 hm.1 hm.8 hm.9 (hm.9 (bit_and q.spr.oam2_addr 31)) hm.11 in
+  let e_oam : e2.oam_addr ≡ 0 = hoam in
+  let ms : MidState p 339 (chip q 339 e2 (f2 byte) q) =
+    ( in_line p q 338 line e2 (f2 byte) q, hm.1, hm.2, hm.3, hm.4, hm.5, hbyte, hm.7, eb.1, eb.2, eb.3, eb.4, hm.12, hm.13 ) in
+  let q_eq = ap (λ (y : Ppu × Cart × Video). y.0) (sym one_c) in
+  ( (w_eq, hc1, hd1), subst (MidState p 339) q_eq ms, subst (λ z. z.oam_addr ≡ 0) q_eq e_oam )
+
+-- Dot 339 on a normal line (`skips_last p ≡ false`), setting `counting_reset_pending = true`.
+end-mid-339-normal :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Fetches p → skips_last p ≡ false → MidState p 339 q → q.oam_addr ≡ 0 →
+  Weaves here own (line_level (tiles_high p) sp) 339 1 q c d0 vid
+  × MidState p 340 (ppu_dot q c vid).0 × ((ppu_dot q c vid).0.oam_addr ≡ 0)
+  × ((ppu_dot q c vid).0.spr.counting_reset_pending ≡ true)
+unfolding iter_dot woven_dot dot_levels
+end-mid-339-normal here own ok sp p q c d0 vid hc hd0 hl hskip hm hoam =
+  let line = hm.0 in
+  let level = line_level (tiles_high p) sp in
+  let a = nt_addr q.v in
+  let a_on = bit_and a 16383 in
+  let ha : a_on < 16384 = omega (bit_and-le_right a 16383) in
+  let hlq = fetches_in_line p q 339 line hl in
+  let shown = spr_show_secondary (raise q) in
+  let e3 = awaits_restart shown in
+  let f3 = asked_at a_on q in
+  let x = chip q 339 e3 f3 q in
+  let adv = advance_in_line q.region x vid (skips-at-339 q e3 f3 q ∙ line.7 ∙ hskip) omega in
+  let start : q ≡ chip q 339 q q q = settled_is_chip q line.0 line.1 ∙ (λ k. chip q (line.2 k) q q q) in
+  let step_dot : (k : Cart) → ppu_dot q k vid ≡ (chip q 340 e3 f3 q, cart_ppu_addr k a_on, vid) = λ k.
+    let c1 = cart_ppu_addr k a_on in
+    let on_dot : moved_on x c1 vid ≡ (chip q 340 e3 f3 q, c1, vid) = λ i. (adv.0 i, c1, adv.1 i) in
+    ap (λ z. ppu_dot z k vid) start
+    ∙ end-dot-mid q hlq q q q (asking-mid a_on q) e3 q 339 k c1 vid omega refl
+        (shown-raw-mid q (raise q) q q 339 k refl)
+        (λ pre. follows-339-mid q q shown (asking-mid a_on q) q c1 pre)
+    ∙ on_dot in
+  let d_step = own 339 d0 in
+  let hd_step : here d_step = ok.3 d0 339 hd0 in
+  let a12_eq : a12 a_on ≡ level 339 = ap a12 (fits_bus a (nt_addr_small q.v)) ∙ a12_name q.v in
+  let sees : cart_ppu_addr d_step a_on ≡ see (level 339) d_step =
+    ok.1 d_step a_on ha hd_step ∙ ap (λ b. see b d_step) a12_eq in
+  let one_c = step_dot c in
+  let one_d = step_dot d_step ∙ (λ k. (chip q 340 e3 f3 q, sees k, vid)) in
+  let w_eq : ppu_dot q (own (339 + 0) d0) vid ≡ ((ppu_dot q c vid).0, see (level 339) d_step, (ppu_dot q c vid).2) =
+    one_d ∙ (λ k. ((sym one_c k).0, see (level 339) d_step, (sym one_c k).2)) in
+  let hc1 : here (ppu_dot q c vid).1 =
+    subst here (ap (λ (y : Ppu × Cart × Video). y.1) (sym one_c)) (ok.0.0 c a_on ha hc) in
+  let hd1 : here (see (level 339) d_step) = see_stays here own ok (level 339) d_step hd_step in
+  let ms : MidState p 340 (chip q 340 e3 f3 q) =
+    ( in_line p q 339 line e3 f3 q, hm.1, hm.2, hm.3, hm.4
+    , omega (bit_and-le_right a_on 255), hm.6, hm.7, hm.8, hm.9, hm.9 (bit_and q.spr.oam2_addr 31), hm.11, hm.12, hm.13 ) in
+  let q_eq = ap (λ (y : Ppu × Cart × Video). y.0) (sym one_c) in
+  ( (w_eq, hc1, hd1)
+  , subst (MidState p 340) q_eq ms
+  , subst (λ z. z.oam_addr ≡ 0) q_eq hoam
+  , subst (λ z. z.spr.counting_reset_pending ≡ true) q_eq refl )
+
+-- Dot 340 on a normal line (`skips_last p ≡ false`), producing `NormalEnd p`.
+end-mid-340 :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Fetches p →
+  MidState p 340 q → q.oam_addr ≡ 0 → q.spr.counting_reset_pending ≡ true →
+  Weaves here own (line_level (tiles_high p) sp) 340 1 q c d0 vid
+  × NormalEnd p (ppu_dot q c vid).0
+unfolding iter_dot woven_dot dot_levels
+end-mid-340 here own ok sp p q c d0 vid hc hd0 hl hm hoam hcr =
+  let line = hm.0 in
+  let level = line_level (tiles_high p) sp in
+  let a = nt_addr q.v in
+  let at = latched a q in
+  let hlq = fetches_in_line p q 340 line hl in
+  let shown = spr_show_secondary (raise q) in
+  let e = restarted shown in
+  let s = restart_shots q in
+  let t = region_timing q.region in
+  let last : ℕ → Ppu = λ b. chip q 340 e (answered-mid at b false q) s in
+  let start : q ≡ chip q 340 q q q = settled_is_chip q line.0 line.1 ∙ (λ k. chip q (line.2 k) q q q) in
+  let step_dot : (k : Cart) → ppu_dot q k vid ≡ moved_on (last (cart_ppu_read_val k at q.ciram)) (cart_ppu_read_state k (bit_and at 16383)) vid =
+    λ k.
+      let b = cart_ppu_read_val k at q.ciram in
+      let c1 = cart_ppu_read_state k (bit_and at 16383) in
+      let g = answering-mid at b false q in
+      ap (λ z. ppu_dot z k vid) start
+      ∙ end-dot-mid q hlq q q q g e s 340 k c1 vid omega refl
+          (read-raw-mid q (raise q) q q 340 k refl)
+          (λ pre. follows-340-mid q q shown g q c1 pre hcr) in
+  let byte = cart_ppu_read_val c at q.ciram in
+  let d_step = own 340 d0 in
+  let hd_step : here d_step = ok.3 d0 340 hd0 in
+  let same_b : cart_ppu_read_val d_step at q.ciram ≡ byte =
+    ok.0.2 d_step c at q.ciram (latched_small a q.addr_latch hm.5) hd_step hc in
+  let sees : cart_ppu_read_state d_step (bit_and at 16383) ≡ see (level 340) d_step =
+    ok.2 d_step (bit_and at 16383) (omega (bit_and-le_right at 16383)) hd_step
+    ∙ ap (λ b. see b d_step) (a12_latched a q.addr_latch hm.5 ∙ a12_name q.v) in
+  let one_c = step_dot c in
+  let one_d = step_dot d_step ∙ (λ k. moved_on (last (same_b k)) (sees k) vid) in
+  let w_eq : ppu_dot q (own (340 + 0) d0) vid ≡ ((ppu_dot q c vid).0, see (level 340) d_step, (ppu_dot q c vid).2) =
+    one_d ∙ (λ k. ((sym one_c k).0, see (level 340) d_step, (sym one_c k).2)) in
+  let hc1 : here (ppu_dot q c vid).1 =
+    subst here (ap (λ (y : Ppu × Cart × Video). y.1) (sym one_c)) (ok.0.1 c (bit_and at 16383) (omega (bit_and-le_right at 16383)) hc) in
+  let hd1 : here (see (level 340) d_step) = see_stays here own ok (level 340) d_step hd_step in
+  let slots_s : EightSlots s = (hm.13.0, hm.13.1, counting-reset-len 8 0 q ∙ hm.13.2, hm.13.3, hm.13.4) in
+  let lb = last byte in
+  let norm : NormalEnd p (advance_dot_ppu lb t) =
+    elim hl [
+      inl vis ↦
+        let hlq_lt : q.scanline < 240 = omega (line.3, vis) in
+        let nl = (q.scanline + 1) % 65536 in
+        let goes_on : leb t.lines_per_frame nl ≡ false = leb_no t.lines_per_frame nl (omega (hlq_lt, more-lines q.region)) in
+        let adv : advance_dot_ppu lb t ≡ record lb { dot = 0; scanline = nl } =
+          (advance_over_line q.region false lb vid refl goes_on).0 in
+        let sl_eq : nl ≡ next_scanline p =
+          omega (hlq_lt, line.3) ∙ sym (cond_on (ltb p.scanline 240) (p.scanline + 1) 0 (ltb_yes p.scanline 240 vis)) in
+        let r_fin = record lb { dot = 0; scanline = nl } in
+        let res : NormalEnd p r_fin =
+          ( ( chip_settled (record q { scanline = nl }) 0 e (answered-mid at byte false q) s, refl, refl, hoam, refl, refl, hm.8, hm.12 )
+          , sl_eq, refl, refl, hm.1, line.5, line.6, hm.3, hm.4, hm.6, slots_s ) in
+        subst (NormalEnd p) (sym adv) res
+      | inr pre_l ↦
+        let hlq_pr : q.scanline ≡ t.pre_render_line =
+          line.3 ∙ pre_l ∙ ap (λ r. (region_timing r).pre_render_line) (sym line.4) in
+        let ends : leb t.lines_per_frame ((q.scanline + 1) % 65536) ≡ true =
+          (λ k. leb t.lines_per_frame ((hlq_pr k + 1) % 65536)) ∙ pre-is-last q.region in
+        let adv : advance_dot_ppu lb t ≡ finish_frame_ppu lb =
+          (advance_over_line q.region true lb vid refl ends).0 in
+        let sl_eq : 0 ≡ next_scanline p =
+          sym (cond_off (ltb p.scanline 240) (p.scanline + 1) 0 (ltb_no p.scanline 240 (omega (pre_l, pre_is_late p.region)))) in
+        let r_fin = finish_frame_ppu lb in
+        let res : NormalEnd p r_fin =
+          ( ( chip_settled (finish_frame_ppu q) 0 e (answered-mid at byte false q) s, refl, refl, hoam, refl, refl, hm.8, hm.12 )
+          , sl_eq, refl, refl, hm.1, line.5, line.6, hm.3, hm.4, hm.6, slots_s ) in
+        subst (NormalEnd p) (sym adv) res
+    ] in
+  let q_eq : advance_dot_ppu lb t ≡ (ppu_dot q c vid).0 = ap (λ (y : Ppu × Cart × Video). y.0) (sym one_c) in
+  ( (w_eq, hc1, hd1), subst (NormalEnd p) q_eq norm )
+
+-- Dot 339 on a short odd NTSC pre-render line (`skips_last p ≡ true`), producing `ShortEnd p`.
+end-mid-339-short :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → p.scanline ≡ (region_timing p.region).pre_render_line → skips_last p ≡ true →
+  MidState p 339 q → q.oam_addr ≡ 0 →
+  Weaves here own (line_level (tiles_high p) sp) 339 1 q c d0 vid
+  × ShortEnd p (ppu_dot q c vid).0
+unfolding iter_dot woven_dot dot_levels
+end-mid-339-short here own ok sp p q c d0 vid hc hd0 pre hskip hm hoam =
+  let line = hm.0 in
+  let level = line_level (tiles_high p) sp in
+  let a = nt_addr q.v in
+  let a_on = bit_and a 16383 in
+  let ha : a_on < 16384 = omega (bit_and-le_right a 16383) in
+  let hlq : q.scanline ≡ (region_timing q.region).pre_render_line =
+    line.3 ∙ pre ∙ ap (λ r. (region_timing r).pre_render_line) (sym line.4) in
+  let shown = spr_show_secondary (raise q) in
+  let e3 = awaits_restart shown in
+  let f3 = asked_at a_on q in
+  let x = chip q 339 e3 f3 q in
+  let q_end = finish_frame_ppu x in
+  let v_end = finish_frame_video vid in
+  let adv = advance_skipping q.region x vid (skips-at-339 q e3 f3 q ∙ line.7 ∙ hskip) in
+  let start : q ≡ chip q 339 q q q = settled_is_chip q line.0 line.1 ∙ (λ k. chip q (line.2 k) q q q) in
+  let step_dot : (k : Cart) → ppu_dot q k vid ≡ (q_end, cart_ppu_addr k a_on, v_end) = λ k.
+    let c1 = cart_ppu_addr k a_on in
+    ap (λ z. ppu_dot z k vid) start
+    ∙ end-dot-mid q (inr hlq) q q q (asking-mid a_on q) e3 q 339 k c1 vid omega refl
+        (shown-raw-mid q (raise q) q q 339 k refl)
+        (λ pr. follows-339-mid q q shown (asking-mid a_on q) q c1 pr)
+    ∙ (λ i. (adv.0 i, c1, adv.1 i)) in
+  let d_step = own 339 d0 in
+  let hd_step : here d_step = ok.3 d0 339 hd0 in
+  let a12_eq : a12 a_on ≡ level 339 = ap a12 (fits_bus a (nt_addr_small q.v)) ∙ a12_name q.v in
+  let sees : cart_ppu_addr d_step a_on ≡ see (level 339) d_step =
+    ok.1 d_step a_on ha hd_step ∙ ap (λ b. see b d_step) a12_eq in
+  let one_c = step_dot c in
+  let one_d = step_dot d_step ∙ (λ k. (q_end, sees k, v_end)) in
+  let w_eq : ppu_dot q (own (339 + 0) d0) vid ≡ ((ppu_dot q c vid).0, see (level 339) d_step, (ppu_dot q c vid).2) =
+    one_d ∙ (λ k. ((sym one_c k).0, see (level 339) d_step, (sym one_c k).2)) in
+  let hc1 : here (ppu_dot q c vid).1 =
+    subst here (ap (λ (y : Ppu × Cart × Video). y.1) (sym one_c)) (ok.0.0 c a_on ha hc) in
+  let hd1 : here (see (level 339) d_step) = see_stays here own ok (level 339) d_step hd_step in
+  let se : ShortEnd p q_end =
+    ( chip_settled (finish_frame_ppu q) 0 e3 f3 q, refl, refl, refl, hoam, refl
+    , omega (bit_and-le_right a_on 255), hm.6, hm.8, hm.12, hm.13, hm.4, hm.3, hm.1, line.5, line.6 ) in
+  ( (w_eq, hc1, hd1)
+  , subst (ShortEnd p) (ap (λ (y : Ppu × Cart × Video). y.0) (sym one_c)) se )
+
+-- Dots `337 ≤ d ≤ 340` on a normal line (`skips_last p ≡ false`).
+weave-end-normal :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (d : ℕ) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p → skips_last p ≡ false →
+  337 ≤ d → d ≤ 340 → MidState p d q → q.oam_addr ≡ 0 →
+  (d ≡ 340 → q.spr.counting_reset_pending ≡ true) →
+  Weaves here own (line_level (tiles_high p) sp) d (341 - d) q c d0 vid
+  × NormalEnd p (iter_dot (341 - d) q c vid).0
+weave-end-normal here own ok sp d p q c d0 vid hc hd0 answers hl hskip h337 h340 hm hoam hcr =
+  let level = line_level (tiles_high p) sp in
+  let go_340 : (q0 : Ppu) (c0 d_ : Cart) (v0 : Video) → here c0 → here d_ → MidState p 340 q0 → q0.oam_addr ≡ 0 →
+      q0.spr.counting_reset_pending ≡ true →
+      Weaves here own level 340 1 q0 c0 d_ v0 × NormalEnd p (iter_dot 1 q0 c0 v0).0 =
+    λ q0 c0 d_ v0 hc0 hd_ hm0 ho0 hcr0.
+      let r = end-mid-340 here own ok sp p q0 c0 d_ v0 hc0 hd_ hl hm0 ho0 hcr0 in
+      let y1 = ppu_dot q0 c0 v0 in
+      let eq1 = iter_dot_suc 0 q0 c0 v0 ∙ iter_dot_zero y1.0 y1.1 y1.2 in
+      (r.0, subst (NormalEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) eq1)) r.1) in
+  let go_339 : (q9 : Ppu) (c9 d9 : Cart) (v9 : Video) → here c9 → here d9 → MidState p 339 q9 → q9.oam_addr ≡ 0 →
+      Weaves here own level 339 2 q9 c9 d9 v9 × NormalEnd p (iter_dot 2 q9 c9 v9).0 =
+    λ q9 c9 d9 v9 hc9 hd9 hm9 ho9.
+      let r9 = end-mid-339-normal here own ok sp p q9 c9 d9 v9 hc9 hd9 hl hskip hm9 ho9 in
+      let y1 = ppu_dot q9 c9 v9 in
+      let e1 = dot_levels own level 339 1 d9 in
+      let eq1 : iter_dot 1 q9 c9 v9 ≡ y1 = iter_dot_suc 0 q9 c9 v9 ∙ iter_dot_zero y1.0 y1.1 y1.2 in
+      let r0 = go_340 y1.0 y1.1 e1 y1.2 (subst (λ (y : Ppu × Cart × Video). here y.1) eq1 r9.0.1) r9.0.2 r9.1 r9.2 r9.3 in
+      let w_all = weaves_on here own level 339 1 1 q9 c9 d9 v9 r9.0
+        (subst (λ (y : Ppu × Cart × Video). Weaves here own level 340 1 y.0 y.1 e1 y.2) (sym eq1) r0.0) in
+      let eq2 : iter_dot 2 q9 c9 v9 ≡ iter_dot 1 y1.0 y1.1 y1.2 = iter_dot_suc 1 q9 c9 v9 in
+      (w_all, subst (NormalEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) eq2)) r0.1) in
+  let go_338 : (q8 : Ppu) (c8 d8 : Cart) (v8 : Video) → here c8 → here d8 → MidState p 338 q8 → q8.oam_addr ≡ 0 →
+      Weaves here own level 338 3 q8 c8 d8 v8 × NormalEnd p (iter_dot 3 q8 c8 v8).0 =
+    λ q8 c8 d8 v8 hc8 hd8 hm8 ho8.
+      let r8 = end-mid-338 here own ok sp p q8 c8 d8 v8 hc8 hd8 answers hl hm8 ho8 in
+      let y1 = ppu_dot q8 c8 v8 in
+      let e1 = dot_levels own level 338 1 d8 in
+      let eq1 : iter_dot 1 q8 c8 v8 ≡ y1 = iter_dot_suc 0 q8 c8 v8 ∙ iter_dot_zero y1.0 y1.1 y1.2 in
+      let r9 = go_339 y1.0 y1.1 e1 y1.2 (subst (λ (y : Ppu × Cart × Video). here y.1) eq1 r8.0.1) r8.0.2 r8.1 r8.2 in
+      let w_all = weaves_on here own level 338 1 2 q8 c8 d8 v8 r8.0
+        (subst (λ (y : Ppu × Cart × Video). Weaves here own level 339 2 y.0 y.1 e1 y.2) (sym eq1) r9.0) in
+      let eq3 : iter_dot 3 q8 c8 v8 ≡ iter_dot 2 y1.0 y1.1 y1.2 = iter_dot_suc 2 q8 c8 v8 in
+      (w_all, subst (NormalEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) eq3)) r9.1) in
+  elim (either (eqb d 337)) [
+    inl is37 ↦
+      let d37 : d ≡ 337 = (eqb-eq-true_iff d 337).0 is37 in
+      let r7 = end-mid-337 here own ok sp p q c d0 vid hc hd0 hl (subst (λ u. MidState p u q) d37 hm) hoam in
+      let y1 = ppu_dot q c vid in
+      let e1 = dot_levels own level 337 1 d0 in
+      let eq1 : iter_dot 1 q c vid ≡ y1 = iter_dot_suc 0 q c vid ∙ iter_dot_zero y1.0 y1.1 y1.2 in
+      let r8 = go_338 y1.0 y1.1 e1 y1.2 (subst (λ (y : Ppu × Cart × Video). here y.1) eq1 r7.0.1) r7.0.2 r7.1 r7.2 in
+      let w_all = weaves_on here own level 337 1 3 q c d0 vid r7.0
+        (subst (λ (y : Ppu × Cart × Video). Weaves here own level 338 3 y.0 y.1 e1 y.2) (sym eq1) r8.0) in
+      let eq4 : iter_dot 4 q c vid ≡ iter_dot 3 y1.0 y1.1 y1.2 = iter_dot_suc 3 q c vid in
+      subst (λ u. Weaves here own level u (341 - u) q c d0 vid × NormalEnd p (iter_dot (341 - u) q c vid).0) (sym d37)
+        (w_all, subst (NormalEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) eq4)) r8.1)
+    | inr ne37 ↦
+      elim (either (eqb d 338)) [
+        inl is38 ↦
+          let d38 : d ≡ 338 = (eqb-eq-true_iff d 338).0 is38 in
+          subst (λ u. Weaves here own level u (341 - u) q c d0 vid × NormalEnd p (iter_dot (341 - u) q c vid).0) (sym d38)
+            (go_338 q c d0 vid hc hd0 (subst (λ u. MidState p u q) d38 hm) hoam)
+        | inr ne38 ↦
+          elim (either (eqb d 339)) [
+            inl is39 ↦
+              let d39 : d ≡ 339 = (eqb-eq-true_iff d 339).0 is39 in
+              subst (λ u. Weaves here own level u (341 - u) q c d0 vid × NormalEnd p (iter_dot (341 - u) q c vid).0) (sym d39)
+                (go_339 q c d0 vid hc hd0 (subst (λ u. MidState p u q) d39 hm) hoam)
+            | inr ne39 ↦
+              let d40 : d ≡ 340 = omega (h337, h340, (eqb-eq-false_iff d 337).0 ne37, (eqb-eq-false_iff d 338).0 ne38, (eqb-eq-false_iff d 339).0 ne39) in
+              subst (λ u. Weaves here own level u (341 - u) q c d0 vid × NormalEnd p (iter_dot (341 - u) q c vid).0) (sym d40)
+                (go_340 q c d0 vid hc hd0 (subst (λ u. MidState p u q) d40 hm) hoam (hcr d40))
+          ]
+      ]
+  ]
+
+-- Dots `337 ≤ d < 340` on a short odd NTSC pre-render line (`skips_last p ≡ true`).
+weave-end-short :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (d : ℕ) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram →
+  p.scanline ≡ (region_timing p.region).pre_render_line → skips_last p ≡ true →
+  337 ≤ d → d < 340 → MidState p d q → q.oam_addr ≡ 0 →
+  Weaves here own (line_level (tiles_high p) sp) d (340 - d) q c d0 vid
+  × ShortEnd p (iter_dot (340 - d) q c vid).0
+weave-end-short here own ok sp d p q c d0 vid hc hd0 answers pre hskip h337 h340 hm hoam =
+  let level = line_level (tiles_high p) sp in
+  let go_339 : (q9 : Ppu) (c9 d9 : Cart) (v9 : Video) → here c9 → here d9 → MidState p 339 q9 → q9.oam_addr ≡ 0 →
+      Weaves here own level 339 1 q9 c9 d9 v9 × ShortEnd p (iter_dot 1 q9 c9 v9).0 =
+    λ q9 c9 d9 v9 hc9 hd9 hm9 ho9.
+      let r = end-mid-339-short here own ok sp p q9 c9 d9 v9 hc9 hd9 pre hskip hm9 ho9 in
+      let y1 = ppu_dot q9 c9 v9 in
+      let eq1 = iter_dot_suc 0 q9 c9 v9 ∙ iter_dot_zero y1.0 y1.1 y1.2 in
+      (r.0, subst (ShortEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) eq1)) r.1) in
+  let go_338 : (q8 : Ppu) (c8 d8 : Cart) (v8 : Video) → here c8 → here d8 → MidState p 338 q8 → q8.oam_addr ≡ 0 →
+      Weaves here own level 338 2 q8 c8 d8 v8 × ShortEnd p (iter_dot 2 q8 c8 v8).0 =
+    λ q8 c8 d8 v8 hc8 hd8 hm8 ho8.
+      let r8 = end-mid-338 here own ok sp p q8 c8 d8 v8 hc8 hd8 answers (inr pre) hm8 ho8 in
+      let y1 = ppu_dot q8 c8 v8 in
+      let e1 = dot_levels own level 338 1 d8 in
+      let eq1 : iter_dot 1 q8 c8 v8 ≡ y1 = iter_dot_suc 0 q8 c8 v8 ∙ iter_dot_zero y1.0 y1.1 y1.2 in
+      let r9 = go_339 y1.0 y1.1 e1 y1.2 (subst (λ (y : Ppu × Cart × Video). here y.1) eq1 r8.0.1) r8.0.2 r8.1 r8.2 in
+      let w_all = weaves_on here own level 338 1 1 q8 c8 d8 v8 r8.0
+        (subst (λ (y : Ppu × Cart × Video). Weaves here own level 339 1 y.0 y.1 e1 y.2) (sym eq1) r9.0) in
+      let eq2 : iter_dot 2 q8 c8 v8 ≡ iter_dot 1 y1.0 y1.1 y1.2 = iter_dot_suc 1 q8 c8 v8 in
+      (w_all, subst (ShortEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) eq2)) r9.1) in
+  elim (either (eqb d 337)) [
+    inl is37 ↦
+      let d37 : d ≡ 337 = (eqb-eq-true_iff d 337).0 is37 in
+      let r7 = end-mid-337 here own ok sp p q c d0 vid hc hd0 (inr pre) (subst (λ u. MidState p u q) d37 hm) hoam in
+      let y1 = ppu_dot q c vid in
+      let e1 = dot_levels own level 337 1 d0 in
+      let eq1 : iter_dot 1 q c vid ≡ y1 = iter_dot_suc 0 q c vid ∙ iter_dot_zero y1.0 y1.1 y1.2 in
+      let r8 = go_338 y1.0 y1.1 e1 y1.2 (subst (λ (y : Ppu × Cart × Video). here y.1) eq1 r7.0.1) r7.0.2 r7.1 r7.2 in
+      let w_all = weaves_on here own level 337 1 2 q c d0 vid r7.0
+        (subst (λ (y : Ppu × Cart × Video). Weaves here own level 338 2 y.0 y.1 e1 y.2) (sym eq1) r8.0) in
+      let eq3 : iter_dot 3 q c vid ≡ iter_dot 2 y1.0 y1.1 y1.2 = iter_dot_suc 2 q c vid in
+      subst (λ u. Weaves here own level u (340 - u) q c d0 vid × ShortEnd p (iter_dot (340 - u) q c vid).0) (sym d37)
+        (w_all, subst (ShortEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) eq3)) r8.1)
+    | inr ne37 ↦
+      elim (either (eqb d 338)) [
+        inl is38 ↦
+          let d38 : d ≡ 338 = (eqb-eq-true_iff d 338).0 is38 in
+          subst (λ u. Weaves here own level u (340 - u) q c d0 vid × ShortEnd p (iter_dot (340 - u) q c vid).0) (sym d38)
+            (go_338 q c d0 vid hc hd0 (subst (λ u. MidState p u q) d38 hm) hoam)
+        | inr ne38 ↦
+          let d39 : d ≡ 339 = omega (h337, h340, (eqb-eq-false_iff d 337).0 ne37, (eqb-eq-false_iff d 338).0 ne38) in
+          subst (λ u. Weaves here own level u (340 - u) q c d0 vid × ShortEnd p (iter_dot (340 - u) q c vid).0) (sym d39)
+            (go_339 q c d0 vid hc hd0 (subst (λ u. MidState p u q) d39 hm) hoam)
+      ]
+  ]
+
+-- Unified end-of-line (`337 ≤ d < end`, both normal and short).
+weave-end-any :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (d : ℕ) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  337 ≤ d → d < cond (skips_last p) 340 341 → MidState p d q → q.oam_addr ≡ 0 →
+  (d ≡ 340 → q.spr.counting_reset_pending ≡ true) →
+  let end = cond (skips_last p) 340 341 in
+  Weaves here own (line_level (tiles_high p) sp) d (end - d) q c d0 vid
+  × MidEnd p (iter_dot (end - d) q c vid).0
+weave-end-any here own ok sp d p q c d0 vid hc hd0 answers hl h337 hlt hm hoam hcr =
+  elim (either (skips_last p)) [
+    inl is_sh ↦
+      let pre : p.scanline ≡ (region_timing p.region).pre_render_line =
+        elim hl [ inl vis ↦ absurd (true≢false (sym is_sh ∙ in_picture p vis)) | inr pr ↦ pr ] in
+      let end_eq : cond (skips_last p) 340 341 ≡ 340 = ap (λ b. cond b 340 341) is_sh in
+      let r = weave-end-short here own ok sp d p q c d0 vid hc hd0 answers pre is_sh h337 (omega (hlt, end_eq)) hm hoam in
+      subst (λ e. Weaves here own (line_level (tiles_high p) sp) d (e - d) q c d0 vid × MidEnd p (iter_dot (e - d) q c vid).0)
+        (sym end_eq)
+        (r.0, ((λ bad. absurd (true≢false (sym is_sh ∙ bad))), (λ _. r.1)))
+    | inr not_sh ↦
+      let end_eq : cond (skips_last p) 340 341 ≡ 341 = ap (λ b. cond b 340 341) not_sh in
+      let r = weave-end-normal here own ok sp d p q c d0 vid hc hd0 answers hl not_sh h337 (omega (hlt, end_eq)) hm hoam hcr in
+      subst (λ e. Weaves here own (line_level (tiles_high p) sp) d (e - d) q c d0 vid × MidEnd p (iter_dot (e - d) q c vid).0)
+        (sym end_eq)
+        (r.0, ((λ _. r.1), (λ bad. absurd (true≢false (sym bad ∙ not_sh)))))
+  ]
+
+-- ============================================================================
+-- Composing all segments from `321`, `257`, or `2` to `end`
+-- ============================================================================
+
+mid-from-321 :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sp : ℕ → Bool) (d : ℕ) (p q : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → Fetches p →
+  321 ≤ d → d < cond (skips_last p) 340 341 → MidState p d q → q.oam_addr ≡ 0 →
+  (d ≡ 340 → q.spr.counting_reset_pending ≡ true) →
+  let end = cond (skips_last p) 340 341 in
+  Weaves here own (line_level (tiles_high p) sp) d (end - d) q c d0 vid
+  × MidEnd p (iter_dot (end - d) q c vid).0
+mid-from-321 here own ok sp d p q c d0 vid hc hd0 answers hl h321 hlt hm hoam hcr =
+  let end = cond (skips_last p) 340 341 in
+  let level = line_level (tiles_high p) sp in
+  let end_ge : 340 ≤ end = cond_holds (λ n. 340 ≤ n) (skips_last p) 340 341 omega omega in
+  elim (either (ltb d 337)) [
+    inl lt37_b ↦
+      let lt37 : d < 337 = (ltb-eq-true_iff d 337).0 lt37_b in
+      let n1 = 337 - d in
+      let n2 = end - 337 in
+      let split : n1 + n2 ≡ end - d = omega (lt37, end_ge) in
+      let at37 : d + n1 ≡ 337 = omega (lt37) in
+      let q_fetch : Fetching p d q =
+        (hm.0, (λ _. hm.5), (λ _ _. hm.6), (λ k. eqb_no d 1 (λ e. omega (e, h321)) k && q.spr.counting_reset_pending)) in
+      let w1 = ahead_fetches here own ok sp n1 d p q c d0 vid hc hd0 answers hl h321 (omega (lt37)) q_fetch in
+      let m1 = mid-ahead-iter here own ok n1 d p q c vid hc answers hl h321 (omega (lt37)) hm hoam in
+      let r1 = iter_dot n1 q c vid in
+      let e1 = dot_levels own level d n1 d0 in
+      let w2 = weave-end-any here own ok sp 337 p r1.0 r1.1 e1 r1.2 w1.0.1 w1.0.2 answers hl omega (omega (end_ge))
+        (subst (λ u. MidState p u r1.0) at37 m1.0) m1.1 (λ bad. absurd (omega (bad))) in
+      let w_all = subst (λ n. Weaves here own level d n q c d0 vid) split
+        (weaves_on here own level d n1 n2 q c d0 vid w1.0
+          (subst (λ u. Weaves here own level u n2 r1.0 r1.1 e1 r1.2) (sym at37) w2.0)) in
+      let r_eq : iter_dot (end - d) q c vid ≡ iter_dot n2 r1.0 r1.1 r1.2 =
+        ap (λ n. iter_dot n q c vid) (sym split) ∙ iter_dot_add n1 n2 q c vid in
+      ( w_all, subst (MidEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) r_eq)) w2.1 )
+    | inr ge37_b ↦
+      weave-end-any here own ok sp d p q c d0 vid hc hd0 answers hl ((ltb-eq-false_iff d 337).0 ge37_b) hlt hm hoam hcr
+  ]
+
+-- Unified main theorem: from any dot `2 ≤ p.dot < end` of a visible or pre-render scanline.
+pub rest_of_line_weaves :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (c d0 : Cart) (vid : Video) →
+  here c → here d0 → Answers here p.ciram → ByteList p.oam →
+  Fetches p → 2 ≤ p.dot → p.dot < cond (skips_last p) 340 341 →
+  (320 < p.dot → p.oam_addr ≡ 0) →
+  (p.dot ≡ 340 → p.spr.counting_reset_pending ≡ true) →
+  MidState p p.dot p →
+  let end = cond (skips_last p) 340 341 in
+  (sp : ℕ → Bool)
+  × (tall p ≡ false → (i : ℕ) → i < 8 → sp i ≡ not (eqb (bit_and p.ctrl_out 8) 0))
+  × Weaves here own (line_level (tiles_high p) sp) p.dot (end - p.dot) p c d0 vid
+  × MidEnd p (iter_dot (end - p.dot) p c vid).0
+rest_of_line_weaves here own ok p c d0 vid hc hd0 answers boam hl h2 hlt hoam hcr hm =
+  let d = p.dot in
+  let end = cond (skips_last p) 340 341 in
+  let end_ge : 340 ≤ end = cond_holds (λ n. 340 ≤ n) (skips_last p) 340 341 omega omega in
+  elim (either (leb d 256)) [
+    inl le256_b ↦
+      let le256 : d ≤ 256 = (leb-eq-true_iff d 256).0 le256_b in
+      let n1 = 257 - d in
+      let at257 : d + n1 ≡ 257 = omega (le256) in
+      let r1 = iter_dot n1 p c vid in
+      let m1 = mid-bg-iter here own ok n1 d p p c vid hc answers boam hl h2 (omega (le256)) hm in
+      let p_fetch : Fetching p d p =
+        (hm.0, (λ _. hm.5), (λ _ _. hm.6), (λ k. eqb_no d 1 (λ e. omega (e, h2)) k && p.spr.counting_reset_pending)) in
+      let w1_for : (sp : ℕ → Bool) → Weaves here own (line_level (tiles_high p) sp) d n1 p c d0 vid = λ sp.
+        elim hl [
+          inl vis ↦ (seen_fetches here own ok sp n1 d p c d0 vid hc hd0 answers vis (omega (h2)) (omega (le256)) p_fetch).0
+          | inr pre ↦ (unseen_fetches here own ok sp n1 d p c d0 vid hc hd0 answers pre h2 (omega (le256)) p_fetch).0
+        ] in
+      let w1_0 = w1_for (λ _. false) in
+      let e1_0 = dot_levels own (line_level (tiles_high p) (λ _. false)) d n1 d0 in
+      let spr = mid-spr-all here own ok p 257 r1.0 r1.1 e1_0 r1.2 w1_0.1 w1_0.2 answers hl omega omega
+        (subst (λ u. MidState p u r1.0) at257 m1) in
+      let sp = spr.0 in
+      let level = line_level (tiles_high p) sp in
+      let eq_bg : (u : ℕ) → d ≤ u → u < d + n1 → line_level (tiles_high p) (λ _. false) u ≡ level u =
+        λ u _ b1.
+          let lt257 : leb 257 u ≡ false = leb_no 257 u (omega (b1, at257)) in
+          (λ k. leb 4 ((u - 1) % 8) && cond (lt257 k && leb u 320) false (tiles_high p))
+          ∙ sym (λ k. leb 4 ((u - 1) % 8) && cond (lt257 k && leb u 320) (sp ((u - 257) / 8)) (tiles_high p)) in
+      let e1_eq : e1_0 ≡ dot_levels own level d n1 d0 = dot-levels-ext own _ _ n1 d d0 eq_bg in
+      let w1 = w1_for sp in
+      let e1 = dot_levels own level d n1 d0 in
+      let w2 : Weaves here own level 257 64 r1.0 r1.1 e1 r1.2 =
+        subst (λ z. Weaves here own level 257 64 r1.0 r1.1 z r1.2) e1_eq spr.2 in
+      let r2 = iter_dot 64 r1.0 r1.1 r1.2 in
+      let e2 = dot_levels own level 257 64 e1 in
+      let w3 = mid-from-321 here own ok sp 321 p r2.0 r2.1 e2 r2.2 w2.1 w2.2 answers hl omega (omega (end_ge))
+        spr.3 spr.4 (λ bad. absurd (omega (bad))) in
+      let e64 : 64 + (end - 321) ≡ end - 257 = omega (end_ge) in
+      let w23 : Weaves here own level 257 (end - 257) r1.0 r1.1 e1 r1.2 =
+        subst (λ n. Weaves here own level 257 n r1.0 r1.1 e1 r1.2) e64
+          (weaves_on here own level 257 64 (end - 321) r1.0 r1.1 e1 r1.2 w2 w3.0) in
+      let split : n1 + (end - 257) ≡ end - d = omega (le256, end_ge) in
+      let w_all = subst (λ n. Weaves here own level d n p c d0 vid) split
+        (weaves_on here own level d n1 (end - 257) p c d0 vid w1
+          (subst (λ u. Weaves here own level u (end - 257) r1.0 r1.1 e1 r1.2) (sym at257) w23)) in
+      let r_eq : iter_dot (end - d) p c vid ≡ iter_dot (end - 321) r2.0 r2.1 r2.2 =
+        ap (λ n. iter_dot n p c vid) (sym split)
+        ∙ iter_dot_add n1 (end - 257) p c vid
+        ∙ ap (λ n. iter_dot n r1.0 r1.1 r1.2) (sym e64)
+        ∙ iter_dot_add 64 (end - 321) r1.0 r1.1 r1.2 in
+      ( sp, spr.1, w_all, subst (MidEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) r_eq)) w3.1 )
+    | inr gt256_b ↦
+      let ge257 : 257 ≤ d = (leb-eq-false_iff d 256).0 gt256_b in
+      elim (either (leb d 320)) [
+        inl le320_b ↦
+          let le320 : d ≤ 320 = (leb-eq-true_iff d 320).0 le320_b in
+          let n1 = 321 - d in
+          let at321 : d + n1 ≡ 321 = omega (le320) in
+          let spr = mid-spr-all here own ok p d p c d0 vid hc hd0 answers hl ge257 le320 hm in
+          let sp = spr.0 in
+          let level = line_level (tiles_high p) sp in
+          let r1 = iter_dot n1 p c vid in
+          let e1 = dot_levels own level d n1 d0 in
+          let w2 = mid-from-321 here own ok sp 321 p r1.0 r1.1 e1 r1.2 spr.2.1 spr.2.2 answers hl omega (omega (end_ge))
+            spr.3 spr.4 (λ bad. absurd (omega (bad))) in
+          let split : n1 + (end - 321) ≡ end - d = omega (le320, end_ge) in
+          let w_all = subst (λ n. Weaves here own level d n p c d0 vid) split
+            (weaves_on here own level d n1 (end - 321) p c d0 vid spr.2
+              (subst (λ u. Weaves here own level u (end - 321) r1.0 r1.1 e1 r1.2) (sym at321) w2.0)) in
+          let r_eq : iter_dot (end - d) p c vid ≡ iter_dot (end - 321) r1.0 r1.1 r1.2 =
+            ap (λ n. iter_dot n p c vid) (sym split) ∙ iter_dot_add n1 (end - 321) p c vid in
+          ( sp, spr.1, w_all, subst (MidEnd p) (sym (ap (λ (y : Ppu × Cart × Video). y.0) r_eq)) w2.1 )
+        | inr gt320_b ↦
+          let gt320 : 320 < d = (leb-eq-false_iff d 320).0 gt320_b in
+          let sh : Bool = not (eqb (bit_and p.ctrl_out 8) 0) in
+          let w = mid-from-321 here own ok (λ _. sh) d p p c d0 vid hc hd0 answers hl (omega (gt320)) hlt hm (hoam gt320) hcr in
+          ( (λ _. sh), (λ _ _ _. refl), w.0, w.1 )
+      ]
+  ]
