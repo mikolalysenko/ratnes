@@ -18,13 +18,10 @@ import score
 import subjects
 
 KINDS = {0: "not run", 2: "wrong", 3: "wrong in time"}
-# What ratnes still gets wrong, by ROM and place of the clocks. A write to $2004 takes effect in dot 0 of the pre-render line, and the
-# next cycle of the DMA has put another byte on the PPU's bus by then (docs/semantics-ppu.md, "Known differences", issue #14).
-KNOWN = {("oam", 2): ["REGISTERS TO OAM/BEGIN 4: wrong", "REGISTERS TO OAM/BEGIN 7: wrong"]}
 
 
 class HardwareTests(unittest.TestCase):
-    """Every test in every ROM is right but for KNOWN, in all the states that a console can wake up in and that a test can tell."""
+    """Every test in every ROM is right, in all the states that a console can wake up in and that a test can tell."""
 
     def check(self, which, options=(), place=None):
         with tempfile.TemporaryDirectory() as folder:
@@ -36,7 +33,7 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(state, 2, "the ROM has not finished: %d of %d tests" % (sum(map(bool, found)), len(names)))
         self.assertEqual(len(found), len(names))
         wrong = ["%s: %s" % (n, KINDS[v]) for n, v in zip(names, found) if v != 1]
-        self.assertEqual(sorted(wrong), KNOWN.get((which, place), []), "%d of %d" % (len(wrong), len(names)))
+        self.assertEqual(sorted(wrong), [], "%d of %d" % (len(wrong), len(names)))
 
     def test_cpu_early_chips(self):
         for first in "01":

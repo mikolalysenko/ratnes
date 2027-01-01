@@ -5,6 +5,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.ppu.specs.Choice use cond_holds
+from Rattle.ppu.specs.Timing use region_timing
 from Rattle.ppu.types use Ppu
 from RattleGenerated.Prelude use
     Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌||◌
@@ -55,21 +56,37 @@ reg_refresh_latch ppu value mask =
   let latched = bit_or (bit_and ppu.io_latch (255 - bit_and mask 255)) (bit_and value mask) in
   refresh_age_steps 8 0 mask (record ppu { io_latch = latched })
 
--- The latch at the end of a dot that began while it still followed the data pins (matches
--- `registers::follow`). `latch_follows` says what the PPU drives there: 1 what OAM shows, 4 the buffer of
--- `$2007`, and 2 or 3 the sprites' two flags. In the last case a hit that came in that dot is too late.
+-- The byte that OAM shows in the dot that is about to end, while rendering is on: the sprite unit's, and in dot 0
+-- of the line after the picture the one at OAMADDR, whose attribute bytes have no bits 2-4 (matches
+-- `registers::oam_shows`).
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub oam_shows : Ppu → ℕ
+oam_shows ppu =
+  let b = get_or ppu.oam ppu.oam_addr 0 in
+  cond (eqb ppu.scanline (region_timing ppu.region).post_render_line)
+    (cond (eqb (bit_and ppu.oam_addr 3) 2) (bit_and b 227) b)
+    ppu.spr.oam_read_latch
+
+-- The latch at the end of a dot that began while it still followed the data pins. `latch_follows` says what
+-- the PPU drives there: 1 what OAM shows (`oam`), 4 the buffer of `$2007`, and 2 or 3 the sprites' two
+-- flags. In the last case a hit that came in that dot is too late.
 -- https://www.nesdev.org/wiki/PPU_registers#Ports
-abbrev pub reg_follow : Ppu → Ppu
-reg_follow ppu =
+abbrev pub reg_follow_at : (oam : ℕ) → Ppu → Ppu
+reg_follow_at oam ppu =
   let what = ppu.latch_follows in
   let p1 = record ppu { latch_follows = 0 } in
   let hit = cond ppu.sprite0_hit (cond (eqb what 3) (bit_and ppu.io_latch 64) 64) 0 in
   let over = cond ppu.sprite_overflow 32 0 in
   cond (eqb what 1)
-    (reg_refresh_latch p1 ppu.spr.oam_read_latch 255)
+    (reg_refresh_latch p1 oam 255)
     (cond (eqb what 4)
       (reg_refresh_latch p1 ppu.read_buffer 255)
       (reg_refresh_latch p1 (bit_or hit over) 96))
+
+-- The same with the byte that OAM shows now (matches `registers::follow`).
+-- https://www.nesdev.org/wiki/PPU_registers#Ports
+abbrev pub reg_follow : Ppu → Ppu
+reg_follow ppu = reg_follow_at (oam_shows ppu) ppu
 
 -- ---- What `reg_follow` changes, and what it looks at ----
 
@@ -84,26 +101,25 @@ flags-of what latch hit over =
   bit_or (cond hit (cond (eqb what 3) (bit_and latch 64) 64) 0) (cond over 32 0)
 
 -- It changes the latch only.
-follow-changes : (q : Ppu) → reg_follow q ≡ with-latch q (latch-of (reg_follow q))
-follow-changes q =
+follow-changes : (shown : ℕ) (q : Ppu) → reg_follow_at shown q ≡ with-latch q (latch-of (reg_follow_at shown q))
+follow-changes shown q =
   let good : Ppu → Type 0 = λ u. u ≡ with-latch q (latch-of u) in
   let p1 : Ppu = record q { latch_follows = 0 } in
-  let oam : Ppu = reg_refresh_latch p1 q.spr.oam_read_latch 255 in
+  let oam : Ppu = reg_refresh_latch p1 shown 255 in
   let buffer : Ppu = reg_refresh_latch p1 q.read_buffer 255 in
   let flags : Ppu = reg_refresh_latch p1 (flags-of q.latch_follows q.io_latch q.sprite0_hit q.sprite_overflow) 96 in
   cond_holds good (eqb q.latch_follows 1) oam (cond (eqb q.latch_follows 4) buffer flags) refl
     (cond_holds good (eqb q.latch_follows 4) buffer flags refl refl)
 
 -- `ppu` with other values in the fields that it looks at.
-abbrev showing : Ppu → ℕ → ℕ → List ℕ → Bool → Bool → ℕ → ℕ → Ppu
-showing ppu what latch age hit over buffer oam = record ppu {
+abbrev showing : Ppu → ℕ → ℕ → List ℕ → Bool → Bool → ℕ → Ppu
+showing ppu what latch age hit over buffer = record ppu {
   latch_follows = what;
   io_latch = latch;
   latch_age = age;
   sprite0_hit = hit;
   sprite_overflow = over;
   read_buffer = buffer;
-  spr = record ppu.spr { oam_read_latch = oam };
 }
 
 alike : {A C : Type 0} (b : Bool) (f : A → C) (x y u v : A) →
@@ -113,12 +129,12 @@ alike false _ _ _ _ _ _ there = there
 
 follow-looks :
   (p q : Ppu) (what latch : ℕ) (age : List ℕ) (hit over : Bool) (buffer oam : ℕ) →
-  latch-of (reg_follow (showing q what latch age hit over buffer oam))
-    ≡ latch-of (reg_follow (showing p what latch age hit over buffer oam))
+  latch-of (reg_follow_at oam (showing q what latch age hit over buffer))
+    ≡ latch-of (reg_follow_at oam (showing p what latch age hit over buffer))
 follow-looks p q what latch age hit over buffer oam =
   let flags = flags-of what latch hit over in
-  let p1 : Ppu = record (showing p what latch age hit over buffer oam) { latch_follows = 0 } in
-  let q1 : Ppu = record (showing q what latch age hit over buffer oam) { latch_follows = 0 } in
+  let p1 : Ppu = record (showing p what latch age hit over buffer) { latch_follows = 0 } in
+  let q1 : Ppu = record (showing q what latch age hit over buffer) { latch_follows = 0 } in
   alike (eqb what 1) latch-of
     (reg_refresh_latch q1 oam 255)
     (cond (eqb what 4) (reg_refresh_latch q1 buffer 255) (reg_refresh_latch q1 flags 96))
@@ -130,23 +146,23 @@ follow-looks p q what latch age hit over buffer oam =
       (reg_refresh_latch p1 buffer 255) (reg_refresh_latch p1 flags 96)
       refl refl)
 
--- So two machines whose data pins show the same get the same latch.
+-- So two machines whose data pins show the same get the same latch. `oam` is the byte that OAM shows in `q`.
 pub follow_is :
-  (p q : Ppu) →
+  (oam : ℕ) (p q : Ppu) →
   q.latch_follows ≡ p.latch_follows → q.io_latch ≡ p.io_latch → q.latch_age ≡ p.latch_age →
   q.sprite0_hit ≡ p.sprite0_hit → q.sprite_overflow ≡ p.sprite_overflow →
-  q.read_buffer ≡ p.read_buffer → q.spr.oam_read_latch ≡ p.spr.oam_read_latch →
+  q.read_buffer ≡ p.read_buffer → oam_shows q ≡ oam →
   reg_follow q ≡ record q {
     latch_follows = 0;
-    io_latch = (reg_follow p).io_latch;
-    latch_age = (reg_follow p).latch_age;
+    io_latch = (reg_follow_at oam p).io_latch;
+    latch_age = (reg_follow_at oam p).latch_age;
   }
-follow_is p q what latch age hit over buffer oam =
+follow_is oam p q what latch age hit over buffer shown =
   let moved : latch-of (reg_follow q)
-      ≡ latch-of (reg_follow (showing q p.latch_follows p.io_latch p.latch_age p.sprite0_hit
-          p.sprite_overflow p.read_buffer p.spr.oam_read_latch)) =
-    λ i. latch-of (reg_follow (showing q (what i) (latch i) (age i) (hit i) (over i) (buffer i) (oam i))) in
-  let same : latch-of (reg_follow q) ≡ latch-of (reg_follow p) =
+      ≡ latch-of (reg_follow_at oam (showing q p.latch_follows p.io_latch p.latch_age p.sprite0_hit
+          p.sprite_overflow p.read_buffer)) =
+    λ i. latch-of (reg_follow_at (shown i) (showing q (what i) (latch i) (age i) (hit i) (over i) (buffer i))) in
+  let same : latch-of (reg_follow q) ≡ latch-of (reg_follow_at oam p) =
     moved ∙ follow-looks p q p.latch_follows p.io_latch p.latch_age p.sprite0_hit p.sprite_overflow
-      p.read_buffer p.spr.oam_read_latch in
-  follow-changes q ∙ ap (with-latch q) same
+      p.read_buffer oam in
+  follow-changes (oam_shows q) q ∙ ap (with-latch q) same

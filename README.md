@@ -126,9 +126,9 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
       <a href="runs/punchout-926.rnm"><code>runs/punchout-926.rnm</code></a>
     </td>
     <td align="center" width="25%">
-      <a href="runs/README.md#7-castlevania-iii-draculas-curse"><img src="runs/media/castlevania3-15889.gif" alt="Castlevania III, from the Clock Tower to the staff credits in 15,889 frames" width="210"></a><br>
-      <b>Castlevania III</b> — <code>15,889</code>f (<code>4:24.381</code>)<br>
-      <a href="runs/castlevania3-15889.rnm"><code>runs/castlevania3-15889.rnm</code></a>
+      <a href="runs/README.md#7-castlevania-iii-draculas-curse"><img src="runs/media/castlevania3-13758.gif" alt="Castlevania III, from the Clock Tower to the staff credits in 13,758 frames" width="210"></a><br>
+      <b>Castlevania III</b> — <code>13,758</code>f (<code>3:48.923</code>)<br>
+      <a href="runs/castlevania3-13758.rnm"><code>runs/castlevania3-13758.rnm</code></a>
     </td>
   </tr>
 </table>
@@ -141,7 +141,7 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
 | **Contra** | [`runs/contra-4598.rnm`](runs/contra-4598.rnm) | `1:16.51` (`4,598f`) | `ratnes`, `tools/clocked`, Mesen 2.1.1 | 2-player Stage 1 warp; requires `dot-offset 0`, `get-first 0` (set in `.rnm`; use `--frames 10500` for credits) |
 | **Karnov** | [`runs/karnov-1485.rnm`](runs/karnov-1485.rnm) | `0:24.709` (`1,485f`) | `ratnes`, Mesen 2.1.1 | Stage select to stage 3, then a jump to the real ending. Works in 20 of 24 power-on phases. [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
 | **Mike Tyson's Punch-Out!!** | [`runs/punchout-926.rnm`](runs/punchout-926.rnm) | `0:15.408` (`926f`) | `ratnes`, Mesen 2.1.1, all 24 power-on phases | Staff credits by their password, [proved](games/punchout/README.md) to be the fastest for any input |
-| **Castlevania III** | [`runs/castlevania3-15889.rnm`](runs/castlevania3-15889.rnm) | `4:24.381` (`15,889f`) | `ratnes` | Clock Tower to the staff credits, by throwing a weapon that doesn't exist. Works in 4 of 24 power-on phases. [Still being shortened](games/castlevania3/README.md), no lower bound so far |
+| **Castlevania III** | [`runs/castlevania3-13758.rnm`](runs/castlevania3-13758.rnm) | `3:48.923` (`13,758f`) | `ratnes` | Clock Tower to the staff credits, by throwing a weapon that doesn't exist. Works in 1 of 24 power-on phases; [a run of 15,889 frames](runs/castlevania3-15889.rnm) works in 4. [Still being shortened](games/castlevania3/README.md), no lower bound so far |
 
 See **[runs/README.md](runs/README.md)** for contact sheets, ROM hashes, caveats, and exact replay commands.
 
@@ -167,9 +167,9 @@ A recorded movie only proves an **upper bound** (a time is achievable). Proving 
 1. **Theorem `R1` (proved once):** reduces the full NTSC console (`Nes::cycle`) to a smaller lifted machine that keeps only what game logic can observe across frames, spanning power-on clock/PPU/APU choices and all 65,536 initial controller shift-register pairs (`R1Shifted`).
 2. **Theorem `R3` (`liftcheck`):** a small proved verifier that checks lower-bound certificates and rely-guarantee contract books against the lifted machine.
 
-![Super Mario Bros. from Start, 2,251 frames proved and 3,389 replayed by Elián, with a gap of 1,138 frames](docs/media/smb-lower-bound.svg)
+![Super Mario Bros. from Start, 2,275 frames proved and 3,389 replayed by Elián, with a gap of 1,114 frames](docs/media/smb-lower-bound.svg)
 
-- **Proved lower bound (whole game):** **[2,251 frames from Start](docs/optimality.md#the-2251-frame-check)**, for any input on both controllers and all 65,536 initial shift-register pairs. It counts up to the frame in which the game enters its final mode in world 8, on a console that starts with cleared memory and is never reset ([the exact statement](docs/optimality.md#the-statement)). The first 152 frames come from enumeration, the other 2,099 from 106 books of contracts that cover all of World 1-1, the way from its flagpole into World 1-2 and the first eight sections there. That leaves **1,138 frames** to Elián’s 3,389-frame finish. All proof files are in the [release](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2251), so anyone with a copy of the game can repeat the check.
+- **Proved lower bound (whole game):** **[2,275 frames from Start](docs/optimality.md#the-2275-frame-check)**, for any input on both controllers and all 65,536 initial shift-register pairs. It counts up to the frame in which the game enters its final mode in world 8, on a console that starts with cleared memory and is never reset ([the exact statement](docs/optimality.md#the-statement)). The first 152 frames come from enumeration, the other 2,123 from 107 books of contracts that cover all of World 1-1, the way from its flagpole into World 1-2 and the first nine sections there. That leaves **1,114 frames** to Elián’s 3,389-frame finish. All proof files are in the [release](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2275), so anyone with a copy of the game can repeat the check.
 - **No shortcut out of World 1-1 can beat the fastest known finish:** as long as the game hasn’t counted 1-1 as finished, its ending can’t come before frame [5,839](docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames), whatever is pressed ([files](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839)). This is a statement about World 1-1, not a bound for the whole game. It was checked on a copy of the game in which 1-1 can’t be finished; a short argument carries it over to the real one.
 - **Replay-verified upper bounds:** **`3,389` frames** (`0:56.390`) for any finish (Elián’s World 1-2 replay), and **`17,826` frames** (`0:04:56.611`) for Bowser’s axe in World 8-4 ([HappyLee’s TASVideos #1715](https://tasvideos.org/1715M), matching Mesen across all 36.6M RAM bytes).
 - **Local exact bound on the console:** `≥ 6` frames to move 1 px right from frame 195 of World 1-1 over 8 pad-1 moves (`15,902` states checked exhaustively via `crates/exact`, with no CPU premise).
@@ -244,14 +244,14 @@ Other emulators (Mesen, Nestopia, FCEUmm, QuickNES) are used only as differentia
 | **[`nes-test-roms`](https://github.com/christopherpow/nes-test-roms)** | **199 / 201** judged + **5 / 5** audio | `112` using blargg’s protocol · `72` onscreen · `15` picture · `5` audio ([one unreadable, 83 unjudged](docs/test-roms.md#overall-summary)) |
 | **[External hardware suites](docs/test-roms.md#test-programs-of-many-authors)** | **111 / 111** judged | Expansion audio, submappers, VRC2/4/6/7, MMC1A, MMC3B, MMC5, N163, `INC $2007` across 4 clock phases |
 | **Netlist clock-edge suite** | **201 / 201** × 4 phases | Switch-level 2A03/2C02 register & OAM timing ([test_clock_edges.py](tests/test_clock_edges.py), [test_ppu_eval_stop.py](tests/test_ppu_eval_stop.py)) |
-| **[Our own test ROMs](docs/test-roms.md#test-roms-from-the-chips-themselves)** | **4,493 / 4,495** × 4 phases | Five ROMs whose expected bytes come from simulated 2A03/2C02 chips across CPU, PPU, OAM, bus, and CHR-ROM; the `2` misses are [known](docs/semantics-ppu.md#known-differences) and occur in one phase ([test_hwtests.py](tests/test_hwtests.py), [other emulators](docs/test-roms.md#other-emulators)) |
+| **[Our own test ROMs](docs/test-roms.md#test-roms-from-the-chips-themselves)** | **4,628 / 4,628** × 4 phases | Five ROMs whose expected bytes come from simulated 2A03/2C02 chips across CPU, PPU, OAM, bus, and CHR-ROM ([test_hwtests.py](tests/test_hwtests.py), [other emulators](docs/test-roms.md#other-emulators)) |
 | **[`holy-mapperel`](https://github.com/pinobatch/holy-mapperel) + [`saxtest`](https://github.com/HeeminTV/Famicom-Tests) + [`full_nes_palette`](https://forums.nesdev.org/viewtopic.php?t=1209)** | **40 / 40** + **1 / 1** + **1 / 1** | Plus `6` [RAMBO-1 ROMs](https://github.com/teaguecl/nes_tengen_rambo1_research). `49` board modules cover `607` mappers (`472` documented, `135` experimental; [docs/boards.md](docs/boards.md)) |
 
 All `2,182` commercial images of our library, across 132 mappers, run without a crash. For the `2,168` that Mesen can play we compared both emulators' pictures over 30 seconds: **`2,117`** games show the same (`206` of them once ratnes does three things as Mesen does, `42` from another state at power-on), `12` have at most two colours in either, and `39` differ. [Each of those is listed with its cause, or as open](docs/compare-sweep.md#012-the-whole-library-in-pictures-2026-12-31).
 
 ### Known limits
 
-- **Sub-dot edges ([#14](https://github.com/mikolalysenko/ratnes/issues/14)):** `44` bytes still differ from the netlists across the 22 stress suites ([details](docs/semantics-ppu.md#known-differences)), plus `2` of the `4,495` tests in our own ROMs (a write to `$2004` followed immediately by another access at the start of the pre-render line); APU and cartridge half-cycle edges are still being closed.
+- **Sub-dot edges ([#14](https://github.com/mikolalysenko/ratnes/issues/14)):** `44` bytes still differ from the netlists across the 22 stress suites ([details](docs/semantics-ppu.md#known-differences)); APU and cartridge half-cycle edges are still being closed.
 - **PAL, Dendy & analog:** PAL/Dendy sub-dot edges lack a published transistor netlist and stay marked `UNPINNED` ([docs/pinning.md](docs/pinning.md)); analog effects beyond optional `--ntsc` composite decoding and expansion audio mixing sit outside the digital core.
 - **Breadth:** `135` of `607` mappers are experimental; FDS and Vs. System are covered by synthetic tests (no Vs. dual-CPU yet); peripherals beyond standard pads, four-player adapters, the Zapper light gun, Arkanoid Vaus, and the Vs. control panel are not modelled.
 
@@ -273,6 +273,6 @@ Code is licensed under the [MIT License](LICENSE). Contributions are welcome —
 
 ---
 
-*Note on formal verification: every function across all eleven machine crates (`5,724` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `443,357` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
+*Note on formal verification: every function across all eleven machine crates (`5,752` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `447,695` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
 
 *The logo was drawn by an image model. Nintendo and NES are trademarks of Nintendo, which has nothing to do with this project.*

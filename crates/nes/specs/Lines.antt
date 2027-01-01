@@ -19,8 +19,9 @@ from Rattle.cpu.types use Cpu, Lines, Pins
 from Rattle.nes.specs.Clock use cpu_div, flags_follow, is_dendy, timing_spec
 from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_spec, runs_on
 from Rattle.nes.specs.Dma use
-    dma_end_late, dma_finish_dmc_read, dma_finish_oam_read, dma_note_store, dma_record_bus, dma_reset, dma_step
-from Rattle.nes.specs.MemoryMap use core_of, ppu_moment, stored_by
+    dma_end_late, dma_finish_dmc_read, dma_finish_oam_read, dma_note_place, dma_note_store, dma_record_bus,
+    dma_reset, dma_step
+from Rattle.nes.specs.MemoryMap use core_of, entered_by, ppu_moment, stored_by
 from Rattle.nes.specs.NesCycle use
     CpuClockOf, CpuPinsOf, RunFrameExec, irq_seen, is_cpu_owner, nes_cycle_body, nes_cycle_post, opt_is_some,
     perform_bus_access_spec, read_cpu_spec, read_dma_bus_spec, run_ppu_spec, sample_ppu, take_pins,
@@ -29,7 +30,7 @@ from Rattle.nes.specs.Ports use ports_end, ports_finish_bus, ports_tick
 from Rattle.nes.types use
     Input, Nes, Output, Wires, dma-BusOwner as BusOwner, ports-Ports as Ports
 from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_nmi, ppu_reset
-from Rattle.ppu.specs.Registers use reg_replaced, reg_write_with_bus
+from Rattle.ppu.specs.Registers use reg_place, reg_replaced, reg_write_with_bus
 from Rattle.ppu.specs.Timing use ppu_is_rendering
 from RattleGenerated.Prelude use
     Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌/◌, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
@@ -71,6 +72,12 @@ wired_register addr ppu =
     (cond (eqb ppu 64)
       (cond (eqb (bit_and addr 65520) 8208) (20240 + bit_and addr 15) addr)
       (cond (eqb (bit_and addr 7) 0) 8193 (cond (eqb (bit_and addr 7) 1) 8192 addr)))
+
+-- The register whose instant an access takes: a write comes when that of the register which it lands in does
+-- (matches `nes::register_of`).
+-- https://www.nesdev.org/wiki/Vs._System#Registers
+abbrev pub register_of : (write : Bool) → (addr ppu : ℕ) → ℕ
+register_of write addr ppu = cond (eqb ppu 0) addr (cond write (wired_register addr ppu) addr)
 
 -- An open-drain line is low if either end pulls it.
 abbrev pub pulled : (outside own : Bool) → Bool
@@ -138,8 +145,13 @@ perform_bus_access_lines_spec nes owner cpu_addr cpu_data cpu_write input lines 
   let res : (Nes × ℕ × ℕ) = elim owner [
     BusOwner.Cpu ↦
       cond cpu_write
-        (let n1 = write_spec nes (wired_register cpu_addr lines.ppu) cpu_data input in
-         (record n1 { dma = dma_note_store (dma_record_bus n1.dma cpu_addr true) (stored_by nes.ppu (ppu_moment nes.region nes.clock) (wired_register cpu_addr lines.ppu)) }, 0, cpu_data))
+        (let register = wired_register cpu_addr lines.ppu in
+         let n1 = write_spec nes register cpu_data input in
+         let at = ppu_moment nes.region nes.clock in
+         (record n1 {
+            dma = dma_note_place (dma_note_store (dma_record_bus n1.dma cpu_addr true) (stored_by nes.ppu at register))
+              (entered_by nes.ppu at register);
+          }, 0, cpu_data))
         (let r = read_cpu_lines nes cpu_addr input lines in
          (record r.0 { internal_bus = r.1; dma = dma_record_bus r.0.dma cpu_addr false },
           r.2, r.1))
@@ -157,7 +169,8 @@ perform_bus_access_lines_spec nes owner cpu_addr cpu_data cpu_write input lines 
          bus = byte;
          ppu = rp.0;
          cart = record rp.1 { vram = cart_snoop_vram rp.1 8196 byte };
-         dma = dma_note_store (dma_record_bus nes.dma 8196 true) (reg_replaced nes.ppu at);
+         dma = dma_note_place (dma_note_store (dma_record_bus nes.dma 8196 true) (reg_replaced nes.ppu at))
+           (reg_place nes.ppu at);
        }, 0, byte)
     | BusOwner.DmcRead addr ↦
       let r = read_dma_bus_lines nes addr cpu_addr input true lines in
@@ -166,17 +179,22 @@ perform_bus_access_lines_spec nes owner cpu_addr cpu_data cpu_write input lines 
   ] in
   (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }, res.2)
 
--- `nes_cycle_body` from the bus access on: `out1` is the picture up to the access, and `r2` is
--- what the access left and returned.
-abbrev pub nes_cycle_rest :
-    Nes → Pins → Input → (lines : Wires) → (out1 : Output) → (r2 : Nes × ℕ)
+-- When in its cycle the access comes, in master clocks (`access_at`).
+abbrev pub access_instant : Nes → Pins → (lines : Wires) → ℕ
+access_instant old pins1 lines =
+  access_at (timing_spec old.region) (dma_step old.dma (runs_on old pins1.write) old.apu.odd_cycle).1 pins1.write
+    (register_of pins1.write pins1.addr lines.ppu) (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu)
+
+-- `nes_cycle_body` from the bus access on, which comes at the instant `at`: `out1` is the picture up to the
+-- access, and `r2` is what the access left and returned.
+abbrev pub nes_cycle_rest_at :
+    Nes → Pins → Input → (lines : Wires) → (at : ℕ) → (out1 : Output) → (r2 : Nes × ℕ)
     → (Nes × Output × ℕ × Lines × ℕ × ℕ)
-nes_cycle_rest old pins1 input lines out1 r2 =
+nes_cycle_rest_at old pins1 input lines at out1 r2 =
   let t = timing_spec old.region in
   let d_step = dma_step old.dma (runs_on old pins1.write) old.apu.odd_cycle in
   let owner = d_step.1 in
   let status_read = is_ppu_status_read_spec owner pins1.write pins1.addr in
-  let at = access_at t owner pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
   let r3 = sample_ppu t status_read at r2.0 out1 in
   let again = takes_again t owner pins1.write pins1.addr r2.0 in
   let r4 : (Nes × ℕ) = settle_read_lines lines.ppu r3.0 owner r2.1 status_read again in
@@ -218,16 +236,21 @@ nes_cycle_rest old pins1 input lines out1 r2 =
   let dv = (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 in
   (n8, out_final, r4.1, cpu_lines, df, dv)
 
+-- The same at the instant of this access.
+abbrev pub nes_cycle_rest :
+    Nes → Pins → Input → (lines : Wires) → (out1 : Output) → (r2 : Nes × ℕ)
+    → (Nes × Output × ℕ × Lines × ℕ × ℕ)
+nes_cycle_rest old pins1 input lines out1 r2 =
+  nes_cycle_rest_at old pins1 input lines (access_instant old pins1 lines) out1 r2
+
 -- `nes_cycle_body` with levels on the lines.
 abbrev pub nes_cycle_lines_body :
     Nes → Pins → Bool → Input → (lines : Wires) → Output → (Nes × Output × ℕ × Lines × ℕ × ℕ)
 nes_cycle_lines_body old pins1 cw2 input lines out =
-  let t = timing_spec old.region in
   let d_step = dma_step old.dma (runs_on old pins1.write) old.apu.odd_cycle in
   let owner = d_step.1 in
   let n0 = record old { dma = d_step.0 } in
-  let at = access_at t owner pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
-  let r1 = run_ppu_spec n0 at out in
+  let r1 = run_ppu_spec n0 (access_instant old pins1 lines) out in
   nes_cycle_rest old pins1 input lines r1.1
     (perform_bus_access_lines_spec r1.0 owner pins1.addr pins1.«data» cw2 input lines)
 
@@ -310,7 +333,11 @@ perform_bus_access_lines_zero nes BusOwner.Cpu cpu_addr cpu_data cpu_write input
       let n1 = write_spec nes cpu_addr cpu_data input in
       let res : (Nes × ℕ × ℕ) =
         cond cpu_write
-          (record n1 { dma = dma_note_store (dma_record_bus n1.dma cpu_addr true) (stored_by nes.ppu (ppu_moment nes.region nes.clock) cpu_addr) }, 0, cpu_data)
+          (let at = ppu_moment nes.region nes.clock in
+           (record n1 {
+              dma = dma_note_place (dma_note_store (dma_record_bus n1.dma cpu_addr true) (stored_by nes.ppu at cpu_addr))
+                (entered_by nes.ppu at cpu_addr);
+            }, 0, cpu_data))
           (record r.0 { internal_bus = r.1; dma = dma_record_bus r.0.dma cpu_addr false }, r.2, r.1) in
       (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }, res.2))
     (read_cpu_lines_zero nes cpu_addr input)
@@ -455,6 +482,16 @@ wired_register_off addr ppu h =
     | false ↦ rw h refl
   ]
 
+-- A read takes the instant of its own address, and so does a write outside $2000-$3FFF.
+pub register_of_read : (addr ppu : ℕ) → register_of false addr ppu ≡ addr
+register_of_read addr ppu = cond_both (eqb ppu 0) addr addr (λ (a : ℕ). a ≡ addr) refl refl
+
+pub register_of_off :
+  (write : Bool) (addr ppu : ℕ) → (ltb addr 8192 || leb 16384 addr) ≡ true → register_of write addr ppu ≡ addr
+register_of_off write addr ppu h =
+  cond_both (eqb ppu 0) addr (cond write (wired_register addr ppu) addr) (λ (a : ℕ). a ≡ addr) refl
+    (cond_both write (wired_register addr ppu) addr (λ (a : ℕ). a ≡ addr) (wired_register_off addr ppu h) refl)
+
 -- When no port's /OE is asserted, `drive_lines` leaves both the bus and the byte alone.
 pub drive_lines_zero :
   (nes : Nes) (value : ℕ) (lines : Wires) → drive_lines nes value 0 lines ≡ (nes, value)
@@ -500,12 +537,13 @@ pub nes_cycle_rest_same :
   (old : Nes) (pins1 : Pins) (input : Input) (lines : Wires) (out1 : Output) (r2 : Nes × ℕ) (p : Ports)
   → lines.irq ≡ false
   → is_ppu_status_read_spec (dma_step old.dma (runs_on old pins1.write) old.apu.odd_cycle).1 pins1.write pins1.addr ≡ false
+  → access_instant old pins1 lines ≡ access_instant old pins1 no_lines
   → r2.0.ports ≡ ports_finish_bus p 0 input.pads
   → nes_cycle_rest old pins1 input lines out1 r2 ≡ nes_cycle_rest old pins1 input no_lines out1 r2
-nes_cycle_rest_same old pins1 input lines out1 r2 p hirq hstatus hp =
+nes_cycle_rest_same old pins1 input lines out1 r2 p hirq hstatus hat hp =
   let t = timing_spec old.region in
   let owner = (dma_step old.dma (runs_on old pins1.write) old.apu.odd_cycle).1 in
-  let at = access_at t owner pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
+  let at = access_instant old pins1 no_lines in
   let status_read = is_ppu_status_read_spec owner pins1.write pins1.addr in
   let r3 = sample_ppu t status_read at r2.0 out1 in
   let again = takes_again t owner pins1.write pins1.addr r2.0 in
@@ -532,8 +570,8 @@ nes_cycle_rest_same old pins1 input lines out1 r2 p hirq hstatus hp =
     ap (λ (q : Ports). ports_end q lines.gated n6.apu.odd_cycle input.pads) hr4p
     ∙ ports_end_zero p lines.gated n6.apu.odd_cycle input.pads
     ∙ ap (λ (q : Ports). ports_tick q n6.apu.odd_cycle input.pads) (sym hr4p) in
-  let step1 : nes_cycle_rest old pins1 input lines out1 r2
-      ≡ nes_cycle_rest old pins1 input (record lines { ppu = 0 }) out1 r2 =
+  let step1 : nes_cycle_rest_at old pins1 input lines at out1 r2
+      ≡ nes_cycle_rest_at old pins1 input (record lines { ppu = 0 }) at out1 r2 =
     ap (λ (r4' : Nes × ℕ).
         let nmi = ppu_nmi r4'.0.ppu in
         let cart_irq_v = cart_irq r4'.0.cart in
@@ -572,8 +610,8 @@ nes_cycle_rest_same old pins1 input lines out1 r2 p hirq hstatus hp =
         let df = (n8.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64 in
         let dv = (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 in
         (n8, out_final, r4'.1, cpu_lines, df, dv)) hsettle in
-  let step2 : nes_cycle_rest old pins1 input (record lines { ppu = 0 }) out1 r2
-      ≡ nes_cycle_rest old pins1 input no_lines out1 r2 =
+  let step2 : nes_cycle_rest_at old pins1 input (record lines { ppu = 0 }) at out1 r2
+      ≡ nes_cycle_rest_at old pins1 input no_lines at out1 r2 =
     λ i.
       let nmi = ppu_nmi r4.0.ppu in
       let cart_irq_v = cart_irq r4.0.cart in
@@ -603,7 +641,7 @@ nes_cycle_rest_same old pins1 input lines out1 r2 p hirq hstatus hp =
       let df = (n8.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64 in
       let dv = (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 in
       (n8, out_final, r4.1, cpu_lines, df, dv) in
-  step1 ∙ step2
+  ap (λ (k : ℕ). nes_cycle_rest_at old pins1 input lines k out1 r2) hat ∙ step1 ∙ step2
 
 pub nes_cycle_lines_body_same :
   (old : Nes) (pins1 : Pins) (cw2 : Bool) (input : Input) (lines : Wires) (out : Output)
@@ -616,10 +654,11 @@ pub nes_cycle_lines_body_same :
     let r1 = run_ppu_spec n0 at out in
     let r2 = perform_bus_access_spec r1.0 owner pins1.addr pins1.«data» cw2 input in
     is_ppu_status_read_spec owner pins1.write pins1.addr ≡ false
+    → access_instant old pins1 lines ≡ at
     → perform_bus_access_lines_spec r1.0 owner pins1.addr pins1.«data» cw2 input lines ≡ r2
     → ((p : Ports) × (r2.0.ports ≡ ports_finish_bus p 0 input.pads))
     → nes_cycle_lines_body old pins1 cw2 input lines out ≡ nes_cycle_body old pins1 cw2 input out
-nes_cycle_lines_body_same old pins1 cw2 input lines out hirq hstatus hacc (p, hp) =
+nes_cycle_lines_body_same old pins1 cw2 input lines out hirq hstatus hat hacc (p, hp) =
   let t = timing_spec old.region in
   let d_step = dma_step old.dma (runs_on old pins1.write) old.apu.odd_cycle in
   let owner = d_step.1 in
@@ -627,8 +666,12 @@ nes_cycle_lines_body_same old pins1 cw2 input lines out hirq hstatus hacc (p, hp
   let at = access_at t owner pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
   let r1 = run_ppu_spec n0 at out in
   let r2 = perform_bus_access_spec r1.0 owner pins1.addr pins1.«data» cw2 input in
-  ap (nes_cycle_rest old pins1 input lines r1.1) hacc
-  ∙ nes_cycle_rest_same old pins1 input lines r1.1 r2 p hirq hstatus hp
+  ap (λ (k : ℕ).
+      let r = run_ppu_spec n0 k out in
+      nes_cycle_rest old pins1 input lines r.1
+        (perform_bus_access_lines_spec r.0 owner pins1.addr pins1.«data» cw2 input lines)) hat
+  ∙ ap (nes_cycle_rest old pins1 input lines r1.1) hacc
+  ∙ nes_cycle_rest_same old pins1 input lines r1.1 r2 p hirq hstatus hat hp
 
 pub nes_cycle_lines_post_from_body :
   (old new : Nes) (out_old out_new : Output) (input : Input) (lines : Wires)
@@ -662,7 +705,10 @@ cpu_quiet_access nes addr byte true input lines hels =
   let hw : wired_register addr lines.ppu ≡ addr = wired_register_off addr lines.ppu off in
   ( ap (λ (a : ℕ).
         let n1 = write_spec nes a byte input in
-        let res : Nes × ℕ × ℕ = (record n1 { dma = dma_note_store (dma_record_bus n1.dma addr true) (stored_by nes.ppu (ppu_moment nes.region nes.clock) a) }, 0, byte) in
+        let at = ppu_moment nes.region nes.clock in
+        let res : Nes × ℕ × ℕ = (record n1 {
+          dma = dma_note_place (dma_note_store (dma_record_bus n1.dma addr true) (stored_by nes.ppu at a)) (entered_by nes.ppu at a);
+        }, 0, byte) in
         (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }, res.2)) hw
   , ((write_spec nes addr byte input).ports, refl)
   )
@@ -701,6 +747,10 @@ nes_cycle_lines_post_cpu_quiet old new out_old out_new input lines hirq hown hel
     let hstatus : is_ppu_status_read_spec d_step.1 pins1.write pins1.addr ≡ false =
       ap (λ (o : BusOwner). is_ppu_status_read_spec o pins1.write pins1.addr) hown1
       ∙ grind (hels1) in
+    let off : (ltb pins1.addr 8192 || leb 16384 pins1.addr) ≡ true = grind (hels1) in
+    let hat : access_instant old pins1 lines ≡ at =
+      ap (λ (a : ℕ). access_at t d_step.1 pins1.write a (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu))
+        (register_of_off pins1.write pins1.addr lines.ppu off) in
     let q = cpu_quiet_access r1.0 pins1.addr pins1.«data» cw2 input lines hels1 in
     let acc : (perform_bus_access_lines_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input lines
           ≡ perform_bus_access_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input)
@@ -712,7 +762,7 @@ nes_cycle_lines_post_cpu_quiet old new out_old out_new input lines hirq hown hel
           × ((p : Ports) × ((perform_bus_access_spec r1.0 o pins1.addr pins1.«data» cw2 input).0.ports
               ≡ ports_finish_bus p 0 input.pads)))
         (sym hown1) q in
-    nes_cycle_lines_body_same old pins1 cw2 input lines out_old hirq hstatus acc.0 acc.1) post
+    nes_cycle_lines_body_same old pins1 cw2 input lines out_old hirq hstatus hat acc.0 acc.1) post
 
 oam_read_quiet_access :
   (nes : Nes) (addr own byte : ℕ) (cw : Bool) (input : Input) (lines : Wires)
@@ -758,6 +808,12 @@ nes_cycle_lines_post_oam_read old new out_old out_new input lines addr hirq hown
     let hstatus : is_ppu_status_read_spec d_step.1 pins1.write pins1.addr ≡ false =
       ap (λ (o : BusOwner). is_ppu_status_read_spec o pins1.write pins1.addr) hown1
       ∙ grind (hlow) in
+    let hat : access_instant old pins1 lines ≡ at =
+      subst (λ (o : BusOwner).
+          access_at t o pins1.write (register_of pins1.write pins1.addr lines.ppu) (ppu_blank_line old.ppu)
+              (ppu_is_rendering old.ppu)
+            ≡ access_at t o pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu))
+        (sym hown1) refl in
     let q = oam_read_quiet_access r1.0 addr pins1.addr pins1.«data» cw2 input lines hfar1 in
     let acc : (perform_bus_access_lines_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input lines
           ≡ perform_bus_access_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input)
@@ -769,7 +825,7 @@ nes_cycle_lines_post_oam_read old new out_old out_new input lines addr hirq hown
           × ((p : Ports) × ((perform_bus_access_spec r1.0 o pins1.addr pins1.«data» cw2 input).0.ports
               ≡ ports_finish_bus p 0 input.pads)))
         (sym hown1) q in
-    nes_cycle_lines_body_same old pins1 cw2 input lines out_old hirq hstatus acc.0 acc.1) post
+    nes_cycle_lines_body_same old pins1 cw2 input lines out_old hirq hstatus hat acc.0 acc.1) post
 
 -- On an OAM DMA write, `cycle_lines` with `lines.irq ≡ false` is `cycle`.
 pub nes_cycle_lines_post_oam_write :
@@ -790,6 +846,12 @@ nes_cycle_lines_post_oam_write old new out_old out_new input lines byte hirq how
     let r1 = run_ppu_spec n0 at out_old in
     let hstatus : is_ppu_status_read_spec d_step.1 pins1.write pins1.addr ≡ false =
       ap (λ (o : BusOwner). is_ppu_status_read_spec o pins1.write pins1.addr) hown1 in
+    let hat : access_instant old pins1 lines ≡ at =
+      subst (λ (o : BusOwner).
+          access_at t o pins1.write (register_of pins1.write pins1.addr lines.ppu) (ppu_blank_line old.ppu)
+              (ppu_is_rendering old.ppu)
+            ≡ access_at t o pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu))
+        (sym hown1) refl in
     let acc : (perform_bus_access_lines_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input lines
           ≡ perform_bus_access_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input)
         × ((p : Ports) × ((perform_bus_access_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input).0.ports
@@ -800,4 +862,4 @@ nes_cycle_lines_post_oam_write old new out_old out_new input lines byte hirq how
           × ((p : Ports) × ((perform_bus_access_spec r1.0 o pins1.addr pins1.«data» cw2 input).0.ports
               ≡ ports_finish_bus p 0 input.pads)))
         (sym hown1) (refl, (r1.0.ports, refl)) in
-    nes_cycle_lines_body_same old pins1 cw2 input lines out_old hirq hstatus acc.0 acc.1) post
+    nes_cycle_lines_body_same old pins1 cw2 input lines out_old hirq hstatus hat acc.0 acc.1) post

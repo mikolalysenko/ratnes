@@ -1,0 +1,1969 @@
+-- Formal semantics and soundness proofs for `src/ports.rt`: handling CPU accesses to PPU registers
+-- `$2000-$3FFF` without letting the sound chip catch up, on boards whose interrupt line ignores
+-- the picture chip's bus (`port_deaf`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/PPU_registers
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+-- - https://www.nesdev.org/wiki/INES_Mapper_048
+-- - https://www.nesdev.org/wiki/RAMBO-1
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_clock, apu_dmc_request, apu_irq, apu_levels
+from Rattle.apu.specs.Held use levels-add, levels_each
+from Rattle.apu.specs.Many use apu_clocks, apu_clocks-add
+from Rattle.apu.types use Apu, Levels, held-Held as Held
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte, mmc5_vram_flag
+from Rattle.cart.specs.Cart use
+    cart_cpu_clock, cart_irq, cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val,
+    cart_ppu_write_cart, cart_ppu_write_ciram, cart_snoop_vram
+from Rattle.cart.specs.Hush use
+    Hush, PagedHush, hush_addr, hush_apart, hush_beside, hush_less, hush_line, hush_read_state,
+    hush_write_cart
+from Rattle.cart.specs.ManyEvent use event_clocks_addressed
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.ManySound use put_is_set
+from Rattle.cart.specs.Mmc5 use mmc5_snoop_vram
+from Rattle.cart.specs.Sides use
+    Kept, LicensedFor, Like, apart_few, apart_like, apart_sided, cart_own, clock_parts, cooldown,
+    kept_addr, kept_beside, kept_cooldown, kept_like, kept_none, kept_on, kept_read_state,
+    kept_two_sided, kept_write_cart, licensed, licensed_apart, like_on, own_clock, seen_through,
+    two_sided, unheard, worked_none
+from Rattle.cart.specs.Sound use mmc5_sound_irq
+from Rattle.cart.types use
+    Board, Cart, Dendy, Ntsc, Pal, Region, board-event-Event as Event,
+    board-paged-PagedKind as PagedKind
+from Rattle.cpu.specs.Block use Env, env
+from Rattle.cpu.types use Cpu, Lines, Pins, block-Map as Map
+from Rattle.nes.specs.Apart use
+    AnsweredLines, SilentLines, access_lines, dmc_told, passed_lines, told-is, told_rests
+from Rattle.nes.specs.Beam use
+    Far, FarAny, blank_in, far_blank, partway_any, partway_far, picture_far
+from Rattle.nes.specs.Blocks use
+    Begins, Fits, chip_alone, clock-aside, fits-as, louder_more, louder_none
+from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_spec, lines_moment, runs_on
+from Rattle.nes.specs.Dma use dma_replaced, dma_step
+from Rattle.nes.specs.Hushed use Hushed, Quiet, hush_hushed, picture-quiet, quiet-apart
+from Rattle.nes.specs.Lines use
+    nes_cycle_lines_body, nes_cycle_lines_post, perform_bus_access_lines_spec, pulled,
+    register_of, settle_read_lines, wired_register
+from Rattle.nes.specs.MemoryMap use CoreState, core_of, ppu_moment
+from Rattle.nes.specs.NesCycle use
+    CpuClockOf, CpuPinsOf, irq_seen, opt_is_some, reset_edge, run_ppu_spec, sample_ppu,
+    takes_again, update_dmc_after_apu_spec
+from Rattle.nes.specs.Picture use
+    Apart, DmaIdle, Done, Dots, Post, access-early, closing, dma-rests, dots, dots-apart, dots-on,
+    fuel-enough, lines-by, lines-early, louder, parts, picture, picture_cycle, picture_cycles,
+    picture_louder, picture_rest, picture_sound, with-cart
+from Rattle.nes.specs.Ports use ports_end
+from Rattle.nes.types use
+    Input, Nes, Output, Wires, clock-Timing as Timing, dma-BusOwner as BusOwner, dma-Dma as Dma
+from Rattle.ppu.specs.Background use access_lands, bg_last_dot_body, bg_store_in_last_dot
+from Rattle.ppu.specs.Choice use cond_holds
+from Rattle.ppu.specs.Events use dots_to_event
+from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_nmi, ppu_vblank_ends_next
+from Rattle.ppu.specs.Registers use
+    access_wait, loses_second, reg_begin_access, reg_begin_body, reg_locked, reg_misses_set,
+    reg_left, reg_read_after, reg_read_data, reg_read_data_body, reg_read_oam_data, reg_read_status,
+    reg_refresh_latch, reg_store_late, reg_take_back, reg_unstored, reg_write_addr, reg_write_after,
+    reg_write_ctrl, reg_write_data, reg_write_data_body, reg_write_mask, reg_write_oam_addr,
+    reg_write_oam_data, reg_write_scroll
+from Rattle.ppu.specs.Timing use
+    dots_to_vblank, late_bits, lines_for, ppu_is_rendering, region_timing
+from Rattle.ppu.types use Ppu, registers-Moment as Moment
+from Rattle.quick.specs.Behind use
+    Ahead, AheadWired, PolledWell, WentWired, edge_dots, polled_le_owed, real, settled, to_blank,
+    to_go, told, went_wired_one, wire_at, wire_of, wire_picture
+from Rattle.quick.specs.StatusBlock use low_nes_far, shown, shown_suc_low_eq
+from Rattle.quick.specs.Turns use caught_shown_near, caught_shown_stands
+from Rattle.quick.types use Quick, Wiring
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl,
+    true, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_or, get_or-set-ne, take, take-set_of_le
+from native.Nat use add-mul, mod-eq_of_lt, mul-le-mul_right, suc-mul
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+-- ============================================================================
+-- Section 1: Contract predicates for `src/ports.rt`
+-- ============================================================================
+
+-- Whether the cartridge's interrupt line ignores the picture chip's bus as things stand.
+abbrev pub port_deaf : Cart → Bool
+port_deaf c =
+  elim c.board [
+    Board.Mmc3 b ↦ b.irq_pending || not b.irq_enabled
+    | Board.Txsrom b ↦ b.mmc3.irq_pending || not b.mmc3.irq_enabled
+    | Board.Mmc3x b ↦ b.mmc3.irq_pending || not b.mmc3.irq_enabled
+    | Board.Mmc5 b ↦ not b.irq_enabled
+    | Board.Paged b ↦ elim b.kind [
+        PagedKind.M64 ↦ b.irq_pending || eqb (bit_and b.irq_ctl 2) 0
+        | PagedKind.M158 ↦ b.irq_pending || eqb (bit_and b.irq_ctl 2) 0
+        | PagedKind.M48 ↦ b.irq_pending || eqb (bit_and b.irq_ctl 1) 0
+        | _ ↦ true
+      ]
+    | Board.Vrc5 _ ↦ false
+    | _ ↦ true
+  ]
+
+-- Postcondition of `ports::run_access`.
+abbrev pub PortAccessed :
+  Nes → Output → Pins → Timing → ℕ → Input → Wires → Bool → Bool → ℕ → Nes → Output → ℕ → Type 0
+PortAccessed n0 o0 pins t at input lines odd irq left n1 o1 left1 =
+  ((pins.write ≡ true) × (2 < bit_and pins.addr 7)
+    × SilentLines n0 n1 pins input lines odd irq
+    × (o1 ≡ o0)
+    × (left1 ≡ left - 1))
+  ⊎ (let status = not pins.write && eqb (bit_and pins.addr 7) 2 in
+     let r1 = access_lines n0 pins input lines in
+     let again = takes_again t BusOwner.Cpu pins.write pins.addr r1.0 in
+     let sample = lines_moment t status (ppu_vblank_ends_next r1.0.ppu) at in
+     let r3 = run_ppu_spec r1.0 sample o0 in
+     let r4 = settle_read_lines lines.ppu r3.0 BusOwner.Cpu r1.1 status again in
+     AnsweredLines r4.0 n1 r4.1 input lines odd irq (ppu_nmi r4.0.ppu)
+     × (o1 ≡ r3.1)
+     × (left1 ≡ cond (ltb 2 (bit_and pins.addr 7)) (left - 1) 0)
+     × (r3.0.ppu.frame < 2 ^ 64) × (r3.0.ppu.vblanks < 2 ^ 64))
+
+-- Postcondition of `ports::finish_access`.
+abbrev pub PortFinished : Nes → Quick → Output → Timing → Nes → Quick → Output → Type 0
+PortFinished n0 q0 o0 t n1 q1 o1 =
+  let mid : Nes × Output = cond (eqb n0.ppu.late_wait 0) (n0, o0) (run_ppu_spec n0 t.cpu_div o0) in
+  let past : Bool = ltb t.cpu_div mid.0.clock.ppu_wait in
+  (n1 ≡ cond past
+      (record mid.0 {
+        clock = record mid.0.clock { ppu_wait = mid.0.clock.ppu_wait - t.cpu_div };
+        cart = cart_beside 1 mid.0.cart;
+      })
+      mid.0)
+  × (o1 ≡ mid.1)
+  × (q1 ≡ record q0 {
+      owed = cond past 0 1;
+      polled = 0;
+      behind = q0.behind + 1;
+      map = record q0.map { status_until = 0 };
+    })
+
+-- ============================================================================
+-- Section 2: Deaf boards, MMC5 snoop, and cartridge invariants
+-- ============================================================================
+
+or_not_split : (p e : Bool) → (p || not e) ≡ true → (e ≡ false) ⊎ (p ≡ true)
+or_not_split true _ _ = inr refl
+or_not_split false false _ = inl refl
+or_not_split false true bad = absurd (cc only (bad))
+
+or_bool_split : (a b : Bool) → (a || b) ≡ true → (b ≡ true) ⊎ (a ≡ true)
+or_bool_split true _ _ = inr refl
+or_bool_split false true _ = inl refl
+or_bool_split false false bad = absurd (cc only (bad))
+
+not_true_eq : (e : Bool) → not e ≡ true → e ≡ false
+not_true_eq false _ = refl
+not_true_eq true bad = absurd (cc only (bad))
+
+pub deaf_hush :
+  (own beside : ℕ) (line : Bool) (c : Cart)
+  → two_sided c.board ≡ true
+  → port_deaf c ≡ true
+  → cart_irq c ≡ line
+  → ((m : ℕ) → m ≤ own → cart_irq (cart_own m c) ≡ line)
+  → Hush own beside line c
+deaf_hush own beside line c ht hd hirq hown =
+  elim c.board as (λ (k : Board).
+      let u = record c { board = k } in
+      two_sided k ≡ true → port_deaf u ≡ true → cart_irq u ≡ line
+      → ((m : ℕ) → m ≤ own → cart_irq (cart_own m u) ≡ line)
+      → Hush own beside line u) [
+    Board.Mmc3 b ↦ λ _ d q _. (q, inl (or_not_split b.irq_pending b.irq_enabled d))
+    | Board.Txsrom b ↦ λ _ d q _. (q, inl (or_not_split b.mmc3.irq_pending b.mmc3.irq_enabled d))
+    | Board.Mmc3x b ↦ λ _ d q _. (q, inl (or_not_split b.mmc3.irq_pending b.mmc3.irq_enabled d))
+    | Board.Mmc5 b ↦ λ _ d q _.
+        let off : b.irq_enabled ≡ false = not_true_eq b.irq_enabled d in
+        let snd : mmc5_sound_irq c.vram ≡ line =
+          (λ i. (sym off i && mmc5_vram_flag c.vram 1024) || mmc5_sound_irq c.vram) ∙ q in
+        (off, snd)
+    | Board.Paged b ↦ λ _ d q ho.
+        elim b.kind as (λ (pk : PagedKind).
+            let pb = record b { kind = pk } in
+            let u = record c { board = Board.Paged pb } in
+            port_deaf u ≡ true → cart_irq u ≡ line
+            → ((m : ℕ) → m ≤ own → cart_irq (cart_own m u) ≡ line)
+            → PagedHush own beside line u pb) [
+          PagedKind.M64 ↦ λ d1 q1 _. (q1, inl (or_bool_split b.irq_pending (eqb (bit_and b.irq_ctl 2) 0) d1))
+          | PagedKind.M158 ↦ λ d1 q1 _. (q1, inl (or_bool_split b.irq_pending (eqb (bit_and b.irq_ctl 2) 0) d1))
+          | PagedKind.M48 ↦ λ d1 _ ho1. (ho1, d1)
+          | _ ↦ λ _ _ ho1. (ho1, refl)
+        ] d q ho
+    | Board.Vrc5 _ ↦ λ _ bad _ _. absurd (cc only (bad))
+    | _ ↦ λ _ _ _ ho. ho
+  ] ht hd hirq hown
+
+put_before :
+  (v : List ℕ) (i j x : ℕ) → i < 1028 → 1028 ≤ j
+  → mmc5_vram_byte (mmc5_set_vram_flag v i x) j ≡ mmc5_vram_byte v j
+put_before v i j x hi hj =
+  ap (λ (u : List ℕ). get_or u j 0) (put_is_set v i x) ∙ get_or-set-ne v i j x 0 (λ e. omega (e, hi, hj))
+
+put_exram :
+  (v : List ℕ) (i x : ℕ) → 1024 ≤ i
+  → take 1024 (mmc5_set_vram_flag v i x) ≡ take 1024 v
+put_exram v i x hi =
+  ap (take 1024) (put_is_set v i x) ∙ take-set_of_le 1024 v i x hi
+
+snoop_vram_past :
+  (v : List ℕ) (a byte j : ℕ) → 1028 ≤ j
+  → mmc5_vram_byte (mmc5_snoop_vram v a byte) j ≡ mmc5_vram_byte v j
+snoop_vram_past v a byte j hj =
+  let P : List ℕ → Type 0 = λ u. mmc5_vram_byte u j ≡ mmc5_vram_byte v j in
+  cond_holds P (eqb a 8192) _ _
+    (put_before v 1025 j _ omega hj)
+    (cond_holds P (eqb a 8193) _ _
+      (put_before v 1026 j _ omega hj)
+      (cond_holds P (eqb a 16404) _ _
+        (put_before v 1027 j 0 omega hj)
+        refl))
+
+snoop_vram_exram :
+  (v : List ℕ) (a byte : ℕ)
+  → take 1024 (mmc5_snoop_vram v a byte) ≡ take 1024 v
+snoop_vram_exram v a byte =
+  let P : List ℕ → Type 0 = λ u. take 1024 u ≡ take 1024 v in
+  cond_holds P (eqb a 8192) _ _
+    (put_exram v 1025 _ omega)
+    (cond_holds P (eqb a 8193) _ _
+      (put_exram v 1026 _ omega)
+      (cond_holds P (eqb a 16404) _ _
+        (put_exram v 1027 0 omega)
+        refl))
+
+pub kept_snoop :
+  (c : Cart) (a byte : ℕ) → two_sided c.board ≡ true
+  → Kept c (record c { vram = cart_snoop_vram c a byte })
+kept_snoop c a byte ht =
+  elim c.board as (λ (k : Board).
+      let u = record c { board = k } in
+      two_sided k ≡ true → Kept u (record u { vram = cart_snoop_vram u a byte })) [
+    Board.Mmc5 b ↦ λ _.
+      ( refl, refl, refl, refl
+      , ap (λ x. bit_and x 1) (snoop_vram_past c.vram a byte 1050 omega)
+      , refl
+      , ap (λ xs. cond (leb 2 b.exram_mode) xs []) (snoop_vram_exram c.vram a byte)
+      )
+    | Board.Mmc3Chip _ ↦ λ bad. absurd (cc only (bad))
+    | k ↦ λ _. kept_none (record c { board = k })
+  ] ht
+
+pub hush_snoop :
+  (own beside : ℕ) (line : Bool) (c : Cart) (a byte : ℕ) → two_sided c.board ≡ true
+  → Hush own beside line c
+  → Hush own beside line (record c { vram = cart_snoop_vram c a byte })
+hush_snoop own beside line c a byte ht hh =
+  elim c.board as (λ (k : Board).
+      let u = record c { board = k } in
+      two_sided k ≡ true → Hush own beside line u
+      → Hush own beside line (record u { vram = cart_snoop_vram u a byte })) [
+    Board.Mmc5 _ ↦ λ _ h.
+      ( h.0
+      , (λ i. not (eqb (snoop_vram_past c.vram a byte 1051 omega i) 0)
+            && not (eqb (bit_and (snoop_vram_past c.vram a byte 1050 omega i) 128) 0))
+        ∙ h.1
+      )
+    | Board.Mmc3Chip _ ↦ λ bad _. absurd (cc only (bad))
+    | _ ↦ λ _ h. h
+  ] ht hh
+
+own_licensed_unheard :
+  (m : ℕ) (c : Cart) (b : Board)
+  → licensed (cart_own m (record c { board = unheard b })).board
+    ≡ licensed (cart_own m (record c { board = b })).board
+own_licensed_unheard m c b =
+  elim b as (λ k. licensed (cart_own m (record c { board = unheard k })).board
+      ≡ licensed (cart_own m (record c { board = k })).board) [
+    Board.Ntbank _ ↦ refl
+    | Board.Event e ↦ ap (λ (x : Event). x.unlocked) (sym (event_clocks_addressed m e 0))
+    | _ ↦ refl
+  ]
+
+pub kept_licensed : (own : ℕ) (c k : Cart) → Kept c k → LicensedFor own c → LicensedFor own k
+kept_licensed own c k hk hlic m hm =
+  let e1 : licensed (cart_own m k).board ≡ licensed (cart_own m (record c { board = k.board })).board =
+    elim k.board as (λ b. licensed (cart_own m (record k { board = b })).board
+        ≡ licensed (cart_own m (record c { board = b })).board) [
+      Board.Ntbank _ ↦ refl
+      | Board.Event _ ↦ refl
+      | _ ↦ refl
+    ] in
+  let e2 : licensed (cart_own m (record c { board = k.board })).board ≡ licensed (cart_own m c).board =
+    seen_through (λ b. licensed (cart_own m (record c { board = b })).board)
+      (own_licensed_unheard m c) k.board c.board hk.0 in
+  e1 ∙ e2 ∙ hlic m hm ∙ sym (kept_like c k hk).5
+
+kept_apart : (c : Cart) → two_sided c.board ≡ true → Apart (Kept c) (λ k. k)
+kept_apart c hc =
+  let sides : (k : Cart) → Kept c k → two_sided k.board ≡ true = λ k h. kept_two_sided c k h hc in
+  ( λ k d a h. (kept_on c k (cart_ppu_addr k a) h.0 (kept_addr k a (sides k h.0)), ap (λ y. cart_ppu_addr y a) h.1)
+  , λ k d a h. (kept_on c k (cart_ppu_read_state k a) h.0 (kept_read_state k a (sides k h.0)), ap (λ y. cart_ppu_read_state y a) h.1)
+  , λ k d a v h. (kept_on c k (cart_ppu_write_cart k a v) h.0 (kept_write_cart k a v (sides k h.0)), ap (λ y. cart_ppu_write_cart y a v) h.1)
+  , λ k d a ciram h. ap (λ y. cart_ppu_read_val y a ciram) (sym h.1)
+  , λ k d a v ciram h. ap (λ y. cart_ppu_write_ciram y a v ciram) (sym h.1)
+  )
+
+run_ppu_kept :
+  (nes : Nes) (until : ℕ) (out : Output) → two_sided nes.cart.board ≡ true
+  → Kept nes.cart (run_ppu_spec nes until out).0.cart
+run_ppu_kept nes until out hc =
+  (dots-apart (Kept nes.cart) (λ k. k) (kept_apart nes.cart hc) 5 (ppu_div nes.region) until
+    (parts nes out) (kept_none nes.cart)).1
+
+run_ppu_quiet :
+  (own j : ℕ) (line : Bool) (nes : Nes) (until : ℕ) (out : Output)
+  → Quiet own (suc j) line nes.cart
+  → Quiet own j line (run_ppu_spec nes until out).0.cart
+run_ppu_quiet own j line nes until out hq =
+  let r = (dots-apart (Quiet own (suc j) line) (λ k. k) (quiet-apart own j line) 5 (ppu_div nes.region) until
+    (parts nes out) hq).1 in
+  (r.0, hush_less own own (suc j) j line (run_ppu_spec nes until out).0.cart omega omega r.1)
+
+-- ============================================================================
+-- Section 3: `$2000-$3FFF` bus accesses and `settle_read_lines`
+-- ============================================================================
+
+abbrev BeamSame : Ppu → Ppu → Type 0
+BeamSame p q =
+  (q.region ≡ p.region) × (q.scanline ≡ p.scanline) × (q.dot ≡ p.dot)
+  × (q.vblanks ≡ p.vblanks) × (q.frame ≡ p.frame) × (q.odd_frame ≡ p.odd_frame)
+
+abbrev NmiSame : Ppu → Ppu → Type 0
+NmiSame p q =
+  (q.vblank ≡ p.vblank) × (q.ctrl ≡ p.ctrl) × (q.nmi_on ≡ p.nmi_on)
+  × (q.suppress_nmi ≡ p.suppress_nmi) × (q.late_wait ≡ p.late_wait)
+
+beam_same_far_any :
+  (t : ℕ) (x y : Nes) → y.region ≡ x.region → y.clock.ppu_wait ≡ x.clock.ppu_wait
+  → BeamSame x.ppu y.ppu → FarAny t x → FarAny t y
+beam_same_far_any t x y hr hw (hpr, hsl, hdot, _, _, _) (hv, hf) =
+  ( subst (λ (u : Region × ℕ × ℕ). (u.1 < lines_for u.0) × (u.2 < 341))
+      (λ i. (sym hpr i, sym hsl i, sym hdot i)) hv
+  , subst (λ (u : Region × ℕ × Region × ℕ × ℕ).
+        t < u.1 + dots_to_event u.2 u.3 u.4 * ppu_div u.0)
+      (λ i. (sym hr i, sym hw i, sym hpr i, sym hsl i, sym hdot i)) hf
+  )
+
+beam_nmi_far :
+  (t : ℕ) (x y : Nes) → y.region ≡ x.region → y.clock.ppu_wait ≡ x.clock.ppu_wait
+  → BeamSame x.ppu y.ppu → NmiSame x.ppu y.ppu → Far t x → Far t y
+beam_nmi_far t x y hr hw hb hn (hv, hf, hl) =
+  let fa = beam_same_far_any t x y hr hw hb (hv, hf) in
+  (fa.0, fa.1, hn.4 ∙ hl)
+
+nmi_same_eq : (p q : Ppu) → q.region ≡ p.region → NmiSame p q → ppu_nmi q ≡ ppu_nmi p
+nmi_same_eq p q hr (hv, hc, ho, hs, _) =
+  λ i. (hv i && cond (late_bits (hr i)) (ho i) (not (eqb (bit_and (hc i) 128) 0))) && not (hs i)
+
+bg_last_dot_cart :
+  (own j : ℕ) (line : Bool) (p : Ppu) (c : Cart)
+  → Quiet own (suc j) line c
+  → Kept c (bg_store_in_last_dot p c).1 × Quiet own (suc j) line (bg_store_in_last_dot p c).1
+unfolding bg_last_dot_body
+bg_last_dot_cart own j line p c hq =
+  let at = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let c1 = cart_ppu_write_cart c at p.addr_latch in
+  let k1 : Kept c c1 = kept_write_cart c at p.addr_latch hq.0 in
+  let q1 : Quiet own (suc j) line c1 =
+    (kept_two_sided c c1 k1 hq.0, hush_write_cart own j line c at p.addr_latch hq.0 hq.1) in
+  let c2 = cart_ppu_read_state c1 (bit_and at 16383) in
+  let k2 : Kept c c2 = kept_on c c1 c2 k1 (kept_read_state c1 (bit_and at 16383) q1.0) in
+  let q2 : Quiet own (suc j) line c2 =
+    (kept_two_sided c c2 k2 hq.0, hush_read_state own j line c1 (bit_and at 16383) q1.0 q1.1) in
+  cond_holds (λ (r : Ppu × Cart). Kept c r.1 × Quiet own (suc j) line r.1)
+    (eqb (bit_and p.dot 1) 1) _ _ (k2, q2) (k1, q1)
+
+begin_access_cart :
+  (own j : ℕ) (line : Bool) (p : Ppu) (wait : ℕ) (mom : Moment) (c : Cart)
+  → Quiet own (suc j) line c
+  → Kept c (reg_begin_access p wait mom c).1 × Quiet own (suc j) line (reg_begin_access p wait mom c).1
+unfolding reg_begin_body
+begin_access_cart own j line p wait mom c hq =
+  let P : Ppu × Cart → Type 0 = λ r. Kept c r.1 × Quiet own (suc j) line r.1 in
+  let first = p.ppudata_read_pending in
+  let same = cond (ltb 6 first) (ltb 6 wait) (not (ltb 6 wait)) in
+  let sooner = record p { ppudata_read_pending = first - 1 } in
+  let sub : P (cond (eqb first 8 && ppu_is_rendering p) (bg_store_in_last_dot sooner c) (sooner, c)) =
+    cond_holds P (eqb first 8 && ppu_is_rendering p) _ _ (bg_last_dot_cart own j line sooner c hq) (kept_none c, hq) in
+  cond_holds P (eqb first 0) _ _ (kept_none c, hq)
+    (cond_holds P (same && loses_second mom) _ _ (kept_none c, hq)
+      (cond_holds P (same && not (access_lands p)) _ _ sub (kept_none c, hq)))
+
+read_data_cart :
+  (own j : ℕ) (line : Bool) (p : Ppu) (mom : Moment) (c : Cart)
+  → Quiet own (suc j) line c
+  → Kept c (reg_read_data p mom c).1 × Quiet own (suc j) line (reg_read_data p mom c).1
+unfolding reg_read_data_body
+read_data_cart own j line p mom c hq =
+  begin_access_cart own j line p (access_wait mom) mom c hq
+
+write_data_cart :
+  (own j : ℕ) (line : Bool) (p : Ppu) (byte : ℕ) (mom : Moment) (c : Cart)
+  → Quiet own (suc j) line c
+  → Kept c (reg_write_data p byte mom c).1 × Quiet own (suc j) line (reg_write_data p byte mom c).1
+unfolding reg_write_data_body
+write_data_cart own j line p byte mom c hq =
+  let addr = bit_and p.v 16383 in
+  let low = p.addr_latch in
+  let at = bit_or (bit_and addr 16128) low in
+  let wait = 6 + access_wait mom in
+  let c1 = cart_ppu_write_cart c at low in
+  let k1 : Kept c c1 = kept_write_cart c at low hq.0 in
+  let q1 : Quiet own (suc j) line c1 =
+    (kept_two_sided c c1 k1 hq.0, hush_write_cart own j line c at low hq.0 hq.1) in
+  let p1 = record p { ciram = cart_ppu_write_ciram c at low p.ciram; addr_latch = byte } in
+  let br1 = begin_access_cart own j line p1 wait mom c1 q1 in
+  let br2 = begin_access_cart own j line p wait mom c hq in
+  cond_holds (λ (r : Ppu × Cart). Kept c r.1 × Quiet own (suc j) line r.1)
+    (leb 7 p.ppudata_read_pending && ltb addr 16128 && not (ppu_is_rendering p))
+    _ _ (kept_on c c1 _ k1 br1.0, br1.1) br2
+
+reg_read_after_props :
+  (own j : ℕ) (line : Bool) (before : Option ℕ) (p : Ppu) (reg : ℕ) (mom : Moment) (c : Cart)
+  → Quiet own (suc j) line c
+  → let r = reg_read_after before p reg mom c in
+    BeamSame p r.0
+    × (2 < bit_and reg 7 → NmiSame p r.0)
+    × Kept c r.1 × Quiet own (suc j) line r.1
+reg_read_after_props own j line before p reg mom c hq =
+  let pb = reg_unstored before p mom in
+  let P : Ppu × Cart × ℕ → Type 0 = λ r.
+    let p1 = reg_store_late before (reg_left before p reg mom) r.0 in
+    BeamSame p p1 × (2 < bit_and reg 7 → NmiSame p p1) × Kept c r.1 × Quiet own (suc j) line r.1 in
+  let rv = bit_and reg 7 in
+  let h2 : eqb rv 2 ≡ true → P (let res = reg_read_status pb mom in (res.0, c, res.1)) = λ e2.
+    let t = region_timing pb.region in
+    let sw = t.vblank_suppress_enabled && eqb pb.scanline t.vblank_start_line in
+    let p1 = cond (sw && reg_misses_set pb mom)
+      (record pb { suppress_vbl = true; suppress_nmi = true })
+      (cond (sw && (eqb pb.dot 2 || eqb pb.dot 3)) (record pb { suppress_nmi = true }) pb) in
+    let hb : BeamSame p p1 =
+      cond_holds (BeamSame p) (sw && reg_misses_set pb mom) _ _
+        (refl, refl, refl, refl, refl, refl)
+        (cond_holds (BeamSame p) (sw && (eqb pb.dot 2 || eqb pb.dot 3)) _ _
+          (refl, refl, refl, refl, refl, refl) (refl, refl, refl, refl, refl, refl)) in
+    (hb, λ gt. absurd (grind (e2, gt)), kept_none c, hq) in
+  let h4 : P (let res = reg_read_oam_data pb mom in (res.0, c, res.1)) =
+    ((refl, refl, refl, refl, refl, refl), λ _. (refl, refl, refl, refl, refl), kept_none c, hq) in
+  let h7 : P (reg_read_data pb mom c) =
+    let dc = read_data_cart own j line pb mom c hq in
+    ((refl, refl, refl, refl, refl, refl), λ _. (refl, refl, refl, refl, refl), dc.0, dc.1) in
+  let hother : P (pb, c, pb.io_latch) =
+    ((refl, refl, refl, refl, refl, refl), λ _. (refl, refl, refl, refl, refl), kept_none c, hq) in
+  elim (either (eqb rv 2)) [
+    inl e2 ↦ rw e2 (h2 e2)
+    | inr n2 ↦ rw n2 (cond_holds P (eqb rv 4 && pb.memories_readable) _ _ h4
+        (cond_holds P (eqb rv 7) _ _ h7 hother))
+  ]
+
+reg_write_after_props :
+  (own j : ℕ) (line : Bool) (before : Option ℕ) (p : Ppu) (reg byte prev : ℕ) (mom : Moment) (c : Cart)
+  → Quiet own (suc j) line c
+  → let r = reg_write_after before p reg byte prev mom c in
+    BeamSame p r.0
+    × (2 < bit_and reg 7 → NmiSame p r.0)
+    × Kept c r.1 × Quiet own (suc j) line r.1
+reg_write_after_props own j line before p reg byte prev mom c hq =
+  let pb = reg_refresh_latch (reg_store_late before byte (reg_take_back before p)) byte 255 in
+  let P : Ppu × Cart → Type 0 = λ r.
+    BeamSame p r.0 × (2 < bit_and reg 7 → NmiSame p r.0) × Kept c r.1 × Quiet own (suc j) line r.1 in
+  let rv = bit_and reg 7 in
+  let h0 : eqb rv 0 ≡ true → P (reg_write_ctrl pb byte prev mom, c) = λ e0.
+    ( cond_holds (BeamSame p) (reg_locked pb mom) _ _
+        (refl, refl, refl, refl, refl, refl) (refl, refl, refl, refl, refl, refl)
+    , λ gt. absurd (grind (e0, gt)), kept_none c, hq) in
+  let h1 : eqb rv 1 ≡ true → P (reg_write_mask pb byte prev mom, c) = λ e1.
+    ( cond_holds (BeamSame p) (reg_locked pb mom) _ _
+        (refl, refl, refl, refl, refl, refl) (refl, refl, refl, refl, refl, refl)
+    , λ gt. absurd (grind (e1, gt)), kept_none c, hq) in
+  let h3 : P (reg_write_oam_addr pb byte prev mom, c) =
+    ((refl, refl, refl, refl, refl, refl), λ _. (refl, refl, refl, refl, refl), kept_none c, hq) in
+  let h4 : P (reg_write_oam_data pb byte mom, c) =
+    ((refl, refl, refl, refl, refl, refl), λ _. (refl, refl, refl, refl, refl), kept_none c, hq) in
+  let h5 : P (reg_write_scroll pb byte prev mom, c) =
+    ( cond_holds (BeamSame p) (reg_locked pb mom) _ _
+        (refl, refl, refl, refl, refl, refl) (refl, refl, refl, refl, refl, refl)
+    , λ _. cond_holds (NmiSame p) (reg_locked pb mom) _ _
+        (refl, refl, refl, refl, refl) (refl, refl, refl, refl, refl)
+    , kept_none c, hq) in
+  let h6 : P (reg_write_addr pb byte prev mom, c) =
+    let locked = reg_locked pb mom in
+    ( cond_holds (BeamSame p) locked _ _ (refl, refl, refl, refl, refl, refl)
+        (cond_holds (BeamSame p) (not pb.w) _ _ (refl, refl, refl, refl, refl, refl) (refl, refl, refl, refl, refl, refl))
+    , λ _. cond_holds (NmiSame p) locked _ _ (refl, refl, refl, refl, refl)
+        (cond_holds (NmiSame p) (not pb.w) _ _ (refl, refl, refl, refl, refl) (refl, refl, refl, refl, refl))
+    , kept_none c, hq) in
+  let h7 : P (reg_write_data pb byte mom c) =
+    let dc = write_data_cart own j line pb byte mom c hq in
+    ((refl, refl, refl, refl, refl, refl), λ _. (refl, refl, refl, refl, refl), dc.0, dc.1) in
+  let hother : P (pb, c) =
+    ((refl, refl, refl, refl, refl, refl), λ _. (refl, refl, refl, refl, refl), kept_none c, hq) in
+  elim (either (eqb rv 0)) [
+    inl e0 ↦ rw e0 (h0 e0)
+    | inr n0 ↦ rw n0 (elim (either (eqb rv 1)) [
+        inl e1 ↦ rw e1 (h1 e1)
+        | inr n1 ↦ rw n1 (cond_holds P (eqb rv 3) _ _ h3
+            (cond_holds P (eqb rv 4) _ _ h4
+              (cond_holds P (eqb rv 5) _ _ h5
+                (cond_holds P (eqb rv 6) _ _ h6
+                  (cond_holds P (eqb rv 7) _ _ h7 hother)))))
+      ])
+  ]
+
+wired_reg_in_ppu :
+  (addr ppu : ℕ) → 8192 ≤ addr → addr < 16384 → ppu ≢ 64
+  → (8192 ≤ wired_register addr ppu) × (wired_register addr ppu < 16384)
+    × (2 < bit_and addr 7 → wired_register addr ppu ≡ addr)
+wired_reg_in_ppu addr ppu hlo hhi hne =
+  let n64 : eqb ppu 64 ≡ false = grind (hne) in
+  let h1 : ltb addr 8192 ≡ false = grind (hlo) in
+  let h2 : leb 16384 addr ≡ false = grind (hhi) in
+  elim (either (eqb ppu 0)) [
+    inl z ↦
+      let eq : wired_register addr ppu ≡ addr = rw z refl in
+      (subst (λ x. 8192 ≤ x) (sym eq) hlo, subst (λ x. x < 16384) (sym eq) hhi, λ _. eq)
+    | inr nz ↦
+        let step : wired_register addr ppu
+            ≡ cond (eqb (bit_and addr 7) 0) 8193 (cond (eqb (bit_and addr 7) 1) 8192 addr) =
+          rw (nz, h1, h2, n64) refl in
+        let P : ℕ → Type 0 = λ x. (8192 ≤ x) × (x < 16384) × (2 < bit_and addr 7 → x ≡ addr) in
+        subst P (sym step)
+          (elim (either (eqb (bit_and addr 7) 0)) [
+            inl e0 ↦ rw e0 (omega, omega, λ gt. absurd (grind (e0, gt)))
+            | inr n0 ↦ rw n0 (elim (either (eqb (bit_and addr 7) 1)) [
+                inl e1 ↦ rw e1 (omega, omega, λ gt. absurd (grind (e1, gt)))
+                | inr n1 ↦ rw n1 (hlo, hhi, λ _. refl)
+              ])
+          ])
+  ]
+
+abbrev AccessProps : ℕ → ℕ → Bool → Nes → Pins → Input → Wires → Type 0
+AccessProps own j line nes pins input lines =
+  let r = access_lines nes pins input lines in
+  (r.0.region ≡ nes.region)
+  × (r.0.clock ≡ nes.clock)
+  × (r.0.counters ≡ nes.counters)
+  × (r.0.cpu ≡ nes.cpu)
+  × (r.0.apu ≡ nes.apu)
+  × (r.0.ram ≡ nes.ram)
+  × (r.0.reset_held ≡ nes.reset_held)
+  × (DmaIdle nes.dma → DmaIdle r.0.dma)
+  × BeamSame nes.ppu r.0.ppu
+  × (2 < bit_and pins.addr 7 → NmiSame nes.ppu r.0.ppu)
+  × Kept nes.cart r.0.cart
+  × Quiet own (suc j) line r.0.cart
+  × ((a : Apu) → access_lines (record nes { apu = a }) pins input lines ≡ (record r.0 { apu = a }, r.1))
+
+and7_idem : (a : ℕ) → bit_and (bit_and a 7) 7 ≡ bit_and a 7
+and7_idem a =
+  let e1 : bit_and a 7 ≡ a % 8 = bit_and-two-pow-sub-one 3 a in
+  let e2 : bit_and (bit_and a 7) 7 ≡ (bit_and a 7) % 8 = bit_and-two-pow-sub-one 3 (bit_and a 7) in
+  e2 ∙ mod-eq_of_lt (omega (e1))
+
+access_ppu_props :
+  (own j : ℕ) (line : Bool) (nes : Nes) (pins : Pins) (input : Input) (lines : Wires)
+  → 8192 ≤ pins.addr → pins.addr < 16384 → lines.ppu ≢ 64
+  → Quiet own (suc j) line nes.cart
+  → AccessProps own j line nes pins input lines
+access_ppu_props own j line nes pins input lines hlo hhi hne hq =
+  elim pins.write as (λ (w : Bool). pins.write ≡ w
+      → AccessProps own j line nes (record pins { write = w }) input lines) [
+    true ↦ λ _.
+      let waddr = wired_register pins.addr lines.ppu in
+      let wr = wired_reg_in_ppu pins.addr lines.ppu hlo hhi hne in
+      let hl : ltb waddr 8192 ≡ false = grind (wr.0) in
+      let hh : ltb waddr 16384 ≡ true = grind (wr.1) in
+      let wraw = reg_write_after (dma_replaced nes.dma) nes.ppu (bit_and waddr 7) pins.«data» nes.bus
+        (ppu_moment nes.region nes.clock) nes.cart in
+      let rp = reg_write_after_props own j line (dma_replaced nes.dma) nes.ppu (bit_and waddr 7)
+        pins.«data» nes.bus (ppu_moment nes.region nes.clock) nes.cart hq in
+      let ks = kept_snoop wraw.1 waddr pins.«data» rp.3.0 in
+      let hs = hush_snoop own (suc j) line wraw.1 waddr pins.«data» rp.3.0 rp.3.1 in
+      let hnm : 2 < bit_and pins.addr 7 → NmiSame nes.ppu wraw.0 = λ gt.
+        let wa : waddr ≡ pins.addr = wr.2 gt in
+        let gt2 : 2 < bit_and (bit_and waddr 7) 7 =
+          subst (λ x. 2 < bit_and (bit_and x 7) 7) (sym wa)
+            (subst (λ k. 2 < k) (sym (and7_idem pins.addr)) gt) in
+        rp.1 gt2 in
+      rw (hl, hh)
+        ( refl, refl, refl, refl, refl, refl, refl
+        , λ id. id
+        , rp.0, hnm
+        , kept_on nes.cart wraw.1 (record wraw.1 { vram = cart_snoop_vram wraw.1 waddr pins.«data» }) rp.2 ks
+        , (kept_two_sided wraw.1 (record wraw.1 { vram = cart_snoop_vram wraw.1 waddr pins.«data» }) ks rp.3.0, hs)
+        , λ _. refl
+        )
+    | false ↦ λ _.
+      let n5 : eqb pins.addr 16405 ≡ false = grind (hhi) in
+      let n6 : eqb pins.addr 16406 ≡ false = grind (hhi) in
+      let n7 : eqb pins.addr 16407 ≡ false = grind (hhi) in
+      let hl : ltb pins.addr 8192 ≡ false = grind (hlo) in
+      let hh : ltb pins.addr 16384 ≡ true = grind (hhi) in
+      let rp = reg_read_after_props own j line (dma_replaced nes.dma) nes.ppu (bit_and pins.addr 7)
+        (ppu_moment nes.region nes.clock) nes.cart hq in
+      let hnm : 2 < bit_and pins.addr 7 → NmiSame nes.ppu (reg_read_after (dma_replaced nes.dma)
+          nes.ppu (bit_and pins.addr 7) (ppu_moment nes.region nes.clock) nes.cart).0 =
+        λ gt. rp.1 (subst (λ k. 2 < k) (sym (and7_idem pins.addr)) gt) in
+      rw (n5, n6, n7, hl, hh)
+        ( refl, refl, refl, refl, refl, refl, refl
+        , λ id. id
+        , rp.0, hnm, rp.2, rp.3
+        , λ _. refl
+        )
+  ] refl
+
+settle_read_props :
+  (ppu : ℕ) (nes : Nes) (byte : ℕ) (status again : Bool)
+  → let r = settle_read_lines ppu nes BusOwner.Cpu byte status again in
+    (r.0.region ≡ nes.region)
+    × (r.0.clock ≡ nes.clock)
+    × (r.0.counters ≡ nes.counters)
+    × (r.0.cpu ≡ nes.cpu)
+    × (r.0.apu ≡ nes.apu)
+    × (r.0.cart ≡ nes.cart)
+    × (r.0.ram ≡ nes.ram)
+    × (r.0.ports ≡ nes.ports)
+    × (r.0.reset_held ≡ nes.reset_held)
+    × (DmaIdle nes.dma → DmaIdle r.0.dma)
+    × BeamSame nes.ppu r.0.ppu
+    × NmiSame nes.ppu r.0.ppu
+    × ((a : Apu) → settle_read_lines ppu (record nes { apu = a }) BusOwner.Cpu byte status again
+        ≡ (record r.0 { apu = a }, r.1))
+settle_read_props ppu nes byte true _ =
+  ( refl, refl, refl, refl, refl, refl, refl, refl, refl
+  , λ id. id
+  , (refl, refl, refl, refl, refl, refl)
+  , (refl, refl, refl, refl, refl)
+  , λ _. refl
+  )
+settle_read_props ppu nes byte false true =
+  ( refl, refl, refl, refl, refl, refl, refl, refl, refl
+  , λ id. id
+  , (refl, refl, refl, refl, refl, refl)
+  , (refl, refl, refl, refl, refl)
+  , λ _. refl
+  )
+settle_read_props ppu nes byte false false =
+  ( refl, refl, refl, refl, refl, refl, refl, refl, refl
+  , λ id. id
+  , (refl, refl, refl, refl, refl, refl)
+  , (refl, refl, refl, refl, refl)
+  , λ _. refl
+  )
+
+-- ============================================================================
+-- Section 4: Flushed state and small arithmetic helpers
+-- ============================================================================
+
+mod_diff_add :
+  (c a b d : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+  → ((c + (b + 2 ^ 64 - a) % 2 ^ 64) % 2 ^ 64 + (d + 2 ^ 64 - b) % 2 ^ 64) % 2 ^ 64
+    ≡ (c + (d + 2 ^ 64 - a) % 2 ^ 64) % 2 ^ 64
+mod_diff_add c a b d ha hb = omega (ha, hb)
+
+run_ppu_skip_fields :
+  (until : ℕ) (nes : Nes) (out : Output) → until < nes.clock.ppu_wait
+  → let r = run_ppu_spec nes until out in
+    (r.0.ppu ≡ nes.ppu) × (r.0.cart ≡ nes.cart) × (r.0.clock ≡ nes.clock) × (r.1 ≡ out)
+    × (nes.counters.frames < 2 ^ 64 → nes.counters.vblanks < 2 ^ 64 → r.0 ≡ nes)
+run_ppu_skip_fields until nes out hlt =
+  let hf : leb nes.clock.ppu_wait until ≡ false = grind (hlt) in
+  rw hf
+    ( refl, refl, refl, refl
+    , λ hcf hcv.
+        let ef : (nes.counters.frames + (nes.ppu.frame + 2 ^ 64 - nes.ppu.frame) % 2 ^ 64) % 2 ^ 64
+            ≡ nes.counters.frames = omega (hcf) in
+        let ev : (nes.counters.vblanks + (nes.ppu.vblanks + 2 ^ 64 - nes.ppu.vblanks) % 2 ^ 64) % 2 ^ 64
+            ≡ nes.counters.vblanks = omega (hcv) in
+        λ i. record nes { counters = record nes.counters { frames = ef i; vblanks = ev i } }
+    )
+
+div_pos : (r : Region) → (0 < (timing_spec r).cpu_div) × (ppu_div r ≤ (timing_spec r).cpu_div)
+div_pos Ntsc = (omega, omega)
+div_pos Pal = (omega, omega)
+div_pos Dendy = (omega, omega)
+
+abbrev Flushed : Wiring → Quick → Nes → Output → Input → Bool → (Nes × Output) → Type 0
+Flushed w q nes0 out0 input line nf =
+  let d = (timing_spec nes0.region).cpu_div in
+  (nf.0.region ≡ nes0.region)
+  × (nf.0.cpu ≡ nes0.cpu)
+  × (nf.0.apu ≡ nes0.apu)
+  × (nf.0.ram ≡ nes0.ram)
+  × (nf.0.bus ≡ nes0.bus)
+  × (nf.0.internal_bus ≡ nes0.internal_bus)
+  × (nf.0.ports ≡ nes0.ports)
+  × (nf.0.dma ≡ nes0.dma)
+  × (nf.0.reset_held ≡ nes0.reset_held)
+  × (nf.0.counters.master ≡ nes0.counters.master)
+  × (nf.0.counters.cycles ≡ nes0.counters.cycles)
+  × (nf.0.counters.vblanks ≡ nes0.counters.vblanks)
+  × (nf.1.audio ≡ out0.audio)
+  × (nf.1.want_audio ≡ out0.want_audio)
+  × Kept nes0.cart nf.0.cart
+  × ((B : ℕ) → Quiet q.left B line nf.0.cart)
+  × Far (q.left * d) nf.0
+  × (to_blank nf.0 input ≤ to_go q nes0 input)
+  × (wire_at w nf.0 ≡ wire_at w nes0)
+  × ((settled q.behind nf.0, louder (levels_each q.behind nes0.apu) (told q.heard nf.1)) ≡ real q nes0 out0)
+
+picture_master :
+  (k : ℕ) (nes : Nes) (out : Output) → (picture k (nes, out)).0.counters.master ≡ nes.counters.master
+unfolding picture
+picture_master zero _ _ = refl
+picture_master (suc k) nes out = picture_master k nes out
+
+flushed_props :
+  (w : Wiring) (q : Quick) (nes0 : Nes) (out0 : Output) (input : Input) (line : Bool)
+  → AheadWired w q nes0 input
+  → 0 < q.left
+  → port_deaf nes0.cart ≡ true
+  → cart_irq nes0.cart ≡ line
+  → ((m : ℕ) → m ≤ q.left → cart_irq (cart_own m nes0.cart) ≡ line)
+  → Flushed w q nes0 out0 input line (shown q.owed q.polled (nes0, out0))
+flushed_props w q nes0 out0 input line (ha, _) hleft hdeaf hirq hown =
+  let d = (timing_spec nes0.region).cpu_div in
+  let htwo : two_sided nes0.cart.board ≡ true = (ha.4 hleft).0.1.0 in
+  let y = picture q.owed (nes0, out0) in
+  let yrest = picture_rest q.owed nes0 out0 in
+  let ysnd = picture_sound q.owed nes0 out0 out0.audio in
+  let hfar_all : Far ((q.owed + q.left) * d) nes0 = ha.3 (omega (hleft)) in
+  let yfar0 = picture_far (q.owed + q.left) q.owed nes0 out0 omega ha.2 hfar_all in
+  let hrem : (q.owed + q.left) * d - q.owed * d ≡ q.left * d =
+    ap (λ n. n - q.owed * d) (add-mul q.owed q.left d) ∙ omega in
+  let yreg : y.0.region ≡ nes0.region = ap (λ n. n.region) yrest.0 in
+  let yfar : Far (q.left * d) y.0 = subst (λ t. Far t y.0) hrem yfar0.0 in
+  let ykept : Kept nes0.cart y.0.cart =
+    (chip_alone q.owed (cooldown nes0.cart.board) nes0.cart.prg_ram nes0 nes0 out0 htwo refl refl refl
+      (sym (worked_none nes0.cart))).5 in
+  let yquiet : (B : ℕ) → Quiet q.left B line y.0.cart = λ B.
+    picture-quiet q.owed B q.left line nes0 out0
+      (htwo, deaf_hush q.left (q.owed + B) line nes0.cart htwo hdeaf hirq hown) in
+  let q0 : Quick = record q { owed = 0; polled = 0 } in
+  let hple : q.polled ≤ q.owed = polled_le_owed q nes0 ha.5 in
+  let hstands : (settled q.behind (shown q.owed q.polled (nes0, out0)).0,
+        louder (levels_each q.behind nes0.apu) (told q.heard (shown q.owed q.polled (nes0, out0)).1))
+      ≡ real q nes0 out0 =
+    let s = caught_shown_stands q q0 nes0 out0 hple (refl, refl, refl, refl) in
+    let hapu : (shown q.owed q.polled (nes0, out0)).0.apu ≡ nes0.apu =
+      elim q.polled as (λ pl. q.polled ≡ pl → (shown q.owed pl (nes0, out0)).0.apu ≡ nes0.apu) [
+        zero ↦ λ _. ap (λ n. n.apu) yrest.0
+        | suc p ↦ λ ep.
+            let pw = ha.5 p ep in
+            let sx = shown_suc_low_eq q.owed p pw.1 pw.2 nes0 out0 pw.0 pw.3 pw.4 pw.5 pw.6 pw.7 in
+            ap (λ n. n.apu) (sym sx.0.0) ∙ ap (λ n. n.apu) yrest.0
+      ] refl in
+    (λ i. (settled q.behind (shown q.owed q.polled (nes0, out0)).0,
+        louder (levels_each q.behind (sym hapu i)) (told q.heard (shown q.owed q.polled (nes0, out0)).1)))
+    ∙ (unfold picture in s) in
+  let hnear : to_blank (shown q.owed q.polled (nes0, out0)).0 input ≤ to_go q nes0 input =
+    elim q.owed as (λ ow. q.owed ≡ ow → q.polled ≤ ow
+        → to_blank (shown ow q.polled (nes0, out0)).0 input ≤ to_blank nes0 input - ow) [
+      zero ↦ λ eo hpl.
+        let hp0 : q.polled ≡ 0 = omega (hpl) in
+        let e0 : shown 0 q.polled (nes0, out0) ≡ (nes0, out0) =
+          ap (λ pl. shown 0 pl (nes0, out0)) hp0 ∙ (unfold picture in refl) in
+        omega (ap (λ x. to_blank x.0 input) e0)
+      | suc ow ↦ λ eo _.
+        let cn = caught_shown_near q nes0 out0 input (omega (eo)) ha in
+        omega (ap (λ k. to_blank (shown k q.polled (nes0, out0)).0 input) (sym eo), cn.1, eo)
+    ] refl hple in
+  elim q.polled as (λ pl. q.polled ≡ pl →
+      let nf = shown q.owed pl (nes0, out0) in
+      (to_blank nf.0 input ≤ to_go q nes0 input)
+      → ((settled q.behind nf.0, louder (levels_each q.behind nes0.apu) (told q.heard nf.1)) ≡ real q nes0 out0)
+      → Flushed w q nes0 out0 input line nf) [
+    zero ↦ λ _ hnr hst.
+      ( yreg
+      , ap (λ n. n.cpu) yrest.0
+      , ap (λ n. n.apu) yrest.0
+      , ap (λ n. n.ram) yrest.0
+      , ap (λ n. n.bus) yrest.0
+      , ap (λ n. n.internal_bus) yrest.0
+      , ap (λ n. n.ports) yrest.0
+      , ap (λ n. n.dma) yrest.0
+      , ap (λ n. n.reset_held) yrest.0
+      , picture_master q.owed nes0 out0
+      , picture_cycles q.owed nes0 out0
+      , yfar0.2
+      , ap (λ z. z.1.audio) ysnd
+      , yrest.1
+      , ykept
+      , yquiet
+      , yfar
+      , hnr
+      , wire_picture w q.owed nes0 out0
+      , hst
+      )
+    | suc p ↦ λ ep hnr hst.
+      let pw = ha.5 p ep in
+      let sx = shown_suc_low_eq q.owed p pw.1 pw.2 nes0 out0 pw.0 pw.3 pw.4 pw.5 pw.6 pw.7 in
+      let nf = shown q.owed (suc p) (nes0, out0) in
+      let hns : nf.0.region ≡ y.0.region = ap (λ n. n.region) (sym sx.0.0) in
+      let hb_eq : nf.0.bus ≡ y.0.bus = ap (λ n. n.bus) (sym sx.0.0) in
+      let hc_eq : nf.0.counters.cycles ≡ y.0.counters.cycles = ap (λ n. n.counters.cycles) (sym sx.0.0) in
+      let hcart_eq : nf.0.cart ≡ y.0.cart = ap (λ n. n.cart) (sym sx.0.0) in
+      ( hns ∙ yreg
+      , ap (λ n. n.cpu) (sym sx.0.0) ∙ ap (λ n. n.cpu) yrest.0
+      , ap (λ n. n.apu) (sym sx.0.0) ∙ ap (λ n. n.apu) yrest.0
+      , ap (λ n. n.ram) (sym sx.0.0) ∙ ap (λ n. n.ram) yrest.0
+      , hb_eq ∙ ap (λ n. n.bus) yrest.0
+      , ap (λ n. n.internal_bus) (sym sx.0.0) ∙ ap (λ n. n.internal_bus) yrest.0
+      , ap (λ n. n.ports) (sym sx.0.0) ∙ ap (λ n. n.ports) yrest.0
+      , ap (λ n. n.dma) (sym sx.0.0) ∙ ap (λ n. n.dma) yrest.0
+      , ap (λ n. n.reset_held) (sym sx.0.0) ∙ ap (λ n. n.reset_held) yrest.0
+      , ap (λ n. n.counters.master) (sym sx.0.0) ∙ picture_master q.owed nes0 out0
+      , hc_eq ∙ picture_cycles q.owed nes0 out0
+      , ap (λ n. n.counters.vblanks) (sym sx.0.0) ∙ yfar0.2
+      , ap (λ o. o.audio) (sym sx.0.1) ∙ ap (λ z. z.1.audio) ysnd
+      , ap (λ o. o.want_audio) (sym sx.0.1) ∙ yrest.1
+      , subst (Kept nes0.cart) (sym hcart_eq) ykept
+      , λ B. subst (Quiet q.left B line) (sym hcart_eq) (yquiet B)
+      , low_nes_far nf y (q.left * d) sx.0 yfar
+      , hnr
+      , (λ i. wire_of w (hb_eq i) (hc_eq i)) ∙ wire_picture w q.owed nes0 out0
+      , hst
+      )
+  ] refl hnear hstands
+
+-- ============================================================================
+-- Section 5: Core cycle step (`nes_cycle_lines_post`) for `run_access`
+-- ============================================================================
+
+abbrev clocked_l : Timing → Input → Bool → Nes → Nes
+clocked_l t input gated n5 = record n5 {
+  clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+  counters = record n5.counters {
+    master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+    cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+  };
+  ports = ports_end n5.ports gated n5.apu.odd_cycle input.pads;
+  apu = apu_clock n5.apu;
+}
+
+abbrev ending_l : Nes → BusOwner → Input → Wires → (byte : ℕ) → (nmi cart_irq_v : Bool) → (Nes × Output) → Done
+ending_l old owner input lines byte nmi cart_irq_v r5 =
+  let t = timing_spec old.region in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let irq = pulled lines.irq (irq_seen owner (apu_irq old.apu) n6.apu || cart_irq_v) in
+  let n7 = update_dmc_after_apu_spec (clocked_l t input lines.gated n5)
+    (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining in
+  closing old owner input input.reset byte irq nmi r5.1 n7
+
+abbrev settling_l : Nes → BusOwner → Input → Wires → (at : ℕ) → (status again : Bool) → Output → (Nes × ℕ) → Done
+settling_l old owner input lines at status again o1 r2 =
+  let t = timing_spec old.region in
+  let r3 = sample_ppu t status at r2.0 o1 in
+  let r4 : Nes × ℕ = settle_read_lines lines.ppu r3.0 owner r2.1 status again in
+  ending_l old owner input lines r4.1 (ppu_nmi r4.0.ppu) (cart_irq r4.0.cart) (run_ppu_spec r4.0 t.cpu_div r3.1)
+
+abbrev stepped_l : Nes → Pins → Input → Wires → Output → (Dma × BusOwner) → Done
+stepped_l old pins input lines out ds =
+  let t = timing_spec old.region in
+  let at = access_at t ds.1 pins.write (register_of pins.write pins.addr lines.ppu) (ppu_blank_line old.ppu)
+      (ppu_is_rendering old.ppu) in
+  let r1 = run_ppu_spec (record old { dma = ds.0 }) at out in
+  let r2 = perform_bus_access_lines_spec r1.0 ds.1 pins.addr pins.«data» pins.write input lines in
+  settling_l old ds.1 input lines at (is_ppu_status_read_spec ds.1 pins.write pins.addr)
+    (takes_again t ds.1 pins.write pins.addr r2.0) r1.1 r2
+
+-- Everything `run_access` leaves in `(nes_m, out_m)` before `finish_access`.
+abbrev MidProps : Wiring → Nes → Output → Pins → Input → ℕ → ℕ → Bool → Nes → Output → ℕ → Type 0
+MidProps w nes_f out_f pins input b left line nes_m out_m left1 =
+  let d = (timing_spec nes_f.region).cpu_div in
+  let step = ppu_div nes_f.region in
+  (nes_m.region ≡ nes_f.region)
+  × (nes_m.apu ≡ nes_f.apu)
+  × (nes_m.ram ≡ nes_f.ram)
+  × (nes_m.reset_held ≡ false)
+  × DmaIdle nes_m.dma
+  × (nes_m.counters.vblanks ≡ nes_f.counters.vblanks)
+  × (out_m.audio ≡ out_f.audio)
+  × (out_m.want_audio ≡ out_f.want_audio)
+  × FarAny (left * d) nes_m
+  × (0 < left1 → Far (left * d) nes_m × (left1 ≡ left - 1))
+  × (dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot
+      ≤ dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot)
+  × (d < nes_f.clock.ppu_wait
+      → (nes_m.clock.ppu_wait ≡ nes_f.clock.ppu_wait)
+        × (dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot
+            ≡ dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot))
+  × (nes_f.clock.ppu_wait ≤ d
+      → (nes_m.clock.ppu_wait ≡ nes_f.clock.ppu_wait)
+        ⊎ ((nes_m.clock.ppu_wait ≤ d + step)
+            × (dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot
+                < dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot)))
+  × ((c_pre : Cart) × Kept nes_f.cart c_pre × (nes_m.cart ≡ own_clock c_pre)
+      × ((B : ℕ) → Quiet left B line c_pre))
+
+-- Combines `partway` at `at` and then at `sample` for the `wait`/`dots_to_vblank` progress invariant.
+step_wait_progress :
+  (left at sample : ℕ) (nes_f nes_acc nes_s : Nes) (out_f out_at : Output)
+  → 0 < left
+  → at ≤ (timing_spec nes_f.region).cpu_div
+  → sample ≤ (timing_spec nes_f.region).cpu_div
+  → nes_f.counters.vblanks < 2 ^ 64
+  → Far (left * (timing_spec nes_f.region).cpu_div) nes_f
+  → let r_at = run_ppu_spec nes_f at out_f in
+    (nes_acc.region ≡ nes_f.region)
+    × (nes_acc.clock ≡ r_at.0.clock)
+    × (nes_acc.counters.vblanks ≡ r_at.0.counters.vblanks)
+    × BeamSame r_at.0.ppu nes_acc.ppu
+  → nes_s ≡ (run_ppu_spec nes_acc sample out_at).0
+  → let d = (timing_spec nes_f.region).cpu_div in
+    let step = ppu_div nes_f.region in
+    FarAny (left * d) nes_s
+    × (nes_s.counters.vblanks ≡ nes_f.counters.vblanks)
+    × (dots_to_vblank nes_s.ppu.region nes_s.ppu.scanline nes_s.ppu.dot
+        ≤ dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot)
+    × (d < nes_f.clock.ppu_wait
+        → (nes_s.clock.ppu_wait ≡ nes_f.clock.ppu_wait)
+          × (dots_to_vblank nes_s.ppu.region nes_s.ppu.scanline nes_s.ppu.dot
+              ≡ dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot))
+    × (nes_f.clock.ppu_wait ≤ d
+        → (nes_s.clock.ppu_wait ≡ nes_f.clock.ppu_wait)
+          ⊎ ((nes_s.clock.ppu_wait ≤ d + step)
+              × (dots_to_vblank nes_s.ppu.region nes_s.ppu.scanline nes_s.ppu.dot
+                  < dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot)))
+step_wait_progress left at sample nes_f nes_acc nes_s out_f out_at hleft hat hsam hcv hfar
+    (hr_acc, hw_acc, hv_acc, hb_acc) hs =
+  let d = (timing_spec nes_f.region).cpu_div in
+  let step = ppu_div nes_f.region in
+  let hd_le : d ≤ left * d = omega (mul-le-mul_right d hleft) in
+  let r_at = run_ppu_spec nes_f at out_f in
+  let pf1 = partway_far (left * d) at nes_f out_f (omega (hat, hd_le)) hat hcv hfar in
+  let hfa_acc : FarAny (left * d) nes_acc =
+    beam_same_far_any (left * d) r_at.0 nes_acc hr_acc (ap (λ c. c.ppu_wait) hw_acc) hb_acc (pf1.0.0, pf1.0.1) in
+  let hcv_acc : nes_acc.counters.vblanks < 2 ^ 64 =
+    subst (λ v. v < 2 ^ 64) (sym (hv_acc ∙ pf1.2)) hcv in
+  let hsam_acc : sample ≤ (timing_spec nes_acc.region).cpu_div =
+    subst (λ r. sample ≤ (timing_spec r).cpu_div) (sym hr_acc) hsam in
+  let pa2 = partway_any (left * d) sample nes_acc out_at (omega (hsam, hd_le)) hsam_acc hcv_acc hfa_acc in
+  let hdt_acc : dots_to_vblank nes_acc.ppu.region nes_acc.ppu.scanline nes_acc.ppu.dot
+      ≡ dots_to_vblank r_at.0.ppu.region r_at.0.ppu.scanline r_at.0.ppu.dot =
+    λ i. dots_to_vblank (hb_acc.0 i) (hb_acc.1 i) (hb_acc.2 i) in
+  let hstep_acc : ppu_div nes_acc.region ≡ step = ap ppu_div hr_acc in
+  let hw_eq : nes_acc.clock.ppu_wait ≡ r_at.0.clock.ppu_wait = ap (λ c. c.ppu_wait) hw_acc in
+  let hskip : d < nes_f.clock.ppu_wait
+      → (nes_s.clock.ppu_wait ≡ nes_f.clock.ppu_wait)
+        × (dots_to_vblank nes_s.ppu.region nes_s.ppu.scanline nes_s.ppu.dot
+            ≡ dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot) = λ hgt.
+    let sk1 = run_ppu_skip_fields at nes_f out_f (omega (hat, hgt)) in
+    let hw1 : nes_acc.clock.ppu_wait ≡ nes_f.clock.ppu_wait = hw_eq ∙ ap (λ c. c.ppu_wait) sk1.2 in
+    let sk2 = run_ppu_skip_fields sample nes_acc out_at (omega (hsam, hgt, hw1)) in
+    ( ap (λ n. n.clock.ppu_wait) hs ∙ ap (λ c. c.ppu_wait) sk2.2 ∙ hw1
+    , ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hs
+      ∙ ap (λ p. dots_to_vblank p.region p.scanline p.dot) sk2.0
+      ∙ hdt_acc
+      ∙ ap (λ p. dots_to_vblank p.region p.scanline p.dot) sk1.0
+    ) in
+  let hle : nes_f.clock.ppu_wait ≤ d
+      → (nes_s.clock.ppu_wait ≡ nes_f.clock.ppu_wait)
+        ⊎ ((nes_s.clock.ppu_wait ≤ d + step)
+            × (dots_to_vblank nes_s.ppu.region nes_s.ppu.scanline nes_s.ppu.dot
+                < dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot)) = λ _.
+    elim (either (leb nes_f.clock.ppu_wait at)) [
+      inl ha1 ↦
+        let wle1 : nes_f.clock.ppu_wait ≤ at = grind (ha1) in
+        let lt1 : dots_to_vblank r_at.0.ppu.region r_at.0.ppu.scanline r_at.0.ppu.dot
+            < dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot = pf1.5 wle1 in
+        let wb1 : r_at.0.clock.ppu_wait ≤ at + step =
+          elim pf1.4 [ inl same ↦ absurd (omega (same, wle1, pf1.3)) | inr bound ↦ bound ] in
+        let wb2 : (run_ppu_spec nes_acc sample out_at).0.clock.ppu_wait ≤ d + step =
+          elim pa2.3 [ inl same ↦ omega (same, hw_eq, wb1, hat) | inr bound ↦ omega (bound, hsam, hstep_acc) ] in
+        inr (omega (ap (λ n. n.clock.ppu_wait) hs, wb2),
+             omega (ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hs, pa2.4, hdt_acc, lt1))
+      | inr ha1 ↦
+        let wgt1 : at < nes_f.clock.ppu_wait = grind (ha1) in
+        let sk1 = run_ppu_skip_fields at nes_f out_f wgt1 in
+        let hw1 : nes_acc.clock.ppu_wait ≡ nes_f.clock.ppu_wait = hw_eq ∙ ap (λ c. c.ppu_wait) sk1.2 in
+        let hd1 : dots_to_vblank nes_acc.ppu.region nes_acc.ppu.scanline nes_acc.ppu.dot
+            ≡ dots_to_vblank nes_f.ppu.region nes_f.ppu.scanline nes_f.ppu.dot =
+          hdt_acc ∙ ap (λ p. dots_to_vblank p.region p.scanline p.dot) sk1.0 in
+        elim (either (leb nes_acc.clock.ppu_wait sample)) [
+          inl ha2 ↦
+            let wle2 : nes_acc.clock.ppu_wait ≤ sample = grind (ha2) in
+            let wb2 : (run_ppu_spec nes_acc sample out_at).0.clock.ppu_wait ≤ d + step =
+              elim pa2.3 [
+                inl same ↦ absurd (omega (same, wle2, pa2.2))
+                | inr bound ↦ omega (bound, hsam, hstep_acc)
+              ] in
+            inr (omega (ap (λ n. n.clock.ppu_wait) hs, wb2),
+                 omega (ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hs, pa2.5 wle2, hd1))
+          | inr ha2 ↦
+            let sk2 = run_ppu_skip_fields sample nes_acc out_at (grind (ha2)) in
+            inl (ap (λ n. n.clock.ppu_wait) hs ∙ ap (λ c. c.ppu_wait) sk2.2 ∙ hw1)
+        ]
+    ] in
+  ( subst (FarAny (left * d)) (sym hs) pa2.0
+  , ap (λ n. n.counters.vblanks) hs ∙ pa2.1 ∙ hv_acc ∙ pf1.2
+  , omega (ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hs, pa2.4, hdt_acc, pf1.1.2)
+  , hskip
+  , hle
+  )
+
+ports_step_both :
+  (w : Wiring) (nes_f nes_m : Nes) (out_f out_m : Output)
+  (b left left1 : ℕ) (heard : List Held) (pins : Pins) (input : Input)
+  (odd irq_val line : Bool)
+  → 0 < left
+  → 8192 ≤ pins.addr → pins.addr < 16384
+  → w.lines.ppu ≢ 64 → w.lines.irq ≡ false
+  → input.reset ≡ false → nes_f.reset_held ≡ false → DmaIdle nes_f.dma
+  → CpuPinsOf nes_f.cpu pins
+  → odd ≡ (apu_clocks b nes_f.apu).odd_cycle
+  → apu_dmc_request (apu_clocks b nes_f.apu) ≡ None
+  → apu_dmc_request (apu_clock (apu_clocks b nes_f.apu)) ≡ None
+  → (apu_irq (apu_clocks b nes_f.apu) || line) ≡ irq_val
+  → ((B : ℕ) → Quiet left B line nes_f.cart)
+  → Far (left * (timing_spec nes_f.region).cpu_div) nes_f
+  → (nes_f.counters.vblanks < 2 ^ 64) × (nes_f.ppu.frame < 2 ^ 64) × (nes_f.ppu.vblanks < 2 ^ 64)
+  → let t = timing_spec nes_f.region in
+    let at = access_at t BusOwner.Cpu pins.write (register_of pins.write pins.addr w.lines.ppu)
+      (ppu_blank_line nes_f.ppu) (ppu_is_rendering nes_f.ppu) in
+    let r_at = run_ppu_spec nes_f at out_f in
+    (r_at.0.ppu.frame < 2 ^ 64) × (r_at.0.ppu.vblanks < 2 ^ 64)
+  → let t = timing_spec nes_f.region in
+    let at = access_at t BusOwner.Cpu pins.write (register_of pins.write pins.addr w.lines.ppu)
+      (ppu_blank_line nes_f.ppu) (ppu_is_rendering nes_f.ppu) in
+    let r_at = run_ppu_spec nes_f at out_f in
+    PortAccessed r_at.0 r_at.1 pins t at input (wire_at w nes_f) odd irq_val left nes_m out_m left1
+  → let old = settled b nes_f in
+    let out_old = louder (levels_each b nes_f.apu) (told heard out_f) in
+    let after = picture_cycle (settled (b + 1) nes_m) (louder (levels_each (b + 1) nes_f.apu) (told heard out_m)) in
+    nes_cycle_lines_post old after.0 out_old after.1 input (wire_at w old)
+    × MidProps w nes_f out_f pins input b left line nes_m out_m left1
+ports_step_both w nes_f nes_m out_f out_m b left left1 heard pins input odd irq_val line
+    hleft hlo hhi hne64 hirq0 hreset hheld hidle hpins hodd hdmc0 hdmc1 hirq_eq hq_f hfar_f
+    (hcv_f, hpf_f, hpv_f) (hpf_at, hpv_at) hacc =
+  let t = timing_spec nes_f.region in
+  let d = t.cpu_div in
+  let step = ppu_div nes_f.region in
+  let M = 2 ^ 64 in
+  let a : Apu = apu_clocks b nes_f.apu in
+  let lines : Wires = wire_at w nes_f in
+  let old : Nes = settled b nes_f in
+  let out_old : Output = louder (levels_each b nes_f.apu) (told heard out_f) in
+  let register = register_of pins.write pins.addr w.lines.ppu in
+  let at = access_at t BusOwner.Cpu pins.write register (ppu_blank_line nes_f.ppu) (ppu_is_rendering nes_f.ppu) in
+  let hat_le : at ≤ t.lines_at = access-early nes_f.region pins.write register (ppu_blank_line nes_f.ppu) (ppu_is_rendering nes_f.ppu) in
+  let hlines_le : t.lines_at ≤ d = lines-early nes_f.region in
+  let hat_d : at ≤ d = omega (hat_le, hlines_le) in
+  let hd_le : d ≤ left * d = omega (mul-le-mul_right d hleft) in
+  let r_at = run_ppu_spec nes_f at out_f in
+  let hk_at : Kept nes_f.cart r_at.0.cart = run_ppu_kept nes_f at out_f (hq_f 0).0 in
+  let hq_at : (B : ℕ) → Quiet left B line r_at.0.cart = λ B.
+    run_ppu_quiet left B line nes_f at out_f (hq_f (suc B)) in
+  let hfar_at = partway_far (left * d) at nes_f out_f (omega (hat_d, hd_le)) hat_d hcv_f hfar_f in
+  let r_acc = access_lines r_at.0 pins input lines in
+  let ap_acc = access_ppu_props left 1 line r_at.0 pins input lines hlo hhi hne64 (hq_at 2) in
+  let hq_acc : (B : ℕ) → Quiet left B line r_acc.0.cart = λ B.
+    let r = (access_ppu_props left B line r_at.0 pins input lines hlo hhi hne64 (hq_at (suc B))).11 in
+    (r.0, hush_less left left (suc B) B line r_acc.0.cart omega omega r.1) in
+  let status_read = is_ppu_status_read_spec BusOwner.Cpu pins.write pins.addr in
+  let hst_eq : status_read ≡ (not pins.write && eqb (bit_and pins.addr 7) 2) = grind (hlo, hhi) in
+  let sample = lines_moment t status_read (ppu_vblank_ends_next r_acc.0.ppu) at in
+  let hsample_d : sample ≤ d =
+    elim (either (ppu_vblank_ends_next r_acc.0.ppu && not status_read && ltb at t.lines_at)) [
+      inl h1 ↦ rw h1 (omega (hlines_le))
+      | inr h1 ↦ rw h1 hlines_le
+    ] in
+  let r3_raw = run_ppu_spec r_acc.0 sample r_at.1 in
+  let again = takes_again t BusOwner.Cpu pins.write pins.addr r_acc.0 in
+  let r4_raw = settle_read_lines lines.ppu r3_raw.0 BusOwner.Cpu r_acc.1 status_read again in
+  let sp4 = settle_read_props lines.ppu r3_raw.0 r_acc.1 status_read again in
+  let hq_r4 : (B : ℕ) → Quiet left B line r4_raw.0.cart = λ B.
+    subst (Quiet left B line) (sym sp4.5) (run_ppu_quiet left B line r_acc.0 sample r_at.1 (hq_acc (suc B))) in
+  -- Shared reduction of `nes_cycle_lines_body old pins pins.write input lines out_old`
+  let hdma_s : dma_step nes_f.dma (runs_on old pins.write) a.odd_cycle ≡ (nes_f.dma, BusOwner.Cpu) =
+    dma-rests nes_f.dma (runs_on old pins.write) a.odd_cycle hidle in
+  let hr2 : access_lines (record r_at.0 { apu = a }) pins input lines
+      ≡ (record r_acc.0 { apu = a }, r_acc.1) = ap_acc.12 a in
+  let hr4 : settle_read_lines lines.ppu (record r3_raw.0 { apu = a }) BusOwner.Cpu r_acc.1 status_read again
+      ≡ (record r4_raw.0 { apu = a }, r4_raw.1) = sp4.12 a in
+  let hdma4 : DmaIdle r4_raw.0.dma = sp4.9 (ap_acc.7 hidle) in
+  let htold : dmc_told r4_raw.0.dma a (apu_clock a) ≡ r4_raw.0.dma =
+    told_rests r4_raw.0.dma a (apu_clock a) hdma4 hdmc0 hdmc1 in
+  let hcart_irq4 : cart_irq r4_raw.0.cart ≡ line = hush_line left 2 line r4_raw.0.cart (hq_r4 2).0 (hq_r4 2).1 in
+  let hirq_body : pulled lines.irq (apu_irq a || cart_irq r4_raw.0.cart) ≡ irq_val =
+    (λ i. pulled (hirq0 i) (apu_irq a || hcart_irq4 i)) ∙ hirq_eq in
+  let hr4_reg : r4_raw.0.region ≡ nes_f.region = sp4.0 ∙ ap_acc.0 in
+  let x5 : Dots = dots step d 5 (parts r4_raw.0 r3_raw.1) in
+  let x5_r4 : Dots = dots (ppu_div r4_raw.0.region) d 5 (parts r4_raw.0 r3_raw.1) in
+  let hr5_dots : x5_r4 ≡ x5 = ap (λ r. dots (ppu_div r) d 5 (parts r4_raw.0 r3_raw.1)) hr4_reg in
+  let htwo_x5 : two_sided x5.1.board ≡ true =
+    (dots-apart (Quiet left 2 line) (λ k. k) (quiet-apart left 1 line) 5 step d (parts r4_raw.0 r3_raw.1) (hq_r4 2)).1.0 in
+  let hparts_x5 : cart_beside 1 (own_clock x5.1) ≡ cart_cpu_clock x5.1 = sym (clock_parts x5.1 htwo_x5) in
+  let hcart_r4 : cart_beside 1 (own_clock x5_r4.1) ≡ cart_cpu_clock x5_r4.1 =
+    subst (λ z. cart_beside 1 (own_clock z.1) ≡ cart_cpu_clock z.1) (sym hr5_dots) hparts_x5 in
+  let r5_s = run_ppu_spec (record r4_raw.0 { apu = a }) d (louder (levels_each b nes_f.apu) (told heard r3_raw.1)) in
+  let x_clk = clocked_l t input lines.gated r5_s.0 in
+  let irq1 = pulled lines.irq (apu_irq a || cart_irq r4_raw.0.cart) in
+  let nmi1 = ppu_nmi r4_raw.0.ppu in
+  let last : Done = closing old BusOwner.Cpu input false r4_raw.1 irq1 nmi1 r5_s.1 (record x_clk { dma = r4_raw.0.dma }) in
+  let b1 = ap (stepped_l old pins input lines out_old) hdma_s in
+  let b2 = ap (λ (r2 : Nes × ℕ). settling_l old BusOwner.Cpu input lines at status_read
+      (takes_again t BusOwner.Cpu pins.write pins.addr r2.0) (louder (levels_each b nes_f.apu) (told heard r_at.1)) r2) hr2 in
+  let b3 = ap (λ (r4 : Nes × ℕ). ending_l old BusOwner.Cpu input lines r4.1 (ppu_nmi r4.0.ppu) (cart_irq r4.0.cart)
+      (run_ppu_spec r4.0 d (louder (levels_each b nes_f.apu) (told heard r3_raw.1)))) hr4 in
+  let b4 = ap (closing old BusOwner.Cpu input input.reset r4_raw.1 irq1 nmi1 r5_s.1) (told-is x_clk a) in
+  let b5 = ap (λ (h : Bool). closing old BusOwner.Cpu input h r4_raw.1 irq1 nmi1 r5_s.1 (record x_clk { dma = dmc_told r4_raw.0.dma a (apu_clock a) })) hreset in
+  let b6 = ap (λ (dm : Dma). closing old BusOwner.Cpu input false r4_raw.1 irq1 nmi1 r5_s.1 (record x_clk { dma = dm })) htold in
+  let hbody : nes_cycle_lines_body old pins pins.write input lines out_old ≡ last =
+    b1 ∙ b2 ∙ b3 ∙ b4 ∙ b5 ∙ b6 in
+  let hlast_lines : last.3 ≡ record { irq = irq_val; nmi = nmi1; rdy = true; reset = false } =
+    λ i. record { irq = hirq_body i; nmi = nmi1; rdy = true; reset = false } in
+  let hapu_next : apu_clocks (b + 1) nes_f.apu ≡ apu_clock a = apu_clocks-add b 1 nes_f.apu in
+  let hlevels_r4 : louder (levels_each (b + 1) nes_f.apu) (told heard (record out_f { video = x5_r4.2 }))
+      ≡ louder (apu_levels (apu_clock a) ∷ []) (louder (levels_each b nes_f.apu) (told heard (record out_f { video = x5_r4.2 }))) =
+    ap (λ ls. louder ls (told heard (record out_f { video = x5_r4.2 }))) (levels-add b 1 nes_f.apu)
+    ∙ sym (louder_more (levels_each b nes_f.apu) (apu_levels (apu_clock a) ∷ []) (told heard (record out_f { video = x5_r4.2 }))) in
+  let hlast_cpu : last.0.cpu ≡ nes_f.cpu = sp4.3 ∙ ap_acc.3 in
+  elim hacc [
+    inl (hw, hgt, (next, hcpu, hnm), hout, hl1) ↦
+      -- Way A: write to `$2003-$2007` (`silent_lines`)
+      let hst_f : status_read ≡ false = grind (hw, hst_eq) in
+      let hag_f : again ≡ false = rw hw refl in
+      let hsam_eq : sample ≡ lines_moment t false (ppu_vblank_ends_next r_acc.0.ppu) at =
+        ap (λ s. lines_moment t s (ppu_vblank_ends_next r_acc.0.ppu) at) hst_f in
+      let htwo_s = lines-by t (ppu_vblank_ends_next r_acc.0.ppu) at hat_le in
+      let hat_sam : at ≤ sample = subst (λ x. at ≤ x) (sym hsam_eq) htwo_s.0 in
+      let hr4_is : r4_raw ≡ (r3_raw.0, r_acc.1) =
+        λ i. settle_read_lines lines.ppu r3_raw.0 BusOwner.Cpu r_acc.1 (hst_f i) (hag_f i) in
+      let x5_acc : Dots = dots step d 5 (parts r_acc.0 r_at.1) in
+      let hr3_parts : parts r3_raw.0 r3_raw.1 ≡ dots step sample 5 (parts r_acc.0 r_at.1) =
+        ap (λ r. dots (ppu_div r) sample 5 (parts r_acc.0 r_at.1)) ap_acc.0 in
+      let hx5_eq : x5 ≡ x5_acc =
+        ap (λ z. dots step d 5 (parts z.0 r3_raw.1)) hr4_is
+        ∙ ap (dots step d 5) hr3_parts
+        ∙ dots-on 5 5 step sample d (parts r_acc.0 r_at.1) hsample_d
+            (fuel-enough nes_f.region r_acc.0.clock.ppu_wait d omega) in
+      let y5 : Dots = dots step d 5 (with-cart own_clock (parts r_acc.0 r_at.1)) in
+      let y5_r : Dots = dots (ppu_div r_acc.0.region) (timing_spec r_acc.0.region).cpu_div 5
+        (with-cart own_clock (parts r_acc.0 r_at.1)) in
+      let hy5_r : y5_r ≡ y5 =
+        ap (λ r. dots (ppu_div r) (timing_spec r).cpu_div 5 (with-cart own_clock (parts r_acc.0 r_at.1))) ap_acc.0 in
+      let hy5_acc : y5 ≡ with-cart own_clock x5_acc =
+        (dots-apart (Kept r_acc.0.cart) own_clock ((clock-aside r_acc.0.cart (hq_acc 0).0).0 0)
+          5 step d (parts r_acc.0 r_at.1) (kept_none r_acc.0.cart)).0 in
+      let hy5_full : y5_r ≡ with-cart own_clock x5_r4 =
+        hy5_r ∙ hy5_acc ∙ ap (with-cart own_clock) (sym hx5_eq ∙ sym hr5_dots) in
+      let hfar_acc : Far (left * d) r_acc.0 =
+        beam_nmi_far (left * d) r_at.0 r_acc.0 ap_acc.0 (ap (λ c. c.ppu_wait) ap_acc.1)
+          ap_acc.8 (ap_acc.9 hgt) hfar_at.0 in
+      let hcv_acc : r_acc.0.counters.vblanks < 2 ^ 64 =
+        subst (λ v. v < 2 ^ 64) (sym (ap (λ c. c.vblanks) ap_acc.2 ∙ hfar_at.2)) hcv_f in
+      let pf_s = partway_far (left * d) sample r_acc.0 r_at.1 (omega (hsample_d, hd_le))
+        (subst (λ r. sample ≤ (timing_spec r).cpu_div) (sym ap_acc.0) hsample_d) hcv_acc hfar_acc in
+      let hnmi_eq : nmi1 ≡ ppu_nmi r_at.0.ppu =
+        ap (λ z. ppu_nmi z.0.ppu) hr4_is
+        ∙ pf_s.1.0
+        ∙ nmi_same_eq r_at.0.ppu r_acc.0.ppu ap_acc.8.0 (ap_acc.9 hgt) in
+      let hcpu1 : CpuClockOf last.0.cpu last.2 last.3 next =
+        subst (λ (z : Cpu × ℕ × Lines). CpuClockOf z.0 z.1 z.2 next)
+          (λ i. (sym sp4.3 i, sym (ap (λ z. z.1) hr4_is) i, sym hlast_lines i))
+          (subst (λ nm. CpuClockOf r_acc.0.cpu r_acc.1 (record { irq = irq_val; nmi = nm; rdy = true; reset = false }) next)
+            (sym hnmi_eq) hcpu) in
+      let h_r_acc_same_fields :
+          (r4_raw.0.region ≡ r_acc.0.region) × (r4_raw.0.ram ≡ r_acc.0.ram)
+          × (r4_raw.0.bus ≡ r_acc.0.bus) × (r4_raw.0.internal_bus ≡ r_acc.0.internal_bus)
+          × (r4_raw.0.ports ≡ r_acc.0.ports) × (r4_raw.0.dma ≡ r_acc.0.dma) =
+        ( ap (λ z. z.0.region) hr4_is, ap (λ z. z.0.ram) hr4_is, ap (λ z. z.0.bus) hr4_is
+        , ap (λ z. z.0.internal_bus) hr4_is, ap (λ z. z.0.ports) hr4_is, ap (λ z. z.0.dma) hr4_is ) in
+      let after = picture_cycle (settled (b + 1) nes_m) (louder (levels_each (b + 1) nes_f.apu) (told heard out_m)) in
+      let hnm_s : settled (b + 1) nes_m ≡ record (passed_lines r_acc.0 next odd input lines) { apu = apu_clock a } =
+        ap (settled (b + 1)) hnm ∙ (λ i. record (passed_lines r_acc.0 next odd input lines) { apu = (ap (apu_clocks (b + 1)) ap_acc.4 ∙ hapu_next) i }) in
+      let hcore : core_of after.0 ≡ core_of (record last.0 { cpu = next }) =
+        ap (λ (z : Nes × Output). core_of (picture_cycle z.0 z.1).0)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout i))))
+        ∙ (λ i. record (core_of (record last.0 { cpu = next })) {
+            region = sym h_r_acc_same_fields.0 i;
+            ppu = (hy5_full i).0;
+            cart = (ap (cart_beside 1) (ap (λ z. z.1) hy5_full) ∙ hcart_r4) i;
+            clock = record { ppu_wait = (hy5_full i).3 - (timing_spec (ap_acc.0 i)).cpu_div };
+            ram = sym h_r_acc_same_fields.1 i;
+            bus = sym h_r_acc_same_fields.2 i;
+            internal_bus = sym h_r_acc_same_fields.3 i;
+            ports = ports_end (sym h_r_acc_same_fields.4 i) lines.gated (hodd i) input.pads;
+            dma = sym h_r_acc_same_fields.5 i;
+            reset_held = (ap_acc.6 ∙ hheld) i;
+          }) in
+      let hout_eq : after.1 ≡ last.1 =
+        ap (λ (z : Nes × Output). (picture_cycle z.0 z.1).1)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout i))))
+        ∙ ap (λ v. louder (levels_each (b + 1) nes_f.apu) (told heard (record out_f { video = v }))) (ap (λ z. z.2) hy5_full)
+        ∙ hlevels_r4 in
+      let hcf_at : r_acc.0.ppu.frame ≡ r_at.0.ppu.frame = ap_acc.8.4 in
+      let hcv_at_p : r_acc.0.ppu.vblanks ≡ r_at.0.ppu.vblanks = ap_acc.8.3 in
+      let hcf_acc_c : r_acc.0.counters.frames ≡ r_at.0.counters.frames = ap (λ c. c.frames) ap_acc.2 in
+      let hcv_acc_c : r_acc.0.counters.vblanks ≡ r_at.0.counters.vblanks = ap (λ c. c.vblanks) ap_acc.2 in
+      let hcf : after.0.counters.frames ≡ (old.counters.frames + last.4) % M =
+        ap (λ (z : Nes × Output). (picture_cycle z.0 z.1).0.counters.frames)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout i))))
+        ∙ (λ i. (hcf_acc_c i + ((hy5_full i).0.frame + M - hcf_at i) % M) % M)
+        ∙ mod_diff_add nes_f.counters.frames nes_f.ppu.frame r_at.0.ppu.frame x5_r4.0.frame hpf_f hpf_at in
+      let hcv : after.0.counters.vblanks ≡ (old.counters.vblanks + last.5) % M =
+        ap (λ (z : Nes × Output). (picture_cycle z.0 z.1).0.counters.vblanks)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout i))))
+        ∙ (λ i. (hcv_acc_c i + ((hy5_full i).0.vblanks + M - hcv_at_p i) % M) % M)
+        ∙ mod_diff_add nes_f.counters.vblanks nes_f.ppu.vblanks r_at.0.ppu.vblanks x5_r4.0.vblanks hpv_f hpv_at in
+      let hmaster : after.0.counters.master ≡ (old.counters.master + cpu_div old.region) % M =
+        ap (λ n. n.counters.master) hnm
+        ∙ (λ i. (ap (λ c. c.master) ap_acc.2 i + cpu_div (ap_acc.0 i)) % M) in
+      let hcycles : after.0.counters.cycles ≡ (old.counters.cycles + 1) % M =
+        ap (λ n. n.counters.cycles) hnm
+        ∙ (λ i. (ap (λ c. c.cycles) ap_acc.2 i + 1) % M) in
+      let post : nes_cycle_lines_post old after.0 out_old after.1 input (wire_at w old) =
+        (pins, pins.write, next,
+          subst (Post old after.0 after.1 pins next) (sym hbody)
+            (hcore, hout_eq, hmaster, hcycles, hcf, hcv, hpins, refl, hcpu1)) in
+      -- MidProps for Way A
+      let hdt_m : dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot
+          ≡ dots_to_vblank r_at.0.ppu.region r_at.0.ppu.scanline r_at.0.ppu.dot =
+        ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hnm
+        ∙ (λ i. dots_to_vblank (ap_acc.8.0 i) (ap_acc.8.1 i) (ap_acc.8.2 i)) in
+      let hw_m : nes_m.clock.ppu_wait ≡ r_at.0.clock.ppu_wait =
+        ap (λ n. n.clock.ppu_wait) hnm ∙ ap (λ c. c.ppu_wait) ap_acc.1 in
+      let hfar_m : Far (left * d) nes_m =
+        subst (Far (left * d)) (sym hnm) hfar_acc in
+      let mid : MidProps w nes_f out_f pins input b left line nes_m out_m left1 =
+        ( ap (λ n. n.region) hnm ∙ ap_acc.0
+        , ap (λ n. n.apu) hnm ∙ ap_acc.4
+        , ap (λ n. n.ram) hnm ∙ ap_acc.5
+        , ap (λ n. n.reset_held) hnm ∙ ap_acc.6 ∙ hheld
+        , subst DmaIdle (sym (ap (λ n. n.dma) hnm)) (ap_acc.7 hidle)
+        , ap (λ n. n.counters.vblanks) hnm ∙ ap (λ c. c.vblanks) ap_acc.2 ∙ hfar_at.2
+        , ap (λ o. o.audio) hout
+        , ap (λ o. o.want_audio) hout
+        , (hfar_m.0, hfar_m.1)
+        , λ _. (hfar_m, hl1)
+        , omega (hdt_m, hfar_at.1.2)
+        , λ hgt.
+            let sk = run_ppu_skip_fields at nes_f out_f (omega (hat_d, hgt)) in
+            (hw_m ∙ ap (λ c. c.ppu_wait) sk.2, hdt_m ∙ ap (λ p. dots_to_vblank p.region p.scanline p.dot) sk.0)
+        , λ _.
+            elim (either (leb nes_f.clock.ppu_wait at)) [
+              inl ha1 ↦
+                let wle : nes_f.clock.ppu_wait ≤ at = grind (ha1) in
+                let wb : r_at.0.clock.ppu_wait ≤ at + step =
+                  elim hfar_at.4 [ inl same ↦ absurd (omega (same, wle, hfar_at.3)) | inr bound ↦ bound ] in
+                inr (omega (hw_m, wb, hat_d), omega (hdt_m, hfar_at.5 wle))
+              | inr ha1 ↦
+                let wgt : at < nes_f.clock.ppu_wait = grind (ha1) in
+                let sk = run_ppu_skip_fields at nes_f out_f wgt in
+                inl (hw_m ∙ ap (λ c. c.ppu_wait) sk.2)
+            ]
+        , (r_acc.0.cart, kept_on nes_f.cart r_at.0.cart r_acc.0.cart hk_at ap_acc.10, ap (λ n. n.cart) hnm, hq_acc)
+        ) in
+      (post, mid)
+
+    | inr ((next, hcpu, hnm), hout, hl1, hpf_r3, hpv_r3) ↦
+      -- Way B: reads or writes to `$2000-$2002` (`asked` + `partway(sample)` + `settle_read` + `answered`)
+      let status_c = not pins.write && eqb (bit_and pins.addr 7) 2 in
+      let sample_c = lines_moment t status_c (ppu_vblank_ends_next r_acc.0.ppu) at in
+      let r3_c = run_ppu_spec r_acc.0 sample_c r_at.1 in
+      let r4_c = settle_read_lines lines.ppu r3_c.0 BusOwner.Cpu r_acc.1 status_c again in
+      let hst_c : status_c ≡ status_read = sym hst_eq in
+      let hr3_eq : r3_c ≡ r3_raw = ap (λ s. run_ppu_spec r_acc.0 (lines_moment t s (ppu_vblank_ends_next r_acc.0.ppu) at) r_at.1) hst_c in
+      let hr4_eq : r4_c ≡ r4_raw =
+        λ i. settle_read_lines lines.ppu (hr3_eq i).0 BusOwner.Cpu r_acc.1 (hst_c i) again in
+      let hnm4 : nes_m ≡ passed_lines r4_raw.0 next odd input lines =
+        hnm ∙ ap (λ z. passed_lines z.0 next odd input lines) hr4_eq in
+      let hout3 : out_m ≡ r3_raw.1 = hout ∙ ap (λ z. z.1) hr3_eq in
+      let hcpu4 : CpuClockOf last.0.cpu last.2 last.3 next =
+        subst (λ ls. CpuClockOf last.0.cpu last.2 ls next) (sym hlast_lines)
+          (subst (λ z. CpuClockOf z.0.cpu z.1 (record { irq = irq_val; nmi = ppu_nmi z.0.ppu; rdy = true; reset = false }) next)
+            hr4_eq hcpu) in
+      let y5 : Dots = dots step d 5 (with-cart own_clock (parts r4_raw.0 r3_raw.1)) in
+      let y5_r : Dots = dots (ppu_div r4_raw.0.region) (timing_spec r4_raw.0.region).cpu_div 5
+        (with-cart own_clock (parts r4_raw.0 r3_raw.1)) in
+      let hy5_r : y5_r ≡ y5 =
+        ap (λ r. dots (ppu_div r) (timing_spec r).cpu_div 5 (with-cart own_clock (parts r4_raw.0 r3_raw.1))) hr4_reg in
+      let hy5 : y5 ≡ with-cart own_clock x5 =
+        (dots-apart (Kept r4_raw.0.cart) own_clock ((clock-aside r4_raw.0.cart (hq_r4 0).0).0 0)
+          5 step d (parts r4_raw.0 r3_raw.1) (kept_none r4_raw.0.cart)).0 in
+      let hy5_full : y5_r ≡ with-cart own_clock x5_r4 =
+        hy5_r ∙ hy5 ∙ ap (with-cart own_clock) (sym hr5_dots) in
+      let after = picture_cycle (settled (b + 1) nes_m) (louder (levels_each (b + 1) nes_f.apu) (told heard out_m)) in
+      let hapu4 : r4_raw.0.apu ≡ nes_f.apu = sp4.4 ∙ ap_acc.4 in
+      let hnm_s : settled (b + 1) nes_m ≡ record (passed_lines r4_raw.0 next odd input lines) { apu = apu_clock a } =
+        ap (settled (b + 1)) hnm4
+        ∙ (λ i. record (passed_lines r4_raw.0 next odd input lines) { apu = (ap (apu_clocks (b + 1)) hapu4 ∙ hapu_next) i }) in
+      let hcore : core_of after.0 ≡ core_of (record last.0 { cpu = next }) =
+        ap (λ (z : Nes × Output). core_of (picture_cycle z.0 z.1).0)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout3 i))))
+        ∙ (λ i. record (core_of (record last.0 { cpu = next })) {
+            ppu = (hy5_full i).0;
+            cart = (ap (cart_beside 1) (ap (λ z. z.1) hy5_full) ∙ hcart_r4) i;
+            clock = record { ppu_wait = (hy5_full i).3 - (timing_spec (hr4_reg i)).cpu_div };
+            ports = ports_end r4_raw.0.ports lines.gated (hodd i) input.pads;
+            reset_held = (sp4.8 ∙ ap_acc.6 ∙ hheld) i;
+          }) in
+      let hout_eq : after.1 ≡ last.1 =
+        ap (λ (z : Nes × Output). (picture_cycle z.0 z.1).1)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout3 i))))
+        ∙ ap (λ v. louder (levels_each (b + 1) nes_f.apu) (told heard (record out_f { video = v }))) (ap (λ z. z.2) hy5_full)
+        ∙ hlevels_r4 in
+      let hpf3 : r3_raw.0.ppu.frame < M = subst (λ z. z.0.ppu.frame < M) hr3_eq hpf_r3 in
+      let hpv3 : r3_raw.0.ppu.vblanks < M = subst (λ z. z.0.ppu.vblanks < M) hr3_eq hpv_r3 in
+      let hcf_acc : r_acc.0.ppu.frame ≡ r_at.0.ppu.frame = ap_acc.8.4 in
+      let hcv_acc_p : r_acc.0.ppu.vblanks ≡ r_at.0.ppu.vblanks = ap_acc.8.3 in
+      let hcf_acc_c : r_acc.0.counters.frames ≡ r_at.0.counters.frames = ap (λ c. c.frames) ap_acc.2 in
+      let hcv_acc_c : r_acc.0.counters.vblanks ≡ r_at.0.counters.vblanks = ap (λ c. c.vblanks) ap_acc.2 in
+      let hcf_4 : r4_raw.0.ppu.frame ≡ r3_raw.0.ppu.frame = sp4.10.4 in
+      let hcv_4 : r4_raw.0.ppu.vblanks ≡ r3_raw.0.ppu.vblanks = sp4.10.3 in
+      let hcf_4c : r4_raw.0.counters.frames ≡ r3_raw.0.counters.frames = ap (λ c. c.frames) sp4.2 in
+      let hcv_4c : r4_raw.0.counters.vblanks ≡ r3_raw.0.counters.vblanks = ap (λ c. c.vblanks) sp4.2 in
+      let hcf1 : r3_raw.0.counters.frames ≡ (nes_f.counters.frames + (r3_raw.0.ppu.frame + M - nes_f.ppu.frame) % M) % M =
+        (λ i. (hcf_acc_c i + (r3_raw.0.ppu.frame + M - hcf_acc i) % M) % M)
+        ∙ mod_diff_add nes_f.counters.frames nes_f.ppu.frame r_at.0.ppu.frame r3_raw.0.ppu.frame hpf_f hpf_at in
+      let hcv1 : r3_raw.0.counters.vblanks ≡ (nes_f.counters.vblanks + (r3_raw.0.ppu.vblanks + M - nes_f.ppu.vblanks) % M) % M =
+        (λ i. (hcv_acc_c i + (r3_raw.0.ppu.vblanks + M - hcv_acc_p i) % M) % M)
+        ∙ mod_diff_add nes_f.counters.vblanks nes_f.ppu.vblanks r_at.0.ppu.vblanks r3_raw.0.ppu.vblanks hpv_f hpv_at in
+      let hcf : after.0.counters.frames ≡ (old.counters.frames + last.4) % M =
+        ap (λ (z : Nes × Output). (picture_cycle z.0 z.1).0.counters.frames)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout3 i))))
+        ∙ (λ i. ((hcf_4c ∙ hcf1) i + ((hy5_full i).0.frame + M - hcf_4 i) % M) % M)
+        ∙ mod_diff_add nes_f.counters.frames nes_f.ppu.frame r3_raw.0.ppu.frame x5_r4.0.frame hpf_f hpf3 in
+      let hcv : after.0.counters.vblanks ≡ (old.counters.vblanks + last.5) % M =
+        ap (λ (z : Nes × Output). (picture_cycle z.0 z.1).0.counters.vblanks)
+          (λ i. (hnm_s i, louder (levels_each (b + 1) nes_f.apu) (told heard (hout3 i))))
+        ∙ (λ i. ((hcv_4c ∙ hcv1) i + ((hy5_full i).0.vblanks + M - hcv_4 i) % M) % M)
+        ∙ mod_diff_add nes_f.counters.vblanks nes_f.ppu.vblanks r3_raw.0.ppu.vblanks x5_r4.0.vblanks hpv_f hpv3 in
+      let hmaster : after.0.counters.master ≡ (old.counters.master + cpu_div old.region) % M =
+        ap (λ n. n.counters.master) hnm4
+        ∙ (λ i. ((ap (λ c. c.master) sp4.2 ∙ ap (λ c. c.master) ap_acc.2) i + cpu_div (hr4_reg i)) % M) in
+      let hcycles : after.0.counters.cycles ≡ (old.counters.cycles + 1) % M =
+        ap (λ n. n.counters.cycles) hnm4
+        ∙ (λ i. ((ap (λ c. c.cycles) sp4.2 ∙ ap (λ c. c.cycles) ap_acc.2) i + 1) % M) in
+      let post : nes_cycle_lines_post old after.0 out_old after.1 input (wire_at w old) =
+        (pins, pins.write, next,
+          subst (Post old after.0 after.1 pins next) (sym hbody)
+            (hcore, hout_eq, hmaster, hcycles, hcf, hcv, hpins, refl, hcpu4)) in
+      -- MidProps for Way B
+      let wp = step_wait_progress left at sample nes_f r_acc.0 r3_raw.0 out_f r_at.1 hleft hat_d hsample_d hcv_f hfar_f
+        (ap_acc.0, ap_acc.1, ap (λ c. c.vblanks) ap_acc.2, ap_acc.8) refl in
+      let hdt_m : dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot
+          ≡ dots_to_vblank r3_raw.0.ppu.region r3_raw.0.ppu.scanline r3_raw.0.ppu.dot =
+        ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hnm4
+        ∙ (λ i. dots_to_vblank (sp4.10.0 i) (sp4.10.1 i) (sp4.10.2 i)) in
+      let hw_m : nes_m.clock.ppu_wait ≡ r3_raw.0.clock.ppu_wait =
+        ap (λ n. n.clock.ppu_wait) hnm4 ∙ ap (λ c. c.ppu_wait) sp4.1 in
+      let hfa_m : FarAny (left * d) nes_m =
+        subst (FarAny (left * d)) (sym hnm4)
+          (beam_same_far_any (left * d) r3_raw.0 r4_raw.0 sp4.0 (ap (λ c. c.ppu_wait) sp4.1) sp4.10 wp.0) in
+      let hfar_keep : 0 < left1 → Far (left * d) nes_m × (left1 ≡ left - 1) = λ hpos.
+        let hlt : ltb 2 (bit_and pins.addr 7) ≡ true =
+          elim (either (ltb 2 (bit_and pins.addr 7))) [
+            inl y ↦ y
+            | inr n ↦ absurd (omega (hpos, hl1 ∙ ap (λ b. cond b (left - 1) 0) n))
+          ] in
+        let hgt : 2 < bit_and pins.addr 7 = grind (hlt) in
+        let hl1_eq : left1 ≡ left - 1 = hl1 ∙ ap (λ b. cond b (left - 1) 0) hlt in
+        let hfar_acc : Far (left * d) r_acc.0 =
+          beam_nmi_far (left * d) r_at.0 r_acc.0 ap_acc.0 (ap (λ c. c.ppu_wait) ap_acc.1)
+            ap_acc.8 (ap_acc.9 hgt) hfar_at.0 in
+        let hcv_acc : r_acc.0.counters.vblanks < M =
+          subst (λ v. v < M) (sym (ap (λ c. c.vblanks) ap_acc.2 ∙ hfar_at.2)) hcv_f in
+        let pf3 = partway_far (left * d) sample r_acc.0 r_at.1 (omega (hsample_d, hd_le))
+          (subst (λ r. sample ≤ (timing_spec r).cpu_div) (sym ap_acc.0) hsample_d) hcv_acc hfar_acc in
+        let hfar4 : Far (left * d) r4_raw.0 =
+          beam_nmi_far (left * d) r3_raw.0 r4_raw.0 sp4.0 (ap (λ c. c.ppu_wait) sp4.1) sp4.10 sp4.11 pf3.0 in
+        (subst (Far (left * d)) (sym hnm4) hfar4, hl1_eq) in
+      let hk_r4 : Kept nes_f.cart r4_raw.0.cart =
+        kept_on nes_f.cart r_acc.0.cart r4_raw.0.cart
+          (kept_on nes_f.cart r_at.0.cart r_acc.0.cart hk_at ap_acc.10)
+          (subst (Kept r_acc.0.cart) (sym sp4.5) (run_ppu_kept r_acc.0 sample r_at.1 (hq_acc 0).0)) in
+      let mid : MidProps w nes_f out_f pins input b left line nes_m out_m left1 =
+        ( ap (λ n. n.region) hnm4 ∙ sp4.0 ∙ ap_acc.0
+        , ap (λ n. n.apu) hnm4 ∙ hapu4
+        , ap (λ n. n.ram) hnm4 ∙ sp4.6 ∙ ap_acc.5
+        , ap (λ n. n.reset_held) hnm4 ∙ sp4.8 ∙ ap_acc.6 ∙ hheld
+        , subst DmaIdle (sym (ap (λ n. n.dma) hnm4)) hdma4
+        , ap (λ n. n.counters.vblanks) hnm4 ∙ ap (λ c. c.vblanks) sp4.2 ∙ wp.1
+        , ap (λ o. o.audio) hout3
+        , ap (λ o. o.want_audio) hout3
+        , hfa_m
+        , hfar_keep
+        , omega (hdt_m, wp.2)
+        , λ hgt. let s = wp.3 hgt in (hw_m ∙ s.0, hdt_m ∙ s.1)
+        , λ hle. elim (wp.4 hle) [
+            inl same ↦ inl (hw_m ∙ same)
+            | inr (wb, lt) ↦ inr (omega (hw_m, wb), omega (hdt_m, lt))
+          ]
+        , (r4_raw.0.cart, hk_r4, ap (λ n. n.cart) hnm4, hq_r4)
+        ) in
+      (post, mid)
+  ]
+
+-- ============================================================================
+-- Section 6: Finishing the cycle (`finish_access`) and top-level theorem
+-- ============================================================================
+
+-- `real q_fin nes_fin out_fin` equals one `picture_cycle` on `(settled (q_mid.behind + 1) nes_m, ...)`.
+finish_real_eq :
+  (nes_m nes_fin : Nes) (out_m out_fin : Output) (q_mid q_fin : Quick)
+  → PortFinished nes_m q_mid out_m (timing_spec nes_m.region) nes_fin q_fin out_fin
+  → (nes_m.counters.frames < 2 ^ 64) × (nes_m.counters.vblanks < 2 ^ 64)
+  → (timing_spec nes_m.region).cpu_div < (run_ppu_spec nes_m (timing_spec nes_m.region).cpu_div out_m).0.clock.ppu_wait
+  → real q_fin nes_fin out_fin
+    ≡ picture_cycle (settled (q_mid.behind + 1) nes_m)
+        (louder (levels_each (q_mid.behind + 1) nes_m.apu) (told q_mid.heard out_m))
+unfolding picture
+finish_real_eq nes_m nes_fin out_m out_fin q_mid q_fin (hn1, ho1, hq1) (hcf, hcv) hd_past =
+  let d = (timing_spec nes_m.region).cpu_div in
+  let b1 = q_mid.behind + 1 in
+  let ls = levels_each b1 nes_m.apu in
+  let mid_p : Nes × Output = cond (eqb nes_m.ppu.late_wait 0) (nes_m, out_m) (run_ppu_spec nes_m d out_m) in
+  let past : Bool = ltb d mid_p.0.clock.ppu_wait in
+  elim (either (eqb nes_m.ppu.late_wait 0)) [
+    inl hlw0 ↦
+      let hmid : mid_p ≡ (nes_m, out_m) = rw hlw0 refl in
+      elim (either (ltb d nes_m.clock.ppu_wait)) [
+        inl hpast ↦
+          let hgt : d < nes_m.clock.ppu_wait = grind (hpast) in
+          let hp : past ≡ true = ap (λ z. ltb d z.0.clock.ppu_wait) hmid ∙ hpast in
+          let hn : nes_fin ≡ record nes_m {
+              clock = record nes_m.clock { ppu_wait = nes_m.clock.ppu_wait - d };
+              cart = cart_beside 1 nes_m.cart;
+            } =
+            hn1 ∙ (λ i. cond (hp i)
+                (record (hmid i).0 {
+                  clock = record (hmid i).0.clock { ppu_wait = (hmid i).0.clock.ppu_wait - d };
+                  cart = cart_beside 1 (hmid i).0.cart;
+                }) (hmid i).0) in
+          let ho : out_fin ≡ out_m = ho1 ∙ ap (λ z. z.1) hmid in
+          let hq : q_fin ≡ record q_mid {
+              owed = 0; polled = 0; behind = b1; map = record q_mid.map { status_until = 0 };
+            } =
+            hq1 ∙ ap (λ p. record q_mid {
+              owed = cond p 0 1; polled = 0; behind = b1; map = record q_mid.map { status_until = 0 };
+            }) hp in
+          let sk = run_ppu_skip_fields d nes_m out_m hgt in
+          let r = run_ppu_spec nes_m d out_m in
+          let hf_eq : nes_m.counters.frames ≡ r.0.counters.frames =
+            let h0 : (nes_m.counters.frames + (r.0.ppu.frame + 2 ^ 64 - nes_m.ppu.frame) % 2 ^ 64) % 2 ^ 64
+                ≡ (nes_m.counters.frames + (nes_m.ppu.frame + 2 ^ 64 - nes_m.ppu.frame) % 2 ^ 64) % 2 ^ 64 =
+              ap (λ f. (nes_m.counters.frames + (f + 2 ^ 64 - nes_m.ppu.frame) % 2 ^ 64) % 2 ^ 64)
+                (ap (λ p. p.frame) sk.0) in
+            sym (h0 ∙ omega (hcf)) in
+          let hv_eq : nes_m.counters.vblanks ≡ r.0.counters.vblanks =
+            let h0 : (nes_m.counters.vblanks + (r.0.ppu.vblanks + 2 ^ 64 - nes_m.ppu.vblanks) % 2 ^ 64) % 2 ^ 64
+                ≡ (nes_m.counters.vblanks + (nes_m.ppu.vblanks + 2 ^ 64 - nes_m.ppu.vblanks) % 2 ^ 64) % 2 ^ 64 =
+              ap (λ v. (nes_m.counters.vblanks + (v + 2 ^ 64 - nes_m.ppu.vblanks) % 2 ^ 64) % 2 ^ 64)
+                (ap (λ p. p.vblanks) sk.0) in
+            sym (h0 ∙ omega (hcv)) in
+          let hreal : real q_fin nes_fin out_fin
+              ≡ (settled b1 (record nes_m {
+                  clock = record nes_m.clock { ppu_wait = nes_m.clock.ppu_wait - d };
+                  cart = cart_beside 1 nes_m.cart;
+                }), louder ls (told q_mid.heard out_m)) =
+            λ i. real (hq i) (hn i) (ho i) in
+          hreal
+          ∙ (λ i. (record (settled b1 nes_m) {
+              ppu = sym sk.0 i;
+              cart = cart_beside 1 (sym sk.1 i);
+              clock = record nes_m.clock { ppu_wait = (sym sk.2 i).ppu_wait - d };
+              counters = record nes_m.counters { frames = hf_eq i; vblanks = hv_eq i };
+            }, louder ls (told q_mid.heard (sym sk.3 i))))
+        | inr hnpast ↦
+          let hp : past ≡ false = ap (λ z. ltb d z.0.clock.ppu_wait) hmid ∙ hnpast in
+          let hn : nes_fin ≡ nes_m =
+            hn1 ∙ (λ i. cond (hp i)
+                (record (hmid i).0 {
+                  clock = record (hmid i).0.clock { ppu_wait = (hmid i).0.clock.ppu_wait - d };
+                  cart = cart_beside 1 (hmid i).0.cart;
+                }) (hmid i).0) in
+          let ho : out_fin ≡ out_m = ho1 ∙ ap (λ z. z.1) hmid in
+          let hq : q_fin ≡ record q_mid {
+              owed = 1; polled = 0; behind = b1; map = record q_mid.map { status_until = 0 };
+            } =
+            hq1 ∙ ap (λ p. record q_mid {
+              owed = cond p 0 1; polled = 0; behind = b1; map = record q_mid.map { status_until = 0 };
+            }) hp in
+          λ i. real (hq i) (hn i) (ho i)
+      ]
+    | inr hlwnz ↦
+      let r = run_ppu_spec nes_m d out_m in
+      let hmid : mid_p ≡ r = rw hlwnz refl in
+      let hp : past ≡ true = ap (λ z. ltb d z.0.clock.ppu_wait) hmid ∙ grind (hd_past) in
+      let hn : nes_fin ≡ record r.0 {
+          clock = record r.0.clock { ppu_wait = r.0.clock.ppu_wait - d };
+          cart = cart_beside 1 r.0.cart;
+        } =
+        hn1 ∙ (λ i. cond (hp i)
+            (record (hmid i).0 {
+              clock = record (hmid i).0.clock { ppu_wait = (hmid i).0.clock.ppu_wait - d };
+              cart = cart_beside 1 (hmid i).0.cart;
+            }) (hmid i).0) in
+      let ho : out_fin ≡ r.1 = ho1 ∙ ap (λ z. z.1) hmid in
+      let hq : q_fin ≡ record q_mid {
+          owed = 0; polled = 0; behind = b1; map = record q_mid.map { status_until = 0 };
+        } =
+        hq1 ∙ ap (λ p. record q_mid {
+          owed = cond p 0 1; polled = 0; behind = b1; map = record q_mid.map { status_until = 0 };
+        }) hp in
+      λ i. real (hq i) (hn i) (ho i)
+  ]
+
+-- Builds `AheadWired` when `0 < q_fin.left` (`q_fin.owed` is 0 or 1, `q_fin.left = q.left - 1`).
+keep_ahead_wired :
+  (w : Wiring) (q q_fin : Quick) (nes0 nes_fin : Nes) (input : Input) (c_pre : Cart)
+  → (ha : AheadWired w q nes0 input)
+  → (hleft : 0 < q.left)
+  → 0 < q_fin.left
+  → (q_fin.left ≡ q.left - 1) × (q_fin.owed ≤ 1) × (q_fin.behind ≡ q.behind + 1)
+    × (q_fin.polled ≡ 0) × (q_fin.map ≡ record q.map { status_until = 0 })
+  → (nes_fin.region ≡ nes0.region) × (nes_fin.apu ≡ nes0.apu) × (nes_fin.ram ≡ nes0.ram)
+    × (nes_fin.reset_held ≡ false) × DmaIdle nes_fin.dma
+    × (nes_fin.counters.vblanks ≡ nes0.counters.vblanks)
+  → Far ((q_fin.owed + q_fin.left) * (timing_spec nes_fin.region).cpu_div) nes_fin
+  → Kept nes0.cart c_pre
+  → ((B : ℕ) → Quiet q.left B (ha.0.4 hleft).0.0 c_pre)
+  → (nes_fin.cart ≡ own_clock c_pre) ⊎ (nes_fin.cart ≡ cart_beside 1 (own_clock c_pre))
+  → AheadWired w q_fin nes_fin input
+keep_ahead_wired w q q_fin nes0 nes_fin input c_pre (ha, hw) hleft hleft1
+    (hl1, how1, hb1, hpol0, hmap) (hreg, hapu, hram, hheld, hdma, hvbl) hfar hkept hq_pre hcart_case =
+  let hl = ha.4 hleft in
+  let line : Bool = hl.0.0 in
+  let hb = hl.0.1 in
+  let c_own : Cart = own_clock c_pre in
+  let htwo_pre : two_sided c_pre.board ≡ true = (hq_pre 0).0 in
+  let htwo_own : two_sided c_own.board ≡ true = apart_sided 1 c_pre htwo_pre in
+  let hlic_pre : LicensedFor q.left c_pre = kept_licensed q.left nes0.cart c_pre hkept hb.10 in
+  let hlic_own : LicensedFor (q.left - 1) c_own = licensed_apart q.left 1 c_pre (omega (hleft)) hlic_pre in
+  let hlike_own : Like nes0.cart c_own =
+    like_on nes0.cart c_pre c_own (kept_like nes0.cart c_pre hkept)
+      (apart_like 1 c_pre htwo_pre (hlic_pre 1 (omega (hleft)))) in
+  let hcd_own : cooldown c_own.board ≤ 2 =
+    apart_few 1 c_pre (subst (λ k. k ≤ 2) (sym (kept_cooldown nes0.cart c_pre hkept)) hb.1) in
+  let B_fin : ℕ = q_fin.owed + q_fin.left in
+  let hhush_own : Hush (q.left - 1) (suc B_fin) line c_own =
+    hush_apart 1 q.left (suc B_fin) line c_pre (omega (hleft)) (hq_pre (suc B_fin)).1 in
+  let cart_props :
+      (two_sided nes_fin.cart.board ≡ true)
+      × (cooldown nes_fin.cart.board ≤ 2)
+      × Hush q_fin.left B_fin line nes_fin.cart
+      × Like nes0.cart nes_fin.cart
+      × LicensedFor q_fin.left nes_fin.cart =
+    elim hcart_case [
+      inl heq ↦
+        let hh : Hush q_fin.left B_fin line c_own =
+          subst (λ k. Hush k B_fin line c_own) (sym hl1)
+            (hush_apart 1 q.left B_fin line c_pre (omega (hleft)) (hq_pre B_fin).1) in
+        ( subst (λ c. two_sided c.board ≡ true) (sym heq) htwo_own
+        , subst (λ c. cooldown c.board ≤ 2) (sym heq) hcd_own
+        , subst (Hush q_fin.left B_fin line) (sym heq) hh
+        , subst (Like nes0.cart) (sym heq) hlike_own
+        , subst (LicensedFor q_fin.left) (sym heq) (subst (λ k. LicensedFor k c_own) (sym hl1) hlic_own)
+        )
+      | inr heq ↦
+        let kb : Kept c_own (cart_beside 1 c_own) = kept_beside c_own htwo_own in
+        let htwo_b : two_sided (cart_beside 1 c_own).board ≡ true = kept_two_sided c_own _ kb htwo_own in
+        let hcd_b : cooldown (cart_beside 1 c_own).board ≤ 2 =
+          subst (λ k. k ≤ 2) (sym (kept_cooldown c_own _ kb)) hcd_own in
+        let hh_b : Hush q_fin.left B_fin line (cart_beside 1 c_own) =
+          subst (λ k. Hush k B_fin line (cart_beside 1 c_own)) (sym hl1)
+            (hush_beside (q.left - 1) B_fin line c_own htwo_own hhush_own) in
+        let hlike_b : Like nes0.cart (cart_beside 1 c_own) =
+          like_on nes0.cart c_own _ hlike_own (kept_like c_own _ kb) in
+        let hlic_b : LicensedFor q_fin.left (cart_beside 1 c_own) =
+          subst (λ k. LicensedFor k (cart_beside 1 c_own)) (sym hl1)
+            (kept_licensed (q.left - 1) c_own _ kb hlic_own) in
+        ( subst (λ c. two_sided c.board ≡ true) (sym heq) htwo_b
+        , subst (λ c. cooldown c.board ≤ 2) (sym heq) hcd_b
+        , subst (Hush q_fin.left B_fin line) (sym heq) hh_b
+        , subst (Like nes0.cart) (sym heq) hlike_b
+        , subst (LicensedFor q_fin.left) (sym heq) hlic_b
+        )
+    ] in
+  let hrom : nes_fin.cart.rom ≡ nes0.cart.rom = cart_props.3.1 in
+  let hmap0 : record q_fin.map { status_until = 0 } ≡ record q.map { status_until = 0 } =
+    ap (λ m. record m { status_until = 0 }) hmap in
+  let henv : env nes_fin.cart.rom.prg (record q_fin.map { status_until = 0 })
+      ≡ env nes0.cart.rom.prg (record q.map { status_until = 0 }) =
+    λ i. env (hrom i).prg (hmap0 i) in
+  let hfits : Fits (env nes_fin.cart.rom.prg (record q_fin.map { status_until = 0 })) nes_fin.cart =
+    subst (λ e. Fits e nes_fin.cart) (sym henv)
+      (fits-as (env nes0.cart.rom.prg (record q.map { status_until = 0 })) nes0.cart nes_fin.cart cart_props.3 hb.3) in
+  let onward : (m : ℕ) → apu_clocks m (apu_clocks q_fin.behind nes_fin.apu)
+      ≡ apu_clocks (1 + m) (apu_clocks q.behind nes0.apu) = λ m.
+    (λ i. apu_clocks m (apu_clocks (hb1 i) (hapu i)))
+    ∙ ap (apu_clocks m) (apu_clocks-add q.behind 1 nes0.apu)
+    ∙ sym (apu_clocks-add 1 m (apu_clocks q.behind nes0.apu)) in
+  let hsu0 : q_fin.map.status_until ≡ 0 = ap (λ m. m.status_until) hmap in
+  let hirq_m : (record q_fin.map { status_until = 0 }).irq ≡ (record q.map { status_until = 0 }).irq =
+    ap (λ m. m.irq) hmap0 in
+  let begins : Begins (env nes_fin.cart.rom.prg (record q_fin.map { status_until = 0 }))
+      q_fin.left B_fin line (settled q_fin.behind nes_fin) input =
+    ( cart_props.0
+    , cart_props.1
+    , hush_hushed q_fin.left B_fin line (settled q_fin.behind nes_fin) cart_props.0 cart_props.2
+    , hfits
+    , hb.4
+    , hdma
+    , λ m hm. ap apu_dmc_request (onward m) ∙ hb.6 (1 + m) (omega (hm, hl1, hleft))
+    , λ m hm. (λ i. apu_irq (onward m i) || line) ∙ hb.7 (1 + m) (omega (hm, hl1, hleft)) ∙ sym hirq_m
+    , refl
+    , ap length hram ∙ hb.9
+    , cart_props.4
+    ) in
+  let ahead : Ahead q_fin nes_fin input =
+    ( omega (how1, hl1, hleft, ha.0)
+    , omega (hb1, hl1, hleft, ha.1)
+    , subst (λ v. v < 2 ^ 64) (sym hvbl) ha.2
+    , λ _. hfar
+    , λ _. ((line, begins), hheld, λ hpos. absurd (omega (hpos, hsu0)))
+    , λ _ bad. absurd (omega (bad, hpol0))
+    ) in
+  (ahead, λ _. ((hw hleft).0, λ hpos. absurd (omega (hpos, hsu0))))
+
+-- Proves `vblanks`, strict `to_go` decrease, `owing` (`Far`), `PolledWell`, and `AheadWired` (when
+-- `0 < q_fin.left`) across all three endings of `finish_access`.
+finish_near_ahead :
+  (w : Wiring) (q q_mid q_fin : Quick) (nes0 nes_f nes_m nes_fin : Nes)
+  (out0 out_f out_m out_fin : Output) (pins : Pins) (input : Input) (left1 : ℕ)
+  → (ha : AheadWired w q nes0 input)
+  → (hleft : 0 < q.left)
+  → Flushed w q nes0 out0 input (ha.0.4 hleft).0.0 (nes_f, out_f)
+  → MidProps w nes_f out_f pins input q.behind q.left (ha.0.4 hleft).0.0 nes_m out_m left1
+  → q_mid ≡ record q { left = left1 }
+  → PortFinished nes_m q_mid out_m (timing_spec nes_f.region) nes_fin q_fin out_fin
+  → (nes_fin.counters.vblanks ≡ nes0.counters.vblanks)
+    × (to_go q_fin nes_fin input < to_go q nes0 input)
+    × (0 < q_fin.owed → Far (q_fin.owed * (timing_spec nes_fin.region).cpu_div) nes_fin)
+    × PolledWell q_fin nes_fin
+    × (0 < q_fin.left → AheadWired w q_fin nes_fin input)
+finish_near_ahead w q q_mid q_fin nes0 nes_f nes_m nes_fin out0 out_f out_m out_fin pins input left1
+    ha hleft fl mid hqm (hn1, ho1, hq1) =
+  let d = (timing_spec nes_f.region).cpu_div in
+  let step = ppu_div nes_f.region in
+  let dp = div_pos nes_f.region in
+  let hd_le : d ≤ q.left * d = omega (mul-le-mul_right d hleft) in
+  let hreset : input.reset ≡ false = (ha.0.4 hleft).0.1.4 in
+  let hedge_f : edge_dots (reset_edge nes_f input) ≡ 0 = rw hreset refl in
+  let htb_f : to_blank nes_f input ≡ blank_in nes_f = omega (hedge_f) in
+  let hcv_m : nes_m.counters.vblanks < 2 ^ 64 =
+    subst (λ v. v < 2 ^ 64) (sym (mid.5 ∙ fl.11)) ha.0.2 in
+  let hd_m : (timing_spec nes_m.region).cpu_div ≡ d = ap (λ r. (timing_spec r).cpu_div) mid.0 in
+  let hstep_m : ppu_div nes_m.region ≡ step = ap ppu_div mid.0 in
+  let hfa_m : FarAny (q.left * d) nes_m = mid.8 in
+  let mid_p : Nes × Output = cond (eqb nes_m.ppu.late_wait 0) (nes_m, out_m) (run_ppu_spec nes_m d out_m) in
+  let past : Bool = ltb d mid_p.0.clock.ppu_wait in
+  let hkept0 : Kept nes0.cart mid.13.0 = kept_on nes0.cart nes_f.cart mid.13.0 fl.14 mid.13.1 in
+  let hpol0 : q_fin.polled ≡ 0 = ap (λ x. x.polled) hq1 in
+  let hwell : PolledWell q_fin nes_fin = λ _ bad. absurd (omega (bad, hpol0)) in
+  elim (either (eqb nes_m.ppu.late_wait 0)) [
+    inl hlw0 ↦
+      let hlw_eq : nes_m.ppu.late_wait ≡ 0 = grind (hlw0) in
+      let hmid : mid_p ≡ (nes_m, out_m) = rw hlw0 refl in
+      elim (either (ltb d nes_m.clock.ppu_wait)) [
+        inl hpast ↦
+          let hgt_m : d < nes_m.clock.ppu_wait = grind (hpast) in
+          let hp : past ≡ true = ap (λ z. ltb d z.0.clock.ppu_wait) hmid ∙ hpast in
+          let hn : nes_fin ≡ record nes_m {
+              clock = record nes_m.clock { ppu_wait = nes_m.clock.ppu_wait - d };
+              cart = cart_beside 1 nes_m.cart;
+            } =
+            hn1 ∙ (λ i. cond (hp i)
+                (record (hmid i).0 {
+                  clock = record (hmid i).0.clock { ppu_wait = (hmid i).0.clock.ppu_wait - d };
+                  cart = cart_beside 1 (hmid i).0.cart;
+                }) (hmid i).0) in
+          let hq : q_fin ≡ record q {
+              left = left1; owed = 0; polled = 0; behind = q.behind + 1;
+              map = record q.map { status_until = 0 };
+            } =
+            hq1
+            ∙ ap (λ p. record q_mid { owed = cond p 0 1; polled = 0; behind = q_mid.behind + 1; map = record q_mid.map { status_until = 0 } }) hp
+            ∙ ap (λ x. record x { owed = 0; polled = 0; behind = x.behind + 1; map = record x.map { status_until = 0 } }) hqm in
+          let hvbl : nes_fin.counters.vblanks ≡ nes0.counters.vblanks =
+            ap (λ n. n.counters.vblanks) hn ∙ mid.5 ∙ fl.11 in
+          let hedge_fin : edge_dots (reset_edge nes_fin input) ≡ 0 = rw hreset refl in
+          let hreg_fin : nes_fin.region ≡ nes_f.region = ap (λ n. n.region) hn ∙ mid.0 in
+          let hdt_fin : dots_to_vblank nes_fin.ppu.region nes_fin.ppu.scanline nes_fin.ppu.dot
+              ≡ dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot =
+            ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hn in
+          let hw_fin : nes_fin.clock.ppu_wait ≡ nes_m.clock.ppu_wait - d = ap (λ n. n.clock.ppu_wait) hn in
+          let how0 : q_fin.owed ≡ 0 = ap (λ x. x.owed) hq in
+          let hshort : to_go q_fin nes_fin input < to_go q nes0 input =
+            let htb_fin : to_blank nes_fin input
+                ≡ ((nes_m.clock.ppu_wait - d) - d) + dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot =
+              omega (hedge_fin, ap (λ r. (timing_spec r).cpu_div) hreg_fin, hw_fin, hdt_fin) in
+            elim (either (ltb d nes_f.clock.ppu_wait)) [
+              inl hgt0 ↦
+                let hgt_f : d < nes_f.clock.ppu_wait = grind (hgt0) in
+                let s = mid.11 hgt_f in
+                omega (htb_fin, s.0, s.1, hgt_f, dp.0, htb_f, fl.17, how0)
+              | inr hle0 ↦
+                let hle_f : nes_f.clock.ppu_wait ≤ d = grind (hle0) in
+                elim (mid.12 hle_f) [
+                  inl same ↦ absurd (omega (same, hgt_m, hle_f))
+                  | inr (wb, lt) ↦ omega (htb_fin, wb, lt, dp.1, htb_f, fl.17, how0)
+                ]
+            ] in
+          let hahead : 0 < q_fin.left → AheadWired w q_fin nes_fin input = λ hpos.
+            let hl1_pos : 0 < left1 = subst (λ k. 0 < k) (ap (λ x. x.left) hq) hpos in
+            let (hfar_m, hl1_eq) = mid.9 hl1_pos in
+            let hq_left : q_fin.left ≡ q.left - 1 = ap (λ x. x.left) hq ∙ hl1_eq in
+            let hmul : q.left * d ≡ (q.left - 1) * d + d =
+              let hsuc : q.left ≡ suc (q.left - 1) = omega (hleft) in
+              ap (λ k. k * d) hsuc ∙ suc-mul (q.left - 1) d in
+            let hfar_fin : Far ((q_fin.owed + q_fin.left) * (timing_spec nes_fin.region).cpu_div) nes_fin =
+              let hd_f : (timing_spec nes_fin.region).cpu_div ≡ d = ap (λ r. (timing_spec r).cpu_div) hreg_fin in
+              let hfa1 : Far ((q.left - 1) * d) (record nes_m {
+                  clock = record nes_m.clock { ppu_wait = nes_m.clock.ppu_wait - d };
+                  cart = cart_beside 1 nes_m.cart;
+                }) = (hfar_m.0, omega (hfar_m.1, hmul, hgt_m, hstep_m), hfar_m.2) in
+              let hk_eq : (q.left - 1) * d ≡ (q_fin.owed + q_fin.left) * (timing_spec nes_fin.region).cpu_div =
+                let hsum : q.left - 1 ≡ q_fin.owed + q_fin.left = omega (how0, hq_left) in
+                λ i. hsum i * sym hd_f i in
+              subst (λ k. Far k nes_fin) hk_eq (subst (Far ((q.left - 1) * d)) (sym hn) hfa1) in
+            keep_ahead_wired w q q_fin nes0 nes_fin input mid.13.0 ha hleft hpos
+              (hq_left, omega (how0), ap (λ x. x.behind) hq, hpol0, ap (λ x. x.map) hq)
+              ( hreg_fin ∙ fl.0, ap (λ n. n.apu) hn ∙ mid.1 ∙ fl.2, ap (λ n. n.ram) hn ∙ mid.2 ∙ fl.3
+              , ap (λ n. n.reset_held) hn ∙ mid.3, subst DmaIdle (sym (ap (λ n. n.dma) hn)) mid.4, hvbl )
+              hfar_fin hkept0 mid.13.3
+              (inr (ap (λ n. n.cart) hn ∙ ap (cart_beside 1) mid.13.2)) in
+          (hvbl, hshort, λ bad. absurd (omega (bad, how0)), hwell, hahead)
+
+        | inr hnpast ↦
+          let hle_m : nes_m.clock.ppu_wait ≤ d = grind (hnpast) in
+          let hp : past ≡ false = ap (λ z. ltb d z.0.clock.ppu_wait) hmid ∙ hnpast in
+          let hn : nes_fin ≡ nes_m =
+            hn1 ∙ (λ i. cond (hp i)
+                (record (hmid i).0 {
+                  clock = record (hmid i).0.clock { ppu_wait = (hmid i).0.clock.ppu_wait - d };
+                  cart = cart_beside 1 (hmid i).0.cart;
+                }) (hmid i).0) in
+          let hq : q_fin ≡ record q {
+              left = left1; owed = 1; polled = 0; behind = q.behind + 1;
+              map = record q.map { status_until = 0 };
+            } =
+            hq1
+            ∙ ap (λ p. record q_mid { owed = cond p 0 1; polled = 0; behind = q_mid.behind + 1; map = record q_mid.map { status_until = 0 } }) hp
+            ∙ ap (λ x. record x { owed = 1; polled = 0; behind = x.behind + 1; map = record x.map { status_until = 0 } }) hqm in
+          let hvbl : nes_fin.counters.vblanks ≡ nes0.counters.vblanks =
+            ap (λ n. n.counters.vblanks) hn ∙ mid.5 ∙ fl.11 in
+          let how1 : q_fin.owed ≡ 1 = ap (λ x. x.owed) hq in
+          let hfar_m : Far (q.left * d) nes_m = (hfa_m.0, hfa_m.1, hlw_eq) in
+          let hfar_1m : Far (1 * (timing_spec nes_m.region).cpu_div) nes_m =
+            (hfar_m.0, omega (hfar_m.1, hd_le, hd_m), hfar_m.2) in
+          let hblank1 : 1 ≤ blank_in nes_m = far_blank 1 nes_m hcv_m hfar_1m in
+          let hshort : to_go q_fin nes_fin input < to_go q nes0 input =
+            let hedge_m : edge_dots (reset_edge nes_m input) ≡ 0 = rw hreset refl in
+            let htb_fin : to_blank nes_fin input ≡ blank_in nes_m =
+              ap (λ n. to_blank n input) hn ∙ omega (hedge_m) in
+            let hbi_m : blank_in nes_m ≡ dots_to_vblank nes_m.ppu.region nes_m.ppu.scanline nes_m.ppu.dot =
+              omega (hle_m, hd_m) in
+            omega (htb_fin, hbi_m, hblank1, mid.10, htb_f, fl.17, how1) in
+          let howing : 0 < q_fin.owed → Far (q_fin.owed * (timing_spec nes_fin.region).cpu_div) nes_fin = λ _.
+            subst (λ (z : ℕ × Nes). Far (z.0 * (timing_spec z.1.region).cpu_div) z.1)
+              (λ i. (sym how1 i, sym hn i)) hfar_1m in
+          let hahead : 0 < q_fin.left → AheadWired w q_fin nes_fin input = λ hpos.
+            let hl1_pos : 0 < left1 = subst (λ k. 0 < k) (ap (λ x. x.left) hq) hpos in
+            let (_, hl1_eq) = mid.9 hl1_pos in
+            let hq_left : q_fin.left ≡ q.left - 1 = ap (λ x. x.left) hq ∙ hl1_eq in
+            let hfar_fin : Far ((q_fin.owed + q_fin.left) * (timing_spec nes_fin.region).cpu_div) nes_fin =
+              let hd_f : (timing_spec nes_fin.region).cpu_div ≡ d =
+                ap (λ n. (timing_spec n.region).cpu_div) hn ∙ hd_m in
+              let hk_eq : q.left * d ≡ (q_fin.owed + q_fin.left) * (timing_spec nes_fin.region).cpu_div =
+                let hsum : q.left ≡ q_fin.owed + q_fin.left = omega (how1, hq_left, hleft) in
+                λ i. hsum i * sym hd_f i in
+              subst (λ k. Far k nes_fin) hk_eq
+                (subst (Far (q.left * d)) (sym hn) hfar_m) in
+            keep_ahead_wired w q q_fin nes0 nes_fin input mid.13.0 ha hleft hpos
+              (hq_left, omega (how1), ap (λ x. x.behind) hq, hpol0, ap (λ x. x.map) hq)
+              ( ap (λ n. n.region) hn ∙ mid.0 ∙ fl.0, ap (λ n. n.apu) hn ∙ mid.1 ∙ fl.2
+              , ap (λ n. n.ram) hn ∙ mid.2 ∙ fl.3, ap (λ n. n.reset_held) hn ∙ mid.3
+              , subst DmaIdle (sym (ap (λ n. n.dma) hn)) mid.4, hvbl )
+              hfar_fin hkept0 mid.13.3 (inl (ap (λ n. n.cart) hn ∙ mid.13.2)) in
+          (hvbl, hshort, howing, hwell, hahead)
+      ]
+
+    | inr hlwnz ↦
+      let r = run_ppu_spec nes_m d out_m in
+      let pa = partway_any (q.left * d) d nes_m out_m hd_le (omega (hd_m)) hcv_m hfa_m in
+      let hmid : mid_p ≡ r = rw hlwnz refl in
+      let hp : past ≡ true = ap (λ z. ltb d z.0.clock.ppu_wait) hmid ∙ grind (pa.2) in
+      let hn : nes_fin ≡ record r.0 {
+          clock = record r.0.clock { ppu_wait = r.0.clock.ppu_wait - d };
+          cart = cart_beside 1 r.0.cart;
+        } =
+        hn1 ∙ (λ i. cond (hp i)
+            (record (hmid i).0 {
+              clock = record (hmid i).0.clock { ppu_wait = (hmid i).0.clock.ppu_wait - d };
+              cart = cart_beside 1 (hmid i).0.cart;
+            }) (hmid i).0) in
+      let hq : q_fin ≡ record q {
+          left = left1; owed = 0; polled = 0; behind = q.behind + 1;
+          map = record q.map { status_until = 0 };
+        } =
+        hq1
+        ∙ ap (λ p. record q_mid { owed = cond p 0 1; polled = 0; behind = q_mid.behind + 1; map = record q_mid.map { status_until = 0 } }) hp
+        ∙ ap (λ x. record x { owed = 0; polled = 0; behind = x.behind + 1; map = record x.map { status_until = 0 } }) hqm in
+      let hvbl : nes_fin.counters.vblanks ≡ nes0.counters.vblanks =
+        ap (λ n. n.counters.vblanks) hn ∙ pa.1 ∙ mid.5 ∙ fl.11 in
+      let how0 : q_fin.owed ≡ 0 = ap (λ x. x.owed) hq in
+      let hedge_fin : edge_dots (reset_edge nes_fin input) ≡ 0 = rw hreset refl in
+      let hreg_fin : nes_fin.region ≡ nes_f.region = ap (λ n. n.region) hn ∙ mid.0 in
+      let hdt_fin : dots_to_vblank nes_fin.ppu.region nes_fin.ppu.scanline nes_fin.ppu.dot
+          ≡ dots_to_vblank r.0.ppu.region r.0.ppu.scanline r.0.ppu.dot =
+        ap (λ n. dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot) hn in
+      let hw_fin : nes_fin.clock.ppu_wait ≡ r.0.clock.ppu_wait - d = ap (λ n. n.clock.ppu_wait) hn in
+      let hshort : to_go q_fin nes_fin input < to_go q nes0 input =
+        let htb_fin : to_blank nes_fin input
+            ≡ ((r.0.clock.ppu_wait - d) - d) + dots_to_vblank r.0.ppu.region r.0.ppu.scanline r.0.ppu.dot =
+          omega (hedge_fin, ap (λ x. (timing_spec x).cpu_div) hreg_fin, hw_fin, hdt_fin) in
+        elim (either (ltb d nes_f.clock.ppu_wait)) [
+          inl hgt0 ↦
+            let hgt_f : d < nes_f.clock.ppu_wait = grind (hgt0) in
+            let s = mid.11 hgt_f in
+            let sk = run_ppu_skip_fields d nes_m out_m (omega (s.0, hgt_f)) in
+            omega (htb_fin, ap (λ c. c.ppu_wait) sk.2, ap (λ p. dots_to_vblank p.region p.scanline p.dot) sk.0,
+                   s.0, s.1, hgt_f, dp.0, htb_f, fl.17, how0)
+          | inr hle0 ↦
+            let hle_f : nes_f.clock.ppu_wait ≤ d = grind (hle0) in
+            elim (mid.12 hle_f) [
+              inl same ↦
+                let wle : nes_m.clock.ppu_wait ≤ d = omega (same, hle_f) in
+                let wb : r.0.clock.ppu_wait ≤ d + step =
+                  elim pa.3 [ inl s ↦ absurd (omega (s, wle, pa.2)) | inr b ↦ omega (b, hstep_m) ] in
+                omega (htb_fin, wb, pa.5 wle, mid.10, dp.1, htb_f, fl.17, how0)
+              | inr (wb0, lt0) ↦
+                let wb : r.0.clock.ppu_wait ≤ d + step =
+                  elim pa.3 [ inl s ↦ omega (s, wb0) | inr b ↦ omega (b, hstep_m) ] in
+                omega (htb_fin, wb, pa.4, lt0, dp.1, htb_f, fl.17, how0)
+            ]
+        ] in
+      let hahead : 0 < q_fin.left → AheadWired w q_fin nes_fin input = λ hpos.
+        let hl1_pos : 0 < left1 = subst (λ k. 0 < k) (ap (λ x. x.left) hq) hpos in
+        let (hfar_m, _) = mid.9 hl1_pos in
+        absurd (grind (hlwnz, hfar_m.2)) in
+      (hvbl, hshort, λ bad. absurd (omega (bad, how0)), hwell, hahead)
+  ]
+
+-- Master theorem for `ports::touched`.
+pub ports_touched_all :
+  (w : Wiring) (q q_mid q_fin : Quick) (nes0 nes_f nes_at nes_m nes_fin : Nes)
+  (out0 out_f out_at out_m out_fin : Output) (pins : Pins) (input : Input)
+  (odd : Bool) (left1 : ℕ)
+  → AheadWired w q nes0 input
+  → 0 < q.left
+  → w.lines.ppu ≢ 64
+  → 8192 ≤ pins.addr → pins.addr < 16384
+  → port_deaf nes0.cart ≡ true
+  → CpuPinsOf nes0.cpu pins
+  → (nes_f, out_f) ≡ shown q.owed q.polled (nes0, out0)
+  → (nes_at, out_at) ≡ run_ppu_spec nes_f
+      (access_at (timing_spec nes_f.region) BusOwner.Cpu pins.write
+        (register_of pins.write pins.addr w.lines.ppu)
+        (ppu_blank_line nes_f.ppu) (ppu_is_rendering nes_f.ppu))
+      out_f
+  → odd ≡ (apu_clocks q.behind nes_at.apu).odd_cycle
+  → PortAccessed nes_at out_at pins (timing_spec nes_f.region)
+      (access_at (timing_spec nes_f.region) BusOwner.Cpu pins.write
+        (register_of pins.write pins.addr w.lines.ppu)
+        (ppu_blank_line nes_f.ppu) (ppu_is_rendering nes_f.ppu))
+      input (wire_at w nes_at) odd q.map.irq q.left nes_m out_m left1
+  → q_mid ≡ record q { left = left1 }
+  → PortFinished nes_m q_mid out_m (timing_spec nes_f.region) nes_fin q_fin out_fin
+  → (nes_f.ppu.frame < 2 ^ 64) × (nes_f.ppu.vblanks < 2 ^ 64)
+  → (nes_at.ppu.frame < 2 ^ 64) × (nes_at.ppu.vblanks < 2 ^ 64)
+  → (nes_m.counters.frames < 2 ^ 64)
+  → WentWired w input (real q nes0 out0) (real q_fin nes_fin out_fin)
+    × (nes_fin.counters.vblanks ≡ nes0.counters.vblanks)
+    × (to_go q_fin nes_fin input < to_go q nes0 input)
+    × (0 < q_fin.owed → Far (q_fin.owed * (timing_spec nes_fin.region).cpu_div) nes_fin)
+    × PolledWell q_fin nes_fin
+    × (0 < q_fin.left → AheadWired w q_fin nes_fin input)
+ports_touched_all w q q_mid q_fin nes0 nes_f nes_at nes_m nes_fin out0 out_f out_at out_m out_fin
+    pins input odd left1 ha hleft hne64 hlo hhi hdeaf hpins hfl hat_eq hodd hacc hqm hfin
+    hfr_f hfr_at hcf_m =
+  let hl = ha.0.4 hleft in
+  let line : Bool = hl.0.0 in
+  let hb = hl.0.1 in
+  let fl0 = flushed_props w q nes0 out0 input line ha hleft hdeaf hb.2.0 hb.2.2 in
+  let fl : Flushed w q nes0 out0 input line (nes_f, out_f) =
+    subst (Flushed w q nes0 out0 input line) (sym hfl) fl0 in
+  let d = (timing_spec nes_f.region).cpu_div in
+  let hd_f : (timing_spec nes_f.region).cpu_div ≡ (timing_spec nes0.region).cpu_div =
+    ap (λ r. (timing_spec r).cpu_div) fl.0 in
+  let at = access_at (timing_spec nes_f.region) BusOwner.Cpu pins.write
+      (register_of pins.write pins.addr w.lines.ppu)
+      (ppu_blank_line nes_f.ppu) (ppu_is_rendering nes_f.ppu) in
+  let r_at = run_ppu_spec nes_f at out_f in
+  let hwire_at : wire_at w nes_at ≡ wire_at w nes_f =
+    ap (λ (z : Nes × Output). wire_at w z.0) hat_eq in
+  let hodd_f : odd ≡ (apu_clocks q.behind nes_f.apu).odd_cycle =
+    hodd ∙ ap (λ (z : Nes × Output). (apu_clocks q.behind z.0.apu).odd_cycle) hat_eq in
+  let hacc_r : PortAccessed r_at.0 r_at.1 pins (timing_spec nes_f.region) at input
+      (wire_at w nes_f) odd q.map.irq q.left nes_m out_m left1 =
+    subst (λ (u : (Nes × Output) × Wires). PortAccessed u.0.0 u.0.1 pins (timing_spec nes_f.region) at input
+        u.1 odd q.map.irq q.left nes_m out_m left1)
+      (λ i. (hat_eq i, hwire_at i)) hacc in
+  let hdmc0 : apu_dmc_request (apu_clocks q.behind nes_f.apu) ≡ None =
+    ap (λ a. apu_dmc_request (apu_clocks q.behind a)) fl.2 ∙ hb.6 0 omega in
+  let hdmc1 : apu_dmc_request (apu_clock (apu_clocks q.behind nes_f.apu)) ≡ None =
+    ap (λ a. apu_dmc_request (apu_clock (apu_clocks q.behind a))) fl.2
+    ∙ hb.6 1 (omega (hleft)) in
+  let hirq_f : (apu_irq (apu_clocks q.behind nes_f.apu) || line) ≡ q.map.irq =
+    ap (λ a. apu_irq (apu_clocks q.behind a) || line) fl.2 ∙ hb.7 0 omega in
+  let hcv_f : nes_f.counters.vblanks < 2 ^ 64 = subst (λ v. v < 2 ^ 64) (sym fl.11) ha.0.2 in
+  let hfar_f : Far (q.left * d) nes_f = subst (λ e. Far (q.left * e) nes_f) (sym hd_f) fl.16 in
+  let hfr_at_r : (r_at.0.ppu.frame < 2 ^ 64) × (r_at.0.ppu.vblanks < 2 ^ 64) =
+    subst (λ z. (z.0.ppu.frame < 2 ^ 64) × (z.0.ppu.vblanks < 2 ^ 64)) hat_eq hfr_at in
+  let (post, mid) = ports_step_both w nes_f nes_m out_f out_m q.behind q.left left1 q.heard pins input
+    odd q.map.irq line hleft hlo hhi hne64 (ha.1 hleft).0 hb.4 (fl.8 ∙ hl.1)
+    (subst DmaIdle (sym fl.7) hb.5) (subst (λ c. CpuPinsOf c pins) (sym fl.1) hpins)
+    hodd_f hdmc0 hdmc1 hirq_f fl.15 hfar_f (hcv_f, hfr_f.0, hfr_f.1) hfr_at_r hacc_r in
+  let hfin_m : PortFinished nes_m q_mid out_m (timing_spec nes_m.region) nes_fin q_fin out_fin =
+    subst (λ r. PortFinished nes_m q_mid out_m (timing_spec r) nes_fin q_fin out_fin) (sym mid.0) hfin in
+  let hcv_m : nes_m.counters.vblanks < 2 ^ 64 = subst (λ v. v < 2 ^ 64) (sym mid.5) hcv_f in
+  let hd_m : (timing_spec nes_m.region).cpu_div ≡ d = ap (λ r. (timing_spec r).cpu_div) mid.0 in
+  let hd_past : (timing_spec nes_m.region).cpu_div
+      < (run_ppu_spec nes_m (timing_spec nes_m.region).cpu_div out_m).0.clock.ppu_wait =
+    (partway_any (q.left * d) (timing_spec nes_m.region).cpu_div nes_m out_m
+      (omega (hd_m, mul-le-mul_right d hleft)) omega hcv_m mid.8).2 in
+  let hreal_fin : real q_fin nes_fin out_fin
+      ≡ picture_cycle (settled (q.behind + 1) nes_m)
+          (louder (levels_each (q.behind + 1) nes_f.apu) (told q.heard out_m)) =
+    finish_real_eq nes_m nes_fin out_m out_fin q_mid q_fin hfin_m (hcf_m, hcv_m) hd_past
+    ∙ (λ i. picture_cycle (settled ((hqm i).behind + 1) nes_m)
+        (louder (levels_each ((hqm i).behind + 1) (mid.1 i)) (told (hqm i).heard out_m))) in
+  let hreal_old : (settled q.behind nes_f, louder (levels_each q.behind nes_f.apu) (told q.heard out_f))
+      ≡ real q nes0 out0 =
+    (λ i. (settled q.behind nes_f, louder (levels_each q.behind (fl.2 i)) (told q.heard out_f))) ∙ fl.19 in
+  let went : WentWired w input (real q nes0 out0) (real q_fin nes_fin out_fin) =
+    went_wired_one w input (real q nes0 out0) (real q_fin nes_fin out_fin)
+      (subst (λ (z : (Nes × Output) × (Nes × Output)).
+          nes_cycle_lines_post z.0.0 z.1.0 z.0.1 z.1.1 input (wire_at w z.0.0))
+        (λ i. (hreal_old i, sym hreal_fin i)) post) in
+  let rest = finish_near_ahead w q q_mid q_fin nes0 nes_f nes_m nes_fin out0 out_f out_m out_fin pins input
+    left1 ha hleft fl mid hqm hfin in
+  (went, rest.0, rest.1, rest.2, rest.3, rest.4)
+
+
