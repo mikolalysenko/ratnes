@@ -2,11 +2,17 @@
 //! `liftcheck places` does. If it holds, then one byte of the console's RAM does not get its value
 //! before so many frames have ended since power-on, whatever the player does.
 //!
+//! liftcheck onward ROM FILE: checks one that starts at its first seat and not at power-on. If it
+//! holds, then the byte does not get its value before so many frames have ended since the console
+//! stood at that seat. Such a claim may have a condition (`dark` and `split` of
+//! `lift::walk::Claim`).
+//!
 //! The file is only read here. What it says is judged by `lift::route::route`, and the theorem
 //! about that function is in crates/lift/proofs. All numbers have the low byte first, and a list
 //! begins with its length as u32:
 //!
 //!   8 bytes "TOUR0001"; the claim: cell u16, value u8, 0, ticks u32
+//!     or for `onward` "TOUR0002", and behind the claim its dark u32 and split u32
 //!   the parts: of each its length in bytes as u32, and a table as in places.rt, with its own claim
 //!   the rolls: of each its cells, each u16, and its rows, each a time u32 and facts
 //!   the deals: of each how it is shown, its open cells, each u16, its ground facts, the seat of its
@@ -33,7 +39,7 @@ use lift::Hour;
 use lift::deal::{Deal, Mark, Roll, Row, Seat, Stand};
 use lift::fact::Fact;
 use lift::plan::{Hint, Knot, Plan};
-use lift::route::{Fault, Leg, fault, route};
+use lift::route::{Fault, Leg, fault, onward, route};
 use lift::seal::{How, Part};
 use lift::walk::Claim;
 use movie::sha256::to_hex;
@@ -226,10 +232,15 @@ impl Feed {
     }
 }
 
-fn file(d: Vec<u8>, two: bool) -> Result<File, String> {
-    if d.len() < 16 || &d[..8] != b"TOUR0001" { return Err("not a route".to_string()); }
-    let claim = Claim { cell: short(&d, 8), value: d[10], ticks: long(&d, 12) };
-    let mut f = Feed { d, at: 16, two };
+/// `first`: the route starts at power-on.
+fn file(d: Vec<u8>, first: bool, two: bool) -> Result<File, String> {
+    let head: usize = if first { 16 } else { 24 };
+    if d.len() < head || &d[..8] != (if first { b"TOUR0001" } else { b"TOUR0002" }) {
+        return Err("not a route of this kind".to_string());
+    }
+    let (dark, split) = if first { (0, 0) } else { (long(&d, 16), long(&d, 20)) };
+    let claim = Claim { cell: short(&d, 8), value: d[10], ticks: long(&d, 12), dark, split };
+    let mut f = Feed { d, at: head, two };
     let mut pieces: Vec<Part> = Vec::new();
     let n = f.count(4)?;
     while pieces.len() < n { pieces.push(f.part()?); }
@@ -252,10 +263,12 @@ fn file(d: Vec<u8>, two: bool) -> Result<File, String> {
 }
 
 /// Only the first thing that is wrong, to help whoever wrote the file.
-fn wrong(prg: &[u8], two: bool, f: &File) -> String {
-    match fault(prg, two, &f.claim, &f.parts, &f.rolls, &f.deals, &f.how, &f.plan, &f.legs) {
-        Fault::Cell => "no theorem speaks of this byte".to_string(),
-        Fault::Start => "the first seat is not the console at power-on".to_string(),
+fn wrong(prg: &[u8], first: bool, two: bool, f: &File) -> String {
+    match fault(prg, first, two, &f.claim, &f.parts, &f.rolls, &f.deals, &f.how, &f.plan, &f.legs) {
+        Fault::Cell => "no theorem speaks of this byte, or of this condition".to_string(),
+        Fault::Start => {
+            (if first { "the first seat is not the console at power-on" } else { "the first seat has marks" }).to_string()
+        }
         Fault::Rolls => "a row names a cell that its roll does not".to_string(),
         Fault::Deal(k) => format!("deal {}", k),
         Fault::Row(k, r) => format!("deal {}, row {} of its part", k, r),
@@ -266,28 +279,49 @@ fn wrong(prg: &[u8], two: bool, f: &File) -> String {
     }
 }
 
+/// Where a route starts that does not start at power-on: the program counter and the bank of the
+/// program there, and the facts of memory.
+fn start(f: &File) -> String {
+    let a = &f.legs[0];
+    let e = &a.seats[0];
+    let mut facts = String::new();
+    for x in a.ground.iter() { facts.push_str(&format!("{:03X}={:02X}/{:02X},", x.cell, x.val, x.mask)); }
+    for x in e.facts.iter() { facts.push_str(&format!("{:03X}={:02X}/{:02X},", x.cell, x.val, x.mask)); }
+    format!("pc:{:04X}:lo:{}:hi:{}:facts:{}:{}", e.stand.regs.pc, e.stand.hour.lo, e.stand.hour.hi,
+            a.ground.len() + e.facts.len(), to_hex(&sha256(facts.as_bytes())))
+}
+
 fn check(args: &[String]) -> Result<String, String> {
-    if args.len() != 4 { return Err("usage: liftcheck route ROM FILE".to_string()); }
+    if args.len() != 4 { return Err(format!("usage: liftcheck {} ROM FILE", args[1])); }
+    let first = args[1] == "route";
     let rom = match cart::parse(&read(&args[2])?) {
         Ok(rom) => rom,
         Err(_) => return Err("invalid ROM image".to_string()),
     };
     let two = suits(&rom)?;
-    let f = file(read(&args[3])?, two)?;
-    if !route(&rom.prg, two, &f.claim, &f.parts, &f.rolls, &f.deals, &f.how, &f.plan, &f.legs) {
-        return Err(format!("the route does not hold: {}", wrong(&rom.prg, two, &f)));
-    }
+    let f = file(read(&args[3])?, first, two)?;
+    let good = if first {
+        route(&rom.prg, two, &f.claim, &f.parts, &f.rolls, &f.deals, &f.how, &f.plan, &f.legs)
+    } else {
+        onward(&rom.prg, &f.claim, &f.parts, &f.rolls, &f.deals, &f.how, &f.plan, &f.legs)
+    };
+    if !good { return Err(format!("the route does not hold: {}", wrong(&rom.prg, first, two, &f))); }
     let mut seats: usize = 0;
     let mut i: usize = 0;
     while i < f.legs.len() {
         seats += f.legs[i].seats.len();
         i += 1;
     }
+    let clock = if first {
+        "from-power-on".to_string()
+    } else {
+        format!("from:{} split={}..{}", start(&f), f.claim.dark, f.claim.split)
+    };
     Ok(format!(
-        "route ram[{}]={} not-before={} legs={} seats={} deals={} parts={} clock=from-power-on region=NTSC \
+        "{} ram[{}]={} not-before={} legs={} seats={} deals={} parts={} clock={} region=NTSC \
          mapper={} ram_fill=0 cartridge_ram={} prg_len={} prg_sha256={}",
-        f.claim.cell, f.claim.value, f.claim.ticks, f.legs.len(), seats, f.deals.len(), f.parts.len(),
-        rom.header.mapper, if two { 0 } else { 8192 }, rom.prg.len(), to_hex(&sha256(&rom.prg))
+        args[1], f.claim.cell, f.claim.value, f.claim.ticks, f.legs.len(), seats, f.deals.len(), f.parts.len(),
+        clock, rom.header.mapper, if two { 0 } else { 8192 }, rom.prg.len(), to_hex(&sha256(&rom.prg))
     ))
 }
 
