@@ -1,0 +1,295 @@
+-- Places with the cells pinned that a stretch of code may not write (specs/Ward.antt). A state is in
+-- a pinned place if it is in the place and its RAM has the pinned values (`in-pinned`, `pinned-in`).
+-- All that the walker asks of places goes over to the pinned ones from there, if the stores go to
+-- open cells only.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_nmi
+from Rattle.cpu.specs.Instructions use Instr, Mem
+from Rattle.lift.crate.proofs.AbsProofs use byte_in_abs_exact, byte_in_abs_exact_eq
+from Rattle.lift.crate.proofs.Act use ram-after
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.specs.Act use Acted
+from Rattle.lift.specs.Bank use port, view
+from Rattle.lift.specs.Cert use byte_in_abs
+from Rattle.lift.specs.Dock use Dock, cellar, dock, socket_answers, socket_byte
+from Rattle.lift.specs.Machine use
+    LState, apply_ram_writes, cpu_trace_instr, finish_instr_state, is_ram_addr, nmi_state, tick_state
+from Rattle.lift.specs.Spot use
+    Halved, HalvedFlag, In, Sees, Within, byte_at, cell, content, look
+from Rattle.lift.specs.Vector use Interrupted
+from Rattle.lift.specs.Walk use Masked, Missed, Struck, met
+from Rattle.lift.specs.Ward use
+    Clean, Keeps, Pushes, Shut, Spares, allowed, listed, pinned, shut
+from Rattle.lift.types use
+    abs-AbsByte as Byte, act-Act as Act, spot-Spot as Spot, walk-Claim as Claim, ward-Ward as Ward
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, ltb, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from native.List use get_or, get_or-set-ne, set
+from std.Bool use false≢true, true≢false
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Lists by their members
+-- ============================================================================
+
+get-listed : (g : ℕ → ℕ) (n i : ℕ) → i < n → get_or (listed g n) i 0 ≡ g i
+get-listed g zero i low = absurd (omega only low)
+get-listed g (suc n) zero low = refl
+get-listed g (suc n) (suc i) low = get-listed (λ j. g (suc j)) n i (omega only low)
+
+length-listed : (g : ℕ → ℕ) (n : ℕ) → length (listed g n) ≡ n
+length-listed g zero = refl
+length-listed g (suc n) = omega only (length-listed (λ j. g (suc j)) n)
+
+-- ============================================================================
+-- A pinned byte
+-- ============================================================================
+
+abbrev byte : ℕ → ℕ → Byte
+byte v m = record { val = v; mask = m }
+
+-- What a byte may be that has to be as in `f`, or may be as the place says.
+abbrev held : Ward → List ℕ → Spot → ℕ → Byte
+held w f p i = cond (shut w i) (byte (allowed f p i) 255) (byte_at p i)
+
+shut-is : (w : Ward) (i : ℕ) → shut w i ≡ true → (i < 2048) × (get_or w.open i 0 ≡ 0)
+shut-is w i on = (grind only on, grind only on)
+
+is-shut : (w : Ward) (i : ℕ) → i < 2048 → get_or w.open i 0 ≡ 0 → shut w i ≡ true
+is-shut w i low none = grind only (low, none)
+
+fixed-in : (f : List ℕ) (p : Spot) (i v : ℕ) → byte_in_abs (byte_at p i) v → v ≡ get_or f i 0 →
+    byte_in_abs (byte (allowed f p i) 255) v
+fixed-in f p i v fits same =
+    let here : eqb (bit_and (get_or f i 0) (get_or p.mask i 0)) (get_or p.val i 0) ≡ true =
+        grind only (same, fits.1) in
+    let value : allowed f p i ≡ get_or f i 0 = rw here refl in
+    subst (λ n. byte_in_abs (byte n 255) v) (same ∙ sym value) (byte_in_abs_exact v fits.0)
+
+fixed-out : (f : List ℕ) (p : Spot) (i v : ℕ) → byte_in_abs (byte (allowed f p i) 255) v →
+    byte_in_abs (byte_at p i) v × (v ≡ get_or f i 0)
+fixed-out f p i v fits =
+    let is : v ≡ allowed f p i = byte_in_abs_exact_eq (byte (allowed f p i) 255) v refl fits in
+    elim (cases-bit (eqb (bit_and (get_or f i 0) (get_or p.mask i 0)) (get_or p.val i 0))) [
+        inl same_bits ↦
+            let value : allowed f p i ≡ get_or f i 0 = rw same_bits refl in
+            let same : v ≡ get_or f i 0 = is ∙ value in
+            ((fits.0, grind only (same, same_bits)), same)
+      | inr other ↦
+            let value : allowed f p i ≡ 256 = rw other refl in
+            absurd (omega only (is, value, fits.0)) ]
+
+held-in : (w : Ward) (f : List ℕ) (p : Spot) (i v : ℕ) → w.whole ≡ false →
+    byte_in_abs (byte_at p i) v → (Shut w i → v ≡ get_or f i 0) → byte_in_abs (held w f p i) v
+held-in w f p i v off fits keeps =
+    elim (cases-bit (shut w i)) [
+        inl on ↦
+            let at = shut-is w i on in
+            subst (λ b. byte_in_abs (cond b (byte (allowed f p i) 255) (byte_at p i)) v) (sym on)
+                (fixed-in f p i v fits (keeps (off, at.0, at.1)))
+      | inr free ↦
+            subst (λ b. byte_in_abs (cond b (byte (allowed f p i) 255) (byte_at p i)) v) (sym free) fits ]
+
+held-out : (w : Ward) (f : List ℕ) (p : Spot) (i v : ℕ) → byte_in_abs (held w f p i) v →
+    byte_in_abs (byte_at p i) v × (Shut w i → v ≡ get_or f i 0)
+held-out w f p i v fits =
+    elim (cases-bit (shut w i)) [
+        inl on ↦
+            let both = fixed-out f p i v
+                (subst (λ b. byte_in_abs (cond b (byte (allowed f p i) 255) (byte_at p i)) v) on fits) in
+            (both.0, λ _. both.1)
+      | inr free ↦
+            (subst (λ b. byte_in_abs (cond b (byte (allowed f p i) 255) (byte_at p i)) v) free fits,
+             λ at. absurd (true≢false (sym (is-shut w i at.1 at.2) ∙ free))) ]
+
+-- ============================================================================
+-- A pinned place
+-- ============================================================================
+
+pub pinned-whole : (w : Ward) (f : List ℕ) (p : Spot) → w.whole ≡ true → pinned w f p ≡ p
+pinned-whole w f p on = rw on refl
+
+pinned-at : (w : Ward) (f : List ℕ) (p : Spot) (i : ℕ) → w.whole ≡ false → length p.val ≡ 10240 →
+    length p.mask ≡ 10240 → i < 10240 → byte_at (pinned w f p) i ≡ held w f p i
+pinned-at w f p i off long wide low =
+    let g : ℕ → ℕ = λ j. cond (shut w j) (allowed f p j) (get_or p.val j 0) in
+    let h : ℕ → ℕ = λ j. cond (shut w j) 255 (get_or p.mask j 0) in
+    let val : (pinned w f p).val ≡ listed g (length p.val) = rw off refl in
+    let mask : (pinned w f p).mask ≡ listed h (length p.mask) = rw off refl in
+    let one : get_or (pinned w f p).val i 0 ≡ g i =
+        ap (λ xs. get_or xs i 0) val ∙ get-listed g (length p.val) i (omega only (low, long)) in
+    let two : get_or (pinned w f p).mask i 0 ≡ h i =
+        ap (λ xs. get_or xs i 0) mask ∙ get-listed h (length p.mask) i (omega only (low, wide)) in
+    let split : byte (g i) (h i) ≡ held w f p i =
+        elim (shut w i) as (λ b. byte (cond b (allowed f p i) (get_or p.val i 0)) (cond b 255 (get_or p.mask i 0))
+            ≡ cond b (byte (allowed f p i) 255) (byte_at p i)) [ true ↦ refl | false ↦ refl ] in
+    ap (λ n. byte n (get_or (pinned w f p).mask i 0)) one ∙ ap (λ n. byte (g i) n) two ∙ split
+
+pinned-long : (w : Ward) (f : List ℕ) (p : Spot) →
+    (length (pinned w f p).val ≡ length p.val) × (length (pinned w f p).mask ≡ length p.mask)
+pinned-long w f p =
+    elim (cases-bit w.whole) [
+        inl on ↦ (rw on refl, rw on refl)
+      | inr off ↦
+            (rw off (length-listed (λ j. cond (shut w j) (allowed f p j) (get_or p.val j 0)) (length p.val)),
+             rw off (length-listed (λ j. cond (shut w j) 255 (get_or p.mask j 0)) (length p.mask))) ]
+
+pub in-pinned : (w : Ward) (f : List ℕ) (p : Spot) (s : LState) (r : Dock) → In p s r →
+    Keeps w f s.ram → In (pinned w f p) s r
+in-pinned w f p s r here keeps =
+    elim (cases-bit w.whole) [
+        inl on ↦ subst (λ q. In q s r) (sym (pinned-whole w f p on)) here
+      | inr off ↦
+            let (long, wide, cells) = here.1 in
+            let size = pinned-long w f p in
+            (here.0,
+             (size.0 ∙ long, size.1 ∙ wide, λ i low.
+                let v = content s.ram (cellar r) i in
+                subst (λ b. byte_in_abs b v) (sym (pinned-at w f p i off long wide low))
+                    (held-in w f p i v off (cells i low) (λ at.
+                        let near : content s.ram (cellar r) i ≡ get_or s.ram i 0 = grind only at.1 in
+                        near ∙ keeps i at))),
+             here.2, here.3) ]
+
+pub pinned-in : (w : Ward) (f : List ℕ) (p : Spot) (s : LState) (r : Dock) → In (pinned w f p) s r →
+    In p s r × Keeps w f s.ram
+pinned-in w f p s r here =
+    elim (cases-bit w.whole) [
+        inl on ↦
+            (subst (λ q. In q s r) (pinned-whole w f p on) here,
+             λ i at. absurd (true≢false (sym on ∙ at.0)))
+      | inr off ↦
+            let size = pinned-long w f p in
+            let long : length p.val ≡ 10240 = sym size.0 ∙ here.1.0 in
+            let wide : length p.mask ≡ 10240 = sym size.1 ∙ here.1.1 in
+            let bytes = λ (i : ℕ) (low : i < 10240).
+                held-out w f p i (content s.ram (cellar r) i)
+                    (subst (λ b. byte_in_abs b (content s.ram (cellar r) i))
+                        (pinned-at w f p i off long wide low) (here.1.2 i low)) in
+            ((here.0, (long, wide, λ i low. (bytes i low).0), here.2, here.3),
+             λ i at.
+                let low : i < 10240 = omega only at.1 in
+                let near : content s.ram (cellar r) i ≡ get_or s.ram i 0 = grind only at.1 in
+                sym near ∙ (bytes i low).1 at) ]
+
+-- ============================================================================
+-- Questions about a place
+-- ============================================================================
+
+pub missed-pinned : (w : Ward) (f : List ℕ) (q : Claim) (p : Spot) → Missed q p →
+    Missed q (pinned w f p)
+missed-pinned w f q p missed s r here = missed s r (pinned-in w f p s r here).0
+
+pub masked-pinned : (w : Ward) (f : List ℕ) (p : Spot) → Masked p → Masked (pinned w f p)
+masked-pinned w f p masked s r here = masked s r (pinned-in w f p s r here).0
+
+pub within-pinned : (w : Ward) (f : List ℕ) (q p : Spot) → Within q p →
+    Within (pinned w f q) (pinned w f p)
+within-pinned w f q p within s r here =
+    let (place, keeps) = pinned-in w f q s r here in
+    in-pinned w f p s r (within s r place) keeps
+
+pub halved-pinned : (w : Ward) (f : List ℕ) (p q : Spot) (i k : ℕ) (one : Bool) →
+    Halved p q i k one → Halved (pinned w f p) (pinned w f q) i k one
+halved-pinned w f p q i k one halved s r here bit =
+    let (place, keeps) = pinned-in w f p s r here in
+    in-pinned w f q s r (halved s r place bit) keeps
+
+pub flag-pinned : (w : Ward) (f : List ℕ) (p q : Spot) (k : ℕ) (one : Bool) →
+    HalvedFlag p q k one → HalvedFlag (pinned w f p) (pinned w f q) k one
+flag-pinned w f p q k one halved s r here bit =
+    let (place, keeps) = pinned-in w f p s r here in
+    in-pinned w f q s r (halved s r place bit) keeps
+
+-- A tick writes no memory.
+pub struck-pinned : (w : Ward) (f : List ℕ) (p q : Spot) → Struck p q →
+    Struck (pinned w f p) (pinned w f q)
+struck-pinned w f p q struck s r here =
+    let (place, keeps) = pinned-in w f p s r here in
+    in-pinned w f q (tick_state s) r (struck s r place) keeps
+
+-- ============================================================================
+-- Stores
+-- ============================================================================
+
+-- A row whose stores meet open cells leaves the others alone.
+pub clean-keeps : (w : Ward) (f ram : List ℕ) (xs : List BusOp) → Clean w xs → Keeps w f ram →
+    Keeps w f (apply_ram_writes ram xs)
+clean-keeps w f ram [] clean keeps = keeps
+clean-keeps w f ram (Read a ∷ xs) clean keeps = clean-keeps w f ram xs clean keeps
+clean-keeps w f ram (Write a v ∷ xs) (here, clean) keeps =
+    clean-keeps w f (cond (is_ram_addr a) (set ram (a % 2048) (v % 256)) ram) xs clean
+        (elim (cases-bit (is_ram_addr a)) [
+            inl on ↦ rw on (λ i at. elim (same_or_not (a % 2048) i) [
+                inl same ↦ absurd (here on (subst (Shut w) (sym same) at))
+              | inr far ↦ get_or-set-ne ram (a % 2048) i (v % 256) 0 far ∙ keeps i at ])
+          | inr off ↦ rw off keeps ])
+
+-- What the CPU finds in a pinned place it may find in the place itself.
+look-back : (w : Ward) (f : List ℕ) (p : Spot) (img : List ℕ) (a v : ℕ) → length p.val ≡ 10240 →
+    length p.mask ≡ 10240 → byte_in_abs (look (pinned w f p) img a) v → byte_in_abs (look p img a) v
+look-back w f p img a v long wide fits =
+    elim (cases-bit w.whole) [
+        inl on ↦ subst (λ q. byte_in_abs (look q img a) v) (pinned-whole w f p on) fits
+      | inr off ↦
+            let i = cell a in
+            let rom : Byte = byte (socket_byte p.chip img a) 255 in
+            let pads = eqb a 16406 || eqb a 16407 in
+            let there = ltb i 2048 || (ltb i 10240 && socket_answers p.chip) in
+            let b = byte_at (pinned w f p) i in
+            let inner : (c : Bool) → there ≡ c → byte_in_abs (cond c b (byte 0 0)) v →
+                    byte_in_abs (cond c (byte_at p i) (byte 0 0)) v =
+                λ c. elim c as (λ c. there ≡ c → byte_in_abs (cond c b (byte 0 0)) v →
+                        byte_in_abs (cond c (byte_at p i) (byte 0 0)) v) [
+                    true ↦ λ on fit.
+                        let low : i < 10240 = grind only on in
+                        (held-out w f p i v
+                            (subst (λ b. byte_in_abs b v) (pinned-at w f p i off long wide low) fit)).0
+                  | false ↦ λ _ fit. fit ] in
+            let middle : (c : Bool) →
+                    byte_in_abs (cond c (byte 0 30) (cond there b (byte 0 0))) v →
+                    byte_in_abs (cond c (byte 0 30) (cond there (byte_at p i) (byte 0 0))) v =
+                λ c. elim c as (λ c. byte_in_abs (cond c (byte 0 30) (cond there b (byte 0 0))) v →
+                        byte_in_abs (cond c (byte 0 30) (cond there (byte_at p i) (byte 0 0))) v) [
+                    true ↦ λ fit. fit
+                  | false ↦ inner there refl ] in
+            let outer : (c : Bool) →
+                    byte_in_abs (cond c rom (cond pads (byte 0 30) (cond there b (byte 0 0)))) v →
+                    byte_in_abs (cond c rom (cond pads (byte 0 30) (cond there (byte_at p i) (byte 0 0)))) v =
+                λ c. elim c as (λ c.
+                        byte_in_abs (cond c rom (cond pads (byte 0 30) (cond there b (byte 0 0)))) v →
+                        byte_in_abs (cond c rom (cond pads (byte 0 30) (cond there (byte_at p i) (byte 0 0)))) v) [
+                    true ↦ λ fit. fit
+                  | false ↦ middle pads ] in
+            outer (leb 32768 a) fits ]
+
+sees-pinned : (w : Ward) (f : List ℕ) (p : Spot) (img : List ℕ) (m : Mem) → length p.val ≡ 10240 →
+    length p.mask ≡ 10240 → Sees (pinned w f p) img m → Sees p img m
+sees-pinned w f p img m long wide sees a small = look-back w f p img a (m a) long wide (sees a small)
+
+-- An instruction whose stores meet open cells.
+pub acted-pinned : (img : List ℕ) (w : Ward) (f : List ℕ) (p : Spot) (eye : Byte) (q : Spot) (k : Act) →
+    Acted img p eye q k → Spares img w p → Acted img (pinned w f p) eye (pinned w f q) k
+acted-pinned img w f p eye q k acted spares s r m here sees =
+    let (place, keeps) = pinned-in w f p s r here in
+    let seen = sees-pinned w f p img m place.1.0 place.1.1 sees in
+    let (i, is, safe, took, goes, direct) = acted s r m place seen in
+    (i, is, safe, took,
+     λ pads d0 d1 glance.
+        in-pinned w f q (finish_instr_state s pads m i d0 d1)
+            (dock.rest (port dock img r (cpu_trace_instr s.regs m i))) (goes pads d0 d1 glance)
+            (subst (Keeps w f) (sym (ram-after s pads m i d0 d1))
+                (clean-keeps w f s.ram (cpu_trace_instr s.regs m i) (spares s r m i place seen is) keeps)),
+     direct)
+
+-- The entry to an NMI, if it finds three open cells on the stack.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+pub taken-pinned : (img : List ℕ) (w : Ward) (f : List ℕ) (p q : Spot) → Interrupted img p q →
+    Pushes w p → Interrupted img (pinned w f p) (pinned w f q)
+taken-pinned img w f p q taken pushes s r here =
+    let (place, keeps) = pinned-in w f p s r here in
+    in-pinned w f q (nmi_state (view dock img r) s) r (taken s r place)
+        (clean-keeps w f s.ram (trace_nmi s.regs) (pushes s r place) keeps)

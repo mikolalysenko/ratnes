@@ -1,0 +1,144 @@
+//! A stretch of code that is checked once, for every RAM that it may be called with. A ward names
+//! the entries of the table that belong to it, and the cells of the console's RAM that it may
+//! write. An instruction that could write another one is refused. So the caller keeps what it
+//! knows of all the others, though the places of the stretch say nothing of them. The meaning is
+//! in specs/Ward.antt.
+//! https://www.nesdev.org/wiki/CPU_memory_map
+#![dialect(Rust)]
+
+use crate::abs::AbsByte;
+use crate::act::{Act, act, sort};
+use crate::aim::aim;
+use crate::decode;
+use crate::spot::Spot;
+use crate::vector::interrupt;
+
+ghost { from std.Option use some };
+
+/// The entries from number `from` up to `upto`, and a mark for each cell of the console's RAM, not
+/// 0 if it may be written. If `whole`, it is all entries and all cells.
+pub struct Ward {
+    pub whole: bool,
+    pub from: u32,
+    pub upto: u32,
+    pub open: Vec<u8>,
+}
+
+impl Ward {
+    /// The whole table, with no cell kept.
+    pub(crate) fn none() -> Ward
+        ensures sem { result.whole ≡ true }
+    {
+        Ward { whole: true, from: 0, upto: 0, open: Vec::new() }
+    }
+
+    pub(crate) fn has(&self, i: u32) -> bool
+        ensures sem { result ≡ true → specs.ward.Among self.now i }
+    {
+        self.whole || (self.from <= i && i < self.upto)
+    }
+
+    /// A store to this address leaves every cell alone that has to stay.
+    fn frees(&self, at: u16) -> bool
+        ensures sem { result ≡ true → specs.ward.Freed self.now at }
+    {
+        if self.whole { return true; }
+        if at >= 0x2000 { return true; }
+        let i = (at & 0x7FF) as usize;
+        if i >= self.open.len() { return false; }
+        self.open[i] != 0
+    }
+}
+
+/// The cell of the stack `deep` bytes below its top may be written.
+/// https://www.nesdev.org/wiki/Stack
+fn piles(p: &Spot, w: &Ward, deep: u8) -> bool
+    requires few { deep < 3 }
+    ensures sem { result ≡ true → specs.ward.Piled w.now p.now deep }
+{
+    p.regs.s.is_exact() && w.frees(0x100 + p.regs.s.val.wrapping_sub(deep) as u16)
+}
+
+/// So may the cell that an instruction with this way to its address writes.
+fn drops(p: &Spot, img: &[u8], w: &Ward, way: u8) -> bool
+    requires code { specs.aim.Coded p.now }
+    ensures sem { result ≡ true → specs.ward.Dropping img.now w.now p.now way }
+{
+    let Some(a) = aim(p, img, way, true) else { return false };
+    a.sure && w.frees(a.at)
+}
+
+/// The same for any instruction that goes to memory for its operand. A load writes nothing.
+fn reaches(p: &Spot, img: &[u8], w: &Ward, mode: u8) -> bool
+    requires code { specs.aim.Coded p.now }
+    ensures sem { result ≡ true → specs.ward.Tidy img.now w.now p.now mode }
+{
+    let (way, kind) = sort(mode);
+    if way == 8 { return false; }
+    if kind == 0 { return true; }
+    drops(p, img, w, way)
+}
+
+/// An instruction with this mode writes nothing: a register operation, a branch, a jump, a return
+/// or a pull.
+fn mute(mode: u8) -> bool
+    ensures sem { result ≡ true → specs.ward.Mute mode }
+{
+    (mode < decode::MODE_ZP_R || mode >= decode::MODE_REL)
+        && mode != decode::MODE_JSR && mode != decode::MODE_PUSH && mode != decode::MODE_BRK
+}
+
+/// So may all that an instruction with this mode writes.
+fn tidy(p: &Spot, img: &[u8], w: &Ward, mode: u8) -> bool
+    requires code { specs.aim.Coded p.now }
+    ensures sem { result ≡ true → specs.ward.Tidy img.now w.now p.now mode }
+{
+    if mute(mode) { return true; }
+    if mode == decode::MODE_PUSH { return piles(p, w, 0); }
+    if mode != decode::MODE_JSR { return reaches(p, img, w, mode); }
+    if !piles(p, w, 0) { return false; }
+    piles(p, w, 1)
+}
+
+/// So may all that the instruction at the program counter writes.
+fn spares(p: &Spot, img: &[u8], w: &Ward) -> bool
+    ensures sem { result ≡ true → specs.ward.Spares img.now w.now p.now }
+{
+    if w.whole { return true; }
+    let r = p.regs;
+    if !r.pc_known || r.pc < 0x6000 || r.pc > 0xFFFD || !p.chip.calm() { return false; }
+    let code = p.peek(img, r.pc);
+    if !code.is_exact() { return false; }
+    let Some((mode, _)) = decode::decode_official(code.val) else { return false };
+    tidy(p, img, w, mode)
+}
+
+/// The same for the three bytes that the entry to an NMI writes.
+/// https://www.nesdev.org/wiki/CPU_interrupts
+fn pushes(p: &Spot, w: &Ward) -> bool
+    ensures sem { result ≡ true → specs.ward.Pushes w.now p.now }
+{
+    if w.whole { return true; }
+    if !piles(p, w, 0) { return false; }
+    if !piles(p, w, 1) { return false; }
+    piles(p, w, 2)
+}
+
+/// Does the instruction at the program counter, if it writes open cells only.
+pub(crate) fn does(p: &mut Spot, img: &[u8], w: &Ward, view: AbsByte) -> Option<Act>
+    ensures sem {
+        (k : types.act-Act) → result ≡ some k →
+        specs.ward.ActedBy img.now w.now p.old view p.new k
+    }
+{
+    if !spares(p, img, w) { return None; }
+    act(p, img, view)
+}
+
+/// The entry to an NMI, under the same condition.
+pub(crate) fn taken(p: &mut Spot, img: &[u8], w: &Ward) -> bool
+    ensures sem { result ≡ true → specs.ward.TakenBy img.now w.now p.old p.new }
+{
+    if !pushes(p, w) { return false; }
+    interrupt(p, img)
+}
