@@ -8,6 +8,7 @@ from Rattle.cpu.specs.CycleStep use
     cpu_pins_exact_elim, cpu_pins_refines, cpu_pins_refines_elim, hold_core, hold_moved, hold_moves,
     hold_step, official_pins_ok
 from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Fetches use fetches_opcode, fetching_at
 from Rattle.cpu.specs.Held use hold_fetch, hold_int, hold_reads
 from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Phase, Pins
 from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
@@ -17,8 +18,10 @@ from Rattle.lift.crate.proofs.R1Held use zero
 from Rattle.lift.crate.proofs.R1Moves use aside, rests
 from Rattle.lift.specs.R1 use
     Beat, LegalInput, Open, Point, boundary, boundary_at, core, fresh, more, next, owner, writing
+from Rattle.nes.specs.CpuView use runs_on
 from Rattle.nes.specs.Dma use dma_step
 from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.RunsOn use fetch_halts, write_runs_on
 from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
 from RattleGenerated.Prelude use Bool, List, cond, eqb, false, true, ◌≡◌, ◌⊎◌, ◌||◌
 from std.Logic use inl, inr
@@ -58,11 +61,12 @@ selected a p ok contract =
 
 pub arbitration : (a : Nes) (p : Pins) →
     cpu_pins_exact (core a.cpu) p.addr p.«data» p.write →
-    (p.write ≡ writing (pins a)) × ((dma_step a.dma p.write a.apu.odd_cycle).1 ≡ owner a)
+    (p.write ≡ writing (pins a))
+    × ((dma_step a.dma (runs_on a p.write) a.apu.odd_cycle).1 ≡ owner a)
 arbitration a p contract =
     let bus = cpu_pins_exact_elim (core a.cpu) p.addr p.«data» p.write contract in
     let w = bus.2 ∙ bit (pins a) in
-    (w, ap (λ b. (dma_step a.dma b a.apu.odd_cycle).1) w)
+    (w, ap (λ b. (dma_step a.dma (runs_on a b) a.apu.odd_cycle).1) w)
 
 abbrev begin : CpuPhase → ℕ → Bool
 begin PhFetch _ = true
@@ -76,6 +80,39 @@ phase Fetch s = refl
 phase Exec s = refl
 phase Interrupt s = refl
 phase Jammed s = refl
+
+-- An operation begins in a cycle that fetches an opcode. There DMA can halt the CPU of any console.
+fetching : (p : Phase) (s : ℕ) →
+    let ph : CpuPhase = elim p [ Fetch ↦ PhFetch | Exec ↦ PhExec | Interrupt ↦ PhInterrupt | Jammed ↦ PhJammed ] in
+    fetching_at p s ≡ begin ph s
+fetching Fetch s = refl
+fetching Exec s = refl
+fetching Interrupt s = refl
+fetching Jammed s = refl
+
+-- At a synchronization point even an outstanding DMA may be
+-- arbitrated. The CPU presents a read at Fetch and entry step zero.
+begin-read : (c : Core) (p : CpuPhase) → begin p c.step ≡ true →
+    writing (core_pins (record c { phase = p })) ≡ false
+begin-read c PhFetch _ = refl
+begin-read c PhInterrupt edge = rw (edge) refl
+begin-read c PhExec bad = grind only bad
+begin-read c PhJammed bad = grind only bad
+
+fetch-read : (a : Nes) → fetches_opcode a.cpu ≡ true → writing (pins a) ≡ false
+fetch-read a fetch =
+    let c = core a.cpu in
+    begin-read c c.phase (sym (fetching a.cpu.phase a.cpu.seq.step) ∙ fetch)
+
+-- So between two operations the arbiter decides as on any read, whatever the console.
+pub opening : (n : Nes) → boundary n.cpu ≡ true →
+    owner n ≡ (dma_step n.dma false n.apu.odd_cycle).1
+opening n edge =
+    let p = n.cpu.phase in
+    let s = n.cpu.seq.step in
+    let fetch : fetches_opcode n.cpu ≡ true = fetching p s ∙ sym (phase p s) ∙ edge in
+    ap (λ on. (dma_step n.dma on n.apu.odd_cycle).1)
+        (fetch_halts n (writing (pins n)) fetch (fetch-read n fetch))
 
 begin-held-at : (ph : CpuPhase) (c : Core) →
     begin ph (hold_step (record c { phase = ph })) ≡ begin ph c.step
@@ -107,7 +144,8 @@ read a safe hold = elim (cases-bit (writing (pins a))) [
     inl on ↦
         let free = safe (ap (λ b. b || hold_moves (core a.cpu)) on) in
         let grant = write a.dma a.apu.odd_cycle free in
-        elim (hold (rw on grant)) [ ]
+        let going = write_runs_on a (writing (pins a)) (fetch-read a) on in
+        elim (hold (ap (λ b. (dma_step a.dma b a.apu.odd_cycle).1) going ∙ grant)) [ ]
   | inr off ↦ off
   ]
 
@@ -116,7 +154,7 @@ pub first : (a : Nes) → WriteSafe a → hold_moves (core a.cpu) ≡ true →
     (owner a ≡ Owner.Cpu) ⊎ (owner a ≡ Owner.HaltRepeat)
 first a safe on =
     let w = writing (pins a) in
-    begins a.dma w a.apu.odd_cycle (safe (ap (λ b. w || b) on ∙ or-true w))
+    begins a.dma (runs_on a w) a.apu.odd_cycle (safe (ap (λ b. w || b) on ∙ or-true w))
 
 abbrev pub Contract : Cpu → Cpu → Bool → Bool → Type 0
 Contract a z irq nmi = cpu_clock_rdy_refines (core a) (core z) false false irq nmi
@@ -146,15 +184,6 @@ split Owner.HaltRepeat = inr (λ e. grind only e)
 split (Owner.OamRead _) = inr (λ e. grind only e)
 split (Owner.OamWrite _) = inr (λ e. grind only e)
 split (Owner.DmcRead _) = inr (λ e. grind only e)
-
--- At a synchronization point even an outstanding DMA may be
--- arbitrated. The CPU presents a read at Fetch and entry step zero.
-begin-read : (c : Core) (p : CpuPhase) → begin p c.step ≡ true →
-    writing (core_pins (record c { phase = p })) ≡ false
-begin-read c PhFetch _ = refl
-begin-read c PhInterrupt edge = rw (edge) refl
-begin-read c PhExec bad = grind only bad
-begin-read c PhJammed bad = grind only bad
 
 begin-out : (p : CpuPhase) (s : ℕ) → begin p s ≡ true → p ≡ PhExec → ⊥
 begin-out PhFetch s _ bad = grind only bad
@@ -199,7 +228,7 @@ pub record Rules (a z : Nes) : Type 0 where
     pub official : Official a.cpu
     pub clock : Ran a z
     pub after : owner a ≡ Owner.Cpu →
-        Free (dma_step a.dma (writing (pins a)) a.apu.odd_cycle).0 → Free z.dma
+        Free (dma_step a.dma (runs_on a (writing (pins a))) a.apu.odd_cycle).0 → Free z.dma
 
 pub stands : (a z : Nes) → Rules a z → WriteSafe a → halted a →
     (core z.cpu ≡ hold_core (core a.cpu)) × (boundary a.cpu ≡ boundary z.cpu)
@@ -215,7 +244,7 @@ holds a z rules safe halt =
 
 pub step : (a z : Nes) → Rules a z → WriteSafe a → WriteSafe z
 step a z rules safe on = elim (split (owner a)) [
-    inl cpu ↦ rules.after cpu (granted a.dma (writing (pins a)) a.apu.odd_cycle cpu)
+    inl cpu ↦ rules.after cpu (granted a.dma (runs_on a (writing (pins a))) a.apu.odd_cycle cpu)
   | inr hold ↦
         let kept = stands a z rules safe hold in
         let calm : hold_moves (core z.cpu) ≡ false = ap hold_moves kept.0 ∙ rests (core a.cpu) in

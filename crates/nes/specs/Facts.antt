@@ -12,12 +12,13 @@ from Rattle.cart.specs.Cart use
 from Rattle.cart.specs.Facts use cart_cpu_read_ack_unchanged, cart_snoop_vram_unheard
 from Rattle.cart.specs.Theorems use HearsNoWrites, ReadsLeaveCart
 from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
+from Rattle.cpu.specs.Fetches use fetches_opcode
 from Rattle.cpu.types use Interrupt, Lines, Pins, Reset
 from Rattle.nes.specs.Clock use
     clock_power_on, cycle_clock_run, dot_offsets_from, dots_in_cycle,
     dots_to_prerender, dots_to_vblank, frame_dots, is_dendy, is_pal, next_wait, ppu_div, timing_spec
 from Rattle.nes.specs.CpuView use
-    access_at, cpu_rdy_view, is_ppu_status_read_for_spec, is_ppu_status_read_spec, lines_moment, nrom_prg_byte
+    access_at, cpu_rdy_view, is_ppu_status_read_spec, lines_moment, nrom_prg_byte, runs_on
 from Rattle.nes.specs.Dma use
     dma_advance_dmc_trigger, dma_end_late, dma_finish_dmc_read, dma_finish_oam_read, dma_loads_early,
     dma_note_dmc_output_empty,
@@ -60,7 +61,7 @@ from Rattle.nes.specs.Theorems use
     NtscMinCyclesPerFrame, NtscMinCyclesPerFrameWithDma, NtscMinCyclesPerPrerender,
     ConsolePreservesNromBoardDirect, NtscNoPrerenderBeforeDots, NtscPreRenderStepValid, NtscSteadyThreeDots, OamDmaGet514,
     OamDmaPut513, OutputDoesNotSteer, PadsOnlyViaPortsRead, PadsOnlyViaPortsWrite,
-    PalFiveCyclesSixteenDots, PalMinCyclesPerFrame, PortsContiguousReadNoShift,
+    PalFiveCyclesSixteenDots, PalHaltsAtFetchesOnly, PalMinCyclesPerFrame, PortsContiguousReadNoShift,
     PortsReadReleaseShifts, PortsReadStrobeReloads, PortsReadWhenStrobeHigh,
     PortsReadWhenStrobeLow, PortsWriteGetPropagatesOutStrobe,
     PortsWriteLowPutThenGetSamplesNextPads, PortsWritePutDelaysOutStrobe,
@@ -904,6 +905,14 @@ dma_never_halts_on_write d odd hoa hnd hnr =
       ∙ dma_step_unhalted_true_cpu d1
   ]
 
+pub pal_halts_at_fetches_only : PalHaltsAtFetchesOnly
+pal_halts_at_fetches_only nes write pal other hoa hnd hnr =
+  let d = nes.dma in
+  let odd = nes.apu.odd_cycle in
+  ap (λ (r : Region). (dma_step d (cond (is_pal r) (not (fetches_opcode nes.cpu)) write) odd).1) pal
+  ∙ ap (λ (b : Bool). (dma_step d (not b) odd).1) other
+  ∙ dma_never_halts_on_write d odd hoa hnd hnr
+
 and_false_r : (a : Bool) → (a && false) ≡ false
 and_false_r true = refl
 and_false_r false = refl
@@ -1509,11 +1518,11 @@ run_ppu_indep_out nes until o1 o2 =
 pub nes_cycle_body_indep_out : NesCycleBodyIndepOut
 nes_cycle_body_indep_out old pins cw2 input o1 o2 =
   let t = timing_spec old.region in
-  let d_step = dma_step old.dma pins.write old.apu.odd_cycle in
+  let d_step = dma_step old.dma (runs_on old pins.write) old.apu.odd_cycle in
   let owner = d_step.1 in
   let n0 = record old { dma = d_step.0 } in
   let at = access_at t owner pins.write pins.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
-  let status_read = is_ppu_status_read_for_spec old.region owner pins.write pins.addr in
+  let status_read = is_ppu_status_read_spec owner pins.write pins.addr in
   let h1 = run_ppu_indep_out n0 at o1 o2 in
   let r1a = run_ppu_spec n0 at o1 in
   let r1b = run_ppu_spec n0 at o2 in
@@ -1927,11 +1936,7 @@ read_dma_bus_spec_indep_counters n1 n2 dma_addr cpu_addr input is_dmc h =
   let re1 = read_external_spec n1 dma_addr in
   let re2 = read_external_spec n2 dma_addr in
   let hre = read_external_spec_indep_counters n1 n2 dma_addr h in
-  let h_reg : n1.region ≡ n2.region = ap (λ cs. cs.region) h in
-  let apu_active = not (is_pal n1.region) && leb 16384 cpu_addr && leb cpu_addr 16415 in
-  let h_aa : (not (is_pal n1.region) && leb 16384 cpu_addr && leb cpu_addr 16415)
-           ≡ (not (is_pal n2.region) && leb 16384 cpu_addr && leb cpu_addr 16415) =
-    ap (λ r. not (is_pal r) && leb 16384 cpu_addr && leb cpu_addr 16415) h_reg in
+  let apu_active = leb 16384 cpu_addr && leb cpu_addr 16415 in
   let reg = bit_and dma_addr 31 in
   let hpair : (core_of (read_dma_bus_spec n1 dma_addr cpu_addr input is_dmc).0,
                (read_dma_bus_spec n1 dma_addr cpu_addr input is_dmc).1,
@@ -1974,10 +1979,9 @@ read_dma_bus_spec_indep_counters n1 n2 dma_addr cpu_addr input is_dmc h =
                                              (read_dma_bus_spec n2 dma_addr cpu_addr input is_dmc).1,
                                              (read_dma_bus_spec n2 dma_addr cpu_addr input is_dmc).2,
                                              (read_dma_bus_spec n2 dma_addr cpu_addr input is_dmc).3) =
-      rw (sym h_aa)
-        (cond_eq_branch_proj (λ (r : Nes × ℕ × ℕ × ℕ). (core_of r.0, r.1, r.2, r.3)) (apu_active && eqb reg 21) _ _ _ _
-          (λ _. cond_eq_branch_proj (λ (r : Nes × ℕ × ℕ × ℕ). (core_of r.0, r.1, r.2, r.3)) is_dmc _ _ _ _ (λ _. refl) (λ _. refl))
-          (λ _. cond_eq_branch_proj (λ (r : Nes × ℕ × ℕ × ℕ). (core_of r.0, r.1, r.2, r.3)) (apu_active && (eqb reg 22 || eqb reg 23)) _ _ _ _ (λ _. refl) (λ _. refl))) in
+      cond_eq_branch_proj (λ (r : Nes × ℕ × ℕ × ℕ). (core_of r.0, r.1, r.2, r.3)) (apu_active && eqb reg 21) _ _ _ _
+        (λ _. cond_eq_branch_proj (λ (r : Nes × ℕ × ℕ × ℕ). (core_of r.0, r.1, r.2, r.3)) is_dmc _ _ _ _ (λ _. refl) (λ _. refl))
+        (λ _. cond_eq_branch_proj (λ (r : Nes × ℕ × ℕ × ℕ). (core_of r.0, r.1, r.2, r.3)) (apu_active && (eqb reg 22 || eqb reg 23)) _ _ _ _ (λ _. refl) (λ _. refl)) in
     h_ctr_l ∙ ap f (ap (λ c. (c, re1.1)) hre.0 ∙ ap (λ v. (core_of re2.0, v)) hre.1) ∙ h_ctr in
   (ap (λ p. p.0) hpair, ap (λ p. p.1) hpair, ap (λ p. p.2) hpair, ap (λ p. p.3) hpair)
 
@@ -2012,28 +2016,14 @@ perform_bus_access_spec_indep_counters n1 n2 BusOwner.Cpu cpu_addr cpu_data cw i
       (rw hf (ap (λ p. p.0) hpair), rw hf (ap (λ p. p.1) hpair))
   ]
 perform_bus_access_spec_indep_counters n1 n2 BusOwner.HaltRepeat cpu_addr _ _ input h =
-  let h_reg : n1.region ≡ n2.region = ap (λ cs. cs.region) h in
-  let h_sup : (is_pal n1.region && leb 8192 cpu_addr && ltb cpu_addr 16416)
-            ≡ (is_pal n2.region && leb 8192 cpu_addr && ltb cpu_addr 16416) =
-    ap (λ r. is_pal r && leb 8192 cpu_addr && ltb cpu_addr 16416) h_reg in
-  elim (cond_split (is_pal n1.region && leb 8192 cpu_addr && ltb cpu_addr 16416)) [
-    inl ht ↦
-      let ht2 : (is_pal n2.region && leb 8192 cpu_addr && ltb cpu_addr 16416) ≡ true = sym h_sup ∙ ht in
-      let hpair = ap {B = CoreState × ℕ} (λ cs.
-        let r : Nes = with_counters cs n1.counters in
-        (core_of (record r { dma = dma_record_bus r.dma cpu_addr false; ports = ports_finish_bus r.ports 0 input.pads }), r.bus)) h in
-      (rw (ht, ht2) (ap (λ p. p.0) hpair), rw (ht, ht2) (ap (λ p. p.1) hpair))
-    | inr hf ↦
-      let hf2 : (is_pal n2.region && leb 8192 cpu_addr && ltb cpu_addr 16416) ≡ false = sym h_sup ∙ hf in
-      let hr = read_cpu_spec_indep_counters n1 n2 cpu_addr input h in
-      let hpair = ap {B = CoreState × ℕ} (λ (t : CoreState × ℕ × ℕ).
-        let r : Nes = with_counters t.0 n1.counters in
-        (core_of (record r { dma = dma_record_bus r.dma cpu_addr false; ports = ports_finish_bus r.ports t.2 input.pads }), t.1))
-        (ap (λ c. (c, (read_cpu_spec n1 cpu_addr input).1, (read_cpu_spec n1 cpu_addr input).2)) hr.0
-         ∙ ap (λ v. (core_of (read_cpu_spec n2 cpu_addr input).0, v, (read_cpu_spec n1 cpu_addr input).2)) hr.1
-         ∙ ap (λ oe. (core_of (read_cpu_spec n2 cpu_addr input).0, (read_cpu_spec n2 cpu_addr input).1, oe)) hr.2) in
-      (rw (hf, hf2) (ap (λ p. p.0) hpair), rw (hf, hf2) (ap (λ p. p.1) hpair))
-  ]
+  let hr = read_cpu_spec_indep_counters n1 n2 cpu_addr input h in
+  let hpair = ap {B = CoreState × ℕ} (λ (t : CoreState × ℕ × ℕ).
+    let r : Nes = with_counters t.0 n1.counters in
+    (core_of (record r { dma = dma_record_bus r.dma cpu_addr false; ports = ports_finish_bus r.ports t.2 input.pads }), t.1))
+    (ap (λ c. (c, (read_cpu_spec n1 cpu_addr input).1, (read_cpu_spec n1 cpu_addr input).2)) hr.0
+     ∙ ap (λ v. (core_of (read_cpu_spec n2 cpu_addr input).0, v, (read_cpu_spec n1 cpu_addr input).2)) hr.1
+     ∙ ap (λ oe. (core_of (read_cpu_spec n2 cpu_addr input).0, (read_cpu_spec n2 cpu_addr input).1, oe)) hr.2) in
+  (ap (λ p. p.0) hpair, ap (λ p. p.1) hpair)
 perform_bus_access_spec_indep_counters n1 n2 (BusOwner.OamRead addr) cpu_addr _ _ input h =
   let hr = read_dma_bus_spec_indep_counters n1 n2 addr cpu_addr input false h in
   let hpair = ap {B = CoreState × ℕ} (λ (t : CoreState × ℕ × ℕ × ℕ).
@@ -2184,10 +2174,10 @@ nes_cycle_body_same_core cs c1 c2 pins cw2 input out =
   let n1 = with_counters cs c1 in
   let n2 = with_counters cs c2 in
   let t = timing_spec cs.region in
-  let d_step = dma_step cs.dma pins.write cs.apu.odd_cycle in
+  let d_step = dma_step cs.dma (runs_on n1 pins.write) cs.apu.odd_cycle in
   let owner = d_step.1 in
   let at = access_at t owner pins.write pins.addr (ppu_blank_line cs.ppu) (ppu_is_rendering cs.ppu) in
-  let sr = is_ppu_status_read_for_spec cs.region owner pins.write pins.addr in
+  let sr = is_ppu_status_read_spec owner pins.write pins.addr in
   let n1_0 = record n1 { dma = d_step.0 } in
   let n2_0 = record n2 { dma = d_step.0 } in
   let r1a = run_ppu_spec n1_0 at out in
