@@ -26,7 +26,7 @@ from RattleGenerated.Prelude use
     Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌≡◌, ◌≢◌,
     ◌||◌
 from native.Bits use bit_and-le_right
-from native.List use get_or, get_or-set-ne
+from native.List use get_or, get_or-set-ne, take, take-set_of_le
 from std.Path use ap, ◌∙◌
 
 -- ============================================================================
@@ -194,6 +194,73 @@ names_past b addr byte v j far =
         (mmc5_set_vram_flag v at byte) v v j (put_before v at j byte small far) refl
 
 -- ============================================================================
+-- ExRAM (`vram[0..1024]`)
+-- ============================================================================
+
+put_exram : (v : List ℕ) (i x : ℕ) → 1024 ≤ i
+    → take 1024 (mmc5_set_vram_flag v i x) ≡ take 1024 v
+put_exram v i x hi =
+    ap (take 1024) (put_is_set v i x) ∙ take-set_of_le 1024 v i x hi
+
+take_if : (t : Bool) (x y v : List ℕ)
+    → take 1024 x ≡ take 1024 v → take 1024 y ≡ take 1024 v
+    → take 1024 (cond t x y) ≡ take 1024 v
+take_if true x y v hx hy = hx
+take_if false x y v hx hy = hy
+
+started_exram : (b : Mmc5) (v : List ℕ) → take 1024 (mmc5_started_vram b v) ≡ take 1024 v
+started_exram b v =
+    let line : ℕ = (b.scanline_counter + 1) % 256 in
+    let raised : List ℕ = mmc5_set_vram_flag v 1024 1 in
+    let matched : List ℕ = cond (eqb line b.irq_scanline) raised v in
+    let left : List ℕ = mmc5_set_vram_flag matched 1027 0 in
+    let dropped : List ℕ = mmc5_set_vram_flag v 1024 0 in
+    let entered : List ℕ = mmc5_set_vram_flag dropped 1027 1 in
+    let hm : take 1024 matched ≡ take 1024 v =
+        take_if (eqb line b.irq_scanline) raised v v (put_exram v 1024 1 omega) refl in
+    let hin : take 1024 (cond (leb 240 line) left matched) ≡ take 1024 v =
+        take_if (leb 240 line) left matched v (put_exram matched 1027 0 omega ∙ hm) hm in
+    let hout : take 1024 entered ≡ take 1024 v =
+        put_exram dropped 1027 1 omega ∙ put_exram v 1024 0 omega in
+    take_if (mmc5_starting b) (mmc5_start_line_vram b v) v v
+        (take_if (mmc5_vram_flag v 1027) (cond (leb 240 line) left matched) entered v hin hout)
+        refl
+
+pub step_exram : (b : Mmc5) (addr : ℕ) (v : List ℕ)
+    → take 1024 (mmc5_ppu_read_step_vram b addr v) ≡ take 1024 v
+step_exram b addr v =
+    let started : List ℕ = mmc5_started_vram b v in
+    let same : take 1024 started ≡ take 1024 v = started_exram b v in
+    take_if (not (mmc5_vram_flag started 1027) && mmc5_starting (mmc5_ppu_read_step_board b addr v))
+        (mmc5_set_vram_flag started 1024 0) started v
+        (put_exram started 1024 0 omega ∙ same)
+        same
+
+own_exram : (b : Mmc5) (v : List ℕ) → take 1024 (mmc5_cpu_clock_vram b v) ≡ take 1024 v
+own_exram b v =
+    let left : List ℕ = mmc5_leave_frame b v in
+    let same : take 1024 left ≡ take 1024 v =
+        take_if (leb 3 (mmc5_idle b)) (mmc5_set_vram_flag v 1027 0) v v (put_exram v 1027 0 omega) refl in
+    take_if (not (mmc5_vram_flag left 1027) && mmc5_starting b) (mmc5_set_vram_flag left 1024 0) left v
+        (put_exram left 1024 0 omega ∙ same)
+        same
+
+pub tick_exram : (b : Mmc5) (v : List ℕ) → take 1024 (mmc5_clocks_vram 1 b v) ≡ take 1024 v
+tick_exram b v =
+    ap (λ (s : Mmc5 × List ℕ). take 1024 s.1) (mmc5_clocks_is 1 (b, v) ∙ iterate_one mmc5_own_clock (b, v))
+    ∙ own_exram b v
+
+-- In modes 2 and 3 the picture chip's writes never touch ExRAM.
+-- https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+pub names_exram : (b : Mmc5) (addr byte : ℕ) (v : List ℕ) → leb 2 b.exram_mode ≡ true
+    → mmc5_ppu_write_nt_vram b addr byte v ≡ v
+names_exram b addr byte v open_ =
+    let not_low : ltb b.exram_mode 2 ≡ false = grind only (open_) in
+    let off : (ltb addr 12288 && eqb (mmc5_nt_source b addr) 2 && ltb b.exram_mode 2) ≡ false =
+        grind only (not_low) in
+    if_false _ _ off
+
+-- ============================================================================
 -- What the program does beside it
 -- ============================================================================
 
@@ -209,9 +276,9 @@ unsnooped v a byte h =
     let copy : eqb a 16404 ≡ false = grind only (h) in
     if_false _ _ first ∙ if_false _ _ second ∙ if_false _ _ copy
 
--- With the converter's read mode off a read from $6000 to $FFF9 leaves all as it is.
+-- With the converter's read mode off, any read below $FFFA other than $5010 and $5204 leaves all as it is.
 abbrev pub mmc5_rests : (converts : ℕ) → (a : ℕ) → Bool
-mmc5_rests converts a = eqb converts 0 && leb 24576 a && ltb a 65530
+mmc5_rests converts a = eqb converts 0 && not (eqb a 20496) && not (eqb a 20996) && ltb a 65530
 
 unconverted : (within heard : Bool) (x v : List ℕ) → heard ≡ false → cond within (cond heard x v) v ≡ v
 unconverted true heard x v h = if_false x v h
