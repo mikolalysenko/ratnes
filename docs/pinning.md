@@ -499,7 +499,7 @@ Kept `UNPINNED` (with updated evidence and synthetic test citations where NESdev
 
 ### 1. PAL 2A07 DMA suppression (`crates/nes/src/lib.rt`) and new board defaults
 
-- **PAL 2A07 `HaltRepeat` suppression (`crates/nes/src/lib.rt:575`)**:
+- **PAL 2A07 `HaltRepeat` suppression (`crates/nes/src/lib.rt:575`)**, replaced on 2027-01-01 by the measured rule ([The 2A07 halts at opcodes](#the-2a07-halts-at-opcodes)):
   - New synthetic test `tests/test_pin_pal_dma.py`:
     - `test_dmc_halt_repeat_does_not_clear_2002_vbl_on_pal` (NTSC loses VBL on `HaltRepeat`; PAL always reads `$80`).
     - `test_dmc_dma_does_not_double_clock_4016_on_pal` (NTSC observes extra `/OE` clock on read 8; PAL always reads `0`).
@@ -744,10 +744,28 @@ phases and 226 in the other four, and since the PPU's start moved by six dots (2
 last of the line's eight A12 pulses; two cycles later it counts 241 in every phase. The post doesn't give its handler's
 code, so 226 has no measurement for or against it. `tests/test_mcacc.py` holds all twelve counts.
 
+## The 2A07 halts at opcodes
+
+The 2A03 can be halted for DMA in any cycle in which its core reads. The 2A07, the processor of PAL consoles, can be halted only in a cycle
+that fetches an opcode: where the 2A03 looks at the core's R/W line, the 2A07 seems to look at SYNC. That is why a PAL console never loses a
+button press to a sample. It also moves nearly every sample fetch: the fetch waits for the next opcode, up to seven cycles, and takes 3 cycles
+as often as 4.
+
+- **Measured** by lidnariq on a PAL chip's bus, 4 April 2025, https://forums.nesdev.org/viewtopic.php?p=300927 : three loops with a sample at
+  rate `$F`. `tests/test_pal_dma_traces.py` has ratnes run the same loops. It halts at the same opcodes, for as many cycles, at the same
+  distances. The first loop also settles which half of the APU's cycle the fetch is due in: with the other half it comes out otherwise. In our copy of
+  the post the distances of that loop stand one line off; the lengths of its instructions allow only one order.
+- **Argued** there, not measured (https://forums.nesdev.org/viewtopic.php?p=300912 and the posts after it): SYNC; that the first cycle of an
+  interrupt's sequence counts as the fetch of an opcode, which it is; that sprite DMA is as on the 2A03, since a store to `$4014` is followed by
+  an opcode.
+- ratnes until 2026: halted at any read and hid the repeated reads of `$2000-$401F`. Mesen 2.1.1 has the rule too.
+- `UNPINNED`: the fetch that is aborted after one cycle, and the second fetch after a one-byte sample, on the 2A07 (they follow the rule, with "no
+  opcode" in the place of "a write"); the first cycle of an interrupt; a jammed 2A07, whose sample channel then gets no bytes; programs that run
+  from `$2000` to `$401F`, whose opcodes DMA reads again as on the 2A03.
+
 ## Not yet run
 
 - `test_cpu.py::test_sync_and_rdy_drop` on the `cpu_rdy_halts_writes` mutant (requires Rattle test compiler).
-- Isolated tests for PAL 2A07 `read_dma_bus` (`crates/nes/src/lib.rt:702`) and `is_ppu_status_read` (`crates/nes/src/lib.rt:836`).
 - Automated menu navigation into `240pee`'s timing screen to read the displayed `NTSC`/`PAL`/`Dendy` string.
 
 
