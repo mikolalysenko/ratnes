@@ -484,13 +484,13 @@ impl Nes {
 
         // 1. Who drives the bus: the CPU, or the DMA unit if it halted the CPU.
         let pins = self.cpu.pins();
-        let owner = self.dma.step(pins.write, self.apu.odd_cycle);
+        let owner = self.dma.step(self.runs_on(pins.write), self.apu.odd_cycle);
 
         // 2-4. The access, with the PPU run up to it and then to the cycle's end.
         let blank = self.ppu.blank_line();
         let renders = self.ppu.renders();
         let at = access_at(timing, owner, pins.write, pins.addr, blank, renders);
-        let status_read = is_ppu_status_read(self.region, owner, pins.write, pins.addr);
+        let status_read = is_ppu_status_read(owner, pins.write, pins.addr);
         self.run_ppu(at, out);
         let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input, lines);
         let again = self.takes_again(timing, owner, pins.write, pins.addr);
@@ -798,22 +798,27 @@ impl Nes {
         byte
     }
 
+    /// Whether the CPU runs on in this cycle whatever DMA asks for. The 2A03's core can't be halted in a write. In the
+    /// 2A07 the core's SYNC line takes the place of R/W: it halts at the fetch of an opcode only, so that DMA never
+    /// repeats a read of a register. Measured on the bus of a PAL chip, tests/test_pal_dma_traces.py:
+    /// https://forums.nesdev.org/viewtopic.php?p=300927
+    pub(crate) fn runs_on(&self, write: bool) -> bool {
+        if is_pal_region(self.region) {
+            !self.cpu.fetches_opcode()
+        } else {
+            write
+        }
+    }
+
     /// Whether a read of `$2007` still changes after the access: while the PPU renders, it can be the
     /// second in a row, and the first may end in a dot that begins before the CPU takes the byte.
     /// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
     fn takes_again(&self, timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
         ensures sem { result ≡ specs.takes_again timing owner cpu_write cpu_addr self.now }
     {
-        // On the 2A07 the halted CPU doesn't read, as in `perform_bus_access`.
-        // https://www.nesdev.org/wiki/DMA#Register_conflicts
-        let halted = match owner {
-            BusOwner::HaltRepeat => true,
-            _ => false,
-        };
         is_data_read(owner, cpu_write, cpu_addr)
             && self.clock.ppu_wait <= timing.lines_at
             && self.ppu.second_read_waits()
-            && !(halted && is_pal_region(self.region))
     }
 
     fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8, ppu: u8) -> u8
@@ -905,25 +910,13 @@ impl Nes {
                 }
             }
             BusOwner::HaltRepeat => {
-                // UNPINNED (PAL 2A07): the 2A07 does not repeat reads of
-                // $2000-$3FFF, $4015, $4016, or $4017 during DMA no-operation
-                // cycles, though the exact dummy-read mechanism is not
-                // understood. Non-register reads (RAM/ROM) still update `bus`,
-                // matching the experimental $4000-page OAM DMA open-bus opcode.
-                // https://www.nesdev.org/wiki/DMA#Register_conflicts
-                // Synthetic tests in `tests/test_pin_pal_dma.py` verify both
-                // `$2002` VBL and `$4016` double-clock suppression on PAL vs NTSC.
-                let suppress = is_pal_region(self.region) && cpu_addr >= 0x2000 && cpu_addr < 0x4020;
-                if suppress {
-                    self.dma.record_bus(cpu_addr, false);
-                    self.bus
-                } else {
-                    let (read, oe) = self.read_cpu(cpu_addr, input);
-                    let v = self.drive_lines(read, oe, lines);
-                    new_oe = oe;
-                    self.dma.record_bus(cpu_addr, false);
-                    v
-                }
+                // The halted CPU's address stays on the bus and is read again, on the 2A07 too:
+                // https://forums.nesdev.org/viewtopic.php?p=300927
+                let (read, oe) = self.read_cpu(cpu_addr, input);
+                let v = self.drive_lines(read, oe, lines);
+                new_oe = oe;
+                self.dma.record_bus(cpu_addr, false);
+                v
             }
             BusOwner::OamRead(addr) => {
                 let (read, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, false);
@@ -1085,10 +1078,11 @@ impl Nes {
     }
 
     /// Performs a DMA read from `dma_addr` while the 6502 address bus holds
-    /// `cpu_addr`. On the 2A03 (NTSC/Dendy), APU/joypad registers respond to
-    /// `dma_addr & $1F` only when `cpu_addr` is in `$4000..=$401F`. On the
-    /// 2A07 (PAL), DMA reads do not trigger internal APU/joypad registers
-    /// (UNPINNED mechanism; https://www.nesdev.org/wiki/DMA#Register_conflicts).
+    /// `cpu_addr`. APU/joypad registers respond to `dma_addr & $1F` only when
+    /// `cpu_addr` is in `$4000..=$401F`. The 2A07 (PAL) halts at opcode fetches
+    /// only (`runs_on`), so there a program must run from these addresses for it;
+    /// that it then does the same is UNPINNED.
+    /// https://www.nesdev.org/wiki/DMA#Register_conflicts
     /// Returns `(bus_value, joypad_oe_mask, recorded_addr)`.
     /// https://www.nesdev.org/wiki/DMA#Bus_conflicts
     fn read_dma_bus(
@@ -1112,9 +1106,8 @@ impl Nes {
         }
         ensures sem { (self.new, result.0, result.1, result.2) ≡ specs.read_dma_bus_spec self.old dma_addr cpu_addr input is_dmc }
     {
-        let pal = is_pal_region(self.region);
         let ext = self.read_external(dma_addr);
-        let apu_active = !pal && cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
+        let apu_active = cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
         let reg = dma_addr & 0x1F;
         if apu_active && reg == 0x15 {
             // Nothing drives bit 5: it is still that of the byte before, and not `ext`'s, as the Visual
@@ -1389,7 +1382,7 @@ fn is_data_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
     }
 }
 
-fn is_ppu_status_read(region: Region, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+fn is_ppu_status_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
     ensures sem { result ≡ specs.is_ppu_status_read_for_spec region owner cpu_write cpu_addr }
 {
     let addr = match owner {
@@ -1399,15 +1392,7 @@ fn is_ppu_status_read(region: Region, owner: BusOwner, cpu_write: bool, cpu_addr
             }
             cpu_addr
         }
-        BusOwner::HaltRepeat => {
-            // UNPINNED (PAL 2A07): $2002 is not re-read during DMA halt repeats,
-            // so skip the late-cycle M2-fall sprite-flag refresh too.
-            // https://www.nesdev.org/wiki/DMA#Register_conflicts
-            if is_pal_region(region) {
-                return false;
-            }
-            cpu_addr
-        }
+        BusOwner::HaltRepeat => cpu_addr,
         BusOwner::OamRead(a) => a,
         BusOwner::DmcRead(a) => a,
         BusOwner::OamWrite(_) => return false,
