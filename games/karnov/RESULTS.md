@@ -7,6 +7,7 @@
 Run on 2026-12-30, `jump` and `phases` on 2026-12-31: `prefix` and `route` on a Mac, the others on the builder. The bounds are those that this folder had first
 found with a processor, sets and console rules of its own, before it was moved onto `tools/kit`. `ends` lists the settings
 that work, as dot-offset/get-first/alignment.
+`jump` and `phases` were run again on 2027-01-01, on the emulator as of `5daf3d51`, with the same result.
 
 ```text
 passed   route      mode_calls=22 camera=2496 setup=14 live=376 death=544 after_load=3430 frames=3639
