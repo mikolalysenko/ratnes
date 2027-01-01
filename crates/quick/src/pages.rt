@@ -1,8 +1,10 @@
 //! Where the processor finds the cartridge's memory, page by page.
 #![dialect(Rust)]
 
+use cart::board::event::Event;
 use cart::board::fcg::{Fcg, FcgKind};
 use cart::board::latch::{latch_has_ram, Latch, LatchKind};
+use cart::board::lone::{Lone, LoneKind};
 use cart::board::mmc1::Mmc1;
 use cart::board::mmc1multi::{Mmc1Multi, Mmc1MultiKind};
 use cart::board::mmc24::Mmc24;
@@ -72,6 +74,21 @@ fn rom_paged(board: &Board) -> bool
         Board::Paged(b) => paged_whole(b),
         Board::Ntbank(b) => ntbank_paged(b),
         Board::Mmc5(b) => b.split_mode & 0x80 == 0,
+        Board::Lone(b) => lone_sided(b),
+        Board::Event(b) => b.mmc1.control & 0x10 == 0,
+        _ => false,
+    }
+}
+
+/// Of the standalone boards, mappers 99 (Vs. System), 216 and 244.
+/// https://www.nesdev.org/wiki/INES_Mapper_099
+/// https://www.nesdev.org/wiki/INES_Mapper_216
+/// https://www.nesdev.org/wiki/INES_Mapper_244
+fn lone_sided(b: &Lone) -> bool
+    ensures sem { result ≡ specs.lone_sided b.now.kind }
+{
+    match b.kind {
+        LoneKind::M99 | LoneKind::M216 | LoneKind::M244 => true,
         _ => false,
     }
 }
@@ -87,9 +104,9 @@ fn multi_sided(b: &Multi) -> bool
     }
 }
 
-/// So do some with a register file; two have a security chip that a read moves on, and one has another
-/// bank around the vectors than in the rest of its page. The TC0690 and RAMBO-1 watch the picture chip,
-/// but nothing that the program reads goes by what they hear, only their interrupt.
+/// So do some with a register file; two have a security chip that a read moves on. The TC0690 and
+/// RAMBO-1 watch the picture chip, but nothing that the program reads goes by what they hear, only
+/// their interrupt. Mapper 246 overrides `$FFE4-$FFFF`, handled via `top`.
 /// https://www.nesdev.org/wiki/INES_Mapper_048
 /// https://www.nesdev.org/wiki/RAMBO-1
 /// https://www.nesdev.org/wiki/INES_Mapper_158
@@ -98,7 +115,7 @@ fn paged_whole(b: &Paged) -> bool
     ensures sem { result ≡ specs.paged_whole b.now.kind }
 {
     match b.kind {
-        PagedKind::Vs126 | PagedKind::Vs127 | PagedKind::M246 => false,
+        PagedKind::Vs126 | PagedKind::Vs127 => false,
         _ => true,
     }
 }
@@ -131,6 +148,7 @@ fn cooldown(board: &Board) -> u8
     match board {
         Board::Mmc1(b) => b.write_cooldown,
         Board::Mmc1Multi(b) => b.mmc1.write_cooldown,
+        Board::Event(b) => if b.mmc1.control & 0x10 == 0 { b.mmc1.write_cooldown } else { 0 },
         _ => 0,
     }
 }
@@ -202,13 +220,19 @@ fn ram_pair(cart: &Cart, whole_8k: bool) -> (u32, u32)
     (first, second)
 }
 
-/// An MMC5 notices when the processor takes the address of the NMI's program.
+/// An MMC5 notices when the processor takes the address of the NMI's program; mapper 246 forces
+/// PRG A17 high on `$FFE4-$FFFF` so the vectors sit in a fixed bank.
 /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+/// https://www.nesdev.org/wiki/INES_Mapper_246
 fn top(board: &Board) -> u32
     ensures sem { result ≡ specs.rom_top board.now }
 {
     match board {
         Board::Mmc5(_) => 0xFFFA,
+        Board::Paged(b) => match b.kind {
+            PagedKind::M246 => 0xFFE4,
+            _ => 0x1_0000,
+        },
         _ => 0x1_0000,
     }
 }
@@ -222,8 +246,22 @@ fn hollow(board: &Board) -> bool
         Board::Paged(b) => paged_mute(b),
         Board::Ntbank(b) => ntbank_mute(b),
         Board::Mmc3x(b) => mmc3x_mute(b),
+        Board::Lone(b) => lone_mute(b),
         Board::Mmc5(_) => false,
         _ => true,
+    }
+}
+
+/// Mapper 216 has a readable port at $5000-$57FF; mappers 99 and 244 answer nothing below $6000.
+/// https://www.nesdev.org/wiki/INES_Mapper_099
+/// https://www.nesdev.org/wiki/INES_Mapper_216
+/// https://www.nesdev.org/wiki/INES_Mapper_244
+fn lone_mute(b: &Lone) -> bool
+    ensures sem { result ≡ specs.lone_mute b.now.kind }
+{
+    match b.kind {
+        LoneKind::M99 | LoneKind::M244 => true,
+        _ => false,
     }
 }
 
@@ -310,9 +348,44 @@ fn rom_page(cart: &Cart, addr: u16) -> u32
         Board::Mmc1Multi(b) => bank_offset(len, 0x4000, b.prg_page(((addr as usize) >> 14) & 0x01), addr),
         Board::Txsrom(b) => bank_offset(len, 0x2000, mmc3_bank(&b.mmc3, len, addr), addr),
         Board::Mmc3x(b) => bank_offset(len, 0x2000, b.prg_page(((addr as usize) >> 13) & 0x03), addr),
+        Board::Lone(b) => lone_rom(b, len, addr),
+        Board::Event(b) => bank_offset(len, 0x4000, event_bank(b, addr), addr),
         _ => wrapped((addr - 0x8000) as usize, len),
     };
     at as u32
+}
+
+/// Program ROM offset for the covered standalone boards (mappers 99, 216 and 244), or `NONE` when
+/// an unpopulated lower socket on mapper 99 leaves open bus.
+/// https://www.nesdev.org/wiki/INES_Mapper_099
+/// https://www.nesdev.org/wiki/INES_Mapper_216
+/// https://www.nesdev.org/wiki/INES_Mapper_244
+fn lone_rom(b: &Lone, len: usize, addr: u16) -> usize
+    requires some { (0 < len) × (len < 4294967295) }
+    ensures inside { result < 4294967296 }
+    ensures sem { result ≡ specs.lone_place b.now len addr }
+{
+    let slot = ((addr as usize) >> 13) & 0x03;
+    let page = match b.kind {
+        LoneKind::M99 => b.page_99(len, slot),
+        LoneKind::M216 | LoneKind::M244 => Some(b.prg_page(slot)),
+        _ => None,
+    };
+    match page {
+        Some(p) => bank_offset(len, 0x2000, p, addr),
+        None => NONE as usize,
+    }
+}
+
+/// The 16 KiB program ROM bank of mapper 105 (NES-EVENT) in 8 KiB CHR mode, where CHR register 0
+/// drives the outer lines regardless of PPU A12.
+/// https://www.nesdev.org/wiki/NES-EVENT
+fn event_bank(b: &Event, addr: u16) -> usize
+    ensures sem { result ≡ specs.event_bank b.now addr }
+{
+    let lines = if b.unlocked { b.mmc1.chr_bank0 as usize } else { 0 };
+    let bank = b.mmc1_bank(addr);
+    if (lines & 0x08) != 0 { (bank & 0x07) | 0x08 } else { (lines & 0x06) | (bank & 0x01) }
 }
 
 /// Multicart program ROM at `addr` ($8000-$FFFF), or `NONE` when a jumper, solder pad or absent
@@ -535,6 +608,7 @@ fn ram_page(cart: &Cart, addr: u16) -> u32
         Board::Fme7(b) => bank_offset(len, 0x2000, (b.prg0_ctrl & 0x3F) as usize, addr),
         Board::Mmc5(b) => bank_offset(len, 0x2000, mmc5::ram_page(len, b.prg_ram_bank as usize), addr),
         Board::Mmc1Multi(b) => bank_offset(len, 0x2000, mmc1multi_ram_page(b), addr),
+        Board::Event(b) => mmc1_ram(&b.mmc1, len, false, addr),
         _ => wrapped(addr as usize - 0x6000, len),
     };
     at as u32
@@ -565,7 +639,20 @@ fn ram_open(cart: &Cart) -> bool
         Board::Mmc1Multi(b) => mmc1multi_ram_open(b),
         Board::Txsrom(b) => !is_mmc6(&b.mmc3) && b.mmc3.prg_ram_enable,
         Board::Mmc3x(b) => mmc3x_ram_open(b),
+        Board::Lone(b) => lone_ram_open(b),
+        Board::Event(b) => (b.mmc1.prg_bank & 0x10) == 0,
         _ => true,
+    }
+}
+
+/// Of the covered standalone boards, only mapper 244 has plain 8 KiB PRG RAM at $6000-$7FFF.
+/// https://www.nesdev.org/wiki/INES_Mapper_244
+fn lone_ram_open(b: &Lone) -> bool
+    ensures sem { result ≡ specs.lone_ram_open b.now.kind }
+{
+    match b.kind {
+        LoneKind::M244 => true,
+        _ => false,
     }
 }
 
@@ -641,6 +728,7 @@ fn ram_writes(board: &Board) -> bool
         Board::Mmc1Multi(b) => mmc1multi_ram_writes(b),
         Board::Txsrom(b) => !b.mmc3.prg_ram_write_protect,
         Board::Mmc3x(b) => !b.mmc3.prg_ram_write_protect && mmc3x_ram_writes(b),
+        Board::Lone(b) => lone_ram_open(b),
         _ => true,
     }
 }

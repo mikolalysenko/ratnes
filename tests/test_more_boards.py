@@ -63,6 +63,11 @@ References:
 - https://www.nesdev.org/wiki/UNROM_512
 - https://www.nesdev.org/wiki/NES_2.0_Mapper_595
 - https://www.nesdev.org/wiki/GTROM
+- https://www.nesdev.org/wiki/INES_Mapper_246
+- https://www.nesdev.org/wiki/INES_Mapper_099
+- https://www.nesdev.org/wiki/INES_Mapper_216
+- https://www.nesdev.org/wiki/INES_Mapper_244
+- https://www.nesdev.org/wiki/NES-EVENT
 """
 import os
 import random
@@ -1787,6 +1792,552 @@ NTBANK_CASES = [
 ]
 
 
+# ============================================================================
+# Group E: Mapper 246 (G0151-1), Lone 99 / 216 / 244, and Event (105)
+# ============================================================================
+
+MISC_RUNNER_OFF = 0x1B80
+MISC_RUNNER_ADDR = 0xE000 + MISC_RUNNER_OFF  # $FB80 (gives 896 bytes before $FF00 table)
+
+
+def build_m246_rom(seed=246):
+    """Build a synthetic mapper 246 (G0151-1) ROM: 256 KiB PRG (32x8 KiB), 32 KiB CHR, 2 KiB RAM.
+
+    Exercises:
+    - PRG bank writes ($6000-$6003) including low (<16) and high (>=16) slot-3 banks;
+    - CHR 2 KiB bank writes ($6004-$6007) in VBlank and mid-picture;
+    - executing right across the `rom_top = $FFE4` boundary (`JSR $FFE0` where $FFE3 opcode is in
+      bank `b` and $FFE4 immediate + $FFE5 RTS are in bank `b | 0x10`);
+    - reading $FFE2, $FFE4, $FFE8, $FFEC, $FFF0, $FFF4 to pin the `(addr & 0xFFE4) == 0xFFE4` mask;
+    - 2 KiB PRG RAM ($6800-$6FFF) writes/reads, $6123 open-bus read, and all three 8 KiB borders.
+    """
+    rng = random.Random(seed)
+    writes = [
+        (0x6000, 0x01), (0x6004, 0x02),
+        (0x6001, 0x05), (0x6005, 0x07),
+        (0x6002, 0x12), (0x6006, 0x0A),
+        (0x6003, 0x02), (0x6007, 0x0D),  # slot 3 -> low bank 2 (so $FFE4+ redirects to bank 18!)
+        (0x6000, 0x14), (0x6004, 0x09),
+        (0x6003, 0x05), (0x6005, 0x03),  # slot 3 -> low bank 5 ($FFE4+ redirects to bank 21!)
+        (0x6002, 0x0B), (0x6006, 0x0F),
+        (0x6003, 0x19), (0x6007, 0x04),  # slot 3 -> high bank 25 (25 | 16 == 25)
+    ]
+    code = bytearray()
+
+    def pc():
+        return MISC_RUNNER_ADDR + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_sta(addr, val):
+        emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def emit_branch_back(op, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel < 0, rel
+        emit(op, rel & 0xFF)
+
+    # Reset & PPU warmup.
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)
+    emit_sta(0x2000, 0x00)
+    emit_sta(0x2001, 0x00)
+    emit_sta(0x4017, 0x40)
+    emit_sta(0x4015, 0x0F)
+    emit_sta(0x4000, 0xBF); emit_sta(0x4002, 0x44); emit_sta(0x4003, 0x08)
+    emit(0xA9, 0x37, 0x85, 0x10, 0xA9, 0x00, 0x85, 0x11, 0x85, 0x12)
+    emit(0x2C, 0x02, 0x20)
+    for _ in range(2):
+        w = pc()
+        emit(0x2C, 0x02, 0x20)
+        emit_branch_back(0x10, w)
+
+    # Nametables + palettes + OAM.
+    emit_sta(0x2006, 0x20); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x10, 0xA0, 0x00)
+    nl = pc()
+    emit(0xB9, 0x00, 0x82, 0x8D, 0x07, 0x20, 0xC8)
+    emit_branch_back(0xD0, nl)
+    emit(0xCA)
+    emit_branch_back(0xD0, nl)
+    emit_sta(0x2006, 0x3F); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x20)
+    pl = pc()
+    emit(0xBD, 0x40, 0x81, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xCA)
+    emit_branch_back(0xD0, pl)
+    emit(0xA2, 0x00)
+    ol = pc()
+    emit(0xBD, 0x00, 0x83, 0x9D, 0x00, 0x02, 0xE8)
+    emit_branch_back(0xD0, ol)
+    emit_sta(0x4014, 0x02)
+    emit_sta(0x2005, 0x00); emit_sta(0x2005, 0x00)
+    emit_sta(0x2000, 0x80); emit_sta(0x2001, 0x1E)
+
+    # Main loop.
+    main_loop = pc()
+    wn = pc()
+    emit(0xA5, 0x12)
+    emit_branch_back(0xF0, wn)
+    emit(0xA9, 0x00, 0x85, 0x12)
+
+    jsr_apply = []
+    jsr_apply.append(pc())
+    emit(0x20, 0x00, 0x00)                      # VBlank write
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+
+    # Delay into visible picture.
+    emit(0xA2, 0x09)
+    d_out = pc()
+    emit(0xA0, 0x60)
+    d_in = pc()
+    emit(0x88)
+    emit_branch_back(0xD0, d_in)
+    emit(0xCA)
+    emit_branch_back(0xD0, d_out)
+
+    # Mid-picture bank write!
+    jsr_apply.append(pc())
+    emit(0x20, 0x00, 0x00)
+
+    # Cross all three 8 KiB borders + execute across the $FFE3->$FFE4 `rom_top` boundary!
+    emit(0x20, 0xFE, 0x9F)
+    emit(0x20, 0xFE, 0xBF)
+    emit(0x20, 0xFE, 0xDF)
+    emit(0x20, 0xE0, 0xFF)                      # JSR $FFE0 (crosses $FFE3->$FFE4!)
+    emit(0x85, 0x10)
+
+    # Sample bytes across all 4 windows and across the $FFE0-$FFF7 A17 override pattern.
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+    emit(0x4D, 0x23, 0xA1, 0x4D, 0x23, 0xC1, 0x4D, 0x23, 0xE1)
+    emit(0x4D, 0xE2, 0xFF, 0x4D, 0xE4, 0xFF, 0x4D, 0xE8, 0xFF)
+    emit(0x4D, 0xEC, 0xFF, 0x4D, 0xF0, 0xFF, 0x4D, 0xF4, 0xFF)
+    emit(0x85, 0x10)
+
+    # Exercise 2 KiB PRG RAM at $6800-$6FFF and open-bus read at $6123.
+    emit(0x8D, 0x23, 0x68, 0x49, 0xA5, 0x8D, 0x23, 0x6F)
+    emit(0xAD, 0x23, 0x68, 0x4D, 0x23, 0x6F, 0x4D, 0x23, 0x61, 0x45, 0x10, 0x85, 0x10)
+
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20)
+    emit(0x4C, main_loop & 0xFF, main_loop >> 8)
+
+    apply_addr = pc()
+    for pos in jsr_apply:
+        code[pos - MISC_RUNNER_ADDR + 1] = apply_addr & 0xFF
+        code[pos - MISC_RUNNER_ADDR + 2] = apply_addr >> 8
+    emit(0xA6, 0x11)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8, 0x85, 0x00, 0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8, 0x85, 0x01, 0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8)
+    emit(0xA0, 0x00, 0x91, 0x00)
+    emit(0xE8, 0xE0, len(writes) * 3, 0xD0, 0x02, 0xA2, 0x00, 0x86, 0x11, 0x60)
+
+    nmi_addr = pc()
+    emit(0xE6, 0x12, 0x40)
+    assert len(code) <= TABLE_OFF - MISC_RUNNER_OFF, f"m246 runner too large: {len(code)}"
+
+    table = bytearray()
+    for addr, val in writes:
+        table.extend((addr & 0xFF, addr >> 8, val & 0xFF))
+
+    prg = bytearray()
+    for b in range(32):
+        bank = bytearray(rng.getrandbits(8) for _ in range(8192))
+        stub = _build_bank_stub(b)
+        bank[0:len(stub)] = stub
+        bank[0x0123] = 0x7F if (b & 1) else 0x22
+        bank[MISC_RUNNER_OFF:MISC_RUNNER_OFF + len(code)] = code
+        bank[TABLE_OFF:TABLE_OFF + len(table)] = table
+        # $FFE0..$FFE5: EOR $10; CLC; ADC #bank_tag; RTS.
+        # Notice $FFE3 is the ADC opcode (bank `b`) and $FFE4 is the immediate operand (bank `b | 0x10`)!
+        bank[0x1FE0:0x1FE6] = bytes([0x45, 0x10, 0x18, 0x69, (b * 17 + 9) & 0xFF, 0x60])
+        for off in range(0x1FE6, 0x1FFA):
+            bank[off] = ((b * 41) ^ (off * 7) ^ 0x33) & 0xFF
+        bank[0x1FFA] = nmi_addr & 0xFF
+        bank[0x1FFB] = nmi_addr >> 8
+        bank[0x1FFC] = MISC_RUNNER_ADDR & 0xFF
+        bank[0x1FFD] = MISC_RUNNER_ADDR >> 8
+        bank[0x1FFE] = 0xEA
+        bank[0x1FFF] = 0xEA
+        prg.extend(bank)
+    chr_data = bytes(rng.getrandbits(8) for _ in range(32 * 1024))
+    return nes2(bytes(prg), chr_data, mapper=246, prg_ram_shift=5)
+
+
+def build_m99_rom(variant, seed=99):
+    """Build a synthetic mapper 99 (Vs. System) ROM.
+
+    - `variant == "40k"`: 40 KiB PRG (5x8 KiB via NES 2.0 exp-mult), 16 KiB CHR, 2 KiB RAM, 4-screen.
+      Writes $4016 bit 2 (OUT2) in VBlank and mid-picture to toggle bank 0/4 at $8000-$9FFF and
+      CHR bank 0/1, crosses all three 8 KiB borders, and checks 2 KiB mirrored PRG RAM.
+    - `variant == "24k"`: 24 KiB PRG (3x8 KiB: unpopulated $8000-$9FFF -> NONE), 8 KiB CHR (second
+      socket missing -> `chr_missing = true` when OUT2 = 1), 2 KiB RAM, horizontal mirroring.
+    """
+    assert variant in ("40k", "24k")
+    rng = random.Random(seed ^ (1 if variant == "40k" else 2))
+    writes = [(0x4016, 0x04), (0x4016, 0x00), (0x4016, 0x05), (0x4016, 0x01)]
+    code = bytearray()
+
+    def pc():
+        return MISC_RUNNER_ADDR + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_sta(addr, val):
+        emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def emit_branch_back(op, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel < 0, rel
+        emit(op, rel & 0xFF)
+
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)
+    emit_sta(0x2000, 0x00)
+    emit_sta(0x2001, 0x00)
+    emit_sta(0x4017, 0x40)
+    emit_sta(0x4015, 0x0F)
+    emit_sta(0x4000, 0xBF); emit_sta(0x4002, 0x48); emit_sta(0x4003, 0x08)
+    emit(0xA9, 0x2B, 0x85, 0x10, 0xA9, 0x00, 0x85, 0x11, 0x85, 0x12)
+    emit(0x2C, 0x02, 0x20)
+    for _ in range(2):
+        w = pc()
+        emit(0x2C, 0x02, 0x20)
+        emit_branch_back(0x10, w)
+
+    # Fill nametables ($2000-$2FFF) from $A200,Y (populated in both 24 KiB and 40 KiB layouts).
+    emit_sta(0x2006, 0x20); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x10, 0xA0, 0x00)
+    nl = pc()
+    emit(0xB9, 0x00, 0xA2, 0x8D, 0x07, 0x20, 0xC8)
+    emit_branch_back(0xD0, nl)
+    emit(0xCA)
+    emit_branch_back(0xD0, nl)
+
+    # Palettes + OAM from $A140 / $A300.
+    emit_sta(0x2006, 0x3F); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x20)
+    pl = pc()
+    emit(0xBD, 0x40, 0xA1, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xCA)
+    emit_branch_back(0xD0, pl)
+    emit(0xA2, 0x00)
+    ol = pc()
+    emit(0xBD, 0x00, 0xA3, 0x9D, 0x00, 0x02, 0xE8)
+    emit_branch_back(0xD0, ol)
+    emit_sta(0x4014, 0x02)
+    emit_sta(0x2005, 0x00); emit_sta(0x2005, 0x00)
+    emit_sta(0x2000, 0x80); emit_sta(0x2001, 0x1E)
+
+    # Main loop.
+    main_loop = pc()
+    wn = pc()
+    emit(0xA5, 0x12)
+    emit_branch_back(0xF0, wn)
+    emit(0xA9, 0x00, 0x85, 0x12)
+
+    jsr_apply = []
+    jsr_apply.append(pc())
+    emit(0x20, 0x00, 0x00)                      # VBlank $4016 write
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+
+    emit(0xA2, 0x09)
+    d_out = pc()
+    emit(0xA0, 0x60)
+    d_in = pc()
+    emit(0x88)
+    emit_branch_back(0xD0, d_in)
+    emit(0xCA)
+    emit_branch_back(0xD0, d_out)
+
+    # Mid-picture $4016 OUT2 write!
+    jsr_apply.append(pc())
+    emit(0x20, 0x00, 0x00)
+
+    if variant == "40k":
+        emit(0x20, 0xFE, 0x9F)                  # $9FFE->$A000 (bank 0 or 4 into bank 1)
+    emit(0x20, 0xFE, 0xBF)                      # $BFFE->$C000
+    emit(0x20, 0xFE, 0xDF)                      # $DFFE->$E000
+
+    # Sample $8123 (bank 0/4 on 40k, open bus NONE on 24k) + $A123/$C123/$E123 + $4016 read.
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+    emit(0x4D, 0x23, 0xA1, 0x4D, 0x23, 0xC1, 0x4D, 0x23, 0xE1, 0x4D, 0x16, 0x40)
+    emit(0x85, 0x10)
+
+    # 2 KiB mirrored PRG RAM ($6000-$7FFF masked by $07FF).
+    emit(0x8D, 0x23, 0x61, 0xAD, 0x23, 0x69, 0x4D, 0x23, 0x71, 0x45, 0x10, 0x85, 0x10)
+
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20)
+    emit(0x4C, main_loop & 0xFF, main_loop >> 8)
+
+    apply_addr = pc()
+    for pos in jsr_apply:
+        code[pos - MISC_RUNNER_ADDR + 1] = apply_addr & 0xFF
+        code[pos - MISC_RUNNER_ADDR + 2] = apply_addr >> 8
+    emit(0xA6, 0x11)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8, 0x85, 0x00, 0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8, 0x85, 0x01, 0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8)
+    emit(0xA0, 0x00, 0x91, 0x00)
+    emit(0xE8, 0xE0, len(writes) * 3, 0xD0, 0x02, 0xA2, 0x00, 0x86, 0x11, 0x60)
+
+    nmi_addr = pc()
+    emit(0xE6, 0x12, 0x40)
+    assert len(code) <= TABLE_OFF - MISC_RUNNER_OFF, f"m99 runner too large: {len(code)}"
+
+    table = bytearray()
+    for addr, val in writes:
+        table.extend((addr & 0xFF, addr >> 8, val & 0xFF))
+
+    n_prg8 = 5 if variant == "40k" else 3
+    last_slot_bank = 3 if variant == "40k" else 2  # bank mapped at $E000-$FFFF
+    prg = bytearray()
+    for b in range(n_prg8):
+        bank = bytearray(rng.getrandbits(8) for _ in range(8192))
+        stub = _build_bank_stub(b)
+        bank[0:len(stub)] = stub
+        if b == last_slot_bank:
+            bank[MISC_RUNNER_OFF:MISC_RUNNER_OFF + len(code)] = code
+            bank[TABLE_OFF:TABLE_OFF + len(table)] = table
+            bank[0x1FFA] = nmi_addr & 0xFF
+            bank[0x1FFB] = nmi_addr >> 8
+            bank[0x1FFC] = MISC_RUNNER_ADDR & 0xFF
+            bank[0x1FFD] = MISC_RUNNER_ADDR >> 8
+        bank[0x1FFE] = 0xEA
+        bank[0x1FFF] = 0xEA
+        prg.extend(bank)
+
+    chr_kib = 16 if variant == "40k" else 8
+    chr_data = bytes(rng.getrandbits(8) for _ in range(chr_kib * 1024))
+    prg_exp = (13, 2) if variant == "40k" else (13, 1)  # 5*8 KiB = 40 KiB, 3*8 KiB = 24 KiB
+    return nes2(
+        bytes(prg),
+        chr_data,
+        mapper=99,
+        four_screen=(variant == "40k"),
+        mirroring=0,
+        prg_ram_shift=5,
+        prg_exp=prg_exp,
+    )
+
+
+def build_event_rom(seed=105):
+    """Build a synthetic mapper 105 (NES-EVENT) ROM: 256 KiB PRG, 8 KiB CHR RAM, 8 KiB PRG RAM.
+
+    Exercises:
+    - locked power-on state vs unlock rise on CHR0 bit 4 (sets `unlocked = true` and holds timer);
+    - ROM0 32 KiB banks (CHR0 bits 2..1) and ROM1 MMC1 16 KiB/32 KiB modes (CHR0 bit 3 = 1);
+    - all four mirroring modes mid-picture;
+    - PRG RAM enable and disable (`prg_bank` bit 4);
+    - consecutive-cycle RMW write (`INC $E000`) exercising MMC1 `write_cooldown`;
+    - 4 KiB CHR mode (`control` bit 4 = 1, exiting `event_whole`) with BG at $0000 and sprites at
+      $1000 so PPU A12 toggles mid-frame, followed by returning to 8 KiB CHR mode;
+    - crossing all three 8 KiB borders ($9FFE, $BFFE, $DFFE).
+    """
+    rng = random.Random(seed)
+    code = bytearray()
+
+    def pc():
+        return MISC_RUNNER_ADDR + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_sta(addr, val):
+        emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def emit_branch_back(op, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel < 0, rel
+        emit(op, rel & 0xFF)
+
+    # Reset & PPU warmup.
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)
+    emit_sta(0x2000, 0x00)
+    emit_sta(0x2001, 0x00)
+    emit_sta(0x4017, 0x40)
+    emit_sta(0x4015, 0x0F)
+    emit_sta(0x4000, 0xBF); emit_sta(0x4002, 0x4C); emit_sta(0x4003, 0x08)
+    emit(0xA9, 0x55, 0x85, 0x10, 0xA9, 0x00, 0x85, 0x11, 0x85, 0x12, 0x85, 0x13)
+    emit(0x2C, 0x02, 0x20)
+    for _ in range(2):
+        w = pc()
+        emit(0x2C, 0x02, 0x20)
+        emit_branch_back(0x10, w)
+
+    # Fill 2 KiB of CHR RAM at $0000 and $1000 + 4 KiB nametables + palettes + OAM.
+    for hi, src_hi in ((0x00, 0x81), (0x10, 0x82)):
+        emit_sta(0x2006, hi); emit_sta(0x2006, 0x00)
+        emit(0xA2, 0x04, 0xA0, 0x00)
+        cl = pc()
+        emit(0xB9, 0x00, src_hi, 0x8D, 0x07, 0x20, 0xC8)
+        emit_branch_back(0xD0, cl)
+        emit(0xCA)
+        emit_branch_back(0xD0, cl)
+    emit_sta(0x2006, 0x20); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x10, 0xA0, 0x00)
+    nl = pc()
+    emit(0xB9, 0x00, 0x83, 0x8D, 0x07, 0x20, 0xC8)
+    emit_branch_back(0xD0, nl)
+    emit(0xCA)
+    emit_branch_back(0xD0, nl)
+    emit_sta(0x2006, 0x3F); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x20)
+    pl = pc()
+    emit(0xBD, 0x40, 0x81, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xCA)
+    emit_branch_back(0xD0, pl)
+    emit(0xA2, 0x00)
+    ol = pc()
+    emit(0xBD, 0x00, 0x84, 0x9D, 0x00, 0x02, 0xE8)
+    emit_branch_back(0xD0, ol)
+    emit_sta(0x4014, 0x02)
+
+    # BG at $0000, sprites at $1000 ($2000 = 0x88) so PPU A12 toggles during rendering!
+    emit_sta(0x2005, 0x00); emit_sta(0x2005, 0x00)
+    emit_sta(0x2000, 0x88); emit_sta(0x2001, 0x1E)
+
+    # Main loop: each frame executes a pair of MMC1 writes from TABLE_ADDR (reg_hi, val)
+    # plus frame-specific RMW cooldown and PRG RAM enable/disable probes.
+    # Table entries (2 bytes each, up to 24 entries): (reg_hi, val5).
+    steps = [
+        # Frame 1: locked write (ignored by ROM select), then unlock rise (CHR0=0x10).
+        (0xA0, 0x0E), (0xA0, 0x10),
+        # Frame 2: start timer + ROM0 bank 1 (CHR0=0x02), then ROM0 bank 2 + Horiz mirroring.
+        (0xA0, 0x02), (0x80, 0x0F),
+        # Frame 3: ROM0 bank 3 (CHR0=0x06), then switch to ROM1 (CHR0=0x08).
+        (0xA0, 0x06), (0xA0, 0x08),
+        # Frame 4: ROM1 PRG bank 3 + PRG RAM enabled, then PRG mode 2 (fix $8000) + SingleLower.
+        (0xE0, 0x03), (0x80, 0x08),
+        # Frame 5: ROM1 PRG bank 5 + PRG RAM disabled (bit 4=1), then PRG mode 0 (32K) + SingleUpper.
+        (0xE0, 0x15), (0x80, 0x01),
+        # Frame 6: re-enable PRG RAM (bank 2), then enter 4 KiB CHR mode (control bit 4 = 1 -> exits event_whole!).
+        (0xE0, 0x02), (0x80, 0x1E),
+        # Frame 7: in 4 KiB CHR mode set CHR1=0x04 (differs from CHR0=0x08!), then return to 8 KiB CHR mode!
+        (0xC0, 0x04), (0x80, 0x0E),
+        # Frame 8: hold timer briefly (CHR0=0x1A), then release timer on ROM1 (CHR0=0x08).
+        (0xA0, 0x1A), (0xA0, 0x08),
+    ]
+    jsr_step = []
+    main_loop = pc()
+    wn = pc()
+    emit(0xA5, 0x12)
+    emit_branch_back(0xF0, wn)
+    emit(0xA9, 0x00, 0x85, 0x12)
+    emit(0xE6, 0x13)                            # INC frame counter $13
+
+    # VBlank MMC1 step.
+    jsr_step.append(pc())
+    emit(0x20, 0x00, 0x00)
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+
+    # Delay into visible picture (~4500 cycles).
+    emit(0xA2, 0x09)
+    d_out = pc()
+    emit(0xA0, 0x60)
+    d_in = pc()
+    emit(0x88)
+    emit_branch_back(0xD0, d_in)
+    emit(0xCA)
+    emit_branch_back(0xD0, d_out)
+
+    # Mid-picture MMC1 step!
+    jsr_step.append(pc())
+    emit(0x20, 0x00, 0x00)
+
+    # Cross all three 8 KiB borders and sample all four 8 KiB windows under the new PRG mode/bank.
+    emit(0x20, 0xFE, 0x9F)
+    emit(0x20, 0xFE, 0xBF)
+    emit(0x20, 0xFE, 0xDF)
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+    emit(0x4D, 0x23, 0xA1, 0x4D, 0x23, 0xC1, 0x4D, 0x23, 0xE1)
+    emit(0x85, 0x10)
+
+    # Exercise PRG RAM ($6123 & $7234) — both enabled and disabled frames!
+    emit(0x8D, 0x23, 0x61, 0x49, 0x5A, 0x8D, 0x34, 0x72)
+    emit(0xAD, 0x23, 0x61, 0x4D, 0x34, 0x72, 0x45, 0x10, 0x85, 0x10)
+
+    # Exercise MMC1 consecutive-cycle write cooldown via RMW `INC $E123` (dummy write + real write),
+    # then reset the shift register cleanly with `$80` to `$8000` so subsequent serial writes stay aligned.
+    emit(0xEE, 0x23, 0xE1)                      # INC $E123 (consecutive-cycle writes)
+    emit_sta(0x8000, 0x80)                      # reset shift register
+
+    # Feed checksum into APU pulse 1 and mid-picture scroll.
+    emit(0x09, 0x20, 0x8D, 0x02, 0x40)
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20)
+    emit(0x4C, main_loop & 0xFF, main_loop >> 8)
+
+    # ---- Subroutine: apply_step ----
+    step_addr = pc()
+    for pos in jsr_step:
+        code[pos - MISC_RUNNER_ADDR + 1] = step_addr & 0xFF
+        code[pos - MISC_RUNNER_ADDR + 2] = step_addr >> 8
+    emit(0xA6, 0x11)                            # LDX $11
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8, 0x85, 0x01)  # reg_hi -> $01
+    emit(0xA9, 0x00, 0x85, 0x00, 0xE8)          # reg_lo = 0 -> $00; INX
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8)              # val -> A
+    emit(0xE8, 0xE0, len(steps) * 2, 0xD0, 0x02, 0xA2, 0x00, 0x86, 0x11)
+    # Shift 5 bits serially into ($00),Y.
+    emit(0xA2, 0x05, 0xA0, 0x00)                # LDX #5; LDY #0
+    sh = pc()
+    emit(0x91, 0x00, 0x4A, 0xCA)                # STA ($00),Y; LSR A; DEX
+    emit_branch_back(0xD0, sh)
+    emit(0x60)
+
+    # ---- NMI ----
+    nmi_addr = pc()
+    emit(0xE6, 0x12, 0x40)
+    assert len(code) <= TABLE_OFF - MISC_RUNNER_OFF, f"event runner too large: {len(code)}"
+
+    table = bytearray()
+    for hi, val in steps:
+        table.extend((hi & 0xFF, val & 0xFF))
+
+    prg = bytearray()
+    for b in range(32):
+        bank = bytearray(rng.getrandbits(8) for _ in range(8192))
+        stub = _build_bank_stub(b)
+        bank[0:len(stub)] = stub
+        bank[0x0123] = 0x7F if (b & 1) else 0x22
+        bank[MISC_RUNNER_OFF:MISC_RUNNER_OFF + len(code)] = code
+        bank[TABLE_OFF:TABLE_OFF + len(table)] = table
+        bank[0x1FFA] = nmi_addr & 0xFF
+        bank[0x1FFB] = nmi_addr >> 8
+        bank[0x1FFC] = MISC_RUNNER_ADDR & 0xFF
+        bank[0x1FFD] = MISC_RUNNER_ADDR >> 8
+        bank[0x1FFE] = 0xEA
+        bank[0x1FFF] = 0xEA
+        prg.extend(bank)
+    return nes2(bytes(prg), b"", mapper=105, prg_ram_shift=7, chr_ram_shift=7)
+
+
+LONE_CASES = [
+    # Mapper 216: $8000-$800F PRG (bit 0) + CHR (bits 3..1) latch, and $5000 port enable (bit 3 = 0).
+    ("M216", dict(
+        mapper=216, prg_kib=64, chr_kib=64,
+        probe_low=(0x5000, False),
+        writes=[
+            (0x8001, 0x00), (0x5000, 0x00),
+            (0x8006, 0x00), (0x5000, 0x08),
+            (0x800B, 0x00), (0x5000, 0x00),
+            (0x800E, 0x00), (0x5000, 0x08),
+        ],
+    )),
+    # Mapper 244: scrambled 32 KiB PRG (bit 3 = 0, keys 0..3) + 8 KiB CHR (bit 3 = 1, keys 0..7) + 8 KiB RAM.
+    ("M244", dict(
+        mapper=244, prg_kib=128, chr_kib=64, prg_ram_shift=7,
+        probe_low=(0x6123, True),
+        writes=[
+            (0x8000, 0x00), (0x8000, 0x09),
+            (0x8000, 0x11), (0x8000, 0x1A),
+            (0x8000, 0x22), (0x8000, 0x2B),
+            (0x8000, 0x33), (0x8000, 0x3C),
+            (0x8000, 0x02), (0x8000, 0x4D),
+            (0x8000, 0x13), (0x8000, 0x5E),
+            (0x8000, 0x21), (0x8000, 0x6F),
+            (0x8000, 0x30), (0x8000, 0x78),
+        ],
+    )),
+]
+
+
 class MoreBoardsTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -1864,6 +2415,21 @@ class MoreBoardsTests(unittest.TestCase):
             with self.subTest(kind=name, region="pal"):
                 rom = build_ntbank_rom(**kwargs)
                 self.check_both(rom, name + "_pal", frames=frames, region="pal")
+
+    def test_group_e_misc(self):
+        """Mapper 246, Lone 99/216/244, and Event (105): blocks match single cycles on NTSC and PAL."""
+        cases = [
+            ("M246", build_m246_rom(), 8),
+            ("M99_40k", build_m99_rom("40k"), 8),
+            ("M99_24k", build_m99_rom("24k"), 8),
+            ("M105_Event", build_event_rom(), 10),
+        ]
+        for name, kwargs in LONE_CASES:
+            cases.append((name, build_multi_rom(**kwargs), 8))
+        for name, rom, frames in cases:
+            for region, n in (("ntsc", frames), ("pal", 8)):
+                with self.subTest(kind=name, region=region):
+                    self.check_both(rom, f"{name}_{region}", frames=n, region=region)
 
 
 if __name__ == "__main__":
