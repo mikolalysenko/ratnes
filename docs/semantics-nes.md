@@ -118,6 +118,12 @@ Hardware sources for console variants:
   [`EqualFrames.antt`](../crates/nes/specs/EqualFrames.antt): a cycle as one written function
   (`nes_cycle_lines_fn`), and that equal state keys give equal futures; see
   [Equal keys, equal futures](#equal-keys-equal-futures).
+- [`crates/nes/specs/SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt): once the PPU is warm, its
+  interrupt line is the vertical blank flag and the enable bit of `$2000`, and nothing else (`nmi_by_flag`).
+  The PPU's state has one more bit in that line, `suppress_nmi`, which no known part of the chip holds.
+  While it is set on a warm PPU the flag is down, and can't rise before the dot that clears both
+  (`UnseenNmi`). Every cycle of the console keeps that (`unseen_cycle`, `unseen_held`), and it holds at
+  power-on (`unseen_power_on`). It isn't shown for a state that was loaded from a file.
 - [`Picture.antt`](../crates/nes/specs/Picture.antt), [`Blocks.antt`](../crates/nes/specs/Blocks.antt)
   and [`Beam.antt`](../crates/nes/specs/Beam.antt) in `crates/nes/specs`: cycles whose dots the picture
   chip does later; see [Frames by blocks](#frames-by-blocks-cratesquick).

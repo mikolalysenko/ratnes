@@ -3,10 +3,12 @@
 On the NTSC 2A03 and Dendy UA6527P, DMA no-operation halt cycles repeat the
 CPU's pending read of $4016/$4017, $2007, $2002, and $4015, and DMA reads
 matching $4015/$4016/$4017 in their low 5 bits while the 6502 holds an address
-in $4000-$401F trigger those internal registers. On the PAL 2A07, these extra
-reads and cross-joypad conflicts do not occur (mechanism UNPINNED).
+in $4000-$401F trigger those internal registers. On the PAL 2A07 these extra
+reads and cross-joypad conflicts do not occur, because DMA halts it only in a
+cycle that fetches an opcode (tests/test_pal_dma_traces.py has the traces).
 
-Reference: https://www.nesdev.org/wiki/DMA#Register_conflicts
+References: https://www.nesdev.org/wiki/DMA#Register_conflicts
+https://forums.nesdev.org/viewtopic.php?p=300927
 """
 import hashlib
 import os
