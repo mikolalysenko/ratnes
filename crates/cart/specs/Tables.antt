@@ -53,12 +53,12 @@ from native.Nat use
 from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
 
--- Of the boards with a latch one has a bank that the picture chip's addresses choose, and one keeps the
--- nametables' other half in pattern RAM. Some switch the pattern tables off by their latch.
+-- Of the boards with a latch one has a bank that the picture chip's addresses choose. Some switch the
+-- pattern tables off by their latch.
 -- https://www.nesdev.org/wiki/INES_Mapper_096
 -- https://www.nesdev.org/wiki/INES_Mapper_077
 abbrev pub latch_tables : LatchKind → Bool
-latch_tables kind = elim kind [ LatchKind.M96 ↦ false | LatchKind.M77 ↦ false | _ ↦ true ]
+latch_tables kind = elim kind [ LatchKind.M96 ↦ false | _ ↦ true ]
 
 abbrev pub latch_tabled : Latch → Bool
 latch_tabled b = latch_tables b.kind && not (latch_chr_disabled b)
@@ -71,11 +71,13 @@ latch_tables_sided b h =
         | _ ↦ λ _. refl
     ] h
 
--- Of those with a register file some listen to the picture chip, and one can have pattern RAM without its
--- banks. Some wire the nametables in a way that has no name (`paged_ciram_index`).
+-- Of those with a register file some listen to the picture chip. Mapper 141 has pattern banks only
+-- while pattern ROM is present (`chr_ram_ok`). Some wire the nametables in a way that has no name
+-- (`paged_ciram_index`).
 -- https://www.nesdev.org/wiki/INES_Mapper_095
 -- https://www.nesdev.org/wiki/INES_Mapper_150
 -- https://www.nesdev.org/wiki/Sachen_8259
+-- https://www.nesdev.org/wiki/Sachen_8259#Errata
 abbrev pub paged_tabled : PagedKind → Bool
 paged_tabled kind =
     elim kind [
@@ -84,7 +86,6 @@ paged_tabled kind =
         | PagedKind.M158 ↦ false
         | PagedKind.Vs126 ↦ false
         | PagedKind.Vs127 ↦ false
-        | PagedKind.M141 ↦ false
         | _ ↦ true
     ]
 
@@ -186,10 +187,15 @@ pattern_memory c = cond (eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr
 
 -- Whether the pattern slot at `addr` reads CHR RAM directly, even when CHR ROM is present.
 -- https://www.nesdev.org/wiki/INES_Mapper_119
+-- https://www.nesdev.org/wiki/INES_Mapper_077
 abbrev pub chr_in_ram : Board → (addr : ℕ) → Bool
 chr_in_ram b addr = elim b [
     Board.Mmc3x u ↦ elim u.kind [
         Mmc3xKind.M119 ↦ not (eqb (bit_and (mmc3_chr_bank u.mmc3 addr) 64) 0)
+        | _ ↦ false
+    ]
+    | Board.Latch u ↦ elim u.kind [
+        LatchKind.M77 ↦ leb 2048 addr
         | _ ↦ false
     ]
     | _ ↦ false
@@ -203,8 +209,12 @@ chr_uses_ram c addr = chr_in_ram c.board addr || eqb (length c.rom.chr) 0
 abbrev pub slot_memory : Cart → (addr : ℕ) → List ℕ
 slot_memory c addr = cond (chr_uses_ram c addr) c.chr_ram c.rom.chr
 
--- Whether CHR RAM has whole 1 KiB pages when a board can map pattern slots into it alongside CHR ROM.
+-- Whether CHR RAM has whole pages when a board can map pattern slots into it alongside CHR ROM
+-- (1 KiB on mapper 119, 2 KiB on mapper 77), and whether mapper 141 has CHR ROM (its CHR RAM variant
+-- wires 8 KiB straight to the PPU).
 -- https://www.nesdev.org/wiki/INES_Mapper_119
+-- https://www.nesdev.org/wiki/INES_Mapper_077
+-- https://www.nesdev.org/wiki/Sachen_8259#Errata
 abbrev pub chr_ram_ok : Cart → Bool
 chr_ram_ok c = elim c.board [
     Board.Mmc3x u ↦ elim u.kind [
@@ -212,6 +222,17 @@ chr_ram_ok c = elim c.board [
             not (eqb (length c.chr_ram) 0)
             && eqb (length c.chr_ram % 1024) 0
             && leb (length c.chr_ram) 4294967295
+        | _ ↦ true
+    ]
+    | Board.Latch u ↦ elim u.kind [
+        LatchKind.M77 ↦
+            not (eqb (length c.chr_ram) 0)
+            && eqb (length c.chr_ram % 2048) 0
+            && leb (length c.chr_ram) 4294967295
+        | _ ↦ true
+    ]
+    | Board.Paged u ↦ elim u.kind [
+        PagedKind.M141 ↦ not (eqb (length c.rom.chr) 0)
         | _ ↦ true
     ]
     | _ ↦ true
@@ -254,6 +275,30 @@ slot_memory_fits c a ok some whole small =
                     ]
                 | _ ↦ λ _. (some, whole, small)
             ] ok1
+        | Board.Latch u ↦ λ ok1.
+            elim u.kind as (λ (m : LatchKind). let v = record u { kind = m } in
+                chr_ram_ok (record c { board = Board.Latch v }) ≡ true
+                → (0 < length (slot_memory (record c { board = Board.Latch v }) a))
+                  × (length (slot_memory (record c { board = Board.Latch v }) a) % 1024 ≡ 0)
+                  × (length (slot_memory (record c { board = Board.Latch v }) a) < 4294967296)) [
+                LatchKind.M77 ↦ λ ok2.
+                    elim (either (leb 2048 a)) [
+                        inl ram ↦
+                            let mem : slot_memory (record c { board = Board.Latch (record u { kind = LatchKind.M77 }) }) a
+                                ≡ c.chr_ram =
+                                ap (λ (t : Bool). cond (t || eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr) ram in
+                            let d2k : length c.chr_ram % 2048 ≡ 0 = grind only (ok2) in
+                            subst (λ (xs : List ℕ). (0 < length xs) × (length xs % 1024 ≡ 0) × (length xs < 4294967296))
+                                (sym mem) (grind only (ok2), omega (d2k), grind only (ok2))
+                        | inr rom ↦
+                            let mem : slot_memory (record c { board = Board.Latch (record u { kind = LatchKind.M77 }) }) a
+                                ≡ pattern_memory c =
+                                ap (λ (t : Bool). cond (t || eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr) rom in
+                            subst (λ (xs : List ℕ). (0 < length xs) × (length xs % 1024 ≡ 0) × (length xs < 4294967296))
+                                (sym mem) (some, whole, small)
+                    ]
+                | _ ↦ λ _. (some, whole, small)
+            ] ok1
         | _ ↦ λ _. (some, whole, small)
     ] ok
 
@@ -261,12 +306,18 @@ slot_memory_fits c a ok some whole small =
 -- Places
 -- ============================================================================
 
--- One board with a latch has banks of 4 KiB. https://www.nesdev.org/wiki/INES_Mapper_184
+-- One board with a latch has banks of 4 KiB, and mapper 77 has 2 KiB of CHR ROM beside CHR RAM.
+-- https://www.nesdev.org/wiki/INES_Mapper_184
+-- https://www.nesdev.org/wiki/INES_Mapper_077
 abbrev pub latch_unit : LatchKind → ℕ
-latch_unit kind = elim kind [ LatchKind.M184 ↦ 4096 | _ ↦ 8192 ]
+latch_unit kind = elim kind [ LatchKind.M184 ↦ 4096 | LatchKind.M77 ↦ 2048 | _ ↦ 8192 ]
 
 abbrev pub latch_table_bank : Latch → (addr : ℕ) → ℕ
-latch_table_bank b addr = elim b.kind [ LatchKind.M184 ↦ latch_chr_184 b addr | _ ↦ latch_chr_bank b ]
+latch_table_bank b addr = elim b.kind [
+    LatchKind.M184 ↦ latch_chr_184 b addr
+    | LatchKind.M77 ↦ cond (ltb addr 2048) (b.reg / 16) (addr / 2048)
+    | _ ↦ latch_chr_bank b
+]
 
 -- The size of the board's banks of pattern memory, and the bank at an address.
 abbrev pub chr_unit : Board → ℕ
@@ -379,39 +430,83 @@ both_second : (p q : Bool) → (p && q) ≡ true → q ≡ true
 both_second true _ h = h
 both_second false _ h = absurd (cc only (h))
 
+m77_ram_mod :
+    (k len a : ℕ) → 0 < len → len ≡ k * 2048 → a < 8192
+    → ((a / 2048 % k) * 2048 + a % 2048) % len ≡ a % len
+m77_ram_mod zero len _ hl e _ = absurd (omega (hl, e))
+m77_ram_mod (suc zero) len a _ e _ = rw (e) omega
+m77_ram_mod (suc (suc zero)) len a _ e _ = rw (e) omega
+m77_ram_mod (suc (suc (suc zero))) len a _ e _ = rw (e) omega
+m77_ram_mod (suc (suc (suc (suc m)))) len a _ _ ha =
+    let small : a / 2048 < suc (suc (suc (suc m))) = omega (ha) in
+    let keep : a / 2048 % suc (suc (suc (suc m))) ≡ a / 2048 = mod-eq_of_lt small in
+    ap (λ (x : ℕ). x % len) (omega (keep))
+
+m77_ram_offset :
+    (len a : ℕ) → 0 < len → len % 2048 ≡ 0 → a < 8192
+    → bank_offset len 8192 0 a ≡ bank_offset len 2048 (a / 2048) a
+m77_ram_offset len a hl hd ha =
+    let m8 : bit_and a 8191 ≡ a = bit_and-two-pow-sub-one 13 a ∙ omega (ha) in
+    let lhs : bank_offset len 8192 0 a ≡ a % len =
+        elim (either (eqb (len / 8192) 0)) [
+            inl z ↦ ap (λ (t : Bool). cond t (a % len) ((0 % (len / 8192) * 8192 + bit_and a 8191) % len)) z
+            | inr nz ↦
+                let pos8 : 0 < len / 8192 = grind only (nz) in
+                let z0 : 0 % (len / 8192) ≡ 0 = mod-eq_of_lt pos8 in
+                ap (λ (t : Bool). cond t (a % len) ((0 % (len / 8192) * 8192 + bit_and a 8191) % len)) nz
+                ∙ ap (λ (x : ℕ). x % len) (omega (z0, m8))
+        ] in
+    let k : ℕ = len / 2048 in
+    let posk : 0 < k = omega (hl, hd) in
+    let nz2 : eqb k 0 ≡ false = grind only (posk) in
+    let m2 : bit_and a 2047 ≡ a % 2048 = bit_and-two-pow-sub-one 11 a in
+    let rhs : bank_offset len 2048 (a / 2048) a ≡ a % len =
+        ap (λ (t : Bool). cond t (a % len) ((a / 2048 % k * 2048 + bit_and a 2047) % len)) nz2
+        ∙ ap (λ (r : ℕ). (a / 2048 % k * 2048 + r) % len) m2
+        ∙ m77_ram_mod k len a hl (omega (hd)) ha in
+    lhs ∙ sym rhs
+
 latch_answers : (b : Latch) (chr ram : List ℕ) (a : ℕ) → latch_tabled b ≡ true
+    → elim b.kind [ LatchKind.M77 ↦ false | _ ↦ true ] ≡ true
     → latch_ppu_read_chr b chr ram a ≡ read_chr chr ram (latch_unit b.kind) (latch_table_bank b a) a
-latch_answers b chr ram a h =
+latch_answers b chr ram a h not77 =
     let known : latch_tables b.kind ≡ true =
         both_first (latch_tables b.kind) (not (latch_chr_disabled b)) h in
     let on : latch_chr_disabled b ≡ false =
         off_is (latch_chr_disabled b) (both_second (latch_tables b.kind) (not (latch_chr_disabled b)) h) in
     elim b.kind as (λ (k : LatchKind). let u = record b { kind = k } in
         latch_tables k ≡ true → latch_chr_disabled u ≡ false
+        → elim k [ LatchKind.M77 ↦ false | _ ↦ true ] ≡ true
         → latch_ppu_read_chr u chr ram a ≡ read_chr chr ram (latch_unit k) (latch_table_bank u a) a) [
-        LatchKind.M96 ↦ λ bad _. absurd (cc only (bad))
-        | LatchKind.M77 ↦ λ bad _. absurd (cc only (bad))
-        | LatchKind.M184 ↦ λ _ off.
+        LatchKind.M96 ↦ λ bad _ _. absurd (cc only (bad))
+        | LatchKind.M77 ↦ λ _ _ bad. absurd (cc only (bad))
+        | LatchKind.M184 ↦ λ _ off _.
             let u : Latch = record b { kind = LatchKind.M184 } in
             ap (λ (t : Bool). cond t
                 (latch_open_chr u (bit_and a 255))
                 (read_chr chr ram 4096 (latch_chr_184 u a) a)) off
-        | other ↦ λ _ off.
+        | other ↦ λ _ off _.
             let u : Latch = record b { kind = other } in
             ap (λ (t : Bool). cond t
                 (latch_open_chr u (bit_and a 255))
                 (read_chr chr ram 8192 (latch_chr_bank u) a)) off
-    ] known on
+    ] known on not77
 
 paged_answers : (b : Paged) (chr ram : List ℕ) (a : ℕ) → paged_tabled b.kind ≡ true
+    → (b.kind ≡ PagedKind.M141 → eqb (length chr) 0 ≡ false)
     → paged_ppu_read_chr b chr ram a ≡ read_chr chr ram 1024 (paged_chr_page b (bit_and (a / 1024) 7)) a
-paged_answers b chr ram a h =
+paged_answers b chr ram a h rom =
     elim b.kind as (λ (k : PagedKind). let u = record b { kind = k } in
-        paged_tabled k ≡ true
+        paged_tabled k ≡ true → (k ≡ PagedKind.M141 → eqb (length chr) 0 ≡ false)
         → paged_ppu_read_chr u chr ram a ≡ read_chr chr ram 1024 (paged_chr_page u (bit_and (a / 1024) 7)) a) [
-        PagedKind.M141 ↦ λ bad. absurd (cc only (bad))
-        | _ ↦ λ _. refl
-    ] h
+        PagedKind.M141 ↦ λ _ has.
+            let u : Paged = record b { kind = PagedKind.M141 } in
+            ap (λ (no_rom : Bool).
+                read_chr chr ram 1024
+                    (cond no_rom (bit_and (a / 1024) 7) (paged_chr_page u (bit_and (a / 1024) 7))) a)
+                (has refl)
+        | _ ↦ λ _ _. refl
+    ] h rom
 
 -- The pattern tables are the first eight windows of twelve.
 low_window : (a : ℕ) → a < 8192 → (ntbank_window a ≡ bit_and (a / 1024) 7) × (leb 8 (ntbank_window a) ≡ false)
@@ -486,75 +581,107 @@ ntbank_patterns b chr ram ciram a h small =
 pub pattern_read :
     (c : Cart) (a : ℕ) (ciram : List ℕ)
     → tabled c.board ≡ true
+    → chr_ram_ok c ≡ true
     → a < 8192
     → 0 < length (slot_memory c a)
     → cart_ppu_read_val c a ciram ≡ get_or (slot_memory c a) (cart_chr_place c a) 0
-pattern_read c a ciram hb ha some =
+pattern_read c a ciram hb hok ha some =
     let here : bit_and a 16383 ≡ a = bit_and-two-pow-sub-one 14 a ∙ omega (ha) in
     let low : ltb a 8192 ≡ true = grind (ha) in
     let chr = c.rom.chr in
     let ram = c.chr_ram in
     let P : Board → Type 0 = λ k.
-        0 < length (slot_memory (record c { board = k }) a)
+        chr_ram_ok (record c { board = k }) ≡ true
+        → 0 < length (slot_memory (record c { board = k }) a)
         → cart_ppu_read_val (record c { board = k }) a ciram
             ≡ get_or (slot_memory (record c { board = k }) a)
                 (chr_place k (length (slot_memory (record c { board = k }) a)) a) 0 in
     elim c.board as (λ k. tabled k ≡ true → P k) [
-        Board.Nrom ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Mmc1 b ↦ λ _ s.
+        Board.Nrom ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Mmc1 b ↦ λ _ _ s.
             let e : Bool = eqb (bit_and b.control 16) 0 in
             let x : ℕ = bit_and b.chr_bank0 30 / 2 in
             let y : ℕ = bit_and (cond (ltb a 4096) b.chr_bank0 b.chr_bank1) 31 in
             rw (here, low) (two-ways chr ram e x y a ∙ read-place chr ram (cond e 8192 4096) (cond e x y) a s)
-        | Board.Uxrom _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Cnrom b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.bank a s)
-        | Board.Mmc3 b ↦ λ _ s. rw (here, low) (read-place chr ram 1024 (mmc3_chr_bank b a) a s)
-        | Board.Axrom _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Bnrom _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Nina001 b ↦ λ _ s.
+        | Board.Uxrom _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Cnrom b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.bank a s)
+        | Board.Mmc3 b ↦ λ _ _ s. rw (here, low) (read-place chr ram 1024 (mmc3_chr_bank b a) a s)
+        | Board.Axrom _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Bnrom _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Nina001 b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 4096 (cond (ltb a 4096) b.chr_bank0 b.chr_bank1) a s)
-        | Board.Gxrom b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
-        | Board.ColorDreams b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
-        | Board.Cprom b ↦ λ _ s. rw (here, low) (read-place chr ram 4096 (cond (ltb a 4096) 0 b.chr_bank) a s)
-        | Board.Camerica _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Irem78 b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
-        | Board.Unrom180 _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Latch b ↦ λ h s.
-            rw (here, low)
-                (latch_answers b chr ram a h
-                ∙ read-place chr ram (latch_unit b.kind) (latch_table_bank b a) a s)
-        | Board.Multi b ↦ λ _ s.
+        | Board.Gxrom b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
+        | Board.ColorDreams b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
+        | Board.Cprom b ↦ λ _ _ s. rw (here, low) (read-place chr ram 4096 (cond (ltb a 4096) 0 b.chr_bank) a s)
+        | Board.Camerica _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Irem78 b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
+        | Board.Unrom180 _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Latch b ↦ λ h.
+            elim b.kind as (λ (k : LatchKind). let u = record b { kind = k } in
+                latch_tabled u ≡ true → P (Board.Latch u)) [
+                LatchKind.M77 ↦ λ _ ok s.
+                    let u : Latch = record b { kind = LatchKind.M77 } in
+                    elim (either (ltb a 2048)) [
+                        inl low2k ↦
+                            let not_ram : leb 2048 a ≡ false = grind only (low2k) in
+                            let m : slot_memory (record c { board = Board.Latch u }) a ≡ pattern_memory c =
+                                ap (λ (t : Bool). cond (t || eqb (length chr) 0) ram chr) not_ram in
+                            let s1 : 0 < length (pattern_memory c) =
+                                subst (λ (xs : List ℕ). 0 < length xs) m s in
+                            rw (here, low, low2k, not_ram) (read-place chr ram 2048 (b.reg / 16) a s1)
+                        | inr hi6k ↦
+                            let in_ram : leb 2048 a ≡ true = grind only (hi6k) in
+                            let m : slot_memory (record c { board = Board.Latch u }) a ≡ ram =
+                                ap (λ (t : Bool). cond (t || eqb (length chr) 0) ram chr) in_ram in
+                            let s1 : 0 < length ram =
+                                subst (λ (xs : List ℕ). 0 < length xs) m s in
+                            let d2k : length ram % 2048 ≡ 0 = grind only (ok) in
+                            rw (here, low, hi6k, in_ram)
+                                (read-place [] ram 8192 0 a s1
+                                ∙ ap (λ (off : ℕ). get_or ram off 0) (m77_ram_offset (length ram) a s1 d2k ha))
+                    ]
+                | other ↦ λ h' _ s.
+                    let u : Latch = record b { kind = other } in
+                    rw (here, low)
+                        (latch_answers u chr ram a h' refl
+                        ∙ read-place chr ram (latch_unit other) (latch_table_bank u a) a s)
+            ] h
+        | Board.Multi b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 8192 (multi_chr_bank b) a s)
-        | Board.Paged b ↦ λ h s.
+        | Board.Paged b ↦ λ h ok s.
+            let has : b.kind ≡ PagedKind.M141 → eqb (length chr) 0 ≡ false = λ e.
+                off_is (eqb (length chr) 0)
+                    (subst (λ (k : PagedKind).
+                        chr_ram_ok (record c { board = Board.Paged (record b { kind = k }) }) ≡ true) e ok) in
             rw (here, low)
-                (paged_answers b chr ram a h
+                (paged_answers b chr ram a h has
                 ∙ read-place chr ram 1024 (paged_chr_page b (bit_and (a / 1024) 7)) a s)
-        | Board.Vrc24 b ↦ λ _ s. rw (here, low) (read-place chr ram 1024 (vrc24_chr_bank b a) a s)
-        | Board.Fcg b ↦ λ _ s.
+        | Board.Vrc24 b ↦ λ _ _ s. rw (here, low) (read-place chr ram 1024 (vrc24_chr_bank b a) a s)
+        | Board.Fcg b ↦ λ _ _ s.
             let e : Bool = fcg_plain_chr b in
             let y : ℕ = fcg_reg b (bit_and (a / 1024) 7) in
             rw (here, low) (two-sizes chr ram e 0 y a ∙ read-place chr ram (cond e 8192 1024) (cond e 0 y) a s)
-        | Board.Fme7 b ↦ λ _ s.
+        | Board.Fme7 b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 1024 (get_or b.chr_banks (bit_and (a / 1024) 7) 0) a s)
-        | Board.Ntbank b ↦ λ h s.
+        | Board.Ntbank b ↦ λ h _ s.
             rw (here, low)
                 (ntbank_patterns b chr ram ciram a h ha
                 ∙ read-place chr ram 1024 (ntbank_page b (bit_and (a / 1024) 7)) a s)
-        | Board.Mmc1Multi b ↦ λ _ s.
+        | Board.Mmc1Multi b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 4096 (mmc1multi_chr_page b (bit_and (a / 4096) 1)) a s)
-        | Board.Txsrom b ↦ λ _ s.
+        | Board.Txsrom b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 1024 (bit_and (mmc3_chr_bank b.mmc3 a) 127) a s)
         | Board.Mmc3x b ↦ λ h.
             let page : ℕ = mmc3_chr_bank b.mmc3 a in
             elim b.kind as (λ (k : Mmc3xKind). let u = record b { kind = k } in
                 mmc3x_tabled k ≡ true → P (Board.Mmc3x u)) [
-                Mmc3xKind.M37 ↦ λ _ s.
+                Mmc3xKind.M37 ↦ λ _ _ s.
                     rw (here, low)
                         (read-place chr ram 1024 (bit_or (bit_and page 127) (bit_and (mmc3x_reg b 0) 4 * 32)) a s)
-                | Mmc3xKind.M47 ↦ λ _ s.
+                | Mmc3xKind.M47 ↦ λ _ _ s.
                     rw (here, low)
                         (read-place chr ram 1024 (bit_or (bit_and page 127) (bit_and (mmc3x_reg b 0) 1 * 128)) a s)
-                | Mmc3xKind.M119 ↦ λ _ s.
+                | Mmc3xKind.M119 ↦ λ _ _ s.
                     let u : Mmc3x = record b { kind = Mmc3xKind.M119 } in
                     elim (either (eqb (bit_and page 64) 0)) [
                         inl rom ↦
@@ -572,10 +699,10 @@ pattern_read c a ciram hb ha some =
                                 subst (λ (xs : List ℕ). 0 < length xs) m s in
                             rw (here, low, in_ram) (read-place [] ram 1024 page a s1)
                     ]
-                | _ ↦ λ bad _. absurd (cc only (bad))
+                | _ ↦ λ bad _ _. absurd (cc only (bad))
             ] h
-        | _ ↦ λ bad _. absurd (cc only (bad))
-    ] hb some
+        | _ ↦ λ bad _ _. absurd (cc only (bad))
+    ] hb hok some
 
 -- ============================================================================
 -- Pages
@@ -629,7 +756,7 @@ place-by u some pages rest len bank a hl hlen =
     ]
 
 abbrev Unit : ℕ → Type 0
-Unit u = (u ≡ 1024) ⊎ (u ≡ 4096) ⊎ (u ≡ 8192)
+Unit u = (u ≡ 1024) ⊎ (u ≡ 2048) ⊎ (u ≡ 4096) ⊎ (u ≡ 8192)
 
 place-units :
     (u : ℕ) → Unit u
@@ -642,39 +769,72 @@ place-units u is len bank a hl hlen =
         inl e ↦ subst goal (sym e)
             (place-by 1024 omega refl (bit_and-two-pow-sub-one 10) len bank a hl hlen)
         | inr (inl e) ↦ subst goal (sym e)
+            (place-by 2048 omega refl (bit_and-two-pow-sub-one 11) len bank a hl hlen)
+        | inr (inr (inl e)) ↦ subst goal (sym e)
             (place-by 4096 omega refl (bit_and-two-pow-sub-one 12) len bank a hl hlen)
-        | inr (inr e) ↦ subst goal (sym e)
+        | inr (inr (inr e)) ↦ subst goal (sym e)
             (place-by 8192 omega refl (bit_and-two-pow-sub-one 13) len bank a hl hlen)
     ]
 
 units : (b : Board) → Unit (chr_unit b)
 units b = elim b as (λ k. Unit (chr_unit k)) [
     Board.Mmc1 u ↦ elim (eqb (bit_and u.control 16) 0) as (λ (e : Bool). Unit (cond e 8192 4096)) [
-        true ↦ inr (inr refl)
-        | false ↦ inr (inl refl)
+        true ↦ inr (inr (inr refl))
+        | false ↦ inr (inr (inl refl))
     ]
-    | Board.Nina001 _ ↦ inr (inl refl)
-    | Board.Cprom _ ↦ inr (inl refl)
+    | Board.Nina001 _ ↦ inr (inr (inl refl))
+    | Board.Cprom _ ↦ inr (inr (inl refl))
     | Board.Mmc3 _ ↦ inl refl
     | Board.Latch u ↦ elim u.kind as (λ (k : LatchKind). Unit (latch_unit k)) [
-        LatchKind.M184 ↦ inr (inl refl)
-        | _ ↦ inr (inr refl)
+        LatchKind.M184 ↦ inr (inr (inl refl))
+        | LatchKind.M77 ↦ inr (inl refl)
+        | _ ↦ inr (inr (inr refl))
     ]
     | Board.Paged _ ↦ inl refl
     | Board.Vrc24 _ ↦ inl refl
     | Board.Fcg u ↦ elim (fcg_plain_chr u) as (λ (e : Bool). Unit (cond e 8192 1024)) [
-        true ↦ inr (inr refl)
+        true ↦ inr (inr (inr refl))
         | false ↦ inl refl
     ]
     | Board.Fme7 _ ↦ inl refl
     | Board.Ntbank _ ↦ inl refl
-    | Board.Mmc1Multi _ ↦ inr (inl refl)
+    | Board.Mmc1Multi _ ↦ inr (inr (inl refl))
     | Board.Txsrom _ ↦ inl refl
     | Board.Mmc3x _ ↦ inl refl
-    | _ ↦ inr (inr refl)
+    | _ ↦ inr (inr (inr refl))
 ]
 
--- An address and its page are in the same half.
+-- An address and its page are in the same 2 KiB quarter and the same 4 KiB half.
+same-quarter : (a : ℕ) → ltb a 2048 ≡ ltb (table_page a) 2048
+same-quarter a =
+    elim (either (ltb a 2048)) [
+        inl h ↦
+            let n : a < 2048 = grind (h) in
+            let m : table_page a < 2048 = omega (n) in
+            let e : ltb (table_page a) 2048 ≡ true = grind (m) in
+            h ∙ sym e
+        | inr h ↦
+            let n : 2048 ≤ a = grind (h) in
+            let m : 2048 ≤ table_page a = omega (n) in
+            let e : ltb (table_page a) 2048 ≡ false = grind (m) in
+            h ∙ sym e
+    ]
+
+same-quarter-le : (a : ℕ) → leb 2048 a ≡ leb 2048 (table_page a)
+same-quarter-le a =
+    elim (either (leb 2048 a)) [
+        inl h ↦
+            let n : 2048 ≤ a = grind (h) in
+            let m : 2048 ≤ table_page a = omega (n) in
+            let e : leb 2048 (table_page a) ≡ true = grind (m) in
+            h ∙ sym e
+        | inr h ↦
+            let n : a < 2048 = grind (h) in
+            let m : table_page a < 2048 = omega (n) in
+            let e : leb 2048 (table_page a) ≡ false = grind (m) in
+            h ∙ sym e
+    ]
+
 same-half : (a : ℕ) → ltb a 4096 ≡ ltb (table_page a) 4096
 same-half a =
     elim (either (ltb a 4096)) [
@@ -708,6 +868,10 @@ one-bank b a =
             latch_table_bank v a ≡ latch_table_bank v (table_page a)) [
             LatchKind.M184 ↦ ap (λ (low : Bool).
                 cond low (bit_and u.reg 7) (bit_or (bit_and (u.reg / 16) 3) 4)) half
+            | LatchKind.M77 ↦
+                let q : ltb a 2048 ≡ ltb (table_page a) 2048 = same-quarter a in
+                let qp : a / 2048 ≡ table_page a / 2048 = omega in
+                λ i. cond (q i) (u.reg / 16) (qp i)
             | _ ↦ refl
         ]
         | Board.Paged u ↦ ap (λ (s : ℕ). paged_chr_page u (bit_and s 7)) slot
@@ -740,6 +904,12 @@ one_ram b a =
             elim u.kind as (λ (k : Mmc3xKind). let v = record u { kind = k } in
                 chr_in_ram (Board.Mmc3x v) a ≡ chr_in_ram (Board.Mmc3x v) (table_page a)) [
                 Mmc3xKind.M119 ↦ cc only (slot)
+                | _ ↦ refl
+            ]
+        | Board.Latch u ↦
+            elim u.kind as (λ (k : LatchKind). let v = record u { kind = k } in
+                chr_in_ram (Board.Latch v) a ≡ chr_in_ram (Board.Latch v) (table_page a)) [
+                LatchKind.M77 ↦ same-quarter-le a
                 | _ ↦ refl
             ]
         | _ ↦ refl

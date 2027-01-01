@@ -37,8 +37,8 @@ from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, 
 from Rattle.cart.specs.Addressing use bank_offset, write_chr
 from Rattle.cart.specs.Boards use
     latch_ppu_addr, mmc1_ppu_write_chr, mmc3_clock_irq, mmc3_cpu_clock, mmc3_is_mcacc, mmc3_new,
-    mmc3_ppu_addr, mmc3_watch_pulse, mmc3_watch_rise, mmc5_vram_byte, paged_clock_48, paged_cpu_read_ack,
-    paged_ppu_addr, paged_ppu_read_step
+    mmc3_ppu_addr, mmc3_watch_pulse, mmc3_watch_rise, mmc5_vram_byte, paged_clock_48, paged_clock_rambo,
+    paged_cpu_read_ack, paged_ppu_addr, paged_ppu_read_step
 from Rattle.cart.specs.Cart use
     cart_cpu_clock, cart_cpu_read_ack, cart_irq, cart_ppu_addr, cart_ppu_read_state,
     cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_chr, cart_ppu_write_ciram,
@@ -57,7 +57,8 @@ from Rattle.cart.specs.ManyPaged use paged_clocks, paged_known
 from Rattle.cart.specs.ManyParts use
     board_sounded, cart_apart, cart_apart_append, cart_beside, cart_clocks_parts, cart_in_parts,
     cart_sounded, cart_sounded_apart, cart_sounded_append
-from Rattle.cart.specs.ManyRambo use paged_rambo, rambo_clocks, rambo_clocks_none
+from Rattle.cart.specs.ManyRambo use
+    kept_rambo, paged_rambo, rambo_clocks, rambo_clocks_is, rambo_clocks_none, rambo_rest, rest_clock_rambo
 from Rattle.cart.specs.Mmc5 use mmc5_ppu_write_chr, mmc5_ppu_write_nt_vram
 from Rattle.cart.specs.Multi use multi_cpu_read_ack
 from Rattle.cart.specs.Ntbank use ntbank_cpu_clock, ntbank_cpu_read_ack, ntbank_cpu_read_vram
@@ -81,14 +82,15 @@ from std.Path use ap, subst, sym, ◌∙◌
 abbrev pub latch_sided : LatchKind → Bool
 latch_sided kind = elim kind [ LatchKind.M96 ↦ false | _ ↦ true ]
 
--- Of those with a register file two do, and two have a chip that a read moves on.
+-- Of those with a register file, two have a security chip that a CPU read moves on.
+-- RAMBO-1 (`M64`, `M158`) watches PPU A12 and counts it in `cart_beside` (`ManyRambo.antt`),
+-- which does not alter what the CPU reads (`paged_unheard`).
 -- https://www.nesdev.org/wiki/RAMBO-1
+-- https://www.nesdev.org/wiki/INES_Mapper_158
 abbrev pub paged_sided : PagedKind → Bool
 paged_sided kind =
     elim kind [
-        PagedKind.M64 ↦ false
-        | PagedKind.M158 ↦ false
-        | PagedKind.Vs126 ↦ false
+        PagedKind.Vs126 ↦ false
         | PagedKind.Vs127 ↦ false
         | _ ↦ true
     ]
@@ -113,10 +115,10 @@ ntbank_sided kind =
         | _ ↦ false
     ]
 
--- Of the multicart boards, Karaoke Studio (mapper 188).
--- https://www.nesdev.org/wiki/INES_Mapper_188
+-- Of the multicart boards, every kind except mapper 234, whose CPU reads latch registers.
+-- https://www.nesdev.org/wiki/INES_Mapper_234
 abbrev pub multi_sided : MultiKind → Bool
-multi_sided kind = elim kind [ MultiKind.M188 ↦ true | _ ↦ false ]
+multi_sided kind = elim kind [ MultiKind.M234 ↦ false | _ ↦ true ]
 
 -- The boards that this is about.
 abbrev pub two_sided : Board → Bool
@@ -186,14 +188,23 @@ latch_deaf b a s =
         | _ ↦ λ _. refl
     ] s
 
-pub paged_deaf : (b : Paged) (a : ℕ) → paged_sided b.kind ≡ true → paged_ppu_addr b a ≡ b
-paged_deaf b a s =
-    elim b.kind as (λ (k : PagedKind). paged_sided k ≡ true
+pub paged_known_plain : (b : Paged) → paged_known b ≡ true → paged_rambo b ≡ false
+paged_known_plain b known =
+    elim b.kind as (λ (k : PagedKind). paged_known (record b { kind = k }) ≡ true
+        → paged_rambo (record b { kind = k }) ≡ false) [
+        PagedKind.M64 ↦ λ bad. absurd (cc only (bad))
+        | PagedKind.M158 ↦ λ bad. absurd (cc only (bad))
+        | _ ↦ λ _. refl
+    ] known
+
+pub paged_deaf : (b : Paged) (a : ℕ) → paged_rambo b ≡ false → paged_ppu_addr b a ≡ b
+paged_deaf b a plain =
+    elim b.kind as (λ (k : PagedKind). paged_rambo (record b { kind = k }) ≡ false
         → paged_ppu_addr (record b { kind = k }) a ≡ record b { kind = k }) [
         PagedKind.M64 ↦ λ bad. absurd (cc only (bad))
         | PagedKind.M158 ↦ λ bad. absurd (cc only (bad))
         | _ ↦ λ _. refl
-    ] s
+    ] plain
 
 -- A read of the picture chip's is nothing to those that don't watch it (`paged_known`).
 pub paged_unread : (b : Paged) (a : ℕ) → paged_sided b.kind ≡ true → paged_known b ≡ true
@@ -218,21 +229,13 @@ multi_unmoved : (b : Multi) (a v : ℕ) → multi_sided b.kind ≡ true → mult
 multi_unmoved b a v s =
     elim b.kind as (λ (k : MultiKind). multi_sided k ≡ true
         → multi_cpu_read_ack (record b { kind = k }) a v ≡ record b { kind = k }) [
-        MultiKind.M188 ↦ λ _. refl
-        | _ ↦ λ bad. absurd (cc only (bad))
-    ] s
-
-pub paged_plain : (b : Paged) → paged_sided b.kind ≡ true → paged_rambo b ≡ false
-paged_plain b s =
-    elim b.kind as (λ (k : PagedKind). paged_sided k ≡ true → paged_rambo (record b { kind = k }) ≡ false) [
-        PagedKind.M64 ↦ λ bad. absurd (cc only (bad))
-        | PagedKind.M158 ↦ λ bad. absurd (cc only (bad))
+        MultiKind.M234 ↦ λ bad. absurd (cc only (bad))
         | _ ↦ λ _. refl
     ] s
 
-pub paged_unwatching : (b : Paged) (n : ℕ) → paged_sided b.kind ≡ true
+pub paged_unwatching : (b : Paged) (n : ℕ) → paged_rambo b ≡ false
     → cond (paged_rambo b) (rambo_clocks n b) b ≡ b
-paged_unwatching b n s = if_false (rambo_clocks n b) b (paged_plain b s)
+paged_unwatching b n plain = if_false (rambo_clocks n b) b plain
 
 -- Whether a read at `a` leaves all that is on the board as it is. The Namco 163 has a port to its RAM that
 -- can move on with each read.
@@ -314,10 +317,14 @@ mmc3_unheard b = record b {
     a12_low_cycles = 0;
 }
 
--- A TC0690 without its counter and what it knows of that bus. The boards of `paged_known` don't watch it.
+-- A TC0690 or RAMBO-1 without its counter and what it knows of the PPU bus.
+-- The boards of `paged_known` don't watch that bus.
 -- https://www.nesdev.org/wiki/INES_Mapper_048
+-- https://www.nesdev.org/wiki/RAMBO-1
 abbrev pub paged_unheard : Paged → Paged
 paged_unheard b = record b {
+    regs = cond (paged_rambo b) (rambo_rest b).regs b.regs;
+    irq_ctl = cond (paged_rambo b) 0 b.irq_ctl;
     irq_count = cond (paged_known b) b.irq_count 0;
     irq_pending = cond (paged_known b) b.irq_pending false;
     a12_last = cond (paged_known b) b.a12_last false;
@@ -802,10 +809,21 @@ clock_unheard b =
 
 known_unheard : (b : Paged) → paged_known b ≡ true → paged_unheard b ≡ b
 known_unheard b known i = record b {
+    regs = cond (paged_known_plain b known i) (rambo_rest b).regs b.regs;
+    irq_ctl = cond (paged_known_plain b known i) 0 b.irq_ctl;
     irq_count = cond (known i) b.irq_count 0;
     irq_pending = cond (known i) b.irq_pending false;
     a12_last = cond (known i) b.a12_last false;
 }
+
+paged_addr_unheard : (b : Paged) (a : ℕ) → paged_unheard (paged_ppu_addr b a) ≡ paged_unheard b
+paged_addr_unheard b a =
+    elim b.kind as (λ (k : PagedKind).
+        paged_unheard (paged_ppu_addr (record b { kind = k }) a) ≡ paged_unheard (record b { kind = k })) [
+        PagedKind.M64 ↦ refl
+        | PagedKind.M158 ↦ refl
+        | _ ↦ refl
+    ]
 
 -- The TC0690 counts a fall of address line 12, or it doesn't.
 fall_unheard : (b : Paged) (a : ℕ)
@@ -835,14 +853,58 @@ fall_unheard b a =
         | false ↦ refl
     ]
 
-read_unheard : (b : Paged) (a : ℕ) → paged_sided b.kind ≡ true
-    → paged_unheard (paged_ppu_read_step b a) ≡ paged_unheard b
-read_unheard b a s =
-    elim b.kind as (λ (k : PagedKind). paged_sided k ≡ true
-        → paged_unheard (paged_ppu_read_step (record b { kind = k }) a) ≡ paged_unheard (record b { kind = k })) [
-        PagedKind.M48 ↦ λ _. fall_unheard b a
-        | _ ↦ λ _. refl
-    ] s
+paged_read_state_unheard : (b : Paged) (a : ℕ)
+    → paged_unheard (paged_ppu_read_step (paged_ppu_addr b a) a) ≡ paged_unheard b
+paged_read_state_unheard b a =
+    elim b.kind as (λ (k : PagedKind).
+        paged_unheard (paged_ppu_read_step (paged_ppu_addr (record b { kind = k }) a) a)
+            ≡ paged_unheard (record b { kind = k })) [
+        PagedKind.M48 ↦ fall_unheard b a
+        | PagedKind.M64 ↦ refl
+        | PagedKind.M158 ↦ refl
+        | _ ↦ refl
+    ]
+
+rambo_clock_unheard : (b : Paged) → paged_rambo b ≡ true → paged_unheard (rambo_clocks 1 b) ≡ paged_unheard b
+rambo_clock_unheard b is =
+    let go : (u : Paged) → paged_rambo u ≡ true → paged_known u ≡ false
+        → paged_unheard (rambo_clocks 1 u) ≡ paged_unheard u = λ u hr huk.
+        let x : Paged = paged_clock_rambo u in
+        let xr : paged_rambo x ≡ true = kept_rambo u ∙ hr in
+        let xuk : paged_known x ≡ false = ap paged_known (rest_clock_rambo u) ∙ huk in
+        let left : paged_unheard x ≡ record (rambo_rest x) { a12_last = false } =
+            λ i. record x {
+                regs = cond (xr i) (rambo_rest x).regs x.regs;
+                irq_ctl = cond (xr i) 0 x.irq_ctl;
+                irq_count = cond (xuk i) x.irq_count 0;
+                irq_pending = cond (xuk i) x.irq_pending false;
+                a12_last = cond (xuk i) x.a12_last false;
+            } in
+        let right : paged_unheard u ≡ record (rambo_rest u) { a12_last = false } =
+            λ i. record u {
+                regs = cond (hr i) (rambo_rest u).regs u.regs;
+                irq_ctl = cond (hr i) 0 u.irq_ctl;
+                irq_count = cond (huk i) u.irq_count 0;
+                irq_pending = cond (huk i) u.irq_pending false;
+                a12_last = cond (huk i) u.a12_last false;
+            } in
+        ap paged_unheard (rambo_clocks_is 1 u ∙ iterate_one paged_clock_rambo u)
+        ∙ left
+        ∙ ap (λ (y : Paged). record y { a12_last = false }) (rest_clock_rambo u)
+        ∙ sym right in
+    elim b.kind as (λ (k : PagedKind). let u = record b { kind = k } in
+        paged_rambo u ≡ true → paged_unheard (rambo_clocks 1 u) ≡ paged_unheard u) [
+        PagedKind.M64 ↦ λ _. go (record b { kind = PagedKind.M64 }) refl refl
+        | PagedKind.M158 ↦ λ _. go (record b { kind = PagedKind.M158 }) refl refl
+        | _ ↦ λ bad. absurd (cc only (bad))
+    ] is
+
+paged_beside_unheard : (b : Paged) → paged_unheard (cond (paged_rambo b) (rambo_clocks 1 b) b) ≡ paged_unheard b
+paged_beside_unheard b =
+    elim (either (paged_rambo b)) [
+        inl is ↦ ap paged_unheard (if_true (rambo_clocks 1 b) b is) ∙ rambo_clock_unheard b is
+        | inr plain ↦ ap paged_unheard (if_false (rambo_clocks 1 b) b plain)
+    ]
 
 latch_addr_unheard : (b : Latch) (a : ℕ) → latch_unheard (latch_ppu_addr b a) ≡ latch_unheard b
 latch_addr_unheard b a =
@@ -880,7 +942,7 @@ kept_addr c a t =
               ap (λ (m : Mmc3). Board.Mmc3x (record b { mmc3 = m })) (addr_unheard b.mmc3 a)
           | Board.Latch b ↦ λ _. ap Board.Latch (latch_addr_unheard b a)
           | Board.Multi _ ↦ λ _. refl
-          | Board.Paged b ↦ λ s. ap (λ (x : Paged). Board.Paged (paged_unheard x)) (paged_deaf b a s)
+          | Board.Paged b ↦ λ _. ap Board.Paged (paged_addr_unheard b a)
           | Board.Mmc5 _ ↦ λ _. refl
           | _ ↦ λ s. cc only (s)
       ] t
@@ -917,9 +979,7 @@ kept_read_state c a t =
           | Board.Mmc24 _ ↦ λ _. refl
           | Board.Latch b ↦ λ _. ap Board.Latch (latch_addr_unheard b a)
           | Board.Multi _ ↦ λ _. refl
-          | Board.Paged b ↦ λ s.
-              ap (λ (x : Paged). Board.Paged (paged_unheard (paged_ppu_read_step x a))) (paged_deaf b a s)
-              ∙ ap Board.Paged (read_unheard b a s)
+          | Board.Paged b ↦ λ _. ap Board.Paged (paged_read_state_unheard b a)
           | Board.Mmc5 b ↦ λ _. ap Board.Mmc5 (step_unheard b a c.vram)
           | _ ↦ λ s. cc only (s)
       ] t
@@ -949,7 +1009,7 @@ kept_beside c t =
           | Board.Mmc3x b ↦ λ _.
               ap (λ (m : Mmc3). Board.Mmc3x (record b { mmc3 = m })) (clock_unheard b.mmc3)
           | Board.Multi _ ↦ λ _. refl
-          | Board.Paged b ↦ λ s. ap (λ (x : Paged). Board.Paged (paged_unheard x)) (paged_unwatching b 1 s)
+          | Board.Paged b ↦ λ _. ap Board.Paged (paged_beside_unheard b)
           | Board.Mmc5 b ↦ λ _. ap Board.Mmc5 (tick_unheard b c.vram)
           | _ ↦ λ s. cc only (s)
       ] t

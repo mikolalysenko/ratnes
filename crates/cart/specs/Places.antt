@@ -45,7 +45,7 @@ from Rattle.cart.specs.Cart use cart_cpu_read, cart_cpu_write, cart_is_snrom
 from Rattle.cart.specs.Fcg use fcg_prg_page, fcg_reg
 from Rattle.cart.specs.Iterate use both_first, both_second, either, if_false, if_true
 from Rattle.cart.specs.ManyAccess use unwritten_mmc5
-from Rattle.cart.specs.ManyOwn use ntbank_rest
+from Rattle.cart.specs.ManyOwn use ntbank_rest, paged_rest
 from Rattle.cart.specs.Mmc1halves use mmc1_banked, mmc1_ram_place, mmc1_ram_place_is, mmc1_rom_read_is
 from Rattle.cart.specs.Mmc1multi use
     mmc1multi_cpu_write_ram, mmc1multi_cpu_write_reg, mmc1multi_prg_page, mmc1multi_ram_enabled,
@@ -56,13 +56,13 @@ from Rattle.cart.specs.Mmc3x use
 from Rattle.cart.specs.Mmc5 use
     mmc5_cpu_read, mmc5_cpu_write_board, mmc5_cpu_write_ram, mmc5_cpu_write_vram, mmc5_prg_ram_writable,
     mmc5_prg_slot_mapping, mmc5_ram_answers, mmc5_ram_page
-from Rattle.cart.specs.Multi use multi_bank, multi_fixed_bank, multi_layout, multi_page, multi_reg
+from Rattle.cart.specs.Multi use multi_bank, multi_fixed_bank, multi_layout, multi_lines, multi_page, multi_reg
 from Rattle.cart.specs.Ntbank use
     ntbank_cpu_write_reg, ntbank_cpu_write_vram, ntbank_prg_page, ntbank_ram_readable, ntbank_ram_writable,
     ntbank_reg, ntbank_rom_answers
 from Rattle.cart.specs.Sides use
     Like, bare, bare_through, chr_seen, latch_unheard, licensed, multi_sided, ntbank_licensed, ntbank_sided,
-    paged_sided, read_rests, rom_top, worked
+    paged_sided, paged_unheard, read_rests, rom_top, worked
 from Rattle.cart.specs.Sound use mmc5_sound_read, mmc5_sound_write
 from Rattle.cart.types use
     Board, Cart, Rom, board-fcg-Fcg as Fcg, board-fcg-FcgKind as FcgKind, board-fme7-Fme7 as Fme7,
@@ -223,12 +223,23 @@ ntbank_place b len addr =
         (bank_offset len 8192 (ntbank_prg_page b len slot) addr)
         4294967295
 
--- On Karaoke Studio (mapper 188) $C000-$FFFF is always the internal ROM's last bank, and
--- $8000-$BFFF is the internal ROM when bit 4 of the latch is set (when clear, 128 KiB carts
--- have open bus there and 256 KiB carts map the expansion cartridge).
--- https://www.nesdev.org/wiki/INES_Mapper_188
+-- Whether a multicart board maps plain program ROM at `addr` ($8000-$FFFF):
+-- - 188: $C000-$FFFF always, $8000-$BFFF when bit 4 of reg 2 is set (internal ROM).
+-- - 228: absent when chip 2 is selected (`(lines >> 11) & 3 == 2`).
+-- - 59: jumpers replace ROM when A8 (`lines & 0x100`) is set.
+-- - 227 submapper 1 / 242 / 242-two: solder pads override low address lines when A10/A8 is set.
+-- Sources: https://www.nesdev.org/wiki/INES_Mapper_059, _188, _227, _228, _242.
 abbrev pub multi_rom_here : Multi → (addr : ℕ) → Bool
-multi_rom_here b addr = leb 49152 addr || not (eqb (bit_and (multi_reg b 2) 16) 0)
+multi_rom_here b addr =
+    elim b.kind [
+        MultiKind.M188 ↦ leb 49152 addr || not (eqb (bit_and (multi_reg b 2) 16) 0)
+        | MultiKind.M228 ↦ not (eqb (bit_and (multi_lines b / 2048) 3) 2)
+        | MultiKind.M59 ↦ eqb (bit_and (multi_lines b) 256) 0
+        | MultiKind.M242 ↦ eqb (bit_and (multi_lines b) 256) 0
+        | MultiKind.M242Two ↦ eqb (bit_and (multi_lines b) 256) 0
+        | MultiKind.M227Pads ↦ eqb (bit_and (multi_lines b) 1024) 0
+        | _ ↦ true
+    ]
 
 abbrev pub multi_place : Multi → (len addr : ℕ) → ℕ
 multi_place b len addr =
@@ -407,9 +418,11 @@ multi_reads :
 multi_reads c b a s here h0 h1 =
     elim b.kind as (λ (k : MultiKind). let u = record b { kind = k } in
         multi_sided k ≡ true
+        → multi_rom_here u a ≡ true
         → cart_cpu_read (record c { board = Board.Multi u }) a
             ≡ get_elem? c.rom.prg (multi_place u (length c.rom.prg) a)) [
-        MultiKind.M188 ↦ λ _.
+        MultiKind.M234 ↦ λ bad _. absurd (cc only (bad))
+        | MultiKind.M188 ↦ λ _ ans.
             let absent :
                 (ltb a 49152 && eqb (bit_and (multi_reg b 2) 16) 0 && leb (length c.rom.prg) 131072) ≡ false =
                 elim (either (leb 49152 a)) [
@@ -419,12 +432,20 @@ multi_reads c b a s here h0 h1 =
                             t && eqb (bit_and (multi_reg b 2) 16) 0 && leb (length c.rom.prg) 131072) not_low
                     | inr low ↦
                         let is_low : ltb a 49152 ≡ true = grind (low) in
-                        let bit4 : eqb (bit_and (multi_reg b 2) 16) 0 ≡ false = grind only (here, low) in
+                        let bit4 : eqb (bit_and (multi_reg b 2) 16) 0 ≡ false = grind only (ans, low) in
                         rw (is_low, bit4) refl
                 ] in
-            rw (h0, h1, absent, here) refl
-        | _ ↦ λ bad. absurd (cc only (bad))
-    ] s
+            rw (h0, h1, absent, ans) refl
+        | MultiKind.M228 ↦ λ _ ans.
+            let present : eqb (bit_and (multi_lines b / 2048) 3) 2 ≡ false =
+                unflipped (eqb (bit_and (multi_lines b / 2048) 3) 2) ans in
+            rw (h0, h1, present) refl
+        | MultiKind.M59 ↦ λ _ ans. rw (h0, h1, ans) refl
+        | MultiKind.M242 ↦ λ _ ans. rw (h0, h1, ans) refl
+        | MultiKind.M242Two ↦ λ _ ans. rw (h0, h1, ans) refl
+        | MultiKind.M227Pads ↦ λ _ ans. rw (h0, h1, ans) refl
+        | _ ↦ λ _ _. rw (h0, h1) refl
+    ] s here
 
 pub rom_read :
     (c : Cart) (a : ℕ)
@@ -511,10 +532,17 @@ mmc3x_mute kind =
 
 -- Whether nothing of the cartridge answers below $6000. The MMC5 has its status, its multiplier and its own
 -- RAM there.
+-- Mapper 143's protection port ($4100) and mapper 225's four-nibble RAM ($5800) answer below $6000.
+-- https://www.nesdev.org/wiki/INES_Mapper_143
+-- https://www.nesdev.org/wiki/INES_Mapper_225
+abbrev pub multi_mute : MultiKind → Bool
+multi_mute kind = elim kind [ MultiKind.M143 ↦ false | MultiKind.M225 ↦ false | _ ↦ true ]
+
 abbrev pub hollow : Board → Bool
 hollow board =
     elim board [
-        Board.Paged u ↦ paged_mute u.kind
+        Board.Multi u ↦ multi_mute u.kind
+        | Board.Paged u ↦ paged_mute u.kind
         | Board.Ntbank u ↦ ntbank_mute u.kind
         | Board.Mmc3x u ↦ mmc3x_mute u.kind
         | Board.Mmc5 _ ↦ false
@@ -604,6 +632,20 @@ mmc3x_low c b a m h0 h1 =
         | _ ↦ λ _. rw (h0, h1) refl
     ] m
 
+multi_low :
+    (c : Cart) (b : Multi) (a : ℕ)
+    → multi_mute b.kind ≡ true
+    → leb 32768 a ≡ false
+    → leb 24576 a ≡ false
+    → cart_cpu_read (record c { board = Board.Multi b }) a ≡ None
+multi_low c b a m h0 h1 =
+    elim b.kind as (λ (k : MultiKind). multi_mute k ≡ true
+        → cart_cpu_read (record c { board = Board.Multi (record b { kind = k }) }) a ≡ None) [
+        MultiKind.M143 ↦ λ bad. absurd (cc only (bad))
+        | MultiKind.M225 ↦ λ bad. absurd (cc only (bad))
+        | _ ↦ λ _. rw (h0, h1) refl
+    ] m
+
 -- Nothing is below $6000 then.
 pub low_read :
     (c : Cart) (b : Board) (a : ℕ)
@@ -632,12 +674,7 @@ low_read c b a hb hh hl =
         | Board.Irem78 _ ↦ λ _ _. rw (h0, h1) refl
         | Board.Unrom180 _ ↦ λ _ _. rw (h0, h1) refl
         | Board.Latch _ ↦ λ _ _. rw (h0, h1) refl
-        | Board.Multi u ↦ λ s _.
-            elim u.kind as (λ (k : MultiKind). multi_sided k ≡ true
-                → cart_cpu_read (record c { board = Board.Multi (record u { kind = k }) }) a ≡ None) [
-                MultiKind.M188 ↦ λ _. rw (h0, h1) refl
-                | _ ↦ λ bad. absurd (cc only (bad))
-            ] s
+        | Board.Multi u ↦ λ _ m. multi_low c u a m h0 h1
         | Board.Paged u ↦ λ _ m. paged_low c u a m h0 h1
         | Board.Vrc24 _ ↦ λ _ _. rw (h0, h1) refl
         | Board.Fcg _ ↦ λ _ _. rw (h0, h1) refl
@@ -1770,7 +1807,12 @@ latch_page b len a hl hlen =
 
 multi_here_same : (b : Multi) (a : ℕ) → multi_rom_here b a ≡ multi_rom_here b (page_of a)
 multi_here_same b a =
-    ap (λ (t : Bool). t || not (eqb (bit_and (multi_reg b 2) 16) 0)) (above 49152 a refl)
+    elim b.kind as (λ (k : MultiKind).
+        multi_rom_here (record b { kind = k }) a ≡ multi_rom_here (record b { kind = k }) (page_of a)) [
+        MultiKind.M188 ↦
+            ap (λ (t : Bool). t || not (eqb (bit_and (multi_reg b 2) 16) 0)) (above 49152 a refl)
+        | _ ↦ refl
+    ]
 
 multi_page_same : (b : Multi) (a : ℕ) → multi_page b a ≡ multi_page b (page_of a)
 multi_page_same b a =
@@ -2155,7 +2197,12 @@ mmc5_mapped_half b a ha h8 =
 
 multi_here_half : (b : Multi) (a : ℕ) → a % 8192 ≡ 0 → multi_rom_here b (a + 4096) ≡ multi_rom_here b a
 multi_here_half b a h8 =
-    ap (λ (t : Bool). t || not (eqb (bit_and (multi_reg b 2) 16) 0)) (above_half 49152 a refl h8)
+    elim b.kind as (λ (k : MultiKind).
+        multi_rom_here (record b { kind = k }) (a + 4096) ≡ multi_rom_here (record b { kind = k }) a) [
+        MultiKind.M188 ↦
+            ap (λ (t : Bool). t || not (eqb (bit_and (multi_reg b 2) 16) 0)) (above_half 49152 a refl h8)
+        | _ ↦ refl
+    ]
 
 multi_page_half : (b : Multi) (a : ℕ) → a % 8192 ≡ 0 → multi_page b (a + 4096) ≡ multi_page b a
 multi_page_half b a h8 =
@@ -2598,6 +2645,15 @@ rom_place_eq mmc1a b len a =
                 bank_offset len 16384 (latch_prg_bank (latch_unheard v) len a) a
                     ≡ bank_offset len 16384 (latch_prg_bank v len a) a) [
                 LatchKind.M96 ↦ refl
+                | _ ↦ refl
+            ]
+        | Board.Paged u ↦
+            let slot : ℕ = bit_and (a / 8192) 3 in
+            elim u.kind as (λ (k : PagedKind). let v = record u { kind = k } in
+                bank_offset len 8192 (paged_prg_page (paged_rest (paged_unheard v)) len slot) a
+                    ≡ bank_offset len 8192 (paged_prg_page v len slot) a) [
+                PagedKind.M64 ↦ refl
+                | PagedKind.M158 ↦ refl
                 | _ ↦ refl
             ]
         | Board.Mmc1 _ ↦ refl

@@ -1,0 +1,845 @@
+"""Blocks vs single-cycle equivalence (`--coverage`) for boards added to the fast path
+(`pages::covers`, `look::covers`, `cart::apart`).
+
+Each synthetic ROM fills every 8 KiB PRG bank and every CHR bank with distinct noise, places
+a small shared runner at the end of every 8 KiB bank so execution survives arbitrary PRG bank
+switches, walks across the 8 KiB borders ($9FFE->$A000, $BFFE->$C000, $DFFE->$E000) into
+bank-unique code, and writes bank/mirroring registers both in VBlank and in the middle of
+visible frames.
+
+References:
+- https://www.nesdev.org/wiki/Category:Multicart_mappers
+- https://www.nesdev.org/wiki/INES_Mapper_015
+- https://www.nesdev.org/wiki/INES_Mapper_041
+- https://www.nesdev.org/wiki/INES_Mapper_046
+- https://www.nesdev.org/wiki/INES_Mapper_057
+- https://www.nesdev.org/wiki/INES_Mapper_058
+- https://www.nesdev.org/wiki/INES_Mapper_059
+- https://www.nesdev.org/wiki/INES_Mapper_060
+- https://www.nesdev.org/wiki/INES_Mapper_061
+- https://www.nesdev.org/wiki/INES_Mapper_062
+- https://www.nesdev.org/wiki/INES_Mapper_143
+- https://www.nesdev.org/wiki/INES_Mapper_177
+- https://www.nesdev.org/wiki/INES_Mapper_178
+- https://www.nesdev.org/wiki/INES_Mapper_188
+- https://www.nesdev.org/wiki/INES_Mapper_200
+- https://www.nesdev.org/wiki/INES_Mapper_201
+- https://www.nesdev.org/wiki/INES_Mapper_202
+- https://www.nesdev.org/wiki/INES_Mapper_203
+- https://www.nesdev.org/wiki/INES_Mapper_212
+- https://www.nesdev.org/wiki/INES_Mapper_221
+- https://www.nesdev.org/wiki/INES_Mapper_225
+- https://www.nesdev.org/wiki/INES_Mapper_226
+- https://www.nesdev.org/wiki/INES_Mapper_227
+- https://www.nesdev.org/wiki/INES_Mapper_228
+- https://www.nesdev.org/wiki/INES_Mapper_229
+- https://www.nesdev.org/wiki/INES_Mapper_230
+- https://www.nesdev.org/wiki/INES_Mapper_231
+- https://www.nesdev.org/wiki/INES_Mapper_242
+- https://www.nesdev.org/wiki/NES_2.0_Mapper_290
+- https://www.nesdev.org/wiki/RAMBO-1
+- https://www.nesdev.org/wiki/INES_Mapper_158
+"""
+import os
+import random
+import struct
+import tempfile
+import unittest
+
+from cart_helpers import nes2
+from harness import ines, ratnes
+
+# Runner sits at $FD00..$FEF0 (offset 0x1D00..0x1EF0) in every 8 KiB PRG bank.
+# 0x1FFE..0x1FFF holds NOP; NOP ($EA, $EA) so JSR $9FFE / $BFFE / $DFFE walks
+# straight across the 8 KiB boundary into offset 0x0000 of the next 8 KiB bank.
+RUNNER_OFF = 0x1D00
+RUNNER_ADDR = 0xE000 + RUNNER_OFF  # $FD00
+TABLE_OFF = 0x1F00
+TABLE_ADDR = 0xE000 + TABLE_OFF    # $FF00 (up to 48 bytes = 16 writes of (lo, hi, val))
+NO_CONFLICT_OFF = 0x1CFF           # 0xFF byte for bus-conflict-free writes if needed
+
+RAM_TRAMP = 0x0500                 # 16-byte trampoline in console RAM for NONE-state probes
+
+
+def _build_bank_stub(bank_index):
+    """Placed at offset 0x0000 of each 8 KiB bank: mixes bank identity into $10 and returns."""
+    tag = ((bank_index * 73) ^ 0x5A) & 0xFF
+    return bytes([
+        0x49, tag,        # EOR #tag
+        0x45, 0x10,       # EOR $10
+        0x85, 0x10,       # STA $10
+        0x60,             # RTS
+    ])
+
+
+def _assemble_multi_runner(writes, probe_low=None, probe_ram_none=None, chr_write_test=False):
+    """Assemble the shared 8 KiB-bank runner at $FD00.
+
+    `writes`: list of `(addr, val)` register writes (up to 16 entries, 3 bytes each at $FF00).
+    `probe_low`: optional address below $8000 to read (and if in $5800-$5FFF or $6000-$7FFF, write+read).
+    `probe_ram_none`: optional `(enter_addr, enter_val, read_addr, exit_addr, exit_val)` executed
+                      from RAM at $0500 so `$8000-$FFFF` can safely become `NONE` (open bus / jumpers / pads).
+    `chr_write_test`: if True, attempts a $2007 write to $0010 in VBlank to exercise CHR RAM protection.
+    """
+    assert 1 <= len(writes) <= 16
+    code = bytearray()
+
+    def pc():
+        return RUNNER_ADDR + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_sta(addr, val):
+        emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def emit_branch_back(opcode, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel < 0, rel
+        emit(opcode, rel & 0xFF)
+
+    # ---- RESET ($FD00) ----
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)          # SEI; CLD; LDX #$FF; TXS
+    emit_sta(0x2000, 0x00)
+    emit_sta(0x2001, 0x00)
+    emit_sta(0x4017, 0x40)                      # disable APU frame IRQ
+    emit_sta(0x4015, 0x0F)                      # enable APU channels for WAV comparison
+    emit_sta(0x4000, 0xBF); emit_sta(0x4002, 0x42); emit_sta(0x4003, 0x08)
+
+    # Seed zero page state.
+    emit(0xA9, 0x37, 0x85, 0x10)                # $10 = checksum
+    emit(0xA9, 0x00, 0x85, 0x11, 0x85, 0x12)    # $11 = table index (0,3,6,...), $12 = nmi_flag
+
+    # Wait 2 VBLs for PPU warmup.
+    emit(0x2C, 0x02, 0x20)                      # BIT $2002
+    v1 = pc()
+    emit(0x2C, 0x02, 0x20); emit_branch_back(0x10, v1)
+    v2 = pc()
+    emit(0x2C, 0x02, 0x20); emit_branch_back(0x10, v2)
+
+    # Fill 2 KiB of pattern RAM ($0000-$07FF, ignored if CHR ROM) + nametables ($2000-$2FFF)
+    # with non-trivial bytes from $8100,Y.
+    emit_sta(0x2006, 0x00); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x08, 0xA0, 0x00)                # LDX #8; LDY #0
+    chr_loop = pc()
+    emit(0xB9, 0x00, 0x81, 0x8D, 0x07, 0x20, 0xC8)  # LDA $8100,Y; STA $2007; INY
+    emit_branch_back(0xD0, chr_loop)
+    emit(0xCA)
+    emit_branch_back(0xD0, chr_loop)
+
+    emit_sta(0x2006, 0x20); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x10, 0xA0, 0x00)                # 4 KiB nametables ($2000-$2FFF)
+    nt_loop = pc()
+    emit(0xB9, 0x00, 0x82, 0x8D, 0x07, 0x20, 0xC8)  # LDA $8200,Y; STA $2007; INY
+    emit_branch_back(0xD0, nt_loop)
+    emit(0xCA)
+    emit_branch_back(0xD0, nt_loop)
+
+    # Load palettes ($3F00-$3F1F).
+    emit_sta(0x2006, 0x3F); emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x20)
+    pal_loop = pc()
+    emit(0xBD, 0x40, 0x81, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xCA)
+    emit_branch_back(0xD0, pal_loop)
+
+    # Fill OAM ($0200) and DMA.
+    emit(0xA2, 0x00)
+    oam_loop = pc()
+    emit(0xBD, 0x00, 0x83, 0x9D, 0x00, 0x02, 0xE8)
+    emit_branch_back(0xD0, oam_loop)
+    emit_sta(0x4014, 0x02)
+
+    # Copy RAM trampoline if requested.
+    if probe_ram_none is not None:
+        e_addr, e_val, r_addr, x_addr, x_val = probe_ram_none
+        tramp = bytes([
+            0xA9, e_val & 0xFF, 0x8D, e_addr & 0xFF, (e_addr >> 8) & 0xFF,  # STA enter
+            0xAD, r_addr & 0xFF, (r_addr >> 8) & 0xFF,                      # LDA probe
+            0x45, 0x10, 0x85, 0x10,                                         # EOR $10; STA $10
+            0xA9, x_val & 0xFF, 0x8D, x_addr & 0xFF, (x_addr >> 8) & 0xFF,  # STA exit
+            0x60,                                                           # RTS
+        ])
+        for i, b in enumerate(tramp):
+            emit_sta(RAM_TRAMP + i, b)
+
+    # Turn on NMI and rendering (BG + sprites).
+    emit_sta(0x2005, 0x00); emit_sta(0x2005, 0x00)
+    emit_sta(0x2000, 0x80)
+    emit_sta(0x2001, 0x1E)
+
+    # ---- Main per-frame loop ----
+    main_loop = pc()
+    # Wait for NMI ($12 becomes non-zero).
+    wait_nmi = pc()
+    emit(0xA5, 0x12)
+    emit_branch_back(0xF0, wait_nmi)
+    emit(0xA9, 0x00, 0x85, 0x12)
+
+    # In VBlank: optionally attempt a CHR RAM write to $0010, then restore scroll.
+    if chr_write_test:
+        emit_sta(0x2006, 0x00); emit_sta(0x2006, 0x10)
+        emit(0xA5, 0x10, 0x8D, 0x07, 0x20)
+        emit_sta(0x2006, 0x00); emit_sta(0x2006, 0x00)
+
+    # Apply one table write in VBlank.
+    jsr_step_pos = []
+    jsr_step_pos.append(pc())
+    emit(0x20, 0x00, 0x00)                      # JSR apply_write (patched below)
+
+    # Scroll depends on $10 so any state mismatch changes pixels too.
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+
+    # Delay ~4,500 cycles so we are well into the visible picture (~scanline 40..60).
+    emit(0xA2, 0x09)                            # LDX #9
+    d_outer = pc()
+    emit(0xA0, 0x60)                            # LDY #$60 (~480 cyc)
+    d_inner = pc()
+    emit(0x88)
+    emit_branch_back(0xD0, d_inner)
+    emit(0xCA)
+    emit_branch_back(0xD0, d_outer)
+
+    # Mid-picture bank/mirroring write!
+    jsr_step_pos.append(pc())
+    emit(0x20, 0x00, 0x00)                      # JSR apply_write (patched below)
+
+    # Cross all three 8 KiB borders ($9FFE->$A000, $BFFE->$C000, $DFFE->$E000).
+    emit(0x20, 0xFE, 0x9F)                      # JSR $9FFE -> NOP; NOP; $A000 stub
+    emit(0x20, 0xFE, 0xBF)                      # JSR $BFFE -> NOP; NOP; $C000 stub
+    emit(0x20, 0xFE, 0xDF)                      # JSR $DFFE -> NOP; NOP; $E000 stub
+
+    # Sample bytes from all four 8 KiB PRG windows.
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+    emit(0x4D, 0x23, 0xA1)
+    emit(0x4D, 0x23, 0xC1)
+    emit(0x4D, 0x23, 0xE1, 0x85, 0x10)
+
+    # Optional below-$8000 port/RAM probe (tests hollow == false & $6000-$7FFF cycle-by-cycle).
+    if probe_low is not None:
+        lo_addr, do_write = probe_low
+        if do_write:
+            emit(0xA5, 0x10, 0x8D, lo_addr & 0xFF, (lo_addr >> 8) & 0xFF)
+        emit(0xAD, lo_addr & 0xFF, (lo_addr >> 8) & 0xFF, 0x45, 0x10, 0x85, 0x10)
+
+    # Optional RAM trampoline probe (tests NONE PRG pages for open bus / jumpers / pads).
+    if probe_ram_none is not None:
+        emit(0x20, RAM_TRAMP & 0xFF, (RAM_TRAMP >> 8) & 0xFF)
+
+    # Mid-picture scroll tweak so the bottom half reflects the new banks/checksum.
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20)
+    emit(0x4C, main_loop & 0xFF, (main_loop >> 8) & 0xFF)
+
+    # ---- Subroutine: apply_write ----
+    apply_addr = pc()
+    for pos in jsr_step_pos:
+        code[pos - RUNNER_ADDR + 1] = apply_addr & 0xFF
+        code[pos - RUNNER_ADDR + 2] = (apply_addr >> 8) & 0xFF
+
+    emit(0xA6, 0x11)                            # LDX $11
+    emit(0xBD, TABLE_ADDR & 0xFF, (TABLE_ADDR >> 8) & 0xFF, 0x85, 0x00)  # lo -> $00
+    emit(0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, (TABLE_ADDR >> 8) & 0xFF, 0x85, 0x01)  # hi -> $01
+    emit(0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, (TABLE_ADDR >> 8) & 0xFF)              # val -> A
+    emit(0xA0, 0x00, 0x91, 0x00)                # LDY #0; STA ($00),Y
+    emit(0xE8, 0xE0, len(writes) * 3)           # INX; CPX #(len*3)
+    emit(0xD0, 0x02, 0xA2, 0x00)                # BNE +2; LDX #0
+    emit(0x86, 0x11, 0x60)                      # STX $11; RTS
+
+    # ---- NMI handler ----
+    nmi_addr = pc()
+    emit(0xE6, 0x12, 0x40)                      # INC $12; RTI
+
+    assert len(code) <= TABLE_OFF - RUNNER_OFF, f"runner too large: {len(code)}"
+
+    table = bytearray()
+    for addr, val in writes:
+        table.extend((addr & 0xFF, (addr >> 8) & 0xFF, val & 0xFF))
+    assert len(table) <= 0xFA - (TABLE_OFF & 0xFF)
+
+    return bytes(code), bytes(table), nmi_addr
+
+
+def build_multi_rom(
+    mapper,
+    writes,
+    *,
+    submapper=0,
+    battery=False,
+    prg_kib=128,
+    chr_kib=64,
+    prg_ram_shift=0,
+    chr_ram_shift=0,
+    use_ines1=False,
+    probe_low=None,
+    probe_ram_none=None,
+    chr_write_test=False,
+    seed=1,
+):
+    """Build a synthetic multicart ROM with distinct 8 KiB PRG banks and 8 KiB CHR banks."""
+    rng = random.Random(seed ^ (mapper * 1009) ^ (submapper * 97))
+    code, table, nmi_addr = _assemble_multi_runner(
+        writes,
+        probe_low=probe_low,
+        probe_ram_none=probe_ram_none,
+        chr_write_test=chr_write_test,
+    )
+    n_prg8 = prg_kib // 8
+    prg = bytearray()
+    for b in range(n_prg8):
+        bank = bytearray(rng.getrandbits(8) for _ in range(8192))
+        stub = _build_bank_stub(b)
+        bank[0:len(stub)] = stub
+        bank[NO_CONFLICT_OFF] = 0xFF
+        bank[RUNNER_OFF:RUNNER_OFF + len(code)] = code
+        bank[TABLE_OFF:TABLE_OFF + len(table)] = table
+        # Vectors: NMI=$nmi_addr, RESET=$FD00, IRQ=$EAEA (NOP; NOP for 8 KiB border crossing).
+        bank[0x1FFA] = nmi_addr & 0xFF
+        bank[0x1FFB] = (nmi_addr >> 8) & 0xFF
+        bank[0x1FFC] = RUNNER_ADDR & 0xFF
+        bank[0x1FFD] = (RUNNER_ADDR >> 8) & 0xFF
+        bank[0x1FFE] = 0xEA
+        bank[0x1FFF] = 0xEA
+        prg.extend(bank)
+
+    chr_data = bytes(rng.getrandbits(8) for _ in range(chr_kib * 1024)) if chr_kib else b""
+    if use_ines1:
+        flags6 = 0x02 if battery else 0x00
+        return ines(bytes(prg), chr_data, mapper=mapper, flags6=flags6)
+    return nes2(
+        bytes(prg),
+        chr_data,
+        mapper=mapper,
+        submapper=submapper,
+        battery=battery,
+        prg_ram_shift=prg_ram_shift,
+        chr_ram_shift=chr_ram_shift if chr_kib == 0 else 0,
+    )
+
+
+# Register sequences for every admitted Board::Multi kind (Group A).
+# Each entry: (name, kwargs for build_multi_rom).
+MULTI_CASES = [
+    # Mapper 15: all 4 PRG modes (0=Wide, 1=Last, 2=Page 8K, 3=Twice), mirroring (bit 6), CHR protect.
+    ("M15", dict(
+        mapper=15, battery=False, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8000, 0x02), (0x8001, 0x41), (0x8002, 0x83), (0x8003, 0x05),
+                (0x8001, 0x00), (0x8002, 0xC4)],
+    )),
+    ("M15Open", dict(
+        mapper=15, battery=True, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8000, 0x04), (0x8001, 0x42), (0x8002, 0x81), (0x8003, 0x03)],
+    )),
+    # Mapper 41: $6000-$67FF outer latch (PRG + CHR high + mirroring + enable) and $8000-$FFFF inner CHR.
+    ("M41", dict(
+        mapper=41, chr_kib=64,
+        writes=[(0x6005, 0x00), (0xFCFF, 0x01), (0x6026, 0x00), (0xFCFF, 0x02),
+                (0x6003, 0x00), (0xFCFF, 0x03), (0x6024, 0x00), (0xFCFF, 0x00)],
+    )),
+    # Mapper 46: $6000-$7FFF outer PRG/CHR and $8000-$FFFF inner PRG/CHR.
+    ("M46", dict(
+        mapper=46, chr_kib=64,
+        writes=[(0x6000, 0x11), (0x8000, 0x21), (0x6000, 0x32), (0x8000, 0x50)],
+    )),
+    # Mapper 57: $8000 (A11=0) and $8800 (A11=1) PRG/CHR/mirroring/layout.
+    ("M57", dict(
+        mapper=57, chr_kib=64,
+        writes=[(0x8000, 0x01), (0x8800, 0x28), (0x8000, 0x82), (0x8800, 0x55),
+                (0x8000, 0x43), (0x8800, 0x60)],
+    )),
+    # Mapper 58: address lines select PRG, CHR, Wide/Twice (A6), mirroring (A7).
+    ("M58", dict(
+        mapper=58, chr_kib=64,
+        writes=[(0x8001, 0x00), (0x804A, 0x00), (0x808D, 0x00), (0x80D3, 0x00)],
+    )),
+    # Mapper 59: address lines + A8 jumper mode (NONE fallback via RAM trampoline).
+    ("M59", dict(
+        mapper=59, chr_kib=64,
+        writes=[(0x8011, 0x00), (0x80A2, 0x00), (0x803B, 0x00), (0x80C4, 0x00)],
+        probe_ram_none=(0x8100, 0x00, 0x8123, 0x8021, 0x00),
+    )),
+    # Mapper 60: fixed 16 KiB Twice + 8 KiB CHR (reset-based multicart).
+    ("M60", dict(
+        mapper=60, prg_kib=64, chr_kib=32,
+        writes=[(0x8000, 0x00), (0xC000, 0x00)],
+    )),
+    # Mapper 61 (submappers 0 and 1): address-latched PRG/CHR/Wide-Twice/mirroring.
+    ("M61", dict(
+        mapper=61, submapper=0, chr_kib=64,
+        writes=[(0x8102, 0x00), (0x8391, 0x00), (0x8523, 0x00), (0x87B4, 0x00)],
+    )),
+    ("M61Wide", dict(
+        mapper=61, submapper=1, chr_kib=64,
+        writes=[(0x8102, 0x00), (0x83D1, 0x00), (0x8563, 0x00), (0x87F4, 0x00)],
+    )),
+    # Mapper 62: PRG from A8-A13 + A6, CHR from A0-A4 + D0-D1, Wide/Twice (A5), mirroring (A7).
+    ("M62", dict(
+        mapper=62, chr_kib=64,
+        writes=[(0x8101, 0x02), (0x82A3, 0x01), (0x8345, 0x03), (0x84E7, 0x00)],
+    )),
+    # Mapper 143: fixed 32 KiB + protection read port at $4100-$5FFF (hollow == false).
+    ("M143", dict(
+        mapper=143, prg_kib=32, chr_kib=8,
+        writes=[(0x8000, 0x00)],
+        probe_low=(0x4105, False),
+    )),
+    # Mapper 177: 32 KiB PRG, mirroring (bit 5), banked 32 KiB PRG RAM (bits 6-7).
+    ("M177", dict(
+        mapper=177, chr_kib=0, prg_ram_shift=9, chr_ram_shift=7,
+        writes=[(0x8000, 0x01), (0x8000, 0x62), (0x8000, 0xA3), (0x8000, 0xC0)],
+        probe_low=(0x6123, True),
+    )),
+    # Mapper 178: $4800-$4803 registers (mode/mirroring, PRG low, PRG high, RAM bank).
+    ("M178", dict(
+        mapper=178, chr_kib=0, prg_ram_shift=9, chr_ram_shift=7,
+        writes=[(0x4801, 0x02), (0x4800, 0x01), (0x4803, 0x01), (0x4800, 0x02),
+                (0x4801, 0x03), (0x4800, 0x05), (0x4803, 0x02), (0x4800, 0x06)],
+        probe_low=(0x6234, True),
+    )),
+    # Mapper 188: internal ROM (bit 4 set) vs absent expansion ROM (bit 4 clear, NONE fallback) + $6000 read.
+    ("M188", dict(
+        mapper=188, chr_kib=0, chr_ram_shift=7,
+        writes=[(0xFCFF, 0x11), (0xFCFF, 0x33), (0xFCFF, 0x02), (0xFCFF, 0x15)],
+        probe_low=(0x6000, False),
+    )),
+    # Mapper 200 (submappers 0 and 1): 16 KiB Twice + 8 KiB CHR + mirroring.
+    ("M200", dict(
+        mapper=200, submapper=0, chr_kib=64,
+        writes=[(0x8001, 0x00), (0x800A, 0x00), (0x8005, 0x00), (0x800F, 0x00)],
+    )),
+    ("M200Small", dict(
+        mapper=200, submapper=1, chr_kib=64,
+        writes=[(0x8001, 0x00), (0x8006, 0x00), (0x8003, 0x00), (0x8004, 0x00)],
+    )),
+    # Mapper 201: 32 KiB PRG + 8 KiB CHR on address lines.
+    ("M201", dict(
+        mapper=201, chr_kib=64,
+        writes=[(0x8001, 0x00), (0x8002, 0x00), (0x8003, 0x00), (0x8000, 0x00)],
+    )),
+    # Mapper 202: PRG/CHR/Wide-Twice (A0&A3)/mirroring (A0).
+    ("M202", dict(
+        mapper=202, chr_kib=64,
+        writes=[(0x8002, 0x00), (0x8009, 0x00), (0x8005, 0x00), (0x800B, 0x00)],
+    )),
+    # Mapper 203: 16 KiB Twice (D2-D7) + 8 KiB CHR (D0-D1).
+    ("M203", dict(
+        mapper=203, chr_kib=32,
+        writes=[(0x8000, 0x05), (0x8000, 0x0E), (0x8000, 0x13), (0x8000, 0x1C)],
+    )),
+    # Mapper 212: $8000-$BFFF Twice vs $C000-$FFFF Wide + $6000-$7FFF dip switches.
+    ("M212", dict(
+        mapper=212, chr_kib=64,
+        writes=[(0x8001, 0x00), (0xC00A, 0x00), (0x800D, 0x00), (0xC004, 0x00)],
+        probe_low=(0x6010, False),
+    )),
+    # Mapper 221: $8000-$BFFF outer + $C000-$FFFF inner + CHR RAM protection (bit 3).
+    ("M221", dict(
+        mapper=221, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0xC001, 0x00), (0x8007, 0x00), (0xC00A, 0x00),
+                (0x8107, 0x00), (0xC003, 0x00)],
+    )),
+    # Mapper 225: PRG/CHR/mirroring/layout + 4-nibble RAM at $5800-$5803 (hollow == false).
+    ("M225", dict(
+        mapper=225, chr_kib=64,
+        writes=[(0x8041, 0x00), (0xB082, 0x00), (0xA143, 0x00), (0x90C4, 0x00)],
+        probe_low=(0x5802, True),
+    )),
+    # Mapper 226: even/odd address registers, Wide/Twice, mirroring.
+    ("M226", dict(
+        mapper=226, chr_kib=0, chr_ram_shift=7,
+        writes=[(0x8000, 0x02), (0x8001, 0x00), (0x8000, 0x63), (0x8000, 0x25)],
+    )),
+    # Mapper 227: iNES 1.0 (CHR protect), NES 2.0 sub 0 (open), sub 1 (solder pads NONE), sub 2 (low).
+    ("M227", dict(
+        mapper=227, use_ines1=True, chr_kib=0, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0x8087, 0x00), (0x8209, 0x00), (0x808E, 0x00)],
+    )),
+    ("M227Open", dict(
+        mapper=227, submapper=0, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0x8087, 0x00), (0x8209, 0x00), (0x808E, 0x00)],
+    )),
+    ("M227Pads", dict(
+        mapper=227, submapper=1, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0x8087, 0x00), (0x8209, 0x00)],
+        probe_ram_none=(0x8404, 0x00, 0x8123, 0x8004, 0x00),
+    )),
+    ("M227Low", dict(
+        mapper=227, submapper=2, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0x8087, 0x00), (0x8105, 0x00), (0x8209, 0x00)],
+    )),
+    # Mapper 228: chips 0, 1, 2 (absent -> NONE via RAM trampoline), 3 + CHR + mirroring.
+    ("M228", dict(
+        mapper=228, chr_kib=64,
+        writes=[(0x8041, 0x01), (0x8862, 0x02), (0xB883, 0x03), (0xA024, 0x00)],
+        probe_ram_none=(0x9000, 0x00, 0x8123, 0x8041, 0x01),
+    )),
+    # Mapper 229: bank 0 Wide vs non-zero Twice + CHR + mirroring (A5).
+    ("M229", dict(
+        mapper=229, chr_kib=64,
+        writes=[(0x8000, 0x00), (0x8023, 0x00), (0x8005, 0x00), (0x8027, 0x00)],
+    )),
+    # Mapper 230: chip 0 Last layout + mirroring.
+    ("M230", dict(
+        mapper=230, chr_kib=0, chr_ram_shift=7,
+        writes=[(0x8000, 0x01), (0x8000, 0x42), (0x8000, 0x03), (0x8000, 0x64)],
+    )),
+    # Mapper 231: Pair layout + mirroring (A7).
+    ("M231", dict(
+        mapper=231, chr_kib=0, chr_ram_shift=7,
+        writes=[(0x8002, 0x00), (0x80A3, 0x00), (0x8024, 0x00), (0x8086, 0x00)],
+    )),
+    # Mapper 242: non-battery (pads + CHR protect), battery (open), >512 KiB (M242Two + pads).
+    ("M242", dict(
+        mapper=242, battery=False, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0x8087, 0x00), (0x8209, 0x00)],
+        probe_ram_none=(0x8104, 0x00, 0x8123, 0x8004, 0x00),
+    )),
+    ("M242Open", dict(
+        mapper=242, battery=True, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0x8087, 0x00), (0x8209, 0x00), (0x808E, 0x00)],
+    )),
+    ("M242Two", dict(
+        mapper=242, prg_kib=640, chr_kib=0, chr_ram_shift=7, chr_write_test=True,
+        writes=[(0x8004, 0x00), (0x8487, 0x00), (0x8609, 0x00)],
+        probe_ram_none=(0x8104, 0x00, 0x8123, 0x8404, 0x00),
+    )),
+    # Mapper 290: PRG + CHR + Wide/Twice (A7) + mirroring (A10).
+    ("M290", dict(
+        mapper=290, chr_kib=64,
+        writes=[(0x8041, 0x00), (0x84A2, 0x00), (0x88C3, 0x00), (0x8C24, 0x00)],
+    )),
+]
+
+
+def build_rambo_rom(mapper):
+    """Build a synthetic RAMBO-1 (mapper 64 or 158) ROM with 128 KiB PRG and 128 KiB CHR.
+
+    Exercises:
+    - distinct bytes in all 16 PRG banks (8 KiB each) and all 128 CHR banks (1 KiB each);
+    - PRG layout bit P ($8000 bit 6), 1 KiB CHR mode K (bit 5), CHR invert C (bit 7);
+    - 8 KiB border crossings ($9FFE->$A000, $BFFE->$C000, $DFFE->$E000) and indexed page-cross reads;
+    - mid-picture PRG, CHR, and mirroring (M64 $A000; M158 CHR bit 7 -> CIRAM A10) writes;
+    - IRQ counter in BOTH CPU-cycle mode ($C001=1) and PPU-A12 mode ($C001=0), with IRQ ON and OFF.
+    """
+    prg_banks = 16
+    chr_banks_1k = 128
+    prg = bytearray(prg_banks * 0x2000)
+
+    # Fill banks 0..14 with distinct bank-tagged code/data + border-crossing stubs.
+    for b in range(prg_banks - 1):
+        base = b * 0x2000
+        for off in range(0x2000):
+            prg[base + off] = (b * 29 + (off >> 5) * 7 + (off & 0x1F) * 3 + 0x11) & 0xFF
+        # Offset 0x0000: bank-unique stub (entered by falling across an 8 KiB border).
+        stub = bytes([
+            0xA9, (b * 13 + 5) & 0xFF,  # LDA #tag
+            0x45, 0x10,                  # EOR $10
+            0x85, 0x10,                  # STA $10
+            0x60,                        # RTS
+        ])
+        prg[base:base + len(stub)] = stub
+        # Offset 0x1FFE..0x1FFF: NOP; NOP so JSR $9FFE/$BFFE/$DFFE crosses into the next 8 KiB bank.
+        prg[base + 0x1FFE] = 0xEA
+        prg[base + 0x1FFF] = 0xEA
+
+    # Bank 15 ($E000-$FFFF, fixed last bank since RAMBO-1 fixes slot 3 to $1F -> 15 mod 16).
+    last_base = (prg_banks - 1) * 0x2000
+    for off in range(0x2000):
+        prg[last_base + off] = (0xA5 ^ (off & 0xFF)) & 0xFF
+
+    # $E000: target when JSR $DFFE falls across the $DFFF->$E000 border.
+    e000_stub = bytes([0xA9, 0x5A, 0x45, 0x10, 0x85, 0x10, 0x60])
+    prg[last_base:last_base + len(e000_stub)] = e000_stub
+
+    reset_addr = 0xE100
+    nmi_addr = 0xE600
+    irq_addr = 0xE700
+
+    def make_emitter(origin):
+        buf = bytearray()
+
+        def pc():
+            return origin + len(buf)
+
+        def emit(*bs):
+            buf.extend(bs)
+
+        def sta_abs(addr, val):
+            emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+        def reg(sel, val):
+            sta_abs(0x8000, sel)
+            sta_abs(0x8001, val)
+
+        def branch_back(op, target):
+            rel = target - (pc() + 2)
+            assert -128 <= rel < 0, rel
+            emit(op, rel & 0xFF)
+
+        return buf, pc, emit, sta_abs, reg, branch_back
+
+    # ---- RESET ($E100) ----
+    code, pc, emit, sta_abs, reg, branch_back = make_emitter(reset_addr)
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)          # SEI; CLD; LDX #$FF; TXS
+    sta_abs(0x2000, 0x00)
+    sta_abs(0x2001, 0x00)
+    sta_abs(0x4017, 0x40)                       # disable APU frame IRQ
+    sta_abs(0xE000, 0x00)                       # ack power-on RAMBO-1 IRQ (irq_pending=true at power-on)
+    # $10=checksum, $11=frame, $12=irq_count, $13=nmi_flag
+    emit(0xA9, 0x00, 0x85, 0x10, 0x85, 0x11, 0x85, 0x12, 0x85, 0x13)
+
+    # Enable APU pulse 1 so checksum/IRQ count drives audible output.
+    sta_abs(0x4015, 0x01)
+    sta_abs(0x4000, 0xBF)
+    sta_abs(0x4001, 0x08)
+    sta_abs(0x4002, 0x40)
+    sta_abs(0x4003, 0x08)
+
+    # Wait 2 vblanks.
+    emit(0x2C, 0x02, 0x20)
+    for _ in range(2):
+        lbl = pc()
+        emit(0x2C, 0x02, 0x20)
+        branch_back(0x10, lbl)
+
+    # Initialize PRG banks (R6=1, R7=2, R15=3) and CHR banks.
+    reg(6, 1)
+    reg(7, 2)
+    reg(15, 3)
+    reg(0, 0x04)
+    reg(1, 0x86 if mapper == 158 else 0x06)
+    reg(2, 0x08)
+    reg(3, 0x89 if mapper == 158 else 0x09)
+    reg(4, 0x0A)
+    reg(5, 0x0B)
+    reg(8, 0x05)
+    reg(9, 0x07)
+
+    # Write palette ($3F00..$3F1F).
+    emit(0x2C, 0x02, 0x20)
+    sta_abs(0x2006, 0x3F)
+    sta_abs(0x2006, 0x00)
+    pal = [
+        0x0F, 0x16, 0x2A, 0x30,  0x0F, 0x11, 0x21, 0x31,
+        0x0F, 0x07, 0x17, 0x27,  0x0F, 0x09, 0x19, 0x29,
+        0x0F, 0x15, 0x25, 0x35,  0x0F, 0x12, 0x22, 0x32,
+        0x0F, 0x18, 0x28, 0x38,  0x0F, 0x1C, 0x2C, 0x3C,
+    ]
+    for c in pal:
+        sta_abs(0x2007, c)
+
+    # Fill nametables ($2000, $2400, $2800) with distinct patterns so mirroring flips show.
+    for hi, seed in ((0x20, 0x01), (0x24, 0x21), (0x28, 0x41)):
+        sta_abs(0x2006, hi)
+        sta_abs(0x2006, 0x00)
+        emit(0xA0, 0x04, 0xA2, 0x00)            # LDY #4; LDX #0
+        nt_loop = pc()
+        emit(0x8A, 0x49, seed, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xE8)  # TXA; EOR#seed; AND#$3F; STA$2007; INX
+        branch_back(0xD0, nt_loop)
+        emit(0x88)                              # DEY
+        branch_back(0xD0, nt_loop)
+
+    # Populate OAM via $2003/$2004: 8 visible sprites spread across scanlines so A12 rises each line.
+    sta_abs(0x2003, 0x00)
+    for i in range(8):
+        for v in (16 + i * 24, (i * 5 + 3) & 0x3F, i & 0x03, 24 + i * 28):
+            sta_abs(0x2004, v)
+    emit(0xA2, 224, 0xA9, 0xFE)                 # LDX #224; LDA #$FE (hide remaining 56 sprites)
+    oam_hide = pc()
+    emit(0x8D, 0x04, 0x20, 0xCA)                # STA $2004; DEX
+    branch_back(0xD0, oam_hide)
+
+    # Enable NMI, BG at $0000, 8x8 sprites at $1000 ($2000 = 0x88) so PPU A12 rises on sprite fetches.
+    sta_abs(0x2005, 0x00)
+    sta_abs(0x2005, 0x00)
+    sta_abs(0x2000, 0x88)
+    sta_abs(0x2001, 0x1E)
+    emit(0x58)                                  # CLI
+
+    # Main loop: wait for NMI, delay into visible picture, cross 8 KiB borders, bankswitch mid-frame.
+    main_loop = pc()
+    wait_nmi = pc()
+    emit(0xA5, 0x13)                            # LDA $13
+    branch_back(0xF0, wait_nmi)                 # BEQ wait_nmi
+    emit(0xA9, 0x00, 0x85, 0x13)                # STA $13
+
+    # Delay ~2600 cycles (~23 scanlines) into visible rendering.
+    emit(0xA0, 0x04)                            # LDY #4
+    d_outer = pc()
+    emit(0xA2, 0x78)                            # LDX #120
+    d_inner = pc()
+    emit(0xCA)                                  # DEX
+    branch_back(0xD0, d_inner)
+    emit(0x88)                                  # DEY
+    branch_back(0xD0, d_outer)
+
+    # Cross all three 8 KiB borders: $9FFE->$A000, $BFFE->$C000, $DFFE->$E000.
+    emit(0x20, 0xFE, 0x9F)                      # JSR $9FFE
+    emit(0x20, 0xFE, 0xBF)                      # JSR $BFFE
+    emit(0x20, 0xFE, 0xDF)                      # JSR $DFFE
+
+    # Page-crossing indexed reads across PRG ROM banks (tests cart::apart::read too).
+    emit(0xA2, 0x05)                            # LDX #5
+    emit(0xBD, 0xFE, 0x80, 0x45, 0x10)          # LDA $80FE,X; EOR $10
+    emit(0x5D, 0xFE, 0xA0)                      # EOR $A0FE,X
+    emit(0x5D, 0xFE, 0xC0)                      # EOR $C0FE,X
+    emit(0x85, 0x10)                            # STA $10
+
+    # Mid-picture PRG layout P (bit 6), K (bit 5), and R6 bank switch.
+    emit(0xA5, 0x11, 0x29, 0x03)                # LDA $11; AND #3
+    emit(0x0A, 0x0A, 0x0A, 0x0A, 0x0A)          # 5x ASL A -> bits 5..6
+    emit(0x09, 0x06, 0x8D, 0x00, 0x80)          # ORA #6; STA $8000 (select R6 + P/K)
+    emit(0xA5, 0x11, 0x18, 0x69, 0x03, 0x29, 0x0E, 0x8D, 0x01, 0x80)  # R6 = (frame+3)&0x0E
+
+    # Mid-picture mirroring ($A000) and CHR bank R0 (and bit 7 -> CIRAM A10 on M158).
+    emit(0xA5, 0x11, 0x29, 0x01, 0x8D, 0x00, 0xA0)  # STA $A000
+    emit(0xA5, 0x11, 0x29, 0x04)                # LDA $11; AND #4 -> bit 2
+    emit(0x0A, 0x0A, 0x0A, 0x0A, 0x0A)          # ASL x5 -> bit 7 (CHR invert C)
+    emit(0x8D, 0x00, 0x80)                      # STA $8000 (select R0 + C)
+    emit(0xA5, 0x11, 0x0A, 0x0A, 0x0A, 0x0A)    # (frame << 4)
+    emit(0x49, 0x80 if mapper == 158 else 0x10) # EOR #$80 / #$10
+    emit(0x8D, 0x01, 0x80)                      # STA $8001
+
+    # Cross borders again under the updated PRG layout and bank.
+    emit(0x20, 0xFE, 0x9F)                      # JSR $9FFE
+    emit(0x20, 0xFE, 0xBF)                      # JSR $BFFE
+
+    # Feed checksum + IRQ count into APU pulse 1 timer low byte.
+    emit(0xA5, 0x10, 0x45, 0x12, 0x09, 0x20, 0x8D, 0x02, 0x40)
+    emit(0x4C, main_loop & 0xFF, (main_loop >> 8) & 0xFF)
+
+    assert len(code) <= 0x500, f"RAMBO reset code too big: {len(code)}"
+    prg[last_base + (reset_addr - 0xE000):last_base + (reset_addr - 0xE000) + len(code)] = code
+
+    # ---- NMI ($E600): configure counter mode & IRQ enable per (frame & 3) ----
+    # 4 modes:
+    #   0: CPU-cycle mode ($C001=1), IRQ ON  ($E001), latch=200 (fires mid-picture)
+    #   1: CPU-cycle mode ($C001=1), IRQ OFF ($E000), latch=20  (expires with IRQ off)
+    #   2: PPU-A12 mode   ($C001=0), IRQ ON  ($E001), latch=36  (fires mid-picture on A12)
+    #   3: PPU-A12 mode   ($C001=0), IRQ OFF ($E000), latch=8   (expires in A12 mode with IRQ off)
+    tbl_latch = 0xE6E0
+    tbl_mode = 0xE6E4
+    tbl_en = 0xE6E8
+    ncode, npc, nemit, nsta_abs, nreg, _ = make_emitter(nmi_addr)
+    nemit(0x48, 0x8A, 0x48)                     # PHA; TXA; PHA
+    nemit(0xE6, 0x11)                           # INC $11 (frame)
+    nemit(0xA9, 0x01, 0x85, 0x13)               # $13 = 1
+    nemit(0x8D, 0x00, 0xE0)                     # STA $E000 (disable & ack IRQ)
+
+    # Update scroll from frame, irq_count, and checksum so frame hashes vary visibly.
+    nemit(0x2C, 0x02, 0x20)                     # BIT $2002
+    nemit(0xA5, 0x11, 0x0A, 0x0A, 0x45, 0x12, 0x8D, 0x05, 0x20)
+    nemit(0xA5, 0x10, 0x29, 0x3F, 0x8D, 0x05, 0x20)
+
+    # Rotate PRG banks R6, R7, R15 within 0..14.
+    nsta_abs(0x8000, 0x06)
+    nemit(0xA5, 0x11, 0x29, 0x07, 0x8D, 0x01, 0x80)
+    nsta_abs(0x8000, 0x07)
+    nemit(0xA5, 0x11, 0x18, 0x69, 0x05, 0x29, 0x07, 0x09, 0x08, 0x29, 0x0E, 0x8D, 0x01, 0x80)
+    nsta_abs(0x8000, 0x0F)
+    nemit(0xA5, 0x11, 0x18, 0x69, 0x09, 0x29, 0x0E, 0x8D, 0x01, 0x80)
+
+    # Program latch, clock mode, and IRQ enable from 4-entry tables.
+    nemit(0xA5, 0x11, 0x29, 0x03, 0xAA)         # LDA $11; AND #3; TAX
+    nemit(0xBD, tbl_latch & 0xFF, tbl_latch >> 8, 0x8D, 0x00, 0xC0)  # LDA tbl_latch,X; STA $C000
+    nemit(0xBD, tbl_mode & 0xFF, tbl_mode >> 8, 0x8D, 0x01, 0xC0)    # LDA tbl_mode,X; STA $C001
+    nemit(0xBD, tbl_en & 0xFF, tbl_en >> 8)     # LDA tbl_en,X
+    nemit(0xF0, 0x03)                           # BEQ +3 (skip STA $E001)
+    nemit(0x8D, 0x01, 0xE0)                     # STA $E001 (enable IRQ)
+    nemit(0x68, 0xAA, 0x68, 0x40)               # PLA; TAX; PLA; RTI
+
+    assert nmi_addr + len(ncode) <= tbl_latch, f"NMI overlapped tables: {len(ncode)}"
+    prg[last_base + (nmi_addr - 0xE000):last_base + (nmi_addr - 0xE000) + len(ncode)] = ncode
+    prg[last_base + (tbl_latch - 0xE000):last_base + (tbl_latch - 0xE000) + 4] = bytes([200, 20, 36, 8])
+    prg[last_base + (tbl_mode - 0xE000):last_base + (tbl_mode - 0xE000) + 4] = bytes([1, 1, 0, 0])
+    prg[last_base + (tbl_en - 0xE000):last_base + (tbl_en - 0xE000) + 4] = bytes([1, 0, 1, 0])
+
+    # ---- IRQ ($E700): ack, switch CHR & mirroring mid-picture, bump $12, re-arm once ----
+    qcode, _, qemit, qsta_abs, _, _ = make_emitter(irq_addr)
+    qemit(0x48)                                 # PHA
+    qemit(0x8D, 0x00, 0xE0)                     # STA $E000 (ack & disable)
+    qemit(0xE6, 0x12)                           # INC $12
+    qsta_abs(0x8000, 0x02)                      # select R2
+    qemit(0xA5, 0x12, 0x0A, 0x0A)               # LDA $12; ASL; ASL
+    qemit(0x49, 0x85 if mapper == 158 else 0x15)
+    qemit(0x8D, 0x01, 0x80)                     # STA $8001 (CHR & M158 nametable split)
+    qemit(0xA5, 0x12, 0x29, 0x01, 0x8D, 0x00, 0xA0)  # STA $A000 (M64 mirroring split)
+    # On odd IRQ count, re-arm once in A12 mode with latch=24 for a second split.
+    qemit(0xA5, 0x12, 0x29, 0x01)
+    qemit(0xF0, 0x0D)                           # BEQ +13 (skip 13 bytes below)
+    qsta_abs(0xC000, 24)                        # 5 bytes
+    qsta_abs(0xC001, 0x00)                      # 5 bytes
+    qemit(0x8D, 0x01, 0xE0)                     # 3 bytes (total 13)
+    qemit(0x68, 0x40)                           # PLA; RTI
+    prg[last_base + (irq_addr - 0xE000):last_base + (irq_addr - 0xE000) + len(qcode)] = qcode
+
+    # Vectors ($FFFA-$FFFF).
+    prg[last_base + 0x1FFA:last_base + 0x2000] = struct.pack("<HHH", nmi_addr, reset_addr, irq_addr)
+
+    # Distinct 1 KiB CHR ROM banks (128 KiB).
+    chr_rom = bytearray(chr_banks_1k * 0x400)
+    for b in range(chr_banks_1k):
+        base = b * 0x400
+        for t in range(64):
+            for row in range(8):
+                chr_rom[base + t * 16 + row] = ((b * 7 + t * 3 + row * 17 + 0x55) & 0xFF)
+                chr_rom[base + t * 16 + 8 + row] = ((b * 13 + t * 5 + row * 11 + 0xAA) & 0xFF)
+
+    return nes2(bytes(prg), bytes(chr_rom), mapper=mapper)
+
+
+class MoreBoardsTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def path(self, name):
+        return os.path.join(self.dir.name, name)
+
+    def check_both(self, rom, name, frames=8, region="ntsc"):
+        rom_path = self.path(name + ".nes")
+        with open(rom_path, "wb") as f:
+            f.write(rom)
+        blk_state = self.path(name + ".blk.state")
+        cyc_state = self.path(name + ".cyc.state")
+        blk_wav = self.path(name + ".blk.wav")
+        cyc_wav = self.path(name + ".cyc.wav")
+        cov_path = self.path(name + ".cov")
+        common = ["--region", region, "--frames", str(frames), "--hash-every", "1"]
+        blk = ratnes("run", rom_path, "--save-state", blk_state, "--wav", blk_wav, *common)
+        self.assertEqual(blk.returncode, 0, blk.stderr)
+        cyc = ratnes("run", rom_path, "--save-state", cyc_state, "--wav", cyc_wav,
+                     "--coverage", cov_path, *common)
+        self.assertEqual(cyc.returncode, 0, cyc.stderr)
+        self.assertEqual(blk.stdout, cyc.stdout, f"{name} ({region}): frame hashes differ")
+        pictures = {part for part in blk.stdout.split() if part.startswith(b"sha256=")}
+        self.assertGreater(len(pictures), 2, f"{name} ({region}): picture did not vary across frames")
+        with open(blk_state, "rb") as f1, open(cyc_state, "rb") as f2:
+            self.assertEqual(f1.read(), f2.read(), f"{name} ({region}): savestate differs")
+        with open(blk_wav, "rb") as f1, open(cyc_wav, "rb") as f2:
+            self.assertEqual(f1.read(), f2.read(), f"{name} ({region}): audio differs")
+
+    def test_group_a_multi_boards(self):
+        """All 36 admitted Board::Multi kinds: blocks match single cycles on pictures, sound, and state."""
+        for name, kwargs in MULTI_CASES:
+            with self.subTest(kind=name):
+                rom = build_multi_rom(**kwargs)
+                self.check_both(rom, name, frames=8)
+        # Also verify PAL timing on representative multicarts with dynamic mirroring, NONE fallback, and low ports.
+        for name in ("M15", "M41", "M59", "M143", "M178", "M225", "M228", "M242Two"):
+            kwargs = dict(MULTI_CASES)[name]
+            with self.subTest(kind=name, region="pal"):
+                rom = build_multi_rom(**kwargs)
+                self.check_both(rom, name + "_pal", frames=6, region="pal")
+
+    def test_group_b_rambo(self):
+        """RAMBO-1 (M64 and M158): blocks match single cycles in CPU-cycle and A12 IRQ modes."""
+        for mapper, name in ((64, "M64"), (158, "M158")):
+            rom = build_rambo_rom(mapper)
+            for region, frames in (("ntsc", 10), ("pal", 8)):
+                with self.subTest(kind=name, region=region):
+                    self.check_both(rom, f"{name}_{region}", frames=frames, region=region)
+
+
+if __name__ == "__main__":
+    unittest.main()
