@@ -9,6 +9,11 @@
 //! `rung` is what a pass takes. And `glow` keeps what the last load from the status register found
 //! in bit 6, since that can not change before a certain time. `dusk` keeps that it was found down
 //! while the sprites are off, since then nothing raises it at any time.
+//!
+//! An NMI that the console owes comes promptly: behind a tick with NMIs on, the operation that
+//! holds the tick and at most two more run before the entry, if none of them touches the flags
+//! behind the NMI (proofs/BankPrompt.antt). `sure` and `owed` keep what it takes to know that. So a
+//! loop that waits for the NMI has no run in which it never comes.
 //! https://www.nesdev.org/wiki/PPU_frame_timing
 //! https://www.nesdev.org/wiki/DMA
 //! https://www.nesdev.org/wiki/NMI
@@ -30,6 +35,8 @@ const DMA: u32 = 513;
 const SERVED: u32 = 3840;
 /// The cycles of that entry.
 const ENTRY: u32 = 7;
+/// More than can have passed since the last tick in any run.
+const GONE: u32 = 40000;
 /// No instruction takes more cycles than this, with the sprite DMA that it starts.
 /// https://www.nesdev.org/6502_cpu.txt
 const MOST: u32 = 522;
@@ -45,6 +52,13 @@ const TUNE: u32 = 16;
 /// What the switch itself adds: with a sprite DMA that is still owed, and without.
 const OWED: u32 = 1090;
 const FREE: u32 = 36;
+
+/// Behind a tick with NMIs on, the entry comes within this many operations, itself included.
+/// https://www.nesdev.org/wiki/CPU_interrupts
+const PROMPT: u8 = 3;
+/// After so many ticks the PPU has warmed up.
+/// https://www.nesdev.org/wiki/PPU_power_up_state
+const WARM: u32 = 2;
 
 /// The pre-render line takes the flag of the sprite 0 hit down, 2,273 cycles and a third behind
 /// the tick, and it can not go up before the picture is drawn again. A load that begins at `STAY`
@@ -93,6 +107,13 @@ pub struct Hour {
     /// found it down since, so it is down until a store turns the sprites on. The time and the
     /// ticks do not matter for this one.
     pub dusk: u8,
+    /// What is known of the way from the PPU to an NMI. 0: nothing. 1: no sprite DMA was started
+    /// from the PPU's own registers. 2: the machine's bit for NMIs is that of the PPU too, since a
+    /// store to the control register came after the PPU had warmed up.
+    pub sure: u8,
+    /// How near the entry to an NMI is that the console owes. 0: nothing is known. 1: only the
+    /// entry can come. Each more allows one operation more. In a late place it says nothing.
+    pub owed: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -312,7 +333,8 @@ fn firm(h: &Hour, less: u32) -> bool
 
 // ---------------------------------------------------------------------------
 // Behind a window, while the sample channel is silent. What has nothing to do with the clock,
-// `dusk`, is still 0 here: it is the same for both ways to count, and set further down.
+// `dusk`, `sure` and `owed`, is still 0 here: it is the same for both ways to count, and set
+// further down.
 // ---------------------------------------------------------------------------
 
 fn pass_calm(h: &Hour, w: &Act, bit: u8) -> Hour
@@ -324,7 +346,7 @@ fn pass_calm(h: &Hour, w: &Act, bit: u8) -> Hour
     let seen = h.seen || w.looks;
     Hour {
         ticks: h.ticks, lo, hi, bounded: true, late: false, loan: w.feeds, soon, seen, rung: 0,
-        glow: mark(h, w, bit), dusk: 0,
+        glow: mark(h, w, bit), dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -336,7 +358,7 @@ fn drift_calm(h: &Hour, w: &Act) -> Hour
     let bounded = h.bounded && hi != u32::MAX;
     Hour {
         ticks: h.ticks, lo, hi, bounded, late: true, loan: w.feeds, soon: 2, seen: false,
-        rung: h.rung, glow: OPEN, dusk: 0,
+        rung: h.rung, glow: OPEN, dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -348,7 +370,7 @@ fn land_calm(h: &Hour, w: &Act) -> Hour
     let ticks = h.ticks.saturating_add(1);
     Hour {
         ticks, lo, hi, bounded: true, late: false, loan: w.feeds, soon: 2, seen: sunk(h, w),
-        rung: 0, glow: kept(h), dusk: 0,
+        rung: 0, glow: kept(h), dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -359,7 +381,7 @@ fn enter_calm(h: &Hour) -> Hour
     let hi = lesser(top(h).saturating_add(ENTRY), SERVED);
     Hour {
         ticks: h.ticks, lo, hi, bounded: true, late: false, loan: false, soon: 0, seen: h.seen,
-        rung: 0, glow: h.glow, dusk: 0,
+        rung: 0, glow: h.glow, dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -371,7 +393,7 @@ fn rest_calm(h: &Hour) -> Hour
     let ticks = h.ticks.saturating_add(1);
     Hour {
         ticks, lo, hi, bounded: true, late: false, loan: h.loan, soon: 2, seen: false, rung: 0,
-        glow: kept(h), dusk: 0,
+        glow: kept(h), dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -388,7 +410,7 @@ fn pass_brisk(h: &Hour, w: &Act) -> Hour
     let seen = h.seen || w.looks;
     Hour {
         ticks: h.ticks, lo, hi, bounded: true, late: false, loan: true, soon, seen, rung: 0,
-        glow: OPEN, dusk: 0,
+        glow: OPEN, dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -400,7 +422,7 @@ fn drift_brisk(h: &Hour, w: &Act) -> Hour
     let bounded = h.bounded && hi != u32::MAX;
     Hour {
         ticks: h.ticks, lo, hi, bounded, late: true, loan: true, soon: 2, seen: false,
-        rung: h.rung, glow: OPEN, dusk: 0,
+        rung: h.rung, glow: OPEN, dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -412,7 +434,7 @@ fn land_brisk(h: &Hour, w: &Act) -> Hour
     let ticks = h.ticks.saturating_add(1);
     Hour {
         ticks, lo, hi, bounded: true, late: false, loan: true, soon: 2, seen: false, rung: 0,
-        glow: OPEN, dusk: 0,
+        glow: OPEN, dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -423,7 +445,7 @@ fn enter_brisk(h: &Hour) -> Hour
     let hi = lesser(top(h).saturating_add(ENTRY), CAP);
     Hour {
         ticks: h.ticks, lo, hi, bounded: true, late: false, loan: true, soon: 0, seen: h.seen,
-        rung: 0, glow: OPEN, dusk: 0,
+        rung: 0, glow: OPEN, dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -435,7 +457,7 @@ fn rest_brisk(h: &Hour) -> Hour
     let ticks = h.ticks.saturating_add(1);
     Hour {
         ticks, lo, hi, bounded: true, late: false, loan: true, soon: 2, seen: false, rung: 0,
-        glow: OPEN, dusk: 0,
+        glow: OPEN, dusk: 0, sure: 0, owed: 0,
     }
 }
 
@@ -463,8 +485,62 @@ fn rouse(h: &Hour) -> Hour
     let rung = if whole { h.rung } else { 0 };
     Hour {
         ticks: h.ticks, lo, hi, bounded, late: h.late, loan: true, soon: h.soon, seen: h.seen,
-        rung, glow: OPEN, dusk: h.dusk,
+        rung, glow: OPEN, dusk: h.dusk, sure: 0, owed: 0,
     }
+}
+
+// ---------------------------------------------------------------------------
+// An NMI that is owed
+// ---------------------------------------------------------------------------
+
+/// Whether the instruction may touch the flags behind the NMI: by a read of the status register, by
+/// a store to the control register, or by a sprite DMA from there.
+/// https://www.nesdev.org/wiki/NMI
+fn meddles(w: &Act) -> bool
+    ensures sem { result ≡ specs.hour.meddles w.now }
+{
+    w.looks || w.sets || w.strays
+}
+
+/// `sure` behind an instruction.
+fn trust(h: &Hour, w: &Act) -> u8
+    ensures sem { result ≡ specs.hour.trusted h.now w.now }
+{
+    if w.strays || h.sure == 0 { return 0; }
+    if h.sure >= 2 || (h.ticks >= WARM && w.sets) { 2 } else { 1 }
+}
+
+/// `owed` behind an instruction without a tick.
+fn nearer(h: &Hour, w: &Act, before: bool, behind: bool) -> u8
+    ensures sem { result ≡ specs.hour.nearer h.now w.now (before || behind) }
+{
+    if before || behind || meddles(w) { 0 } else { h.owed.saturating_sub(1) }
+}
+
+/// Behind a tick while the CPU is held. `nmis`: NMIs are on.
+fn due(h: &Hour, nmis: bool) -> u8
+    ensures sem { result ≡ specs.hour.due h.now nmis }
+{
+    if nmis && h.sure >= 2 { PROMPT } else { 0 }
+}
+
+/// Behind an instruction with a tick.
+fn pressed(h: &Hour, w: &Act, nmis: bool, before: bool, behind: bool) -> u8
+    ensures sem { result ≡ specs.hour.pressed h.now w.now nmis (before || behind) }
+{
+    if before || behind || meddles(w) { 0 } else { due(h, nmis) }
+}
+
+/// Only the entry to an NMI can come here, and no instruction.
+fn cornered(h: &Hour, loud: bool) -> bool
+    ensures sem { result ≡ true → specs.hour.Cornered h.now loud }
+{
+    h.owed == 1 && !loud
+}
+
+/// A time that no run has (`vacant`), for an instruction that can not come.
+fn never(h: &Hour) -> Hour {
+    Hour { lo: GONE, late: false, ..*h }
 }
 
 // ---------------------------------------------------------------------------
@@ -476,11 +552,14 @@ fn rouse(h: &Hour) -> Hour
 pub(crate) fn pass(h: &Hour, w: &Act, bit: u8, before: bool, behind: bool) -> Hour
     ensures sem { specs.hour.Passed (specs.hour.Rightly before behind) h.now w.now bit result }
 {
+    if cornered(h, before) { return never(h); }
     let dusk = deepen(h, w, bit);
-    if before { return Hour { dusk, ..pass_brisk(h, w) }; }
+    let sure = trust(h, w);
+    let owed = nearer(h, w, before, behind);
+    if before { return Hour { dusk, sure, owed, ..pass_brisk(h, w) }; }
     let g = pass_calm(h, w, bit);
-    if behind { return Hour { dusk, ..rouse(&g) }; }
-    Hour { dusk, ..g }
+    if behind { return Hour { dusk, sure, owed, ..rouse(&g) }; }
+    Hour { dusk, sure, owed, ..g }
 }
 
 /// Behind an instruction in a late place. A tick in its window is one more that is not counted.
@@ -488,38 +567,43 @@ pub(crate) fn drift(h: &Hour, w: &Act, before: bool, behind: bool) -> Hour
     ensures sem { specs.hour.Drifted (specs.hour.Rightly before behind) h.now w.now result }
 {
     let dusk = deepen(h, w, OPEN);
-    if before { return Hour { dusk, ..drift_brisk(h, w) }; }
+    let sure = trust(h, w);
+    if before { return Hour { dusk, sure, owed: 0, ..drift_brisk(h, w) }; }
     let g = drift_calm(h, w);
-    if behind { return Hour { dusk, ..rouse(&g) }; }
-    Hour { dusk, ..g }
+    if behind { return Hour { dusk, sure, owed: 0, ..rouse(&g) }; }
+    Hour { dusk, sure, owed: 0, ..g }
 }
 
 /// Behind an instruction with a tick in its window. If it is sure to find bit 6 down (`lasting`),
-/// `dusk` is `DARK` already, so what it finds adds nothing.
-pub(crate) fn land(h: &Hour, w: &Act, before: bool, behind: bool) -> Hour
-    ensures sem { specs.hour.Landed (specs.hour.Rightly before behind) h.now w.now result }
+/// `dusk` is `DARK` already, so what it finds adds nothing. `nmis`: NMIs are on in front.
+pub(crate) fn land(h: &Hour, w: &Act, nmis: bool, before: bool, behind: bool) -> Hour
+    ensures sem { specs.hour.Landed (specs.hour.Openly nmis before behind) h.now w.now result }
 {
+    if cornered(h, before) { return never(h); }
     let dusk = deepen(h, w, OPEN);
-    if before { return Hour { dusk, ..land_brisk(h, w) }; }
+    let sure = trust(h, w);
+    let owed = pressed(h, w, nmis, before, behind);
+    if before { return Hour { dusk, sure, owed, ..land_brisk(h, w) }; }
     let g = land_calm(h, w);
-    if behind { return Hour { dusk, ..rouse(&g) }; }
-    Hour { dusk, ..g }
+    if behind { return Hour { dusk, sure, owed, ..rouse(&g) }; }
+    Hour { dusk, sure, owed, ..g }
 }
 
-/// Behind the entry to an NMI. It stores nothing that would switch the channel or the sprites on.
+/// Behind the entry to an NMI. It stores nothing that would switch the channel or the sprites on,
+/// and starts no sprite DMA. Then no NMI is owed any more.
 pub(crate) fn enter(h: &Hour, loud: bool) -> Hour
     ensures sem { specs.hour.Entered (specs.hour.Rightly loud loud) h.now result }
 {
-    if loud { return Hour { dusk: h.dusk, ..enter_brisk(h) }; }
-    Hour { dusk: h.dusk, ..enter_calm(h) }
+    if loud { return Hour { dusk: h.dusk, sure: h.sure, owed: 0, ..enter_brisk(h) }; }
+    Hour { dusk: h.dusk, sure: h.sure, owed: 0, ..enter_calm(h) }
 }
 
-/// Behind a tick that comes while the CPU is held between two instructions.
-pub(crate) fn rest(h: &Hour, loud: bool) -> Hour
-    ensures sem { specs.hour.Rested (specs.hour.Rightly loud loud) h.now result }
+/// Behind a tick that comes while the CPU is held between two instructions. `nmis`: NMIs are on.
+pub(crate) fn rest(h: &Hour, nmis: bool, loud: bool) -> Hour
+    ensures sem { specs.hour.Rested (specs.hour.Openly nmis loud loud) h.now result }
 {
-    if loud { return Hour { dusk: h.dusk, ..rest_brisk(h) }; }
-    Hour { dusk: h.dusk, ..rest_calm(h) }
+    if loud { return Hour { dusk: h.dusk, sure: h.sure, owed: 0, ..rest_brisk(h) }; }
+    Hour { dusk: h.dusk, sure: h.sure, owed: due(h, nmis), ..rest_calm(h) }
 }
 
 // ---------------------------------------------------------------------------
@@ -533,7 +617,7 @@ pub(crate) fn lag(h: &Hour) -> Hour
     let rung = if h.late { h.rung } else { 0 };
     Hour {
         ticks: h.ticks, lo: h.lo, hi: h.hi, bounded: h.bounded, late: true, loan: h.loan, soon: 2,
-        seen: false, rung, glow: OPEN, dusk: h.dusk,
+        seen: false, rung, glow: OPEN, dusk: h.dusk, sure: h.sure, owed: 0,
     }
 }
 
@@ -552,10 +636,10 @@ pub(crate) fn part(h: &Hour, loud: bool) -> (Hour, Hour)
     let rung = if whole && h.late { h.rung } else { 0 };
     (Hour {
         ticks: h.ticks, lo: h.lo, hi: near, bounded: true, late: false, loan: h.loan, soon: h.soon,
-        seen: h.seen, rung: 0, glow: OPEN, dusk: h.dusk,
+        seen: h.seen, rung: 0, glow: OPEN, dusk: h.dusk, sure: h.sure, owed: 0,
     }, Hour {
         ticks, lo, hi, bounded, late: true, loan: h.loan, soon: h.soon, seen: h.seen, rung,
-        glow: OPEN, dusk: h.dusk,
+        glow: OPEN, dusk: h.dusk, sure: h.sure, owed: 0,
     })
 }
 
@@ -573,10 +657,11 @@ pub(crate) fn split(h: &Hour, count: u32) -> Option<(Hour, Hour)>
     let hi = h.hi.saturating_add(all);
     Some((Hour {
         ticks: h.ticks, lo: h.lo, hi: last, bounded: h.bounded && last != u32::MAX, late: true,
-        loan: h.loan, soon: h.soon, seen: h.seen, rung: 0, glow: OPEN, dusk: h.dusk,
+        loan: h.loan, soon: h.soon, seen: h.seen, rung: 0, glow: OPEN, dusk: h.dusk, sure: h.sure,
+        owed: 0,
     }, Hour {
         ticks: h.ticks, lo, hi, bounded: h.bounded && hi != u32::MAX, late: true, loan: h.loan,
-        soon: h.soon, seen: h.seen, rung: h.rung, glow: OPEN, dusk: h.dusk,
+        soon: h.soon, seen: h.seen, rung: h.rung, glow: OPEN, dusk: h.dusk, sure: h.sure, owed: 0,
     }))
 }
 
@@ -606,7 +691,8 @@ fn wider(p: &Hour, q: &Hour, up: u32) -> bool
     p.ticks <= q.ticks && p.lo <= q.lo && (p.late || !q.late) && even(p, q)
         && (!p.bounded || (q.bounded && q.hi <= p.hi.saturating_add(up)))
         && (p.loan || !q.loan) && q.soon <= p.soon && (!p.seen || q.seen)
-        && (p.glow == OPEN || q.glow == p.glow) && p.dusk <= q.dusk
+        && (p.glow == OPEN || q.glow == p.glow) && p.dusk <= q.dusk && p.sure <= q.sure
+        && (p.owed == 0 || (q.owed != 0 && q.owed <= p.owed))
 }
 
 /// Whether `p` says no more than `q` does.
