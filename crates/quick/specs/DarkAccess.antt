@@ -1,0 +1,842 @@
+-- Pending `$2007` reads and writes on visible lines (`scanline < 240`) with rendering off
+-- (`rendering_active == false`), for `dark_wait` and `finish` in `crates/quick/src/dots.rt`.
+--
+-- With rendering off on a visible line (`dot < 339`, `access_ready`), a single dot performs the same
+-- pixel/sprite work as when `ppudata_read_pending == 0`, followed by `reg_finish_access`. Because
+-- `reg_finish_access` commutes with the pixel/sprite update and dot increment, taking wait dots
+-- through `many::dark` (with `ppudata_read_pending` temporarily zeroed) and then updating the bus
+-- latches and decaying matches single-dot `iter_tick` across all regions and palette addresses.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Region
+from Rattle.ppu.specs.Background use access_lands
+from Rattle.ppu.specs.Choice use and_false, cond_off, cond_on, elim_bool, eqb_no, ltb_yes
+from Rattle.ppu.specs.Dark use
+    Before, DarkKind, DarkRun, Edge, Picture, Rest, Slots, count_slots, counts, dark_dots,
+    dark_none, dark_to, dark_video, run_slots, shows, slots_of, slots_twice, still, unlit,
+    visible_is, with_slots
+from Rattle.ppu.specs.Many use
+    advance_in_line, decay_dots, decay_dots_suc, decay_dots_zero, decay_is_fade, end_from, fade,
+    iter_tick, iter_tick_one, iter_tick_suc, iter_tick_zero, latch_of, own_twice, owned, ppu_dot,
+    settled, tick_is_dot, with_latch
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_held, pixel_only, pixel_own_address, pixel_show,
+    pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    dot_only, line_only, ppu_end_dot, ppu_finish, ppu_line_body, ppu_open_bus, ppu_picture_body,
+    ppu_prefetch_body, ppu_reload_body, ppu_reload_v, ppu_sprite_fetch_body, ppu_sprite_latch_body,
+    ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask, ppu_tick_pre_render,
+    ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible, ppu_visible_body,
+    ppu_visible_d0_body
+from Rattle.ppu.specs.Registers use reg_finish_access, reg_finish_body, reg_tick_decay
+from Rattle.ppu.specs.Sprites use
+    spr_apply_counting_reset, spr_only, spr_shift_one, spr_shift_steps, spr_switch_body,
+    spr_switch_step
+from native.Bool use ltb-eq-true_iff
+from native.List use get_or
+from Rattle.ppu.specs.Stretches use dark_count, dark_count_runs, dark_end, dark_kind, dark_stops, take_dots
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, advance_dot_video, ppu_is_rendering, region_timing, skip_last_dot
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from Rattle.quick.specs.BlankAccess use
+    access_ready, alone-waits, finish-keeps-was-on, finish-wait-step, wait-dots-props, wait_dots
+from Rattle.quick.specs.Lag use Unheard
+from Rattle.quick.specs.Waiting use Waits
+from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- State normalization for visible dark lines with pending `$2007` access ----
+
+abbrev dark-calm : Ppu → Ppu
+dark-calm p = record p {
+  rendering_active = false;
+  v_copy_delay = 0;
+  latch_follows = 0;
+  mask_delay = 0;
+  out_wait = 0;
+  late_wait = 0;
+  sprite_overflow_pending = false;
+  bg = record p.bg { next_access = 0; was_on = false };
+  spr = record p.spr { addr_held = 0; eval_copy_step = 0; counting_reset_pending = false };
+  pixel = record p.pixel { fine_x = p.fine_x; mask = p.mask };
+}
+
+dark-ready-is-calm :
+  (p : Ppu) → access_ready p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true →
+  (0 < p.ppudata_read_pending) × (p ≡ dark-calm p)
+dark-ready-is-calm p hr ho hu =
+  let e0 : 0 < p.ppudata_read_pending = grind only (hr) in
+  let er : p.rendering_active ≡ false = grind only (hu) in
+  let ew : p.bg.was_on ≡ false = grind only (hr, er) in
+  let ec : p.spr.eval_copy_step ≡ 0 = grind only (hu) in
+  let cr : p.spr.counting_reset_pending ≡ false = grind only (hu) in
+  let e2 : p.latch_follows ≡ 0 = grind only (hr) in
+  let e3 : p.bg.next_access ≡ 0 = grind only (hr) in
+  let e4 : p.v_copy_delay ≡ 0 = grind only (hr) in
+  let e5 : p.mask_delay ≡ 0 = grind only (hr) in
+  let e6 : p.out_wait ≡ 0 = grind only (hr) in
+  let e7 : p.spr.addr_held ≡ 0 = grind only (hr) in
+  let e9 : p.pixel.fine_x ≡ p.fine_x = grind only (hr) in
+  let e10 : p.pixel.mask ≡ p.mask = grind only (hr) in
+  let e11 : p.late_wait ≡ 0 = grind only (hr) in
+  ( e0
+  , λ i. record p {
+      rendering_active = er i;
+      v_copy_delay = e4 i;
+      latch_follows = e2 i;
+      mask_delay = e5 i;
+      out_wait = e6 i;
+      late_wait = e11 i;
+      sprite_overflow_pending = ho i;
+      bg = record p.bg { next_access = e3 i; was_on = ew i };
+      spr = record p.spr { addr_held = e7 i; eval_copy_step = ec i; counting_reset_pending = cr i };
+      pixel = record p.pixel { fine_x = e9 i; mask = e10 i };
+    }
+  )
+
+pub access_zero_settled :
+  (p : Ppu) → access_ready p ≡ true → settled (record p { ppudata_read_pending = 0 }) ≡ true
+access_zero_settled p hr = grind only (hr)
+
+-- ---- Single visible dark dot with pending `$2007` access ----
+
+shift-one-pending :
+  (i : ℕ) (p : Ppu) (w : ℕ) (r : Bool) →
+  spr_shift_one (record p { ppudata_read_pending = w }) i r
+    ≡ record (spr_shift_one p i r) { ppudata_read_pending = w }
+shift-one-pending i p w r =
+  elim_bool (not (get_or p.spr.active i false))
+    (λ h. rw h refl)
+    (λ h. rw h (elim_bool r (λ hr. rw hr refl) (λ hr. rw hr refl)))
+
+shift-steps-pending :
+  (k i : ℕ) (p : Ppu) (w : ℕ) (r : Bool) →
+  spr_shift_steps k i (record p { ppudata_read_pending = w }) r
+    ≡ record (spr_shift_steps k i p r) { ppudata_read_pending = w }
+shift-steps-pending zero _ _ _ _ = refl
+shift-steps-pending (suc k) i p w r =
+  ap (λ u. spr_shift_steps k (i + 1) u r) (shift-one-pending i p w r)
+  ∙ shift-steps-pending k (i + 1) (spr_shift_one p i r) w r
+
+pixel-advance-pending :
+  (p : Ppu) (dot w : ℕ) →
+  pixel_advance (record p { ppudata_read_pending = w }) dot
+    ≡ record (pixel_advance p dot) { ppudata_read_pending = w }
+pixel-advance-pending p dot w =
+  elim_bool (leb 2 dot && leb dot 257) (λ h. rw h refl) (λ h. rw h refl)
+
+pixel-capture-pending :
+  (p : Ppu) (w : ℕ) →
+  pixel_capture (record p { ppudata_read_pending = w })
+    ≡ record (pixel_capture p) { ppudata_read_pending = w }
+pixel-capture-pending p w = shift-steps-pending 8 0 (pixel_held p) w p.rendering_active
+
+-- `pixel_step` does not read or write `ppudata_read_pending`.
+pixel-step-pending :
+  (p : Ppu) (y dot w : ℕ) (vid : Video) →
+  let r = pixel_step p y dot vid in
+  pixel_step (record p { ppudata_read_pending = w }) y dot vid
+    ≡ (record r.0 { ppudata_read_pending = w }, r.1)
+unfolding pixel_step_body
+pixel-step-pending p y dot w vid =
+  let pa = pixel-advance-pending p dot w in
+  let pc = ap pixel_capture pa ∙ pixel-capture-pending (pixel_advance p dot) w in
+  elim_bool (leb dot 256)
+    (λ h. rw h (λ i. (pixel_only (record p { ppudata_read_pending = w }) (pc i),
+      cond (leb 5 dot) (pixel_show p y (dot - 5) vid) vid)))
+    (λ h. rw h (λ i. (pixel_only (record p { ppudata_read_pending = w }) (pa i),
+      cond (leb 5 dot) (pixel_show p y (dot - 5) vid) vid)))
+
+shift-one-spr-calm :
+  (i : ℕ) (p : Ppu) (r : Bool) →
+  ((spr_shift_one p i r).spr.eval_copy_step ≡ p.spr.eval_copy_step)
+  × ((spr_shift_one p i r).spr.counting_reset_pending ≡ p.spr.counting_reset_pending)
+  × ((spr_shift_one p i r).spr.addr_held ≡ p.spr.addr_held)
+  × ((spr_shift_one p i r).pixel.fine_x ≡ p.pixel.fine_x)
+  × ((spr_shift_one p i r).pixel.mask ≡ p.pixel.mask)
+shift-one-spr-calm i p r =
+  elim_bool (not (get_or p.spr.active i false))
+    (λ h. rw h (refl, refl, refl, refl, refl))
+    (λ h. rw h (elim_bool r (λ hr. rw hr (refl, refl, refl, refl, refl)) (λ hr. rw hr (refl, refl, refl, refl, refl))))
+
+shift-steps-spr-calm :
+  (k i : ℕ) (p : Ppu) (r : Bool) →
+  ((spr_shift_steps k i p r).spr.eval_copy_step ≡ p.spr.eval_copy_step)
+  × ((spr_shift_steps k i p r).spr.counting_reset_pending ≡ p.spr.counting_reset_pending)
+  × ((spr_shift_steps k i p r).spr.addr_held ≡ p.spr.addr_held)
+  × ((spr_shift_steps k i p r).pixel.fine_x ≡ p.pixel.fine_x)
+  × ((spr_shift_steps k i p r).pixel.mask ≡ p.pixel.mask)
+shift-steps-spr-calm zero _ _ _ = (refl, refl, refl, refl, refl)
+shift-steps-spr-calm (suc k) i p r =
+  let s1 = shift-one-spr-calm i p r in
+  let rest = shift-steps-spr-calm k (i + 1) (spr_shift_one p i r) r in
+  (rest.0 ∙ s1.0, rest.1 ∙ s1.1, rest.2 ∙ s1.2, rest.3 ∙ s1.3, rest.4 ∙ s1.4)
+
+pixel-advance-spr-calm :
+  (p : Ppu) (dot : ℕ) →
+  ((pixel_advance p dot).spr.eval_copy_step ≡ p.spr.eval_copy_step)
+  × ((pixel_advance p dot).spr.counting_reset_pending ≡ p.spr.counting_reset_pending)
+  × ((pixel_advance p dot).spr.addr_held ≡ p.spr.addr_held)
+  × ((pixel_advance p dot).pixel.fine_x ≡ p.pixel.fine_x)
+  × ((pixel_advance p dot).pixel.mask ≡ p.pixel.mask)
+pixel-advance-spr-calm p dot =
+  elim_bool (leb 2 dot && leb dot 257)
+    (λ h. rw h (refl, refl, refl, refl, refl))
+    (λ h. rw h (refl, refl, refl, refl, refl))
+
+pixel-step-spr-calm :
+  (p : Ppu) (y dot : ℕ) (vid : Video) →
+  ((pixel_step p y dot vid).0.spr.eval_copy_step ≡ p.spr.eval_copy_step)
+  × ((pixel_step p y dot vid).0.spr.counting_reset_pending ≡ p.spr.counting_reset_pending)
+  × ((pixel_step p y dot vid).0.spr.addr_held ≡ p.spr.addr_held)
+  × ((pixel_step p y dot vid).0.pixel.fine_x ≡ p.pixel.fine_x)
+  × ((pixel_step p y dot vid).0.pixel.mask ≡ p.pixel.mask)
+unfolding pixel_step_body
+pixel-step-spr-calm p y dot vid =
+  let pa = pixel-advance-spr-calm p dot in
+  elim_bool (leb dot 256)
+    (λ h.
+      let sh = shift-steps-spr-calm 8 0 (pixel_held (pixel_advance p dot)) (pixel_advance p dot).rendering_active in
+      rw h (sh.0 ∙ pa.0, sh.1 ∙ pa.1, sh.2 ∙ pa.2, sh.3 ∙ pa.3, sh.4 ∙ pa.4))
+    (λ h. rw h pa)
+
+-- `ppu_tick_visible` with `rendering_active = false` does not read or write `ppudata_read_pending`.
+visible-off-pending :
+  (p : Ppu) (dot w : ℕ) (c : Cart) (vid : Video) →
+  let q = dark-calm p in
+  let q0 = record q { ppudata_read_pending = 0 } in
+  let r0 = ppu_tick_visible q0 dot c vid in
+  ppu_tick_visible (record q { ppudata_read_pending = w }) dot c vid
+    ≡ (record r0.0 { ppudata_read_pending = w }, r0.1, r0.2)
+unfolding ppu_visible_body ppu_visible_d0_body ppu_picture_body ppu_sprite_fetch_body ppu_prefetch_body
+visible-off-pending p dot w c vid =
+  let q = dark-calm p in
+  let q0 = record q { ppudata_read_pending = 0 } in
+  let qw = record q { ppudata_read_pending = w } in
+  elim_bool (eqb dot 0)
+    (λ h0. rw h0 refl)
+    (λ h0.
+      elim_bool (leb dot 256)
+        (λ h1.
+          let ps = pixel-step-pending q0 q0.scanline dot w vid in
+          let em = pixel_step q0 q0.scanline dot vid in
+          let hcr : (eqb dot 1 && em.0.spr.counting_reset_pending) ≡ false =
+            ap (λ b. eqb dot 1 && b) (pixel-step-spr-calm q0 q0.scanline dot vid).1 ∙ and_false (eqb dot 1) in
+          rw (h0, h1)
+            (ap (λ (z : Ppu × Video).
+                let p1 = cond (eqb dot 1 && z.0.spr.counting_reset_pending)
+                    (spr_apply_counting_reset z.0) z.0 in
+                (line_only qw (line_only qw p1), c, z.1)) ps
+             ∙ rw hcr refl))
+        (λ h1.
+          elim_bool (leb dot 320)
+            (λ h2.
+              elim_bool (leb dot 260)
+                (λ h3.
+                  let ps = pixel-step-pending q0 q0.scanline dot w vid in
+                  rw (h0, h1, h2, h3)
+                    (ap (λ (z : Ppu × Video). (line_only qw z.0, c, z.1)) ps))
+                (λ h3. rw (h0, h1, h2, h3) refl))
+            (λ h2. rw (h0, h1, h2) refl)))
+
+-- `ppu_reload_v` on a non-pre-render line with rendering off is the identity.
+reload-visible-off :
+  (p : Ppu) (dot : ℕ) (access : Bool) →
+  p.bg.was_on ≡ false → ppu_reload_v p dot false access ≡ p
+unfolding ppu_reload_body
+reload-visible-off p dot access hwas =
+  let h1 : (eqb dot 257 && p.bg.was_on) ≡ false = ap (λ b. eqb dot 257 && b) hwas ∙ and_false (eqb dot 257) in
+  rw h1 refl
+
+-- `ppu_tick_sprite_latch` on `dot < 339` with rendering off and `eval_copy_step = 0` is the identity.
+latch-dark-off :
+  (p : Ppu) (dot shown addr ptr : ℕ) →
+  p.rendering_active ≡ false → p.mask_delay ≡ 0 → p.spr.eval_copy_step ≡ 0 →
+  p.spr.counting_reset_pending ≡ false → eqb dot 339 ≡ false →
+  ppu_tick_sprite_latch p dot shown false addr ptr ≡ p
+unfolding ppu_sprite_latch_body spr_switch_body
+latch-dark-off p dot shown addr ptr hr hm he hc h339 =
+  let h1 : (p.rendering_active && eqb (bit_and dot 7) 2) ≡ false = rw hr refl in
+  let h2 : (eqb dot 340 && p.spr.counting_reset_pending) ≡ false =
+    ap (λ b. eqb dot 340 && b) hc ∙ and_false (eqb dot 340) in
+  let hsw : spr_switch_step p dot addr ptr ≡ p = rw (hm, hr, he) refl in
+  let h3 : (not p.rendering_active || eqb p.mask_delay 1) ≡ true = rw hr refl in
+  rw (h1, h339, h2, h3) (ap (spr_only p) hsw)
+
+-- `ppu_open_bus` with `mask_delay = 0` is the identity.
+open-bus-calm : (p : Ppu) (dot : ℕ) (c : Cart) → p.mask_delay ≡ 0 → ppu_open_bus p dot c ≡ (p, c)
+open-bus-calm p dot c hm = rw hm refl
+
+-- `reg_finish_access` commutes with setting `dot` and `pixel.own`.
+finish-comm-dot-own :
+  (p : Ppu) (d own : ℕ) (c : Cart) →
+  let f = reg_finish_access p c in
+  reg_finish_access (record p { dot = d; pixel = record p.pixel { own = own } }) c
+    ≡ (record f.0 { dot = d; pixel = record f.0.pixel { own = own } }, f.1)
+unfolding reg_finish_body
+finish-comm-dot-own p d own c =
+  elim_bool (eqb p.ppudata_read_pending 1)
+    (λ h1. rw h1 refl)
+    (λ h1.
+      elim_bool (eqb p.ppudata_read_pending 7)
+        (λ h7. rw (h1, h7) refl)
+        (λ h7. rw (h1, h7) refl))
+
+-- `dot_only q` is idempotent on `reg_finish_access x c` when `x = dot_only q x`.
+dot-only-finish :
+  (q x : Ppu) (c : Cart) → x ≡ dot_only q x →
+  dot_only q (reg_finish_access x c).0 ≡ (reg_finish_access x c).0
+unfolding reg_finish_body
+dot-only-finish q x c hx =
+  ap (λ u. dot_only q (reg_finish_access u c).0) hx
+  ∙ elim_bool (eqb x.ppudata_read_pending 1)
+      (λ h1. rw h1 refl)
+      (λ h1.
+        elim_bool (eqb x.ppudata_read_pending 7)
+          (λ h7. rw (h1, h7) refl)
+          (λ h7. rw (h1, h7) refl))
+  ∙ sym (ap (λ u. (reg_finish_access u c).0) hx)
+
+-- `ppu_tick_visible` with `rendering_active = false` preserves the calm fields.
+visible-off-fields :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) →
+  let q = dark-calm p in
+  let r = ppu_tick_visible q dot c vid in
+  (r.0.rendering_active ≡ false)
+  × (r.0.bg.was_on ≡ false)
+  × (r.0.mask_delay ≡ 0)
+  × (r.0.spr.eval_copy_step ≡ 0)
+  × (r.0.spr.counting_reset_pending ≡ false)
+  × (r.0 ≡ dot_only q r.0)
+  × (r.0.spr.addr_held ≡ 0)
+  × (r.0.pixel.fine_x ≡ p.fine_x)
+  × (r.0.pixel.mask ≡ p.mask)
+  × (r.0.v_copy_delay ≡ 0)
+unfolding ppu_visible_body ppu_visible_d0_body ppu_picture_body ppu_sprite_fetch_body ppu_prefetch_body
+visible-off-fields p dot c vid =
+  let q = dark-calm p in
+  let ps = pixel-step-spr-calm q q.scanline dot vid in
+  elim_bool (eqb dot 0)
+    (λ h0. rw h0 (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl))
+    (λ h0.
+      elim_bool (leb dot 256)
+        (λ h1.
+          let hcr : (eqb dot 1 && (pixel_step q q.scanline dot vid).0.spr.counting_reset_pending) ≡ false =
+            ap (λ b. eqb dot 1 && b) ps.1 ∙ and_false (eqb dot 1) in
+          rw (h0, h1, hcr) (refl, refl, refl, ps.0, ps.1, refl, ps.2, ps.3, ps.4, refl))
+        (λ h1.
+          elim_bool (leb dot 320)
+            (λ h2.
+              elim_bool (leb dot 260)
+                (λ h3. rw (h0, h1, h2, h3) (refl, refl, refl, ps.0, ps.1, refl, ps.2, ps.3, ps.4, refl))
+                (λ h3. rw (h0, h1, h2, h3) (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)))
+            (λ h2. rw (h0, h1, h2) (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl))))
+
+-- On a visible line (`ltb line t.visible_lines = true`), `ppu_tick_line` takes the visible branch.
+line-vis-step :
+  (q : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video)
+  → (late : Bool) → ltb line t.visible_lines ≡ true
+  → (ltb 0 q.ppudata_read_pending && not (ppu_is_rendering q)) ≡ late
+  → let vis = ppu_tick_visible q dot c vid in
+    let rel = ppu_reload_v vis.0 dot false (access_lands q) in
+    let lat = ppu_tick_sprite_latch rel dot q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0)) q.oam_addr q.spr.oam2_addr in
+    let f = ppu_finish late lat vis.1 in
+    let o = ppu_open_bus f.0 dot f.1 in
+    ppu_tick_line q line dot t c vid ≡ (dot_only q o.0, o.1, vis.2)
+unfolding ppu_line_body
+line-vis-step q line dot t c vid late hvis hlate =
+  let vis = ppu_tick_visible q dot c vid in
+  let lat = ppu_tick_sprite_latch (ppu_reload_v vis.0 dot false (access_lands q)) dot
+    q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0)) q.oam_addr q.spr.oam2_addr in
+  let pre = ppu_tick_pre_render q dot c in
+  let blank = ppu_tick_blank q line dot t c in
+  λ i.
+    let r : Ppu × Cart × Video = cond (hvis i)
+      (let f = ppu_finish (hlate i) lat vis.1 in
+       let o = ppu_open_bus f.0 dot f.1 in (o.0, o.1, vis.2))
+      (cond (eqb line t.pre_render_line)
+        (let f = ppu_finish (hlate i) (ppu_tick_sprite_latch (ppu_reload_v pre.0 dot true (access_lands q)) dot
+          q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0)) q.oam_addr q.spr.oam2_addr) pre.1 in
+         let o = ppu_open_bus f.0 dot f.1 in (o.0, o.1, vid))
+        (let f = ppu_finish (hlate i) blank.0 blank.1 in (f.0, f.1, vid))) in
+    (dot_only q r.0, r.1, r.2)
+
+dark-line-zero :
+  (p : Ppu) (c : Cart) (vid : Video) → p.scanline < 240 → p.dot < 339 →
+  let q0 = record (dark-calm p) { ppudata_read_pending = 0 } in
+  let t = region_timing p.region in
+  let vis0 = ppu_tick_visible q0 p.dot c vid in
+  ppu_tick_line q0 p.scanline p.dot t c vid ≡ (dot_only q0 vis0.0, vis0.1, vis0.2)
+dark-line-zero p c vid hline hdot =
+  let q0 = record (dark-calm p) { ppudata_read_pending = 0 } in
+  let t = region_timing p.region in
+  let hvis : ltb p.scanline t.visible_lines ≡ true =
+    ap (ltb p.scanline) (visible_is p.region) ∙ ltb_yes p.scanline 240 hline in
+  let h339 : eqb p.dot 339 ≡ false = eqb_no p.dot 339 (λ e. omega (e, hdot)) in
+  let vis0 = ppu_tick_visible q0 p.dot c vid in
+  let vf0 = visible-off-fields (record p { ppudata_read_pending = 0 }) p.dot c vid in
+  let rel0 : ppu_reload_v vis0.0 p.dot false (access_lands q0) ≡ vis0.0 =
+    reload-visible-off vis0.0 p.dot (access_lands q0) vf0.1 in
+  let lat0 : ppu_tick_sprite_latch vis0.0 p.dot q0.spr.oam_read_latch false q0.oam_addr q0.spr.oam2_addr ≡ vis0.0 =
+    latch-dark-off vis0.0 p.dot q0.spr.oam_read_latch q0.oam_addr q0.spr.oam2_addr vf0.0 vf0.2 vf0.3 vf0.4 h339 in
+  let lat0' : ppu_tick_sprite_latch (ppu_reload_v vis0.0 p.dot false (access_lands q0)) p.dot
+      q0.spr.oam_read_latch (not (eqb q0.spr.eval_copy_step 0)) q0.oam_addr q0.spr.oam2_addr ≡ vis0.0 =
+    ap (λ u. ppu_tick_sprite_latch u p.dot q0.spr.oam_read_latch false q0.oam_addr q0.spr.oam2_addr) rel0 ∙ lat0 in
+  let bus0 : ppu_open_bus vis0.0 p.dot vis0.1 ≡ (vis0.0, vis0.1) = open-bus-calm vis0.0 p.dot vis0.1 vf0.2 in
+  line-vis-step q0 p.scanline p.dot t c vid false hvis refl
+  ∙ ap (λ u. let o = ppu_open_bus u p.dot vis0.1 in (dot_only q0 o.0, o.1, vis0.2)) lat0'
+  ∙ ap (λ (o : Ppu × Cart). (dot_only q0 o.0, o.1, vis0.2)) bus0
+
+-- `ppu_tick_line` on a visible dark line with `ppudata_read_pending > 0` runs the zero-pending line
+-- body and then `reg_finish_access`.
+dark-line-with-access :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  0 < p.ppudata_read_pending → p.scanline < 240 → p.dot < 339 →
+  let q = dark-calm p in
+  let q0 = record q { ppudata_read_pending = 0 } in
+  let t = region_timing p.region in
+  let l0 = ppu_tick_line q0 p.scanline p.dot t c vid in
+  let f = reg_finish_access (record l0.0 { ppudata_read_pending = p.ppudata_read_pending }) l0.1 in
+  ppu_tick_line q p.scanline p.dot t c vid ≡ (f.0, f.1, l0.2)
+dark-line-with-access p c vid hw hline hdot =
+  let q = dark-calm p in
+  let q0 = record q { ppudata_read_pending = 0 } in
+  let t = region_timing p.region in
+  let hvis : ltb p.scanline t.visible_lines ≡ true =
+    ap (ltb p.scanline) (visible_is p.region) ∙ ltb_yes p.scanline 240 hline in
+  let h339 : eqb p.dot 339 ≡ false = eqb_no p.dot 339 (λ e. omega (e, hdot)) in
+  let hpos : ltb 0 p.ppudata_read_pending ≡ true = ltb_yes 0 p.ppudata_read_pending hw in
+  let hrend : ppu_is_rendering q ≡ false =
+    and_false (ltb p.scanline t.visible_lines || eqb p.scanline t.pre_render_line || (eqb p.scanline t.post_render_line && eqb p.dot 0)) in
+  let hlate : (ltb 0 q.ppudata_read_pending && not (ppu_is_rendering q)) ≡ true =
+    λ i. hpos i && not (hrend i) in
+  let vis0 = ppu_tick_visible q0 p.dot c vid in
+  let vf0 = visible-off-fields (record p { ppudata_read_pending = 0 }) p.dot c vid in
+  let hl0 = dark-line-zero p c vid hline hdot in
+  let vw = visible-off-pending p p.dot p.ppudata_read_pending c vid in
+  let visw = ppu_tick_visible q p.dot c vid in
+  let vfw = visible-off-fields p p.dot c vid in
+  let relw : ppu_reload_v visw.0 p.dot false (access_lands q) ≡ visw.0 =
+    reload-visible-off visw.0 p.dot (access_lands q) vfw.1 in
+  let latw : ppu_tick_sprite_latch visw.0 p.dot q.spr.oam_read_latch false q.oam_addr q.spr.oam2_addr ≡ visw.0 =
+    latch-dark-off visw.0 p.dot q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr vfw.0 vfw.2 vfw.3 vfw.4 h339 in
+  let latw' : ppu_tick_sprite_latch (ppu_reload_v visw.0 p.dot false (access_lands q)) p.dot
+      q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0)) q.oam_addr q.spr.oam2_addr ≡ visw.0 =
+    ap (λ u. ppu_tick_sprite_latch u p.dot q.spr.oam_read_latch false q.oam_addr q.spr.oam2_addr) relw ∙ latw in
+  let fw = reg_finish_access visw.0 visw.1 in
+  let busw : ppu_open_bus fw.0 p.dot fw.1 ≡ (fw.0, fw.1) = open-bus-calm fw.0 p.dot fw.1 vfw.2 in
+  let hlw : ppu_tick_line q p.scanline p.dot t c vid ≡ (dot_only q fw.0, fw.1, visw.2) =
+    line-vis-step q p.scanline p.dot t c vid true hvis hlate
+    ∙ ap (λ u. let f = reg_finish_access u visw.1 in let o = ppu_open_bus f.0 p.dot f.1 in (dot_only q o.0, o.1, visw.2)) latw'
+    ∙ ap (λ (o : Ppu × Cart). (dot_only q o.0, o.1, visw.2)) busw in
+  let dot_same : dot_only q fw.0 ≡ fw.0 = dot-only-finish q visw.0 visw.1 vfw.5 in
+  let vis0_dot : dot_only q0 vis0.0 ≡ vis0.0 = sym vf0.5 in
+  let f_eq : (fw.0, fw.1, visw.2)
+      ≡ (let l0 = ppu_tick_line q0 p.scanline p.dot t c vid in
+         let f = reg_finish_access (record l0.0 { ppudata_read_pending = p.ppudata_read_pending }) l0.1 in
+         (f.0, f.1, l0.2)) =
+    ap (λ (x : Ppu × Cart × Video).
+        let f = reg_finish_access x.0 x.1 in (f.0, f.1, x.2)) vw
+    ∙ ap (λ (u : Ppu).
+        let f = reg_finish_access (record u { ppudata_read_pending = p.ppudata_read_pending }) vis0.1 in
+        (f.0, f.1, vis0.2)) (sym vis0_dot)
+    ∙ ap (λ (z : Ppu × Cart × Video).
+        let f = reg_finish_access (record z.0 { ppudata_read_pending = p.ppudata_read_pending }) z.1 in
+        (f.0, f.1, z.2)) (sym hl0) in
+  hlw ∙ (λ i. (dot_same i, fw.1, visw.2)) ∙ f_eq
+
+end-dot-calm :
+  (u : Ppu) (addr : ℕ) (c : Cart) →
+  u.v_copy_delay ≡ 0 → u.latch_follows ≡ 0 → u.out_wait ≡ 0 → u.late_wait ≡ 0 →
+  u.rendering_active ≡ false → u.spr.addr_held ≡ 0 → u.bg.was_on ≡ false →
+  u.pixel.fine_x ≡ u.fine_x → u.pixel.mask ≡ u.mask →
+  ppu_end_dot u addr c ≡ (u, c)
+end-dot-calm u addr c hv hl ho hlw hr ha hw hfx hm =
+  let e : u ≡ record u {
+      v_copy_delay = 0; latch_follows = 0; out_wait = 0; late_wait = 0; rendering_active = false;
+      spr = record u.spr { addr_held = 0 };
+      bg = record u.bg { was_on = false };
+      pixel = record u.pixel { fine_x = u.fine_x; mask = u.mask };
+    } = λ i. record u {
+      v_copy_delay = hv i; latch_follows = hl i; out_wait = ho i; late_wait = hlw i;
+      rendering_active = hr i;
+      spr = record u.spr { addr_held = ha i };
+      bg = record u.bg { was_on = hw i };
+      pixel = record u.pixel { fine_x = hfx i; mask = hm i };
+    } in
+  ap (λ x. ppu_end_dot x addr c) e ∙ (λ i. (sym e i, c))
+
+-- Master single-dot theorem: on a visible dark line (`dot < 339`), `ppu_dot` with pending `$2007`
+-- access equals `ppu_dot` with `ppudata_read_pending = 0` followed by `reg_finish_access`.
+pub dark_access_dot :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  access_ready p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true →
+  p.scanline < 240 → p.dot < 339 →
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let r0 = ppu_dot p0 c vid in
+  let f = reg_finish_access (record r0.0 { ppudata_read_pending = p.ppudata_read_pending }) r0.1 in
+  ppu_dot p c vid ≡ (f.0, f.1, r0.2)
+unfolding ppu_dot
+dark_access_dot p c vid hr ho hu hline hdot =
+  let dc = dark-ready-is-calm p hr ho hu in
+  let hw : 0 < p.ppudata_read_pending = dc.0 in
+  let hc : p ≡ dark-calm p = dc.1 in
+  let q = dark-calm p in
+  let q0 = record q { ppudata_read_pending = 0 } in
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let hc0 : p0 ≡ q0 = ap (λ x. record x { ppudata_read_pending = 0 }) hc in
+  let t = region_timing p.region in
+  let own = pixel_own_address p in
+  let vf0 = visible-off-fields (record p { ppudata_read_pending = 0 }) p.dot c vid in
+  let vis0 = ppu_tick_visible q0 p.dot c vid in
+  let hl0 = dark-line-zero p c vid hline hdot in
+  let l0_base : Ppu = dot_only q0 vis0.0 in
+  let f_base = reg_finish_access (record l0_base { ppudata_read_pending = p.ppudata_read_pending }) vis0.1 in
+  let hskip0 : skip_last_dot t (owned own l0_base) ≡ false =
+    and_false (t.odd_frame_skip && l0_base.odd_frame && eqb l0_base.scanline t.pre_render_line && eqb l0_base.dot (t.dots_per_line - 2)) in
+  let hskipf : skip_last_dot t (owned own f_base.0) ≡ false =
+    and_false (t.odd_frame_skip && f_base.0.odd_frame && eqb f_base.0.scanline t.pre_render_line && eqb f_base.0.dot (t.dots_per_line - 2)) in
+  let adv0 = advance_in_line p.region (owned own l0_base) vis0.2 hskip0 (omega (hdot)) in
+  let advf = advance_in_line p.region (owned own f_base.0) vis0.2 hskipf (omega (hdot)) in
+  let hwas_f : f_base.0.bg.was_on ≡ false =
+    finish-keeps-was-on (record l0_base { ppudata_read_pending = p.ppudata_read_pending }) vis0.1 ∙ vf0.1 in
+  let hend_f : ppu_end_dot f_base.0 q.oam_addr f_base.1 ≡ (f_base.0, f_base.1) =
+    end-dot-calm f_base.0 q.oam_addr f_base.1 vf0.9 refl refl refl refl vf0.6 hwas_f vf0.7 vf0.8 in
+  let hend_0 : ppu_end_dot l0_base q.oam_addr vis0.1 ≡ (l0_base, vis0.1) =
+    end-dot-calm l0_base q.oam_addr vis0.1 vf0.9 refl refl refl refl vf0.6 vf0.1 vf0.7 vf0.8 in
+  let end_f : end_from p.region q.oam_addr own (f_base.0, f_base.1, vis0.2)
+      ≡ (record (owned own f_base.0) { dot = p.dot + 1 }, f_base.1, vis0.2) =
+    (λ i.
+      let e = hend_f i in
+      let m = ppu_tick_mask (owned own e.0) e.1 in
+      (advance_dot_ppu m.0 t, m.1, advance_dot_video m.0 t vis0.2))
+    ∙ (λ i. (advf.0 i, f_base.1, advf.1 i)) in
+  let end_0 : end_from p.region q.oam_addr own (l0_base, vis0.1, vis0.2)
+      ≡ (record (owned own l0_base) { dot = p.dot + 1 }, vis0.1, vis0.2) =
+    (λ i.
+      let e = hend_0 i in
+      let m = ppu_tick_mask (owned own e.0) e.1 in
+      (advance_dot_ppu m.0 t, m.1, advance_dot_video m.0 t vis0.2))
+    ∙ (λ i. (adv0.0 i, vis0.1, adv0.1 i)) in
+  let r0_is : ppu_dot p0 c vid ≡ (record (owned own l0_base) { dot = p.dot + 1 }, vis0.1, vis0.2) =
+    ap (λ x. ppu_dot x c vid) hc0
+    ∙ ap (end_from p.region q.oam_addr own) hl0
+    ∙ end_0 in
+  let comm : reg_finish_access (record (record (owned own l0_base) { dot = p.dot + 1 }) { ppudata_read_pending = p.ppudata_read_pending }) vis0.1
+      ≡ (record (owned own f_base.0) { dot = p.dot + 1 }, f_base.1) =
+    finish-comm-dot-own (record l0_base { ppudata_read_pending = p.ppudata_read_pending }) (p.dot + 1) own vis0.1 in
+  ap (λ x. ppu_dot x c vid) hc
+  ∙ ap (end_from p.region q.oam_addr own)
+      (dark-line-with-access p c vid hw hline hdot
+       ∙ ap (λ (z : Ppu × Cart × Video).
+           let f = reg_finish_access (record z.0 { ppudata_read_pending = p.ppudata_read_pending }) z.1 in
+           (f.0, f.1, z.2)) hl0)
+  ∙ end_f
+  ∙ (λ i. ((sym comm i).0, (sym comm i).1, vis0.2))
+  ∙ ap (λ (z : Ppu × Cart × Video).
+      let f = reg_finish_access (record z.0 { ppudata_read_pending = p.ppudata_read_pending }) z.1 in
+      (f.0, f.1, z.2)) (sym r0_is)
+
+-- ---- Finishing dot on a visible dark line (`dots::finish`) ----
+
+take-dots-le : (stop : Bool) (room left : ℕ) → take_dots stop room left ≤ left
+take-dots-le true _ _ = omega
+take-dots-le false room left =
+  elim_bool (ltb room left)
+    (λ e. omega (cond_on (ltb room left) room left e, (ltb-eq-true_iff room left).0 e))
+    (λ e. omega (cond_off (ltb room left) room left e))
+
+pub dark_finish_is_tick :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  access_ready p ≡ true → p.sprite_overflow_pending ≡ false → p.rendering_active ≡ false →
+  p.scanline < 240 →
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let kind = dark_kind p.scanline p.dot in
+  0 < dark_count p0 1 →
+  let d1 = dark_to kind 1 p0 in
+  let p1 = decay_dots 1 (record d1 { ppudata_read_pending = p.ppudata_read_pending }) in
+  let f = reg_finish_access p1 c in
+  (f.0, f.1, dark_video kind 1 p0 vid) ≡ iter_tick 1 p c vid
+dark_finish_is_tick p c vid hr ho hoff hline hpos =
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let kind = dark_kind p.scanline p.dot in
+  let runs = dark_count_runs p0 1 hoff (inl hline) hpos in
+  let hu : unlit p ≡ true = runs.0 in
+  let hcnt : dark_count p0 1 ≡ 1 =
+    omega (hpos, take-dots-le (dark_stops p0 1) (dark_end p0.scanline p0.dot - p0.dot) 1) in
+  let hdot : p.dot < 339 =
+    let dr : DarkRun kind p.region p.scanline p.dot 1 =
+      subst (DarkRun kind p.region p.scanline p.dot) hcnt runs.1 in
+    elim kind as (λ k. DarkRun k p.region p.scanline p.dot 1 → p.dot < 339) [
+      Picture ↦ λ h. omega (h.2)
+      | Edge ↦ λ h. omega (h.2)
+      | Rest ↦ λ h. omega (h.1)
+      | Before ↦ λ h. omega (h.1)
+    ] dr in
+  let s = fade p.latch_decay_dots (latch_of p) in
+  let p_dec = with_latch p s in
+  let p0_dec = with_latch p0 s in
+  let dec1 : (u : Ppu) → decay_dots 1 u ≡ with_latch u (fade u.latch_decay_dots (latch_of u)) = λ u.
+    decay_dots_suc 0 u ∙ decay_dots_zero (reg_tick_decay u) ∙ decay_is_fade u in
+  let htick0 : ppu_dot p0_dec c vid ≡ (decay_dots 1 (dark_to kind 1 p0), c, dark_video kind 1 p0 vid) =
+    sym (ap (λ x. ppu_dot x c vid) (decay_is_fade p0))
+    ∙ sym (tick_is_dot p0 c vid)
+    ∙ sym (iter_tick_one p0 c vid)
+    ∙ dark_dots 1 kind p0 c vid (access_zero_settled p hr) ho runs.0
+        (subst (DarkRun kind p.region p.scanline p.dot) hcnt runs.1) runs.2 in
+  let d1 = dark_to kind 1 p0 in
+  let latch_comm : record (decay_dots 1 d1) { ppudata_read_pending = p.ppudata_read_pending }
+      ≡ decay_dots 1 (record d1 { ppudata_read_pending = p.ppudata_read_pending }) =
+    ap (λ x. record x { ppudata_read_pending = p.ppudata_read_pending }) (dec1 d1)
+    ∙ sym (dec1 (record d1 { ppudata_read_pending = p.ppudata_read_pending })) in
+  let step : ppu_dot p_dec c vid
+      ≡ (let f = reg_finish_access (decay_dots 1 (record d1 { ppudata_read_pending = p.ppudata_read_pending })) c in
+         (f.0, f.1, dark_video kind 1 p0 vid)) =
+    dark_access_dot p_dec c vid hr ho hu hline hdot
+    ∙ ap (λ (z : Ppu × Cart × Video).
+        let f = reg_finish_access (record z.0 { ppudata_read_pending = p.ppudata_read_pending }) z.1 in
+        (f.0, f.1, z.2)) htick0
+    ∙ ap (λ x. let f = reg_finish_access x c in (f.0, f.1, dark_video kind 1 p0 vid)) latch_comm in
+  sym step
+  ∙ sym (ap (λ x. ppu_dot x c vid) (decay_is_fade p))
+  ∙ sym (tick_is_dot p c vid)
+  ∙ sym (iter_tick_one p c vid)
+
+-- ---- Non-finishing wait dots on a visible dark line (`dots::dark_wait`) ----
+
+abbrev pub dark_wait_to : DarkKind → ℕ → Ppu → Ppu
+dark_wait_to kind n ppu =
+  let w = ppu.ppudata_read_pending in
+  let wl = wait_dots w in
+  let bus = bit_and ppu.v 16383 in
+  let d = dark_to kind n (record ppu { ppudata_read_pending = 0 }) in
+  record d {
+    addr_latch = cond (leb 2 wl && ltb wl (n + 2)) (bit_and bus 255) d.addr_latch;
+    ppudata_read_pending = w - n;
+    bg = record d.bg {
+      addr_high = cond (eqb n 0) d.bg.addr_high ((bus / 256) % 256);
+    };
+  }
+
+dark-fewer :
+  (kind : DarkKind) (r : Region) (line dot m n : ℕ) → m ≤ n → DarkRun kind r line dot n
+  → DarkRun kind r line dot m
+dark-fewer Picture _ _ _ _ _ few h = (h.0, h.1, omega (h.2, few))
+dark-fewer Edge _ _ _ _ _ few h = (h.0, h.1, omega (h.2, few))
+dark-fewer Rest _ _ _ _ _ few h =
+  (h.0, omega (h.1, few), elim h.2 [ inl a ↦ inl (omega (a, few)) | inr b ↦ inr b ])
+dark-fewer Before _ _ _ _ _ few h =
+  (h.0, omega (h.1, few), elim h.2 [ inl a ↦ inl (omega (a, few)) | inr b ↦ inr b ])
+
+dark-step-next :
+  (kind : DarkKind) (r : Region) (line dot n : ℕ) →
+  DarkRun kind r line dot (suc n) → DarkRun kind r line (dot + 1) n
+dark-step-next Picture _ _ _ _ h = (h.0, omega (h.1), omega (h.2))
+dark-step-next Edge _ _ _ _ h = (h.0, omega (h.1), omega (h.2))
+dark-step-next Rest _ _ _ _ h =
+  (h.0, omega (h.1), elim h.2 [ inl a ↦ inl (omega (a)) | inr b ↦ inr (omega (b)) ])
+dark-step-next Before _ _ _ _ h =
+  (h.0, omega (h.1), elim h.2 [ inl a ↦ inl (omega (a)) | inr b ↦ inr (omega (b)) ])
+
+dark-run-dot :
+  (kind : DarkKind) (r : Region) (line dot n : ℕ) →
+  DarkRun kind r line dot (suc n) → dot < 339
+dark-run-dot Picture _ _ _ _ h = omega (h.2)
+dark-run-dot Edge _ _ _ _ h = omega (h.2)
+dark-run-dot Rest _ _ _ _ h = omega (h.1)
+dark-run-dot Before _ _ _ _ h = omega (h.1)
+
+run-slots-suc : (m : ℕ) (s : Slots) → run_slots true (suc m) s ≡ count_slots 8 0 (suc m) s
+run-slots-suc m s =
+  let hne : eqb (suc m) 0 ≡ false = eqb_no (suc m) 0 (λ e. omega (e)) in
+  rw hne refl
+
+dark-to-add :
+  (kind : DarkKind) (n : ℕ) (p : Ppu) → dark_to kind n (dark_to kind 1 p) ≡ dark_to kind (suc n) p
+dark-to-add kind n p =
+  let e : p.dot + 1 + n ≡ p.dot + suc n = omega in
+  let own = own_twice n p.pixel.own (pixel_own_address p) in
+  let hs : run_slots (counts kind) n (run_slots (counts kind) 1 (slots_of p))
+      ≡ run_slots (counts kind) (suc n) (slots_of p) =
+    elim kind as (λ k.
+      run_slots (counts k) n (run_slots (counts k) 1 (slots_of p))
+      ≡ run_slots (counts k) (suc n) (slots_of p)) [
+      Picture ↦ elim n as (λ m.
+        run_slots true m (run_slots true 1 (slots_of p)) ≡ run_slots true (suc m) (slots_of p)) [
+        zero ↦ refl
+        | suc k ↦
+          let e1 : 1 + suc k ≡ suc (suc k) = omega in
+          ap (run_slots true (suc k)) (run-slots-suc 0 (slots_of p))
+          ∙ run-slots-suc k (count_slots 8 0 1 (slots_of p))
+          ∙ slots_twice 8 0 1 (suc k) (slots_of p)
+          ∙ ap (λ j. count_slots 8 0 j (slots_of p)) e1
+          ∙ sym (run-slots-suc (suc k) (slots_of p))
+      ]
+      | Edge ↦ refl
+      | Rest ↦ refl
+      | Before ↦ refl
+    ] in
+  λ i. record (with_slots p (hs i)) { dot = e i; pixel = record p.pixel { own = own i } }
+
+dark-video-add :
+  (kind : DarkKind) (n : ℕ) (p : Ppu) (vid : Video) →
+  dark_video kind n (dark_to kind 1 p) (dark_video kind 1 p vid) ≡ dark_video kind (suc n) p vid
+dark-video-add Picture _ _ _ = refl
+dark-video-add Edge _ _ _ = refl
+dark-video-add Rest _ _ _ = refl
+dark-video-add Before _ _ _ = refl
+
+dark-still-next :
+  (kind : DarkKind) (p : Ppu) → still p ≡ true → still (dark_to kind 1 p) ≡ true
+dark-still-next kind p h =
+  let hown : p.pixel.own ≡ pixel_own_address p = grind only (h) in
+  (λ i. still (owned (sym hown i) p)) ∙ h
+
+dark-wait-compose :
+  (kind : DarkKind) (n : ℕ) (p : Ppu) →
+  0 < p.ppudata_read_pending → suc n ≤ wait_dots p.ppudata_read_pending →
+  dark_wait_to kind n (dark_wait_to kind 1 p) ≡ dark_wait_to kind (suc n) p
+dark-wait-compose kind n p hw hle =
+  let w = p.ppudata_read_pending in
+  let wl = wait_dots w in
+  let bus = bit_and p.v 16383 in
+  let low = bit_and bus 255 in
+  let hi = (bus / 256) % 256 in
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let d1 = dark_to kind 1 p0 in
+  let props = wait-dots-props w (suc n) hw omega hle in
+  let ewl' : wait_dots (w - 1) ≡ wl - 1 = props.3 in
+  let latch1 = cond (leb 2 wl && ltb wl (1 + 2)) low p.addr_latch in
+  let e4 : cond (leb 2 (wait_dots (w - 1)) && ltb (wait_dots (w - 1)) (n + 2)) low latch1
+      ≡ cond (leb 2 wl && ltb wl (suc n + 2)) low p.addr_latch =
+    grind (ewl', hle) in
+  let e5 : (w - 1) - n ≡ w - suc n = omega in
+  let hne : eqb (suc n) 0 ≡ false = eqb_no (suc n) 0 (λ e. omega (e)) in
+  let e6 : cond (eqb n 0) hi hi ≡ cond (eqb (suc n) 0) p.bg.addr_high hi =
+    elim_bool (eqb n 0) (λ h. rw (h, hne) refl) (λ h. rw (h, hne) refl) in
+  let dt : dark_to kind n d1 ≡ dark_to kind (suc n) p0 = dark-to-add kind n p0 in
+  λ i. record (dt i) {
+    addr_latch = e4 i;
+    ppudata_read_pending = e5 i;
+    bg = record p.bg { addr_high = e6 i };
+  }
+
+dark-wait-none : (kind : DarkKind) (p : Ppu) → dark_wait_to kind 0 p ≡ p
+dark-wait-none kind p =
+  let wl = wait_dots p.ppudata_read_pending in
+  let no_ale : (leb 2 wl && ltb wl (0 + 2)) ≡ false = grind in
+  let e4 : cond (leb 2 wl && ltb wl (0 + 2)) (bit_and (bit_and p.v 16383) 255) p.addr_latch ≡ p.addr_latch =
+    cond_off (leb 2 wl && ltb wl (0 + 2)) (bit_and (bit_and p.v 16383) 255) p.addr_latch no_ale in
+  let e5 : p.ppudata_read_pending - 0 ≡ p.ppudata_read_pending = omega in
+  let dn = dark_none kind (record p { ppudata_read_pending = 0 }) in
+  λ i. record (dn i) {
+    addr_latch = e4 i;
+    ppudata_read_pending = e5 i;
+  }
+
+pub dark_wait_dots :
+  (n : ℕ) (kind : DarkKind) (p : Ppu) (c : Cart) (vid : Video) →
+  access_ready p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true →
+  p.scanline < 240 →
+  n ≤ wait_dots p.ppudata_read_pending →
+  DarkRun kind p.region p.scanline p.dot n →
+  (shows kind ≡ true → still p ≡ true) →
+  iter_tick n p c vid ≡ (decay_dots n (dark_wait_to kind n p), c, dark_video kind n p vid)
+dark_wait_dots zero kind p c vid _ _ _ _ _ _ _ =
+  let e : p ≡ decay_dots 0 (dark_wait_to kind 0 p) =
+    sym (decay_dots_zero (dark_wait_to kind 0 p) ∙ dark-wait-none kind p) in
+  let ev : vid ≡ dark_video kind 0 p vid =
+    elim kind as (λ k. vid ≡ dark_video k 0 p vid) [
+      Picture ↦ refl | Edge ↦ refl | Rest ↦ refl | Before ↦ refl
+    ] in
+  iter_tick_zero p c vid ∙ (λ i. (e i, c, ev i))
+dark_wait_dots (suc n) kind p c vid hr ho hu hline hle hrun hstill =
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let s = fade p.latch_decay_dots (latch_of p) in
+  let p_dec = with_latch p s in
+  let p0_dec = with_latch p0 s in
+  let hdot = dark-run-dot kind p.region p.scanline p.dot n hrun in
+  let hw : 0 < p.ppudata_read_pending = (dark-ready-is-calm p hr ho hu).0 in
+  let props = wait-dots-props p.ppudata_read_pending (suc n) hw omega hle in
+  let d1 = dark_to kind 1 p0 in
+  let vid1 = dark_video kind 1 p0 vid in
+  let dec1 : decay_dots 1 d1 ≡ with_latch d1 s =
+    decay_dots_suc 0 d1 ∙ decay_dots_zero (reg_tick_decay d1) ∙ decay_is_fade d1 in
+  let htick0 : ppu_dot p0_dec c vid ≡ (with_latch d1 s, c, vid1) =
+    sym (ap (λ x. ppu_dot x c vid) (decay_is_fade p0))
+    ∙ sym (tick_is_dot p0 c vid)
+    ∙ sym (iter_tick_one p0 c vid)
+    ∙ dark_dots 1 kind p0 c vid (access_zero_settled p hr) ho hu
+        (dark-fewer kind p.region p.scanline p.dot 1 (suc n) omega hrun) hstill
+    ∙ (λ i. (dec1 i, c, vid1)) in
+  let w = p.ppudata_read_pending in
+  let wl = wait_dots w in
+  let bus = bit_and p.v 16383 in
+  let ale1 : eqb wl 2 ≡ (leb 2 wl && ltb wl (1 + 2)) = grind in
+  let hnext0 : (with_latch d1 s).bg.next_access ≡ 0 = grind only (hr) in
+  let fstep = finish-wait-step (record (with_latch d1 s) { ppudata_read_pending = w }) c (suc n)
+      hnext0 hw omega hle in
+  let p1 : Ppu = with_latch (dark_wait_to kind 1 p) s in
+  let f_eq : (let f = reg_finish_access (record (with_latch d1 s) { ppudata_read_pending = w }) c in (f.0, f.1, vid1))
+      ≡ (p1, c, vid1) =
+    (λ i. ((fstep i).0, (fstep i).1, vid1))
+    ∙ (λ i. (record p1 {
+         addr_latch = cond (ale1 i) (bit_and bus 255) p.addr_latch;
+         bg = record p.bg { addr_high = (bus / 256) % 256; next_access = sym hnext0 i };
+       }, c, vid1)) in
+  let first : ppu_tick p c vid ≡ (p1, c, vid1) =
+    tick_is_dot p c vid
+    ∙ ap (λ x. ppu_dot x c vid) (decay_is_fade p)
+    ∙ dark_access_dot p_dec c vid hr ho hu hline hdot
+    ∙ ap (λ (z : Ppu × Cart × Video).
+        let f = reg_finish_access (record z.0 { ppudata_read_pending = w }) z.1 in (f.0, f.1, z.2)) htick0
+    ∙ f_eq in
+  let hpos1 : ltb 0 (w - 1) ≡ true = ltb_yes 0 (w - 1) props.2 in
+  let hr1 : access_ready p1 ≡ true = grind only (hr, hpos1) in
+  let hle1 : n ≤ wait_dots p1.ppudata_read_pending = omega (hle, props.3) in
+  let hstill1 : shows kind ≡ true → still p1 ≡ true = λ hs. dark-still-next kind p (hstill hs) in
+  let rest = dark_wait_dots n kind p1 c vid1 hr1 ho hu hline hle1
+      (dark-step-next kind p.region p.scanline p.dot n hrun) hstill1 in
+  let whole = dark_wait_to kind (suc n) p in
+  let back : dark_wait_to kind n p1 ≡ reg_tick_decay whole =
+    ap (λ q. with_latch q s) (dark-wait-compose kind n p hw hle) ∙ sym (decay_is_fade whole) in
+  let last = sym (decay_dots_suc n whole) in
+  let seen = dark-video-add kind n p vid in
+  iter_tick_suc n p c vid
+  ∙ ap (λ (r : Ppu × Cart × Video). iter_tick n r.0 r.1 r.2) first
+  ∙ rest
+  ∙ (λ i. (decay_dots n (back i), c, seen i))
+  ∙ (λ i. (last i, c, dark_video kind (suc n) p vid))
+
+pub dark_wait_sem :
+  (p : Ppu) (vid : Video) (room : ℕ) →
+  access_ready p ≡ true → p.sprite_overflow_pending ≡ false → p.rendering_active ≡ false →
+  p.scanline < 240 →
+  room ≤ wait_dots p.ppudata_read_pending →
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let kind = dark_kind p.scanline p.dot in
+  let n = dark_count p0 room in
+  0 < n →
+  Unheard n p (decay_dots n (dark_wait_to kind n p)) vid (dark_video kind n p0 vid)
+  × Waits n p vid
+dark_wait_sem p vid room hr ho hoff hline hroom hpos =
+  let p0 = record p { ppudata_read_pending = 0 } in
+  let kind = dark_kind p.scanline p.dot in
+  let n = dark_count p0 room in
+  let runs = dark_count_runs p0 room hoff (inl hline) hpos in
+  let hn_le : n ≤ room =
+    take-dots-le (dark_stops p0 room) (dark_end p0.scanline p0.dot - p0.dot) room in
+  ( λ c. dark_wait_dots n kind p c vid hr ho runs.0 hline (omega (hn_le, hroom)) runs.1 runs.2
+  , alone-waits n p vid (λ m few.
+      ( decay_dots m (dark_wait_to kind m p)
+      , dark_video kind m p vid
+      , λ c. dark_wait_dots m kind p c vid hr ho runs.0 hline (omega (few, hn_le, hroom))
+          (dark-fewer kind p.region p.scanline p.dot m n few runs.1) runs.2
+      ))
+  )

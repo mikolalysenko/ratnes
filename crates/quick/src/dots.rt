@@ -23,6 +23,23 @@ pub fn ticks(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, count: u64)
     }
 }
 
+/// The next `count` dots, which are so few that no line of the picture is worth a look.
+pub fn few(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, count: u32)
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick count ppu.old cart.old video.old }
+{
+    let t = region_timing(ppu.region);
+    let mut left = count;
+    while left != 0 {
+        let done = stretch(ppu, &t, video, left);
+        if done == 0 {
+            ppu.tick(cart, video);
+            left -= 1;
+        } else {
+            left -= done;
+        }
+    }
+}
+
 /// Dots that the cartridge has a part in: the finishing dot of a `$2007` access in blanking,
 /// whole lines of the picture, or else one dot after another to the end of the line. Returns how
 /// many it has done, which are `left` at most.
@@ -32,7 +49,7 @@ fn others(ppu: &mut Ppu, t: &RegionTiming, cart: &mut Cart, video: &mut Video, l
     ensures some { 0 < left → 0 < result }
     ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
 {
-    let done = blank_finish(ppu, cart, video, left);
+    let done = finish(ppu, cart, video, left);
     if done == 0 { lines_or_edge(ppu, t, cart, video, left) } else { done }
 }
 
@@ -222,6 +239,9 @@ pub fn stretch(ppu: &mut Ppu, t: &RegionTiming, video: &mut Video, left: u32) ->
         return 0;
     }
     if !many::settled(ppu) {
+        if ppu.scanline < 240 {
+            return dark_wait(ppu, t, video, left);
+        }
         return blank_wait(ppu, t, left);
     }
     let count = if after {
@@ -356,6 +376,74 @@ fn blank_finish_step(ppu: &mut Ppu, t: &RegionTiming, cart: &mut Cart)
         ppu.scanline += 1;
         ppu.dot = 0;
     }
+}
+
+/// Non-finishing wait dots of a pending `$2007` access on a visible line (`scanline < 240`) with
+/// rendering off (`rendering_active == false`), including the fading of the I/O latch.
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn dark_wait(ppu: &mut Ppu, t: &RegionTiming, video: &mut Video, left: u32) -> u32
+    requires timing { t.now ≡ specs.region_timing ppu.old.region }
+    requires no_overflow { ppu.old.sprite_overflow_pending ≡ false }
+    requires visible { ppu.old.scanline < 240 }
+    ensures within { result ≤ left }
+    ensures sem { specs.Unheard result ppu.old ppu.new video.old video.new }
+    ensures waits { specs.Waits result ppu.old video.old }
+{
+    if ppu.rendering_active || !access_ready(ppu) {
+        return 0;
+    }
+    let w = ppu.ppudata_read_pending;
+    let wl = wait_dots(w);
+    let room = if wl < left { wl } else { left };
+    if room == 0 {
+        return 0;
+    }
+    ppu.ppudata_read_pending = 0;
+    let n = many::dark(ppu, t, video, true, room);
+    if n == 0 {
+        ppu.ppudata_read_pending = w;
+        return 0;
+    }
+    let bus = ppu.v & 0x3FFF;
+    // ALE rises two dots before the access lands (`w == 3` or `w == 9`, i.e. `wl == 2`).
+    // https://www.nesdev.org/wiki/PPU_pinout
+    if wl >= 2 && wl < n + 2 {
+        ppu.addr_latch = (bus & 0xFF) as u8;
+    }
+    ppu.bg.addr_high = (bus >> 8) as u8;
+    ppu.ppudata_read_pending = w - n as u8;
+    many::decay(ppu, n);
+    n
+}
+
+/// The finishing dot of a pending `$2007` access while nothing is drawn: on a blank line
+/// (`240 <= scanline < pre_render_line`) or on a visible line (`scanline < 240`) with rendering off.
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+fn finish(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    if ppu.scanline >= 240 {
+        return blank_finish(ppu, cart, video, left);
+    }
+    let w = ppu.ppudata_read_pending;
+    if left == 0 || (w != 1 && w != 7) || ppu.rendering_active || ppu.sprite_overflow_pending {
+        return 0;
+    }
+    if !access_ready(ppu) {
+        return 0;
+    }
+    let t = region_timing(ppu.region);
+    ppu.ppudata_read_pending = 0;
+    if many::dark(ppu, &t, video, true, 1) == 0 {
+        ppu.ppudata_read_pending = w;
+        return 0;
+    }
+    ppu.ppudata_read_pending = w;
+    many::decay(ppu, 1);
+    registers::finish_access(ppu, cart);
+    1
 }
 
 /// Takes the finishing dot of a pending `$2007` access on a blank line (`240 <= scanline < pre_render_line`),
