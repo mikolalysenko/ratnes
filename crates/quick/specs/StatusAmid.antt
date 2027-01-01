@@ -1,0 +1,2075 @@
+-- Mid-line status register steadiness (`amid` and helpers in `src/status.rt`).
+--
+-- From any dot `0 <= p.dot < 341` of a visible scanline with rendering on and the chip settled,
+-- this proves that neither `sprite0_hit` nor `sprite_overflow` nor `vblank` changes through the
+-- rest of the current line, and — when `lines > 1` or `p.scanline + lines == 240` — transitions
+-- cleanly into `LineReady` at `(p.scanline + 1, 0)` (reusing `visible-lines-walk` and
+-- `blank-dots-walk` from `Status`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.specs.Cart use cart_ppu_addr
+from Rattle.cart.types use Cart, Region
+from Rattle.ppu.specs.Background use bg_unused_nt_fetch, pt_addr
+from Rattle.ppu.specs.Choice use
+    and_false, and_true, cond_holds, cond_off, cond_on, cond_same, elim_bool, eqb_no, eqb_yes,
+    leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Commute use iter_dot_one, settled_is_idle
+from Rattle.ppu.specs.Counters use Fresh, restart_is_fresh
+from Rattle.ppu.specs.Ends use asked_at, first_dot, restart_shots, restarted
+from Rattle.ppu.specs.Evaluation use
+    addr_after, byte_part, count_on_line, goes_in, goes_on, goes_out, last_sprite, on_line,
+    overflows, plain_byte, sprite_part
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Lines use sprite_dots_add
+from Rattle.ppu.specs.Many use advance_over_line, owned, ppu_dot, settled
+from Rattle.ppu.specs.Pixel use pixel_background, pixel_own_address, pixel_sprite
+from Rattle.ppu.specs.Ppu use ppu_open_bus, ppu_sprite_latch_body, ppu_tick_sprite_latch
+from Rattle.ppu.specs.Sprites use
+    spr_apply_counting_reset, spr_clear_body, spr_clear_step, spr_close_eval, spr_copy_step,
+    spr_ctrl_ahead, spr_ends_eval, spr_eval_body, spr_eval_step, spr_in_range, spr_inc_oam2_addr,
+    spr_latch_row, spr_only, spr_primary_byte, spr_restart_secondary, spr_show_secondary,
+    spr_step_addr, spr_visible_step
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.specs.Units use
+    Fronts, Shots, Window, bus_still, chip, chip_settled, front_shown, front_steps, fronts_of,
+    judge_dot, judge_dots, mixed, move_shot, move_shots, paint_dot, paint_dots, raise, reload_is,
+    settled_is_chip, shots_moved, shots_of, sprite_dots, take_row, visible_tick, what_follows,
+    window_of, with_shots
+from Rattle.ppu.specs.Woven use woven_dot, woven_dot_add, woven_dot_suc, woven_dot_zero
+from Rattle.ppu.specs.ZeroHit use OnlyFirst, zero_bits
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Status use
+    FetchCopySafe, FetchReady, FlagsSteady, LineReady, NoOverflow, SafeDot, TailReady, Unhit,
+    ahead-many, blank-dots-walk, counted-in-chip, end-337-338, end-339-340, flag-sandwich,
+    more-lines, overflows-same, sprite-fetch-dot-keeps, sprite-fetch-many, unused-part, vbl-bounds,
+    visible-lines-walk, visible-many-mono, woven-fetch, woven-units-from
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.Bits use
+    bit_and-bit_or_distrib_left, bit_and-le_right, bit_and-two-pow, bit_and-two-pow-sub-one,
+    bit_and-zero, bit_and_run, bit_or-lt-two-pow, bit_or-zero, test_bit, zero-bit_or
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff,
+    ltb-eq-true_iff
+from native.List use get_or, length-set, set
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Section 1: Public predicates for `status.rt`
+-- ============================================================================
+
+-- Board-independent `FlagsSteady` for `amid`.
+abbrev pub AmidSteady : ℕ → Ppu → Type 0
+AmidSteady n p = (c : Cart) → FlagsSteady n p c
+
+-- Guarantees that slot 0 will NOT hold sprite 0 on `p.scanline + 1` (at dot 0).
+abbrev pub NextZeroClear : Ppu → Type 0
+NextZeroClear p =
+  (p.dot ≤ 64 → (p.oam_addr ≡ 0) × (spr_in_range p.scanline (get_or p.oam 0 0) p.ctrl_out ≡ false))
+  × (p.dot ≡ 65 →
+      (0 < p.spr.eval_copy_step)
+      ⊎ (p.spr.eval_end ≡ true)
+      ⊎ ((p.oam_addr ≡ 0) × (spr_in_range p.scanline (get_or p.oam 0 0) p.ctrl_out ≡ false)))
+  × (p.dot ≡ 66 →
+      (eqb p.spr.eval_copy_step 0 && not p.spr.eval_end
+        && spr_in_range p.scanline p.spr.oam_read_latch p.ctrl_out) ≡ false)
+  × (67 ≤ p.dot → p.dot ≤ 257 → p.spr.sprite0_in_next ≡ false)
+  × (258 ≤ p.dot → get_or p.spr.is_zero 0 false ≡ false)
+
+-- Sprite 0's OAM Y is out of range for all scanlines feeding `p.scanline + k` (`2 <= k < lines`).
+abbrev pub ZeroOffAfter : ℕ → Ppu → Type 0
+ZeroOffAfter lines p =
+  (k : ℕ) → 2 ≤ k → k < lines →
+    spr_in_range (p.scanline + k - 1) (get_or p.oam 0 0) p.ctrl_out ≡ false
+
+-- Sprite 0 cannot hit on the rest of `p.scanline` nor on lines `1 .. lines - 1` after it.
+abbrev pub MidUnhit : ℕ → Ppu → Type 0
+MidUnhit lines p =
+  (p.sprite0_hit ≡ true)
+  ⊎ (eqb (bit_and p.mask_out 24) 24 ≡ false)
+  ⊎ ((p.dot < 257 → (get_or p.spr.is_zero 0 false ≡ false)
+        × (2 ≤ p.dot → bit_and p.pixel.sprite 32 ≡ 0))
+      × (2 ≤ lines → NextZeroClear p × ZeroOffAfter lines p))
+
+-- No sprite overflow on subsequent scanlines `p.scanline + k` (`1 <= k < lines`).
+abbrev pub NoOverflowAfter : ℕ → Ppu → Type 0
+NoOverflowAfter lines p =
+  (p.sprite_overflow ≡ true)
+  ⊎ ((k : ℕ) → 1 ≤ k → k < lines → overflows 64 0 0 (record p { scanline = p.scanline + k }) ≡ false)
+
+-- Upper bound on remaining `spr_copy_step` calls in dots `d..=256` when `oam2_overflow == false`
+-- and `oam_addr % 4 == eval_copy_step`.
+abbrev pub rem_bytes : Ppu → ℕ → ℕ
+rem_bytes p d =
+  let s = p.oam_addr / 4 in
+  let step = p.spr.eval_copy_step in
+  let rest_copy = cond (eqb step 0) 0 (4 - step) in
+  cond p.spr.eval_end rest_copy
+    (cond (eqb (d % 2) 1)
+      (cond (ltb 65 d && spr_ends_eval p) rest_copy
+        (cond (eqb step 0) (4 * count_on_line (64 - s) s p)
+          (4 - step + 4 * count_on_line (63 - s) (s + 1) p)))
+      (cond (eqb step 0)
+        (cond (spr_in_range p.scanline p.spr.oam_read_latch p.ctrl_out) 4 0
+          + 4 * count_on_line (63 - s) (s + 1) p)
+        (4 - step + 4 * count_on_line (63 - s) (s + 1) p)))
+
+-- Matches `eval_rem(p)`'s `(start, base)` against `rem_bytes`.
+abbrev pub eval_rem_match : Ppu → ℕ → ℕ → Type 0
+eval_rem_match p start base =
+  (p.dot ≤ 64 → (start ≡ p.oam_addr / 4) × (base ≡ 0))
+  × (65 ≤ p.dot → base + 4 * count_on_line (64 - start) start p ≡ p.spr.oam2_addr + rem_bytes p p.dot)
+
+-- Number of sprites in `[start, n)` that are on `p.scanline`, for `uncrowded_mid`'s OAM loop.
+unfoldable pub count_from : ℕ → ℕ → Ppu → ℕ
+count_from _ zero _ = 0
+count_from start (suc n) p =
+  cond (leb start n && on_line p n) 1 0 + count_from start n p
+
+pub count_from_zero : (start : ℕ) (p : Ppu) → count_from start 0 p ≡ 0
+unfolding count_from
+count_from_zero _ _ = refl
+
+pub count_from_step :
+  (start n : ℕ) (p : Ppu) →
+  count_from start (n + 1) p ≡ cond (leb start n && on_line p n) 1 0 + count_from start n p
+unfolding count_from
+count_from_step start n p =
+  let e : n + 1 ≡ suc n = omega in
+  ap (λ k. count_from start k p) e
+
+count-from-below : (start n : ℕ) (p : Ppu) → n ≤ start → count_from start n p ≡ 0
+unfolding count_from
+count-from-below _ zero _ _ = refl
+count-from-below start (suc n) p h =
+  let off : leb start n ≡ false = leb_no start n (omega (h)) in
+  (λ i. cond (off i && on_line p n) 1 0 + count-from-below start n p (omega (h)) i)
+
+count-from-split :
+  (start a b : ℕ) (p : Ppu) → start ≤ a →
+  count_from start a p + count_on_line b a p ≡ count_from start (a + b) p
+unfolding count_from count_on_line
+count-from-split start a zero p _ =
+  let e : a ≡ a + zero = omega in
+  omega ∙ ap (λ k. count_from start k p) e
+count-from-split start a (suc b) p ha =
+  let e1 : a + 1 ≡ suc a = omega in
+  let e2 : a + 1 + b ≡ a + suc b = omega in
+  let ge : leb start a ≡ true = leb_yes start a ha in
+  let step : count_from start (a + 1) p ≡ cond (on_line p a) 1 0 + count_from start a p =
+    ap (λ k. count_from start k p) e1 ∙ (λ i. cond (ge i && on_line p a) 1 0 + count_from start a p) in
+  omega (step) ∙ count-from-split start (a + 1) b p (omega (ha)) ∙ ap (λ k. count_from start k p) e2
+
+pub count_from_all :
+  (start : ℕ) (p : Ppu) → start ≤ 64 → count_from start 64 p ≡ count_on_line (64 - start) start p
+count_from_all start p h =
+  let e : start + (64 - start) ≡ 64 = omega (h) in
+  let z : count_from start start p ≡ 0 = count-from-below start start p omega in
+  sym (ap (λ k. count_from start k p) e)
+  ∙ sym (count-from-split start start (64 - start) p omega)
+  ∙ omega (z)
+
+-- Sufficient conditions guaranteeing that the current line does not raise sprite overflow.
+abbrev pub MidOverflowOk : Ppu → Type 0
+MidOverflowOk p =
+  (p.sprite_overflow ≡ true)
+  ⊎ (257 ≤ p.dot)
+  ⊎ ((65 ≤ p.dot) × (p.spr.eval_end ≡ true) × (p.spr.eval_copy_step ≡ 0))
+  ⊎ ((65 ≤ p.dot) × (p.spr.oam2_overflow ≡ false) × (p.spr.oam2_addr + (258 - p.dot) / 2 ≤ 32))
+  ⊎ ((p.dot ≤ 64) × (p.oam_addr % 4 ≡ 0) × (4 * count_on_line (64 - p.oam_addr / 4) (p.oam_addr / 4) p < 32))
+  ⊎ ((65 ≤ p.dot) × (p.dot ≤ 256) × (p.spr.oam2_overflow ≡ false)
+      × (p.oam_addr % 4 ≡ p.spr.eval_copy_step)
+      × (p.spr.oam2_addr + rem_bytes p p.dot < 32))
+
+-- Basic state checked up front by `amid`.
+abbrev pub AmidReady : Ppu → Type 0
+AmidReady p =
+  (p.scanline < 240)
+  × (p.dot < 341)
+  × (p.rendering_active ≡ true)
+  × (settled p ≡ true)
+  × (p.vblank ≡ false)
+  × (p.sprite_overflow_pending ≡ false)
+  × (p.spr.counting_reset_pending ≡ eqb p.dot 340)
+  × OnlyFirst p
+  × (257 ≤ p.dot → p.dot ≤ 320 → p.spr.eval_copy_step ≡ 0)
+  × (321 ≤ p.dot → p.oam_addr ≡ 0)
+  × (p.oam_addr < 256)
+  × (p.spr.oam2_addr < 32)
+  × (p.spr.eval_copy_step < 4)
+  × (length p.spr.secondary_oam ≡ 32)
+  × (length p.pixel.out ≡ 2)
+  × Sized (shots_of p)
+  × (length p.spr.is_zero ≡ 8)
+
+-- ============================================================================
+-- Section 2: `paint_dots` lemmas for `1 <= d`, `d + n <= 257`
+-- ============================================================================
+
+below-32 : (x : ℕ) → x < 32 → bit_and x 32 ≡ 0
+below-32 x h = omega (bit_and_run x 32, bit_and-zero x, h)
+
+front-steps-no-zero :
+  (k i : ℕ) (s : Fronts) →
+  ((j : ℕ) → i ≤ j → j < i + k → get_or s.4 j false ≡ false) →
+  front_steps k i s < 32
+front-steps-no-zero zero _ _ _ = omega
+front-steps-no-zero (suc k) i s hz =
+  let p0 = bit_and (get_or s.1 i 0 / 128) 1 in
+  let p1 = bit_and (get_or s.2 i 0 / 128) 1 in
+  let color = bit_or ((p1 * 2) % 256) p0 in
+  let attr = get_or s.3 i 0 in
+  let z0 : get_or s.4 i false ≡ false = hz i omega omega in
+  let b1 = bit_and attr 32 / 2 in
+  let b2 = (bit_and attr 3 * 4) % 256 in
+  let hp0 : p0 < 2 = omega (bit_and-le_right (get_or s.1 i 0 / 128) 1) in
+  let hp1 : p1 < 2 = omega (bit_and-le_right (get_or s.2 i 0 / 128) 1) in
+  let hcol : color < 4 = bit_or-lt-two-pow 2 ((p1 * 2) % 256) p0 (omega (hp1)) (omega (hp0)) in
+  let hb1 : b1 < 32 = omega (bit_and-le_right attr 32) in
+  let hb2 : b2 < 32 = omega (bit_and-le_right attr 3) in
+  let h12 : bit_or b1 b2 < 32 = bit_or-lt-two-pow 5 b1 b2 hb1 hb2 in
+  let h12c : bit_or (bit_or b1 b2) color < 32 = bit_or-lt-two-pow 5 (bit_or b1 b2) color h12 (omega (hcol)) in
+  let h0 : bit_or (cond (get_or s.4 i false) 32 0) b1 ≡ b1 =
+    ap (λ b. bit_or (cond b 32 0) b1) z0 ∙ zero-bit_or b1 in
+  let hshown : bit_or (bit_or (bit_or (cond (get_or s.4 i false) 32 0) b1) b2) color < 32 =
+    subst (λ x. bit_or (bit_or x b2) color < 32) (sym h0) h12c in
+  let ih = front-steps-no-zero k (i + 1) s (λ j h1 h2. hz j (omega (h1)) (omega (h2))) in
+  cond_holds (λ x. x < 32) (get_or s.0 i false) _ _
+    (cond_holds (λ x. x < 32) (not (eqb color 0)) _ _ hshown ih)
+    ih
+
+front-shown-no-zero :
+  (s : Ppu) →
+  ((j : ℕ) → j < 8 → get_or s.spr.is_zero j false ≡ false) →
+  bit_and (front_shown (fronts_of s)) 32 ≡ 0
+unfolding front_shown
+front-shown-no-zero s hz = below-32 _ (front-steps-no-zero 8 0 (fronts_of s) (λ j _ hj. hz j hj))
+
+move-shot-sized : (i : ℕ) (s : Shots) → Sized s → Sized (move_shot i s)
+move-shot-sized i s h =
+  let x = get_or s.0 i 0 in
+  let x1 = cond (ltb 0 x) (x - 1) x in
+  let on = get_or s.1 i false in
+  cond_holds Sized (not on) _ _
+    (length-set s.0 i x1 ∙ h.0, length-set s.1 i _ ∙ h.1, h.2, h.3)
+    (h.0, h.1, length-set s.2 i _ ∙ h.2, length-set s.3 i _ ∙ h.3)
+
+move-shots-sized : (k i : ℕ) (s : Shots) → Sized s → Sized (move_shots k i s)
+move-shots-sized zero _ _ h = h
+move-shots-sized (suc k) i s h = move-shots-sized k (i + 1) (move_shot i s) (move-shot-sized i s h)
+
+shots-moved-sized : (s : Shots) → Sized s → Sized (shots_moved s)
+unfolding shots_moved
+shots-moved-sized s h = move-shots-sized 8 0 s h
+
+mask-24-off : (m : ℕ) → eqb (bit_and m 24) 24 ≡ false → (bit_and m 8 ≡ 0) ⊎ (bit_and m 16 ≡ 0)
+mask-24-off m h =
+  let e1 : bit_and m 8 ≡ cond (test_bit m 3) 8 0 = bit_and-two-pow 3 m in
+  let e2 : bit_and m 16 ≡ cond (test_bit m 4) 16 0 = bit_and-two-pow 4 m in
+  let split : bit_and m 24 ≡ bit_or (bit_and m 8) (bit_and m 16) = bit_and-bit_or_distrib_left m 8 16 in
+  elim_bool (test_bit m 3)
+    (λ b3.
+      elim_bool (test_bit m 4)
+        (λ b4.
+          let v8 : bit_and m 8 ≡ 8 = e1 ∙ ap (λ b. cond b 8 0) b3 in
+          let v16 : bit_and m 16 ≡ 16 = e2 ∙ ap (λ b. cond b 16 0) b4 in
+          let v24 : bit_and m 24 ≡ 24 = split ∙ (λ i. bit_or (v8 i) (v16 i)) in
+          absurd (true≢false (sym (ap (λ x. eqb x 24) v24) ∙ h)))
+        (λ b4. inr (e2 ∙ ap (λ b. cond b 16 0) b4)))
+    (λ b3. inl (e1 ∙ ap (λ b. cond b 8 0) b3))
+
+mixed-off-by-mask :
+  (s : Ppu) (x : ℕ) → s.out_wait ≡ 0 → eqb (bit_and s.mask_out 24) 24 ≡ false → (mixed s x).0 ≡ false
+mixed-off-by-mask s x hw hm =
+  elim (mask-24-off s.mask_out hm) [
+    inl h8 ↦
+      let ew : (s.bg.early && eqb s.out_wait 1) ≡ false =
+        ap (λ n. s.bg.early && eqb n 1) hw ∙ and_false s.bg.early in
+      let on_eq : cond (s.bg.early && eqb s.out_wait 1) s.mask s.mask_out ≡ s.mask_out =
+        cond_off _ s.mask s.mask_out ew in
+      let bit = 7 - bit_and s.pixel.fine_x 7 in
+      let p0 = bit_and (s.pixel.tile_lo / 2 ^ bit) 1 in
+      let p1 = bit_and (s.pixel.tile_hi / 2 ^ bit) 1 in
+      let col = bit_or ((p1 * 2) % 256) p0 in
+      let bg0 : pixel_background s x ≡ 0 =
+        let cond_on0 : (eqb (bit_and (cond (s.bg.early && eqb s.out_wait 1) s.mask s.mask_out) 8) 0
+            || eqb col 0 || (ltb x 8 && eqb (bit_and s.mask_out 2) 0)) ≡ true =
+          (λ i. eqb (bit_and (on_eq i) 8) 0 || eqb col 0 || (ltb x 8 && eqb (bit_and s.mask_out 2) 0))
+          ∙ (λ i. eqb (h8 i) 0 || eqb col 0 || (ltb x 8 && eqb (bit_and s.mask_out 2) 0)) in
+        cond_on _ 0 _ cond_on0 in
+      ap (λ v. not (eqb v 0) && not (eqb (bit_and (pixel_sprite s x) 32) 0) && ltb x 255) bg0
+    | inr h16 ↦
+      let sp0 : pixel_sprite s x ≡ 0 =
+        let cond_on0 : (eqb (bit_and s.mask_out 16) 0 || (ltb x 8 && eqb (bit_and s.mask_out 4) 0)) ≡ true =
+          λ i. eqb (h16 i) 0 || (ltb x 8 && eqb (bit_and s.mask_out 4) 0) in
+        cond_on _ 0 s.pixel.sprite cond_on0 in
+      ap (λ v. not (eqb (pixel_background s x) 0) && not (eqb (bit_and v 32) 0) && ltb x 255) sp0
+      ∙ ap (λ b. b && ltb x 255) (and_false (not (eqb (pixel_background s x) 0)))
+  ]
+
+mixed-off-by-sprite :
+  (s : Ppu) (x : ℕ) → bit_and s.pixel.sprite 32 ≡ 0 → (mixed s x).0 ≡ false
+mixed-off-by-sprite s x h =
+  let sp32 : bit_and (pixel_sprite s x) 32 ≡ 0 =
+    cond_holds (λ v. bit_and v 32 ≡ 0) _ 0 s.pixel.sprite refl h in
+  ap (λ v. not (eqb (pixel_background s x) 0) && not (eqb v 0) && ltb x 255) sp32
+  ∙ ap (λ b. b && ltb x 255) (and_false (not (eqb (pixel_background s x) 0)))
+
+-- `paint_dots` over any sub-interval `d .. d + n <= 257` keeps lengths, `is_zero`, and `sprite0_hit`.
+abbrev PaintNoHit : Ppu → ℕ → Type 0
+PaintNoHit s d =
+  (s.sprite0_hit ≡ true)
+  ⊎ ((s.out_wait ≡ 0) × (eqb (bit_and s.mask_out 24) 24 ≡ false))
+  ⊎ (((j : ℕ) → j < 8 → get_or s.spr.is_zero j false ≡ false)
+      × ((d ≡ 1) ⊎ (bit_and s.pixel.sprite 32 ≡ 0)))
+
+paint-dots-keeps :
+  (ws : ℕ → Window) (n d : ℕ) (s : Ppu) (vid : Video) →
+  1 ≤ d → d + n ≤ 257 →
+  length s.pixel.out ≡ 2 → Sized (shots_of s) → PaintNoHit s d →
+  let q = (paint_dots ws n d s vid).0 in
+  (q.sprite0_hit ≡ s.sprite0_hit)
+  × (q.spr.is_zero ≡ s.spr.is_zero)
+  × (length q.pixel.out ≡ 2)
+  × Sized (shots_of q)
+unfolding paint_dots
+paint-dots-keeps _ zero _ _ _ _ _ h2 hsz _ = (refl, refl, h2, hsz)
+paint-dots-keeps ws (suc n) d s vid hd1 hd2 h2 hsz hno =
+  let r = paint_dot (ws 0) s d vid in
+  let s1 = r.0 in
+  let h2_1 : length s1.pixel.out ≡ 2 =
+    length-set (set s.pixel.out 0 (get_or s.pixel.out 1 0)) 1 _
+    ∙ length-set s.pixel.out 0 (get_or s.pixel.out 1 0) ∙ h2 in
+  let hsz_1 : Sized (shots_of s1) = shots-moved-sized (shots_of s) hsz in
+  let hit1 : (s1.sprite0_hit ≡ s.sprite0_hit) × PaintNoHit s1 (d + 1) =
+    elim hno [
+      inl ht ↦
+        let eq : s1.sprite0_hit ≡ true =
+          ap (cond (leb 2 d && leb d 257 && (mixed s (d - 2)).0) true) ht
+          ∙ cond_same _ true in
+        (eq ∙ sym ht, inl eq)
+      | inr (inl (hw, hm)) ↦
+        let m0 : (mixed s (d - 2)).0 ≡ false = mixed-off-by-mask s (d - 2) hw hm in
+        let off : (leb 2 d && leb d 257 && (mixed s (d - 2)).0) ≡ false =
+          ap (λ b. leb 2 d && leb d 257 && b) m0 ∙ and_false (leb 2 d && leb d 257) in
+        (cond_off _ true s.sprite0_hit off, inr (inl (hw, hm)))
+      | inr (inr (hz, hsp)) ↦
+        let hit_eq : s1.sprite0_hit ≡ s.sprite0_hit =
+          elim hsp [
+            inl d1 ↦
+              let off : (leb 2 d && leb d 257 && (mixed s (d - 2)).0) ≡ false =
+                ap (λ k. leb 2 k && leb k 257 && (mixed s (k - 2)).0) d1 in
+              cond_off _ true s.sprite0_hit off
+            | inr sp0 ↦
+              let m0 : (mixed s (d - 2)).0 ≡ false = mixed-off-by-sprite s (d - 2) sp0 in
+              let off : (leb 2 d && leb d 257 && (mixed s (d - 2)).0) ≡ false =
+                ap (λ b. leb 2 d && leb d 257 && b) m0 ∙ and_false (leb 2 d && leb d 257) in
+              cond_off _ true s.sprite0_hit off
+          ] in
+        (hit_eq, inr (inr (hz, inr (front-shown-no-zero s hz))))
+    ] in
+  let rest = paint-dots-keeps (λ j. ws (suc j)) n (d + 1) s1 r.1 (omega (hd1)) (omega (hd2)) h2_1 hsz_1 hit1.1 in
+  (rest.0 ∙ hit1.0, rest.1, rest.2, rest.3)
+
+-- ============================================================================
+-- Section 3: `judge_dots` lemmas for `1 <= d`, `d + n <= 257`
+-- ============================================================================
+
+-- Basic properties preserved by every clear/eval dot in `1..=256`.
+abbrev JudgeBasic : Ppu → Ppu → Type 0
+JudgeBasic p e =
+  (e.scanline ≡ p.scanline)
+  × (e.oam ≡ p.oam)
+  × (e.ctrl_out ≡ p.ctrl_out)
+  × (e.mask_out ≡ p.mask_out)
+  × (e.region ≡ p.region)
+  × (e.mask_delay ≡ 0)
+  × (e.out_wait ≡ 0)
+  × (e.spr.addr_held ≡ 0)
+  × (e.spr.counting_reset_pending ≡ false)
+  × (length e.spr.secondary_oam ≡ 32)
+  × (e.oam_addr < 256)
+  × (e.spr.oam2_addr < 32)
+  × (e.spr.eval_copy_step < 4)
+
+-- `take_row` only modifies `fetch_row` and `fetch_tile`.
+take-row-preserves :
+  (P : Ppu → Type 0) (a b : Ppu) (d : ℕ) →
+  (P b → P (spr_latch_row b a.spr.oam_read_latch (not (eqb a.spr.eval_copy_step 0)))) →
+  P b → P (take_row a b d)
+take-row-preserves P a b d f hb = cond_holds P (eqb (bit_and d 7) 2) _ b (f hb) hb
+
+-- One clear dot `1 <= d <= 64`.
+clear-dot-step :
+  (p e : Ppu) (d : ℕ) → 1 ≤ d → d ≤ 64 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  let e1 = judge_dot e d in
+  JudgeBasic p e1
+  × (e1.oam_addr ≡ e.oam_addr)
+  × (e1.sprite_overflow ≡ e.sprite_overflow)
+  × (e1.sprite_overflow_pending ≡ false)
+  × (e1.spr.eval_copy_step ≡ 0)
+  × (e1.spr.eval_end ≡ false)
+  × (d ≡ 64 → (e1.spr.oam2_addr ≡ 0) × (e1.spr.oam2_overflow ≡ false))
+unfolding spr_clear_body
+clear-dot-step p e d _ hd64 hb hpend =
+  let e0 = raise e in
+  let early : leb d 64 ≡ true = leb_yes d 64 hd64 in
+  let ov0 : e0.sprite_overflow ≡ e.sprite_overflow = ap (λ b. cond b true e.sprite_overflow) hpend in
+  let show = record e0 { spr = record e0.spr { oam_read_latch = 255 } } in
+  let wipe = spr_inc_oam2_addr (record e0 { spr = record e0.spr {
+    secondary_oam = set e0.spr.secondary_oam (bit_and e0.spr.oam2_addr 31) 255;
+    oam_read_latch = 255;
+  } }) in
+  let p1 = cond (eqb (bit_and d 1) 1) show wipe in
+  let p2 = record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } } in
+  let p3 = cond (eqb d 64) (spr_restart_secondary p2) p2 in
+  let b_eq : spr_visible_step e0 d ≡ spr_only e0 (record e0 { spr = p3.spr }) =
+    ap (spr_only e0) (cond_on (leb d 64) _ _ early) in
+  let wipe_oam2 : wipe.spr.oam2_addr < 32 =
+    cond_holds (λ x. x < 32) e0.spr.oam2_overflow e0.spr.oam2_addr _
+      hb.11 (omega (bit_and-le_right ((e0.spr.oam2_addr + 1) % 256) 31)) in
+  let p1_ok : (length p1.spr.secondary_oam ≡ 32) × (p1.spr.oam2_addr < 32) × (p1.spr.addr_held ≡ 0)
+      × (p1.spr.counting_reset_pending ≡ false) =
+    cond_holds (λ (u : Ppu). (length u.spr.secondary_oam ≡ 32) × (u.spr.oam2_addr < 32)
+        × (u.spr.addr_held ≡ 0) × (u.spr.counting_reset_pending ≡ false))
+      (eqb (bit_and d 1) 1) show wipe
+      (hb.9, hb.11, hb.7, hb.8)
+      (length-set e.spr.secondary_oam _ 255 ∙ hb.9, wipe_oam2, hb.7, hb.8) in
+  let p3_base =
+    cond_holds (λ (u : Ppu). (length u.spr.secondary_oam ≡ 32) × (u.spr.oam2_addr < 32)
+        × (u.spr.addr_held ≡ 0) × (u.spr.counting_reset_pending ≡ false)
+        × (u.spr.eval_copy_step ≡ 0) × (u.spr.eval_end ≡ false))
+      (eqb d 64) (spr_restart_secondary p2) p2
+      (p1_ok.0, omega, p1_ok.2, p1_ok.3, refl, refl)
+      (p1_ok.0, p1_ok.1, p1_ok.2, p1_ok.3, refl, refl) in
+  let p3_end64 : d ≡ 64 → (p3.spr.oam2_addr ≡ 0) × (p3.spr.oam2_overflow ≡ false) = λ e64.
+    let on64 : p3 ≡ spr_restart_secondary p2 = cond_on (eqb d 64) _ _ (eqb_yes d 64 e64) in
+    (ap (λ u. u.spr.oam2_addr) on64, ap (λ u. u.spr.oam2_overflow) on64) in
+  let Q : Ppu → Type 0 = λ u.
+    JudgeBasic p u × (u.oam_addr ≡ e.oam_addr) × (u.sprite_overflow ≡ e.sprite_overflow)
+    × (u.sprite_overflow_pending ≡ false) × (u.spr.eval_copy_step ≡ 0) × (u.spr.eval_end ≡ false)
+    × (d ≡ 64 → (u.spr.oam2_addr ≡ 0) × (u.spr.oam2_overflow ≡ false)) in
+  let q_body : Q (spr_visible_step e0 d) =
+    subst Q (sym b_eq)
+      ((hb.0, hb.1, hb.2, hb.3, hb.4, hb.5, hb.6, p3_base.2, p3_base.3, p3_base.0, hb.10, p3_base.1, omega (p3_base.4)),
+       refl, ov0, refl, p3_base.4, p3_base.5, p3_end64) in
+  take-row-preserves Q e (spr_visible_step e0 d) d (λ x. x) q_body
+
+-- Clear dots from any `1 <= d <= 64` through dot 64 (`d + n ≡ 65`, `1 <= n`).
+clear-dots-to-65 :
+  (n d : ℕ) (p e : Ppu) → 1 ≤ d → 1 ≤ n → d + n ≡ 65 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  let e1 = judge_dots n d e in
+  JudgeBasic p e1
+  × (e1.oam_addr ≡ e.oam_addr)
+  × (e1.sprite_overflow ≡ e.sprite_overflow)
+  × (e1.sprite_overflow_pending ≡ false)
+  × (e1.spr.oam2_addr ≡ 0)
+  × (e1.spr.oam2_overflow ≡ false)
+  × (e1.spr.eval_copy_step ≡ 0)
+  × (e1.spr.eval_end ≡ false)
+unfolding sprite_dots
+clear-dots-to-65 zero _ _ _ _ hn _ _ _ = absurd (omega (hn))
+clear-dots-to-65 (suc zero) d p e hd1 _ hsum hb hpend =
+  let d64 : d ≡ 64 = omega (hsum) in
+  let s = clear-dot-step p e d hd1 (omega (d64)) hb hpend in
+  let end64 = s.6 d64 in
+  (s.0, s.1, s.2, s.3, end64.0, end64.1, s.4, s.5)
+clear-dots-to-65 (suc (suc k)) d p e hd1 _ hsum hb hpend =
+  let s = clear-dot-step p e d hd1 (omega (hsum)) hb hpend in
+  let rest = clear-dots-to-65 (suc k) (d + 1) p (judge_dot e d) (omega (hd1)) omega (omega (hsum)) s.0 s.3 in
+  (rest.0, rest.1 ∙ s.1, rest.2 ∙ s.2, rest.3, rest.4, rest.5, rest.6, rest.7)
+
+-- One evaluation dot `65 <= d <= 256` unconditionally preserves `JudgeBasic`, monotonicity of
+-- `sprite_overflow`, resets secondary OAM at dot 256, and preserves `sprite0_in_next` for `d >= 67`.
+eval-dot-basic :
+  (p e : Ppu) (d : ℕ) → 65 ≤ d → d ≤ 256 → JudgeBasic p e →
+  let e1 = judge_dot e d in
+  JudgeBasic p e1
+  × (e.sprite_overflow ≡ true → e1.sprite_overflow ≡ true)
+  × (d ≡ 256 → (e1.spr.oam2_addr ≡ 0) × (e1.spr.oam2_overflow ≡ false))
+  × (67 ≤ d → e1.spr.sprite0_in_next ≡ e.spr.sprite0_in_next)
+unfolding spr_eval_body
+eval-dot-basic p e d hd65 hd256 hb =
+  let e0 = raise e in
+  let late : leb d 64 ≡ false = leb_no d 64 (omega (hd65)) in
+  let mw0 : eqb e0.mask_delay 1 ≡ false = eqb_no e0.mask_delay 1 (λ q. omega (q, hb.5)) in
+  let step_eq : spr_visible_step e0 d ≡ spr_only e0 (spr_eval_body e0 d) =
+    ap (spr_only e0)
+      (cond_off (leb d 64) _ _ late
+       ∙ cond_off (eqb e0.mask_delay 1 && not e0.mask_next_active) _ _ (ap (λ b. b && not e0.mask_next_active) mw0)) in
+  let ov_mono : e.sprite_overflow ≡ true → e0.sprite_overflow ≡ true = λ h.
+    ap (cond e.sprite_overflow_pending true) h ∙ cond_same e.sprite_overflow_pending true in
+  let judged = e0.spr.oam_read_latch in
+  let at = bit_and e0.spr.oam2_addr 31 in
+  let shows = e0.spr.oam2_overflow || e0.spr.eval_end in
+  let hit = eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end
+    && spr_in_range e0.scanline judged (spr_ctrl_ahead e0) in
+  let copies = hit || not (eqb e0.spr.eval_copy_step 0) in
+  let p1 = record e0 { spr = record e0.spr {
+    oam_read_latch = cond shows (get_or e0.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows e0.spr.secondary_oam (set e0.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb d 66) hit e0.spr.sprite0_in_next;
+  } } in
+  let p2 = cond copies (spr_copy_step p1) p1 in
+  let p3 = spr_step_addr (record p2 { spr = record p2.spr { eval_copies = copies } }) copies in
+  let odd_res = spr_close_eval
+    (record e0 { spr = record e0.spr { oam_read_latch = spr_primary_byte e0 e0.oam_addr } }) (ltb 65 d) in
+  let even_res = cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3 in
+  let p1_len : length p1.spr.secondary_oam ≡ 32 =
+    cond_holds (λ xs. length xs ≡ 32) shows e0.spr.secondary_oam _ hb.9 (length-set e.spr.secondary_oam at judged ∙ hb.9) in
+  let p1_s0 : 67 ≤ d → p1.spr.sprite0_in_next ≡ e.spr.sprite0_in_next = λ h67.
+    cond_off (eqb d 66) hit e.spr.sprite0_in_next (eqb_no d 66 (λ q. omega (q, h67))) in
+  let cp = spr_copy_step p1 in
+  let cp_a2 : cp.spr.oam2_addr < 32 =
+    cond_holds (λ x. x < 32) p1.spr.oam2_overflow p1.spr.oam2_addr _
+      hb.11 (omega (bit_and-le_right ((p1.spr.oam2_addr + 1) % 256) 31)) in
+  let cp_st : cp.spr.eval_copy_step < 4 = omega (bit_and-le_right (p1.spr.eval_copy_step + 1) 3) in
+  let p2_ok : (length p2.spr.secondary_oam ≡ 32) × (p2.spr.oam2_addr < 32) × (p2.spr.eval_copy_step < 4)
+      × (p2.spr.addr_held ≡ 0) × (p2.spr.counting_reset_pending ≡ false)
+      × (67 ≤ d → p2.spr.sprite0_in_next ≡ e.spr.sprite0_in_next)
+      × (p2.oam ≡ e.oam) =
+    cond_holds (λ (u : Ppu). (length u.spr.secondary_oam ≡ 32) × (u.spr.oam2_addr < 32)
+        × (u.spr.eval_copy_step < 4) × (u.spr.addr_held ≡ 0) × (u.spr.counting_reset_pending ≡ false)
+        × (67 ≤ d → u.spr.sprite0_in_next ≡ e.spr.sprite0_in_next) × (u.oam ≡ e.oam))
+      copies cp p1
+      (p1_len, cp_a2, cp_st, hb.7, hb.8, p1_s0, refl)
+      (p1_len, hb.11, hb.12, hb.7, hb.8, p1_s0, refl) in
+  let p3_oa : p3.oam_addr < 256 =
+    let from_ = cond (eqb p2.spr.addr_held 2) p2.spr.eval_from p2.oam_addr in
+    let high_lt : cond _ (bit_and from_ 252) ((bit_and from_ 252 + 4) % 256) < 256 =
+      cond_holds (λ x. x < 256) _ (bit_and from_ 252) ((bit_and from_ 252 + 4) % 256)
+        (omega (bit_and-le_right from_ 252)) omega in
+    let low_lt : cond _ (bit_and _ 3) 0 < 256 =
+      cond_holds (λ x. x < 256) _ (bit_and _ 3) 0 (omega (bit_and-le_right _ 3)) omega in
+    bit_or-lt-two-pow 8 _ _ high_lt low_lt in
+  let even_ok : (length even_res.spr.secondary_oam ≡ 32) × (even_res.oam_addr < 256)
+      × (even_res.spr.oam2_addr < 32) × (even_res.spr.eval_copy_step < 4)
+      × (even_res.spr.addr_held ≡ 0) × (even_res.spr.counting_reset_pending ≡ false)
+      × (67 ≤ d → even_res.spr.sprite0_in_next ≡ e.spr.sprite0_in_next)
+      × (d ≡ 256 → (even_res.spr.oam2_addr ≡ 0) × (even_res.spr.oam2_overflow ≡ false))
+      × (even_res.oam ≡ e.oam) =
+    let base = cond_holds (λ (u : Ppu). (length u.spr.secondary_oam ≡ 32) × (u.oam_addr < 256)
+        × (u.spr.oam2_addr < 32) × (u.spr.eval_copy_step < 4)
+        × (u.spr.addr_held ≡ 0) × (u.spr.counting_reset_pending ≡ false)
+        × (67 ≤ d → u.spr.sprite0_in_next ≡ e.spr.sprite0_in_next) × (u.oam ≡ e.oam))
+      (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3
+      (p2_ok.0, p3_oa, omega, p2_ok.2, p2_ok.3, p2_ok.4, p2_ok.5, p2_ok.6)
+      (p2_ok.0, p3_oa, p2_ok.1, p2_ok.2, p2_ok.3, p2_ok.4, p2_ok.5, p2_ok.6) in
+    (base.0, base.1, base.2, base.3, base.4, base.5, base.6, λ e256.
+      let on256 : even_res ≡ spr_restart_secondary (spr_close_eval p3 true) =
+        cond_on (eqb d 256) _ _ (eqb_yes d 256 e256) in
+      (ap (λ u. u.spr.oam2_addr) on256, ap (λ u. u.spr.oam2_overflow) on256), base.7) in
+  let Q : Ppu → Type 0 = λ u.
+    JudgeBasic p u
+    × (e.sprite_overflow ≡ true → u.sprite_overflow ≡ true)
+    × (d ≡ 256 → (u.spr.oam2_addr ≡ 0) × (u.spr.oam2_overflow ≡ false))
+    × (67 ≤ d → u.spr.sprite0_in_next ≡ e.spr.sprite0_in_next) in
+  let body_ok : Q (spr_only e0 (spr_eval_body e0 d)) =
+    elim_bool (eqb (bit_and d 1) 1)
+      (λ hodd.
+        let eq_r : spr_eval_body e0 d ≡ odd_res = cond_on (eqb (bit_and d 1) 1) odd_res even_res hodd in
+        let d_odd : d % 2 ≡ 1 =
+          omega (bit_and-two-pow-sub-one 1 d, (eqb-eq-true_iff (bit_and d 1) 1).0 hodd) in
+        subst (λ w. Q (spr_only e0 w)) (sym eq_r)
+          ((hb.0, hb.1, hb.2, hb.3, hb.4, hb.5, hb.6, hb.7, hb.8, hb.9, hb.10, hb.11, hb.12),
+           ov_mono, λ e256. absurd (omega (e256, d_odd)), λ _. refl))
+      (λ hev.
+        let eq_r : spr_eval_body e0 d ≡ even_res = cond_off (eqb (bit_and d 1) 1) odd_res even_res hev in
+        subst (λ w. Q (spr_only e0 w)) (sym eq_r)
+          ((hb.0, even_ok.8 ∙ hb.1, hb.2, hb.3, hb.4, hb.5, hb.6, even_ok.4, even_ok.5, even_ok.0, even_ok.1, even_ok.2, even_ok.3),
+           ov_mono, even_ok.7, even_ok.6)) in
+  take-row-preserves Q e (spr_visible_step e0 d) d (λ x. x) (subst Q (sym step_eq) body_ok)
+
+eval-dots-basic :
+  (n d : ℕ) (p e : Ppu) → 65 ≤ d → d + n ≤ 257 → JudgeBasic p e →
+  let e1 = judge_dots n d e in
+  JudgeBasic p e1
+  × (e.sprite_overflow ≡ true → e1.sprite_overflow ≡ true)
+  × (0 < n → d + n ≡ 257 → (e1.spr.oam2_addr ≡ 0) × (e1.spr.oam2_overflow ≡ false))
+  × (67 ≤ d → e1.spr.sprite0_in_next ≡ e.spr.sprite0_in_next)
+unfolding sprite_dots
+eval-dots-basic zero _ _ _ _ _ hb = (hb, λ h. h, λ hpos. absurd (omega (hpos)), λ _. refl)
+eval-dots-basic (suc zero) d p e hd65 hsum hb =
+  let one = eval-dot-basic p e d hd65 (omega (hsum)) hb in
+  (one.0, one.1, λ _ h257. one.2 (omega (h257)), one.3)
+eval-dots-basic (suc (suc k)) d p e hd65 hsum hb =
+  let one = eval-dot-basic p e d hd65 (omega (hsum)) hb in
+  let rest = eval-dots-basic (suc k) (d + 1) p (judge_dot e d) (omega (hd65)) (omega (hsum)) one.0 in
+  (rest.0, λ h. rest.1 (one.1 h), λ _ h257. rest.2 omega (omega (h257)), λ h67. rest.3 (omega (h67)) ∙ one.3 h67)
+
+-- Dot 66 sets `sprite0_in_next = false` when `eval_copy_step != 0 || eval_end || !in_range`.
+eval-dot-66-s0 :
+  (p e : Ppu) → JudgeBasic p e →
+  (eqb e.spr.eval_copy_step 0 && not e.spr.eval_end
+    && spr_in_range e.scanline e.spr.oam_read_latch e.ctrl_out) ≡ false →
+  (judge_dot e 66).spr.sprite0_in_next ≡ false
+unfolding spr_eval_body
+eval-dot-66-s0 p e hb hoff =
+  let e0 = raise e in
+  let mw0 : eqb e0.mask_delay 1 ≡ false = eqb_no e0.mask_delay 1 (λ q. omega (q, hb.5)) in
+  let ow0 : eqb e0.out_wait 1 ≡ false = eqb_no e0.out_wait 1 (λ q. omega (q, hb.6)) in
+  let step_eq : spr_visible_step e0 66 ≡ spr_only e0 (spr_eval_body e0 66) =
+    ap (spr_only e0) (cond_off (eqb e0.mask_delay 1 && not e0.mask_next_active) _ _ (ap (λ b. b && not e0.mask_next_active) mw0)) in
+  let hit_eq : (eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end
+      && spr_in_range e0.scanline e0.spr.oam_read_latch (spr_ctrl_ahead e0)) ≡ false =
+    ap (λ b. eqb e.spr.eval_copy_step 0 && not e.spr.eval_end
+      && spr_in_range e.scanline e.spr.oam_read_latch (cond b e.ctrl e.ctrl_out)) ow0 ∙ hoff in
+  let p1 = record e0 { spr = record e0.spr {
+    oam_read_latch = cond (e0.spr.oam2_overflow || e0.spr.eval_end) (get_or e0.spr.secondary_oam (bit_and e0.spr.oam2_addr 31) 0) e0.spr.oam_read_latch;
+    secondary_oam = cond (e0.spr.oam2_overflow || e0.spr.eval_end) e0.spr.secondary_oam (set e0.spr.secondary_oam (bit_and e0.spr.oam2_addr 31) e0.spr.oam_read_latch);
+    sprite0_in_next = eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end
+      && spr_in_range e0.scanline e0.spr.oam_read_latch (spr_ctrl_ahead e0);
+  } } in
+  let copies = p1.spr.sprite0_in_next || not (eqb e0.spr.eval_copy_step 0) in
+  let p2 = cond copies (spr_copy_step p1) p1 in
+  let body_s0 : (spr_only e0 (spr_eval_body e0 66)).spr.sprite0_in_next ≡ false =
+    cond_holds (λ (u : Ppu). u.spr.sprite0_in_next ≡ false) copies (spr_copy_step p1) p1 hit_eq hit_eq in
+  take-row-preserves (λ u. u.spr.sprite0_in_next ≡ false) e (spr_visible_step e0 66) 66 (λ x. x)
+    (ap (λ u. u.spr.sprite0_in_next) step_eq ∙ body_s0)
+
+-- Dot 65 leaves the condition for dot 66 to set `sprite0_in_next = false`.
+eval-dot-65-s0 :
+  (p e : Ppu) → JudgeBasic p e →
+  ((0 < e.spr.eval_copy_step) ⊎ (e.spr.eval_end ≡ true)
+    ⊎ ((e.oam_addr ≡ 0) × (spr_in_range e.scanline (get_or e.oam 0 0) e.ctrl_out ≡ false))) →
+  let e1 = judge_dot e 65 in
+  (eqb e1.spr.eval_copy_step 0 && not e1.spr.eval_end
+    && spr_in_range e1.scanline e1.spr.oam_read_latch e1.ctrl_out) ≡ false
+unfolding spr_eval_body
+eval-dot-65-s0 p e hb h =
+  let e0 = raise e in
+  let mw0 : eqb e0.mask_delay 1 ≡ false = eqb_no e0.mask_delay 1 (λ q. omega (q, hb.5)) in
+  let step_eq : spr_visible_step e0 65 ≡ spr_only e0 (spr_eval_body e0 65) =
+    ap (spr_only e0) (cond_off (eqb e0.mask_delay 1 && not e0.mask_next_active) _ _ (ap (λ b. b && not e0.mask_next_active) mw0)) in
+  let e1_eq : judge_dot e 65 ≡ spr_only e0 (spr_eval_body e0 65) = ap (λ u. take_row e u 65) step_eq in
+  let rng = spr_in_range e.scanline (spr_primary_byte e e.oam_addr) e.ctrl_out in
+  let goal_body : (eqb e.spr.eval_copy_step 0 && not e.spr.eval_end && rng) ≡ false =
+    elim h [
+      inl hpos ↦ ap (λ b. b && not e.spr.eval_end && rng) (eqb_no e.spr.eval_copy_step 0 (λ q. omega (q, hpos)))
+      | inr (inl hend) ↦
+          ap (λ b. (eqb e.spr.eval_copy_step 0 && not b) && rng) hend
+          ∙ ap (λ b. b && rng) (and_false (eqb e.spr.eval_copy_step 0))
+      | inr (inr (hoa, hoff)) ↦
+          let pb : spr_primary_byte e e.oam_addr ≡ get_or e.oam 0 0 =
+            ap (spr_primary_byte e) hoa in
+          ap (λ v. eqb e.spr.eval_copy_step 0 && not e.spr.eval_end && spr_in_range e.scanline v e.ctrl_out) pb
+          ∙ ap (λ b. eqb e.spr.eval_copy_step 0 && not e.spr.eval_end && b) hoff
+          ∙ and_false (eqb e.spr.eval_copy_step 0 && not e.spr.eval_end)
+    ] in
+  subst (λ u. (eqb u.spr.eval_copy_step 0 && not u.spr.eval_end
+      && spr_in_range u.scanline u.spr.oam_read_latch u.ctrl_out) ≡ false)
+    (sym e1_eq) goal_body
+
+-- Combined `sprite0_in_next` result at dot 257 from any `65 <= d <= 256`.
+eval-dots-s0 :
+  (d : ℕ) (p e : Ppu) → 65 ≤ d → d ≤ 256 → JudgeBasic p e →
+  (d ≡ 65 → (0 < e.spr.eval_copy_step) ⊎ (e.spr.eval_end ≡ true)
+      ⊎ ((e.oam_addr ≡ 0) × (spr_in_range e.scanline (get_or e.oam 0 0) e.ctrl_out ≡ false))) →
+  (d ≡ 66 → (eqb e.spr.eval_copy_step 0 && not e.spr.eval_end
+      && spr_in_range e.scanline e.spr.oam_read_latch e.ctrl_out) ≡ false) →
+  (67 ≤ d → e.spr.sprite0_in_next ≡ false) →
+  (judge_dots (257 - d) d e).spr.sprite0_in_next ≡ false
+unfolding sprite_dots
+eval-dots-s0 d p e hd65 hd256 hb h65 h66 h67 =
+  elim_bool (eqb d 65)
+    (λ e65.
+      let d65 : d ≡ 65 = (eqb-eq-true_iff d 65).0 e65 in
+      let cnt : 257 - d ≡ 2 + 190 = omega (d65) in
+      let j1 = judge_dot e 65 in
+      let b1 = eval-dot-basic p e 65 omega omega hb in
+      let j2 = judge_dot j1 66 in
+      let b2 = eval-dot-basic p j1 66 omega omega b1.0 in
+      let s0_2 : j2.spr.sprite0_in_next ≡ false = eval-dot-66-s0 p j1 b1.0 (eval-dot-65-s0 p e hb (h65 d65)) in
+      let rest = eval-dots-basic 190 67 p j2 omega omega b2.0 in
+      let eq : judge_dots (257 - d) d e ≡ judge_dots 190 67 j2 =
+        (λ i. judge_dots (cnt i) (d65 i) e) ∙ sprite_dots_add spr_visible_step 2 190 65 e in
+      ap (λ u. u.spr.sprite0_in_next) eq ∙ rest.3 omega ∙ s0_2)
+    (λ ne65.
+      elim_bool (eqb d 66)
+        (λ e66.
+          let d66 : d ≡ 66 = (eqb-eq-true_iff d 66).0 e66 in
+          let cnt : 257 - d ≡ 1 + 190 = omega (d66) in
+          let j1 = judge_dot e 66 in
+          let b1 = eval-dot-basic p e 66 omega omega hb in
+          let s0_1 : j1.spr.sprite0_in_next ≡ false = eval-dot-66-s0 p e hb (h66 d66) in
+          let rest = eval-dots-basic 190 67 p j1 omega omega b1.0 in
+          let eq : judge_dots (257 - d) d e ≡ judge_dots 190 67 j1 =
+            (λ i. judge_dots (cnt i) (d66 i) e) ∙ sprite_dots_add spr_visible_step 1 190 66 e in
+          ap (λ u. u.spr.sprite0_in_next) eq ∙ rest.3 omega ∙ s0_1)
+        (λ ne66.
+          let ge67 : 67 ≤ d = omega (hd65, (eqb-eq-false_iff d 65).0 ne65, (eqb-eq-false_iff d 66).0 ne66) in
+          let rest = eval-dots-basic (257 - d) d p e hd65 (omega (hd256)) hb in
+          rest.3 ge67 ∙ h67 ge67))
+
+-- ---- Condition (I): `eval_end == true && eval_copy_step == 0` ----
+
+eval-dot-ended :
+  (p e : Ppu) (d : ℕ) → 65 ≤ d → d ≤ 256 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  e.spr.eval_end ≡ true → e.spr.eval_copy_step ≡ 0 →
+  let e1 = judge_dot e d in
+  (e1.sprite_overflow ≡ e.sprite_overflow)
+  × (e1.sprite_overflow_pending ≡ false)
+  × (e1.spr.eval_end ≡ true)
+  × (e1.spr.eval_copy_step ≡ 0)
+unfolding spr_eval_body
+eval-dot-ended p e d hd65 _ hb hpend hend hst =
+  let e0 = raise e in
+  let late : leb d 64 ≡ false = leb_no d 64 (omega (hd65)) in
+  let mw0 : eqb e0.mask_delay 1 ≡ false = eqb_no e0.mask_delay 1 (λ q. omega (q, hb.5)) in
+  let step_eq : spr_visible_step e0 d ≡ spr_only e0 (spr_eval_body e0 d) =
+    ap (spr_only e0)
+      (cond_off (leb d 64) _ _ late
+       ∙ cond_off (eqb e0.mask_delay 1 && not e0.mask_next_active) _ _ (ap (λ b. b && not e0.mask_next_active) mw0)) in
+  let ov0 : e0.sprite_overflow ≡ e.sprite_overflow = ap (λ b. cond b true e.sprite_overflow) hpend in
+  let Q : Ppu → Type 0 = λ u.
+    (u.sprite_overflow ≡ e.sprite_overflow) × (u.sprite_overflow_pending ≡ false)
+    × (u.spr.eval_end ≡ true) × (u.spr.eval_copy_step ≡ 0) in
+  let body_ok : Q (spr_only e0 (spr_eval_body e0 d)) =
+    elim_bool (eqb (bit_and d 1) 1)
+      (λ hodd.
+        let eq_r : spr_eval_body e0 d ≡ spr_close_eval
+            (record e0 { spr = record e0.spr { oam_read_latch = spr_primary_byte e0 e0.oam_addr } }) (ltb 65 d) =
+          cond_on (eqb (bit_and d 1) 1) _ _ hodd in
+        let ee : cond (ltb 65 d && spr_ends_eval e) true e.spr.eval_end ≡ true =
+          ap (cond (ltb 65 d && spr_ends_eval e) true) hend ∙ cond_same (ltb 65 d && spr_ends_eval e) true in
+        subst (λ w. Q (spr_only e0 w)) (sym eq_r) (ov0, refl, ee, hst))
+      (λ hev.
+        let rng = spr_in_range e0.scanline e0.spr.oam_read_latch (spr_ctrl_ahead e0) in
+        let hit_off : (eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end && rng) ≡ false =
+          ap (λ b. (eqb e.spr.eval_copy_step 0 && not b) && rng) hend
+          ∙ ap (λ b. b && rng) (and_false (eqb e.spr.eval_copy_step 0)) in
+        let cp_off : ((eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end
+            && spr_in_range e0.scanline e0.spr.oam_read_latch (spr_ctrl_ahead e0))
+            || not (eqb e0.spr.eval_copy_step 0)) ≡ false =
+          λ i. hit_off i || not (eqb (hst i) 0) in
+        let p1 = record e0 { spr = record e0.spr {
+          oam_read_latch = cond (e0.spr.oam2_overflow || e0.spr.eval_end) (get_or e0.spr.secondary_oam (bit_and e0.spr.oam2_addr 31) 0) e0.spr.oam_read_latch;
+          secondary_oam = cond (e0.spr.oam2_overflow || e0.spr.eval_end) e0.spr.secondary_oam (set e0.spr.secondary_oam (bit_and e0.spr.oam2_addr 31) e0.spr.oam_read_latch);
+          sprite0_in_next = cond (eqb d 66) (eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end
+            && spr_in_range e0.scanline e0.spr.oam_read_latch (spr_ctrl_ahead e0)) e0.spr.sprite0_in_next;
+        } } in
+        let p2_eq : cond ((eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end
+            && spr_in_range e0.scanline e0.spr.oam_read_latch (spr_ctrl_ahead e0))
+            || not (eqb e0.spr.eval_copy_step 0)) (spr_copy_step p1) p1 ≡ p1 =
+          cond_off _ (spr_copy_step p1) p1 cp_off in
+        let p3 = spr_step_addr (record p1 { spr = record p1.spr { eval_copies = false } }) false in
+        let eq_r : spr_eval_body e0 d ≡ cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3 =
+          cond_off (eqb (bit_and d 1) 1) _ _ hev
+          ∙ (λ i.
+              let q3 = spr_step_addr (record (p2_eq i) { spr = record (p2_eq i).spr { eval_copies = cp_off i } }) (cp_off i) in
+              cond (eqb d 256) (spr_restart_secondary (spr_close_eval q3 true)) q3) in
+        let ee : cond (spr_ends_eval p3) true e.spr.eval_end ≡ true =
+          ap (cond (spr_ends_eval p3) true) hend ∙ cond_same (spr_ends_eval p3) true in
+        subst (λ w. Q (spr_only e0 w)) (sym eq_r)
+          (cond_holds (λ w. Q (spr_only e0 w)) (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3
+            (ov0, refl, ee, hst) (ov0, refl, hend, hst))) in
+  take-row-preserves Q e (spr_visible_step e0 d) d (λ x. x) (subst Q (sym step_eq) body_ok)
+
+eval-dots-ended :
+  (n d : ℕ) (p e : Ppu) → 65 ≤ d → d + n ≤ 257 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  e.spr.eval_end ≡ true → e.spr.eval_copy_step ≡ 0 →
+  let e1 = judge_dots n d e in
+  (e1.sprite_overflow ≡ e.sprite_overflow) × (e1.sprite_overflow_pending ≡ false)
+unfolding sprite_dots
+eval-dots-ended zero _ _ _ _ _ _ hpend _ _ = (refl, hpend)
+eval-dots-ended (suc n) d p e hd65 hsum hb hpend hend hst =
+  let b1 = eval-dot-basic p e d hd65 (omega (hsum)) hb in
+  let one = eval-dot-ended p e d hd65 (omega (hsum)) hb hpend hend hst in
+  let rest = eval-dots-ended n (d + 1) p (judge_dot e d) (omega (hd65)) (omega (hsum)) b1.0 one.1 one.2 one.3 in
+  (rest.0 ∙ one.0, rest.1)
+
+-- ---- Condition (II): `oam2_overflow == false && oam2_addr + (258 - d) / 2 <= 32` ----
+
+eval-dot-short :
+  (p e : Ppu) (d : ℕ) → 65 ≤ d → d ≤ 256 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  e.spr.oam2_overflow ≡ false → e.spr.oam2_addr + (258 - d) / 2 ≤ 32 →
+  let e1 = judge_dot e d in
+  (e1.sprite_overflow ≡ e.sprite_overflow)
+  × (e1.sprite_overflow_pending ≡ false)
+  × (d < 256 → (e1.spr.oam2_overflow ≡ false) × (e1.spr.oam2_addr + (258 - (d + 1)) / 2 ≤ 32))
+unfolding spr_eval_body
+eval-dot-short p e d hd65 hd256 hb hpend hov hbd =
+  let e0 = raise e in
+  let late : leb d 64 ≡ false = leb_no d 64 (omega (hd65)) in
+  let mw0 : eqb e0.mask_delay 1 ≡ false = eqb_no e0.mask_delay 1 (λ q. omega (q, hb.5)) in
+  let step_eq : spr_visible_step e0 d ≡ spr_only e0 (spr_eval_body e0 d) =
+    ap (spr_only e0)
+      (cond_off (leb d 64) _ _ late
+       ∙ cond_off (eqb e0.mask_delay 1 && not e0.mask_next_active) _ _ (ap (λ b. b && not e0.mask_next_active) mw0)) in
+  let ov0 : e0.sprite_overflow ≡ e.sprite_overflow = ap (λ b. cond b true e.sprite_overflow) hpend in
+  let Q : Ppu → Type 0 = λ u.
+    (u.sprite_overflow ≡ e.sprite_overflow) × (u.sprite_overflow_pending ≡ false)
+    × (d < 256 → (u.spr.oam2_overflow ≡ false) × (u.spr.oam2_addr + (258 - (d + 1)) / 2 ≤ 32)) in
+  let body_ok : Q (spr_only e0 (spr_eval_body e0 d)) =
+    elim_bool (eqb (bit_and d 1) 1)
+      (λ hodd.
+        let eq_r : spr_eval_body e0 d ≡ spr_close_eval
+            (record e0 { spr = record e0.spr { oam_read_latch = spr_primary_byte e0 e0.oam_addr } }) (ltb 65 d) =
+          cond_on (eqb (bit_and d 1) 1) _ _ hodd in
+        let d1 : d % 2 ≡ 1 = omega (bit_and-two-pow-sub-one 1 d, (eqb-eq-true_iff (bit_and d 1) 1).0 hodd) in
+        subst (λ w. Q (spr_only e0 w)) (sym eq_r) (ov0, refl, λ _. (hov, omega (hbd, d1, hd256))))
+      (λ hev.
+        let d0 : d % 2 ≡ 0 = omega (bit_and-two-pow-sub-one 1 d, (eqb-eq-false_iff (bit_and d 1) 1).0 hev) in
+        let judged = e0.spr.oam_read_latch in
+        let at = bit_and e0.spr.oam2_addr 31 in
+        let shows = e0.spr.oam2_overflow || e0.spr.eval_end in
+        let hit = eqb e0.spr.eval_copy_step 0 && not e0.spr.eval_end
+          && spr_in_range e0.scanline judged (spr_ctrl_ahead e0) in
+        let copies = hit || not (eqb e0.spr.eval_copy_step 0) in
+        let p1 = record e0 { spr = record e0.spr {
+          oam_read_latch = cond shows (get_or e0.spr.secondary_oam at 0) judged;
+          secondary_oam = cond shows e0.spr.secondary_oam (set e0.spr.secondary_oam at judged);
+          sprite0_in_next = cond (eqb d 66) hit e0.spr.sprite0_in_next;
+        } } in
+        let p2 = cond copies (spr_copy_step p1) p1 in
+        let p3 = spr_step_addr (record p2 { spr = record p2.spr { eval_copies = copies } }) copies in
+        let eq_r : spr_eval_body e0 d ≡ cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3 =
+          cond_off (eqb (bit_and d 1) 1) _ _ hev in
+        let cp = spr_copy_step p1 in
+        let cp_pend : cp.sprite_overflow_pending ≡ false = ap (λ b. cond b true false) hov in
+        let cp_lt : d < 256 → (cp.spr.oam2_overflow ≡ false) × (cp.spr.oam2_addr + (258 - (d + 1)) / 2 ≤ 32) = λ hlt.
+          let next = bit_and ((e.spr.oam2_addr + 1) % 256) 31 in
+          let next_eq : next ≡ e.spr.oam2_addr + 1 =
+            bit_and-two-pow-sub-one 5 ((e.spr.oam2_addr + 1) % 256) ∙ omega (hbd, d0, hlt) in
+          let next_ne0 : eqb next 0 ≡ false = eqb_no next 0 (λ q. omega (q, next_eq)) in
+          (λ i. cond (hov i) true (next_ne0 i),
+           omega (ap (λ x. x + (258 - (d + 1)) / 2) (λ i. cond (hov i) e.spr.oam2_addr (next_eq i)), hbd, d0, hlt)) in
+        let p2_ok : (p2.sprite_overflow_pending ≡ false)
+            × (d < 256 → (p2.spr.oam2_overflow ≡ false) × (p2.spr.oam2_addr + (258 - (d + 1)) / 2 ≤ 32)) =
+          cond_holds (λ (u : Ppu). (u.sprite_overflow_pending ≡ false)
+              × (d < 256 → (u.spr.oam2_overflow ≡ false) × (u.spr.oam2_addr + (258 - (d + 1)) / 2 ≤ 32)))
+            copies cp p1
+            (cp_pend, cp_lt)
+            (refl, λ hlt. (hov, omega (hbd, d0, hlt))) in
+        let fin_ok : Q (spr_only e0 (cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3)) =
+          elim_bool (eqb d 256)
+            (λ e256.
+              let d256 : d ≡ 256 = (eqb-eq-true_iff d 256).0 e256 in
+              let on256 : cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3
+                  ≡ spr_restart_secondary (spr_close_eval p3 true) = cond_on (eqb d 256) _ _ e256 in
+              subst (λ w. Q (spr_only e0 w)) (sym on256)
+                (ov0, p2_ok.0, λ hlt. absurd (omega (d256, hlt))))
+            (λ ne256.
+              let off256 : cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3 ≡ p3 =
+                cond_off (eqb d 256) _ _ ne256 in
+              subst (λ w. Q (spr_only e0 w)) (sym off256)
+                (ov0, p2_ok.0, p2_ok.1)) in
+        subst (λ w. Q (spr_only e0 w)) (sym eq_r) fin_ok) in
+  take-row-preserves Q e (spr_visible_step e0 d) d (λ x. x) (subst Q (sym step_eq) body_ok)
+
+eval-dots-short :
+  (n d : ℕ) (p e : Ppu) → 65 ≤ d → 1 ≤ n → d + n ≡ 257 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  e.spr.oam2_overflow ≡ false → e.spr.oam2_addr + (258 - d) / 2 ≤ 32 →
+  let e1 = judge_dots n d e in
+  (e1.sprite_overflow ≡ e.sprite_overflow) × (e1.sprite_overflow_pending ≡ false)
+unfolding sprite_dots
+eval-dots-short zero _ _ _ _ hn _ _ _ _ _ = absurd (omega (hn))
+eval-dots-short (suc zero) d p e hd65 _ hsum hb hpend hov hbd =
+  let one = eval-dot-short p e d hd65 (omega (hsum)) hb hpend hov hbd in
+  (one.0, one.1)
+eval-dots-short (suc (suc k)) d p e hd65 _ hsum hb hpend hov hbd =
+  let b1 = eval-dot-basic p e d hd65 (omega (hsum)) hb in
+  let one = eval-dot-short p e d hd65 (omega (hsum)) hb hpend hov hbd in
+  let next = one.2 (omega (hsum)) in
+  let rest = eval-dots-short (suc k) (d + 1) p (judge_dot e d) (omega (hd65)) omega (omega (hsum)) b1.0 one.1 next.0 next.1 in
+  (rest.0 ∙ one.0, rest.1)
+
+-- ---- Condition (III): `oam2_overflow == false && oam_addr % 4 == eval_copy_step && oam2_addr + rem_bytes < 32` ----
+
+count-on-line-same :
+  (k n : ℕ) (a b : Ppu) → a.scanline ≡ b.scanline → a.oam ≡ b.oam → a.ctrl_out ≡ b.ctrl_out →
+  count_on_line k n a ≡ count_on_line k n b
+unfolding count_on_line
+count-on-line-same zero _ _ _ _ _ _ = refl
+count-on-line-same (suc k) n a b hl ho hc =
+  λ i. cond (spr_in_range (hl i) (get_or (ho i) (4 * n) 0) (hc i)) 1 0 + count-on-line-same k (n + 1) a b hl ho hc i
+
+count-on-line-suc :
+  (s : ℕ) (e : Ppu) → s < 64 →
+  4 * count_on_line (64 - s) s e
+    ≡ cond (on_line e s) 4 0 + 4 * count_on_line (63 - s) (s + 1) e
+unfolding count_on_line
+count-on-line-suc s e hs =
+  let eq : 64 - s ≡ suc (63 - s) = omega (hs) in
+  let un : count_on_line (64 - s) s e ≡ cond (on_line e s) 1 0 + count_on_line (63 - s) (s + 1) e =
+    ap (λ k. count_on_line k s e) eq in
+  elim_bool (on_line e s)
+    (λ on.
+      let o1 : cond {A = ℕ} (on_line e s) 1 0 ≡ 1 = cond_on (on_line e s) 1 0 on in
+      let o4 : cond {A = ℕ} (on_line e s) 4 0 ≡ 4 = cond_on (on_line e s) 4 0 on in
+      omega (un, o1, o4))
+    (λ off.
+      let z1 : cond {A = ℕ} (on_line e s) 1 0 ≡ 0 = cond_off (on_line e s) 1 0 off in
+      let z4 : cond {A = ℕ} (on_line e s) 4 0 ≡ 0 = cond_off (on_line e s) 4 0 off in
+      omega (un, z1, z4))
+
+count-on-line-zero : (n : ℕ) (e : Ppu) → count_on_line 0 n e ≡ 0
+unfolding count_on_line
+count-on-line-zero _ _ = refl
+
+rem-bytes-same :
+  (a b : Ppu) (d : ℕ) →
+  a.scanline ≡ b.scanline → a.oam ≡ b.oam → a.ctrl_out ≡ b.ctrl_out →
+  a.oam_addr ≡ b.oam_addr → a.spr.eval_copy_step ≡ b.spr.eval_copy_step →
+  a.spr.eval_end ≡ b.spr.eval_end → a.spr.eval_from ≡ b.spr.eval_from →
+  a.spr.eval_copies ≡ b.spr.eval_copies → a.spr.oam_read_latch ≡ b.spr.oam_read_latch →
+  rem_bytes a d ≡ rem_bytes b d
+rem-bytes-same a b d hl ho hc hoa hst hend hfr hcp hrl =
+  let sa = a.oam_addr / 4 in
+  let sb = b.oam_addr / 4 in
+  let hs : sa ≡ sb = ap (λ x. x / 4) hoa in
+  let c1 : count_on_line (64 - sa) sa a ≡ count_on_line (64 - sb) sb b =
+    (λ i. count_on_line (64 - hs i) (hs i) a) ∙ count-on-line-same (64 - sb) sb a b hl ho hc in
+  let c2 : count_on_line (63 - sa) (sa + 1) a ≡ count_on_line (63 - sb) (sb + 1) b =
+    (λ i. count_on_line (63 - hs i) (hs i + 1) a) ∙ count-on-line-same (63 - sb) (sb + 1) a b hl ho hc in
+  let ends_eq : spr_ends_eval a ≡ spr_ends_eval b =
+    λ i. eqb (bit_and (hfr i) 252) 252 && not (hcp i && not (eqb (bit_and (hfr i) 3) 3)) in
+  let rng_eq : spr_in_range a.scanline a.spr.oam_read_latch a.ctrl_out
+      ≡ spr_in_range b.scanline b.spr.oam_read_latch b.ctrl_out =
+    λ i. spr_in_range (hl i) (hrl i) (hc i) in
+  λ i.
+    let rc = cond (eqb (hst i) 0) 0 (4 - hst i) in
+    cond (hend i) rc
+      (cond (eqb (d % 2) 1)
+        (cond (ltb 65 d && ends_eq i) rc
+          (cond (eqb (hst i) 0) (4 * c1 i) (4 - hst i + 4 * c2 i)))
+        (cond (eqb (hst i) 0) (cond (rng_eq i) 4 0 + 4 * c2 i) (4 - hst i + 4 * c2 i)))
+
+-- Odd evaluation dot preserves `oam2_overflow = false`, alignment, and `oam2_addr + rem_bytes < 32`.
+eval-odd-rem :
+  (p e : Ppu) (d : ℕ) → 65 ≤ d → d < 256 → d % 2 ≡ 1 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  e.spr.oam2_overflow ≡ false → e.oam_addr % 4 ≡ e.spr.eval_copy_step →
+  e.spr.oam2_addr + rem_bytes e d < 32 →
+  let e1 = judge_dot e d in
+  (e1.sprite_overflow ≡ e.sprite_overflow)
+  × (e1.sprite_overflow_pending ≡ false)
+  × (e1.spr.oam2_overflow ≡ false)
+  × (e1.oam_addr % 4 ≡ e1.spr.eval_copy_step)
+  × (e1.spr.oam2_addr + rem_bytes e1 (d + 1) < 32)
+unfolding spr_eval_body
+eval-odd-rem p e d hd65 _ hodd hb hpend hov halign hbd =
+  let e0 = raise e in
+  let late : leb d 64 ≡ false = leb_no d 64 (omega (hd65)) in
+  let mw0 : eqb e0.mask_delay 1 ≡ false = eqb_no e0.mask_delay 1 (λ q. omega (q, hb.5)) in
+  let odd_b : eqb (bit_and d 1) 1 ≡ true = eqb_yes (bit_and d 1) 1 (bit_and-two-pow-sub-one 1 d ∙ hodd) in
+  let ov0 : e0.sprite_overflow ≡ e.sprite_overflow = ap (λ b. cond b true e.sprite_overflow) hpend in
+  let r = spr_close_eval
+    (record e0 { spr = record e0.spr { oam_read_latch = spr_primary_byte e0 e0.oam_addr } }) (ltb 65 d) in
+  let step_eq : spr_visible_step e0 d ≡ spr_only e0 r =
+    ap (spr_only e0)
+      (cond_off (leb d 64) _ _ late
+       ∙ cond_off (eqb e0.mask_delay 1 && not e0.mask_next_active) _ _ (ap (λ b. b && not e0.mask_next_active) mw0))
+    ∙ ap (spr_only e0) (cond_on (eqb (bit_and d 1) 1) r _ odd_b) in
+  let s = e.oam_addr / 4 in
+  let step = e.spr.eval_copy_step in
+  let rest_copy = cond (eqb step 0) 0 (4 - step) in
+  let d1_ev : eqb ((d + 1) % 2) 1 ≡ false = eqb_no ((d + 1) % 2) 1 (λ q. omega (q, hodd)) in
+  let d_odd : eqb (d % 2) 1 ≡ true = eqb_yes (d % 2) 1 hodd in
+  let rem_eq : rem_bytes r (d + 1) ≡ rem_bytes e d =
+    elim_bool e.spr.eval_end
+      (λ hend.
+        let r_end : r.spr.eval_end ≡ true =
+          ap (cond (ltb 65 d && spr_ends_eval e) true) hend ∙ cond_same (ltb 65 d && spr_ends_eval e) true in
+        cond_on r.spr.eval_end rest_copy _ r_end ∙ sym (cond_on e.spr.eval_end rest_copy _ hend))
+      (λ hnoend.
+        let r_end : r.spr.eval_end ≡ (ltb 65 d && spr_ends_eval e) =
+          ap (λ b. cond (ltb 65 d && spr_ends_eval e) true b) hnoend
+          ∙ elim_bool (ltb 65 d && spr_ends_eval e)
+              (λ t. cond_on _ true false t ∙ sym t) (λ f. cond_off _ true false f ∙ sym f) in
+        elim_bool (ltb 65 d && spr_ends_eval e)
+          (λ hcl.
+            let eq1 : rem_bytes r (d + 1) ≡ rest_copy = cond_on r.spr.eval_end rest_copy _ (r_end ∙ hcl) in
+            let eq2 : rem_bytes e d ≡ rest_copy =
+              cond_off e.spr.eval_end rest_copy _ hnoend
+              ∙ cond_on (eqb (d % 2) 1) _ _ d_odd
+              ∙ cond_on (ltb 65 d && spr_ends_eval e) rest_copy _ hcl in
+            eq1 ∙ sym eq2)
+          (λ hncl.
+            let c_re : count_on_line (63 - s) (s + 1) r ≡ count_on_line (63 - s) (s + 1) e =
+              count-on-line-same (63 - s) (s + 1) r e refl refl refl in
+            let eq1 : rem_bytes r (d + 1) ≡ cond (eqb step 0)
+                (cond (spr_in_range e.scanline (spr_primary_byte e e.oam_addr) e.ctrl_out) 4 0
+                  + 4 * count_on_line (63 - s) (s + 1) e)
+                (4 - step + 4 * count_on_line (63 - s) (s + 1) e) =
+              cond_off r.spr.eval_end rest_copy _ (r_end ∙ hncl)
+              ∙ cond_off (eqb ((d + 1) % 2) 1) _ _ d1_ev
+              ∙ (λ i. cond (eqb step 0)
+                  (cond (spr_in_range e.scanline (spr_primary_byte e e.oam_addr) e.ctrl_out) 4 0 + 4 * c_re i)
+                  (4 - step + 4 * c_re i)) in
+            let eq2 : rem_bytes e d ≡ cond (eqb step 0)
+                (4 * count_on_line (64 - s) s e)
+                (4 - step + 4 * count_on_line (63 - s) (s + 1) e) =
+              cond_off e.spr.eval_end rest_copy _ hnoend
+              ∙ cond_on (eqb (d % 2) 1) _ _ d_odd
+              ∙ cond_off (ltb 65 d && spr_ends_eval e) rest_copy _ hncl in
+            elim_bool (eqb step 0)
+              (λ hs0.
+                let st0 : step ≡ 0 = (eqb-eq-true_iff step 0).0 hs0 in
+                let oa4 : e.oam_addr ≡ 4 * s = omega (halign, st0) in
+                let pb : spr_primary_byte e e.oam_addr ≡ get_or e.oam (4 * s) 0 =
+                  plain_byte e e.oam_addr (λ q. omega (q, halign, st0)) ∙ ap (λ k. get_or e.oam k 0) oa4 in
+                let c_eq : 4 * count_on_line (64 - s) s e
+                    ≡ cond (on_line e s) 4 0 + 4 * count_on_line (63 - s) (s + 1) e =
+                  count-on-line-suc s e (omega (hb.10)) in
+                eq1 ∙ cond_on (eqb step 0) _ _ hs0
+                ∙ ap (λ v. cond (spr_in_range e.scanline v e.ctrl_out) 4 0 + 4 * count_on_line (63 - s) (s + 1) e) pb
+                ∙ sym c_eq ∙ sym (eq2 ∙ cond_on (eqb step 0) _ _ hs0))
+              (λ hns0.
+                eq1 ∙ cond_off (eqb step 0) _ _ hns0 ∙ sym (eq2 ∙ cond_off (eqb step 0) _ _ hns0)))) in
+  let Q : Ppu → Type 0 = λ u.
+    (u.sprite_overflow ≡ e.sprite_overflow) × (u.sprite_overflow_pending ≡ false)
+    × (u.spr.oam2_overflow ≡ false) × (u.oam_addr % 4 ≡ u.spr.eval_copy_step)
+    × (u.spr.oam2_addr + rem_bytes u (d + 1) < 32) in
+  let q_r : Q (spr_only e0 r) = (ov0, refl, hov, halign, omega (rem_eq, hbd)) in
+  take-row-preserves Q e (spr_visible_step e0 d) d
+    (λ qr. (qr.0, qr.1, qr.2, qr.3,
+      omega (rem-bytes-same (spr_latch_row (spr_visible_step e0 d) e.spr.oam_read_latch (not (eqb e.spr.eval_copy_step 0)))
+        (spr_visible_step e0 d) (d + 1) refl refl refl refl refl refl refl refl refl, qr.4)))
+    (subst Q (sym step_eq) q_r)
+
+step-addr-settled :
+  (ppu : Ppu) (copies : Bool) → ppu.spr.addr_held ≡ 0 →
+  let p1 = record ppu { spr = record ppu.spr { eval_from = ppu.oam_addr } } in
+  let ctrl = cond (eqb ppu.out_wait 2 && ppu.bg.early) ppu.ctrl (spr_ctrl_ahead ppu) in
+  let shown = spr_in_range ppu.scanline ppu.spr.oam_read_latch ctrl in
+  let counts = not (eqb ppu.spr.eval_copy_step 0)
+    || (shown && not ppu.spr.eval_end && not (spr_ends_eval p1)) in
+  (spr_step_addr ppu copies).oam_addr
+    ≡ addr_after counts (copies && not (eqb (bit_and ppu.oam_addr 3) 3)) ppu.oam_addr
+step-addr-settled ppu copies hah =
+  let ah2 : eqb ppu.spr.addr_held 2 ≡ false = eqb_no ppu.spr.addr_held 2 (λ q. omega (q, hah)) in
+  let p1 = record ppu { spr = record ppu.spr { eval_from = ppu.oam_addr } } in
+  let ctrl = cond (eqb ppu.out_wait 2 && ppu.bg.early) ppu.ctrl (spr_ctrl_ahead ppu) in
+  let shown = spr_in_range ppu.scanline ppu.spr.oam_read_latch ctrl in
+  let counts = not (eqb ppu.spr.eval_copy_step 0)
+    || (shown && not ppu.spr.eval_end && not (spr_ends_eval p1)) in
+  ap (λ b.
+      let from_ = cond b ppu.spr.eval_from ppu.oam_addr in
+      let low = cond counts (bit_and (cond b from_ ((from_ + 1) % 256)) 3) 0 in
+      let stays = b || (copies && not (eqb (bit_and from_ 3) 3)) in
+      let high = cond stays (bit_and from_ 252) ((bit_and from_ 252 + 4) % 256) in
+      bit_or high low) ah2
+
+-- Even evaluation dot `66 <= d < 256` preserves `oam2_overflow = false`, alignment, and `oam2_addr + rem_bytes < 32`.
+eval-even-rem :
+  (p e : Ppu) (d : ℕ) → 65 ≤ d → d < 256 → d % 2 ≡ 0 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  e.spr.oam2_overflow ≡ false → e.oam_addr % 4 ≡ e.spr.eval_copy_step →
+  e.spr.oam2_addr + rem_bytes e d < 32 →
+  let e1 = judge_dot e d in
+  (e1.sprite_overflow ≡ e.sprite_overflow)
+  × (e1.sprite_overflow_pending ≡ false)
+  × (e1.spr.oam2_overflow ≡ false)
+  × (e1.oam_addr % 4 ≡ e1.spr.eval_copy_step)
+  × (e1.spr.oam2_addr + rem_bytes e1 (d + 1) < 32)
+unfolding spr_eval_body
+eval-even-rem p e d hd65 hlt256 hev hb hpend hov halign hbd =
+  let e0 = raise e in
+  let late : leb d 64 ≡ false = leb_no d 64 (omega (hd65)) in
+  let mw0 : eqb e0.mask_delay 1 ≡ false = eqb_no e0.mask_delay 1 (λ q. omega (q, hb.5)) in
+  let ow0 : eqb e0.out_wait 1 ≡ false = eqb_no e0.out_wait 1 (λ q. omega (q, hb.6)) in
+  let ow2 : eqb e0.out_wait 2 ≡ false = eqb_no e0.out_wait 2 (λ q. omega (q, hb.6)) in
+  let ah2 : eqb e0.spr.addr_held 2 ≡ false = eqb_no e0.spr.addr_held 2 (λ q. omega (q, hb.7)) in
+  let ev_b : eqb (bit_and d 1) 1 ≡ false = eqb_no (bit_and d 1) 1 (λ q. omega (q, bit_and-two-pow-sub-one 1 d, hev)) in
+  let not256 : eqb d 256 ≡ false = eqb_no d 256 (λ q. omega (q, hlt256)) in
+  let ov0 : e0.sprite_overflow ≡ e.sprite_overflow = ap (λ b. cond b true e.sprite_overflow) hpend in
+  let s = e.oam_addr / 4 in
+  let hs64 : s < 64 = omega (hb.10) in
+  let step = e.spr.eval_copy_step in
+  let judged = e0.spr.oam_read_latch in
+  let at = bit_and e0.spr.oam2_addr 31 in
+  let shows = e0.spr.oam2_overflow || e0.spr.eval_end in
+  let ctrl_eq : spr_ctrl_ahead e0 ≡ e.ctrl_out = cond_off (eqb e0.out_wait 1) e.ctrl e.ctrl_out ow0 in
+  let hit = eqb step 0 && not e.spr.eval_end && spr_in_range e.scanline judged (spr_ctrl_ahead e0) in
+  let copies = hit || not (eqb step 0) in
+  let p1 = record e0 { spr = record e0.spr {
+    oam_read_latch = cond shows (get_or e0.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows e0.spr.secondary_oam (set e0.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb d 66) hit e0.spr.sprite0_in_next;
+  } } in
+  let p2 = cond copies (spr_copy_step p1) p1 in
+  let p3 = spr_step_addr (record p2 { spr = record p2.spr { eval_copies = copies } }) copies in
+  let step_eq : spr_visible_step e0 d ≡ spr_only e0 p3 =
+    ap (spr_only e0)
+      (cond_off (leb d 64) _ _ late
+       ∙ cond_off (eqb e0.mask_delay 1 && not e0.mask_next_active) _ _ (ap (λ b. b && not e0.mask_next_active) mw0))
+    ∙ ap (spr_only e0)
+      (cond_off (eqb (bit_and d 1) 1) _ _ ev_b
+       ∙ cond_off (eqb d 256) _ _ not256) in
+  let d_ev : eqb (d % 2) 1 ≡ false = eqb_no (d % 2) 1 (λ q. omega (q, hev)) in
+  let d1_odd : eqb ((d + 1) % 2) 1 ≡ true = eqb_yes ((d + 1) % 2) 1 (omega (hev)) in
+  let gt65 : ltb 65 (d + 1) ≡ true = ltb_yes 65 (d + 1) (omega (hd65)) in
+  let Q : Ppu → Type 0 = λ u.
+    (u.sprite_overflow ≡ e.sprite_overflow) × (u.sprite_overflow_pending ≡ false)
+    × (u.spr.oam2_overflow ≡ false) × (u.oam_addr % 4 ≡ u.spr.eval_copy_step)
+    × (u.spr.oam2_addr + rem_bytes u (d + 1) < 32) in
+  let p3_ok : Q (spr_only e0 p3) =
+    elim_bool copies
+      (λ hcp.
+        let p2_eq : p2 ≡ spr_copy_step p1 = cond_on copies (spr_copy_step p1) p1 hcp in
+        let cp = spr_copy_step p1 in
+        let rem_pos : 4 - step ≤ rem_bytes e d =
+          elim_bool e.spr.eval_end
+            (λ hend.
+              let st_ne : eqb step 0 ≡ false =
+                elim_bool (eqb step 0)
+                  (λ hs0.
+                    let rng0 = spr_in_range e.scanline judged (spr_ctrl_ahead e0) in
+                    let hit_f : hit ≡ false =
+                      ap (λ b. (eqb step 0 && not b) && rng0) hend ∙ ap (λ b. b && rng0) (and_false (eqb step 0)) in
+                    let cp_f : copies ≡ false = λ i. hit_f i || not (hs0 i) in
+                    absurd (true≢false (sym hcp ∙ cp_f)))
+                  (λ f. f) in
+              let r_eq : rem_bytes e d ≡ 4 - step =
+                cond_on e.spr.eval_end _ _ hend ∙ cond_off (eqb step 0) 0 (4 - step) st_ne in
+              omega (r_eq))
+            (λ hnoend.
+              let r0 : rem_bytes e d ≡ cond (eqb step 0)
+                  (cond (spr_in_range e.scanline judged e.ctrl_out) 4 0 + 4 * count_on_line (63 - s) (s + 1) e)
+                  (4 - step + 4 * count_on_line (63 - s) (s + 1) e) =
+                cond_off e.spr.eval_end _ _ hnoend ∙ cond_off (eqb (d % 2) 1) _ _ d_ev in
+              elim_bool (eqb step 0)
+                (λ hs0.
+                  let rng_t : spr_in_range e.scanline judged e.ctrl_out ≡ true =
+                    elim_bool (spr_in_range e.scanline judged e.ctrl_out)
+                      (λ t. t)
+                      (λ f.
+                        let hit_f : hit ≡ false =
+                          ap (λ c. eqb step 0 && not e.spr.eval_end && spr_in_range e.scanline judged c) ctrl_eq
+                          ∙ ap (λ b. eqb step 0 && not e.spr.eval_end && b) f
+                          ∙ and_false (eqb step 0 && not e.spr.eval_end) in
+                        let cp_f : copies ≡ false = λ i. hit_f i || not (hs0 i) in
+                        absurd (true≢false (sym hcp ∙ cp_f))) in
+                  let r1 : rem_bytes e d ≡ 4 + 4 * count_on_line (63 - s) (s + 1) e =
+                    r0 ∙ cond_on (eqb step 0) _ _ hs0
+                    ∙ ap (λ b. cond b 4 0 + 4 * count_on_line (63 - s) (s + 1) e) rng_t in
+                  omega (r1, (eqb-eq-true_iff step 0).0 hs0))
+                (λ hns0.
+                  let r1 : rem_bytes e d ≡ 4 - step + 4 * count_on_line (63 - s) (s + 1) e =
+                    r0 ∙ cond_off (eqb step 0) _ _ hns0 in
+                  omega (r1))) in
+        let cp_pend : cp.sprite_overflow_pending ≡ false = ap (λ b. cond b true false) hov in
+        let cp_end : cp.spr.eval_end ≡ e.spr.eval_end = ap (λ b. cond b true e.spr.eval_end) hov in
+        let next = bit_and ((e.spr.oam2_addr + 1) % 256) 31 in
+        let next_eq : next ≡ e.spr.oam2_addr + 1 =
+          bit_and-two-pow-sub-one 5 ((e.spr.oam2_addr + 1) % 256) ∙ omega (hbd, rem_pos, hb.12) in
+        let next_ne0 : eqb next 0 ≡ false = eqb_no next 0 (λ q. omega (q, next_eq)) in
+        let cp_ov : cp.spr.oam2_overflow ≡ false = λ i. cond (hov i) true (next_ne0 i) in
+        let cp_a2 : cp.spr.oam2_addr ≡ e.spr.oam2_addr + 1 = λ i. cond (hov i) e.spr.oam2_addr (next_eq i) in
+        let st_mod : cp.spr.eval_copy_step ≡ (step + 1) % 4 = bit_and-two-pow-sub-one 2 (step + 1) in
+        let cp_e = record cp { spr = record cp.spr { eval_copies = true } } in
+        let p1_cp = record cp_e { spr = record cp_e.spr { eval_from = cp_e.oam_addr } } in
+        let ctrl_cp = cond (eqb cp_e.out_wait 2 && cp_e.bg.early) cp_e.ctrl (spr_ctrl_ahead cp_e) in
+        let shown_cp = spr_in_range cp_e.scanline cp_e.spr.oam_read_latch ctrl_cp in
+        let cp_tail = shown_cp && not cp_e.spr.eval_end && not (spr_ends_eval p1_cp) in
+        let cp_counts = not (eqb cp_e.spr.eval_copy_step 0) || cp_tail in
+        let q3 = spr_step_addr cp_e true in
+        let p3_is_q3 : p3 ≡ q3 = λ i. spr_step_addr (record (p2_eq i) { spr = record (p2_eq i).spr { eval_copies = hcp i } }) (hcp i) in
+        let q3_ok : Q (spr_only e0 q3) =
+          elim_bool (eqb step 3)
+            (λ hs3.
+              let st3 : step ≡ 3 = (eqb-eq-true_iff step 3).0 hs3 in
+              let st1_0 : q3.spr.eval_copy_step ≡ 0 = st_mod ∙ omega (st3) in
+              let out3 : eqb (bit_and e.oam_addr 3) 3 ≡ true = eqb_yes (bit_and e.oam_addr 3) 3 (byte_part e.oam_addr ∙ halign ∙ st3) in
+              let oa_eq : q3.oam_addr ≡ 4 * (s + 1) % 256 =
+                step-addr-settled cp_e true hb.7
+                ∙ ap (λ b. addr_after cp_counts (not b) e.oam_addr) out3
+                ∙ goes_out cp_counts e.oam_addr s (halign ∙ st3) refl in
+              let ends_q3 : spr_ends_eval q3 ≡ eqb (s + 1) 64 =
+                (λ i. eqb (bit_and e.oam_addr 252) 252 && not (not (out3 i)))
+                ∙ and_true (eqb (bit_and e.oam_addr 252) 252)
+                ∙ last_sprite e.oam_addr s refl hs64 in
+              let rem_eq : rem_bytes q3 (d + 1) + 1 ≡ rem_bytes e d =
+                elim_bool e.spr.eval_end
+                  (λ hend.
+                    let rq : rem_bytes q3 (d + 1) ≡ 0 =
+                      cond_on q3.spr.eval_end _ _ (cp_end ∙ hend)
+                      ∙ ap (λ n. cond (eqb n 0) 0 (4 - n)) st1_0 in
+                    let re : rem_bytes e d ≡ 1 =
+                      cond_on e.spr.eval_end _ _ hend
+                      ∙ ap (λ n. cond (eqb n 0) 0 (4 - n)) st3 in
+                    omega (rq, re))
+                  (λ hnoend.
+                    let re : rem_bytes e d ≡ 1 + 4 * count_on_line (63 - s) (s + 1) e =
+                      cond_off e.spr.eval_end _ _ hnoend ∙ cond_off (eqb (d % 2) 1) _ _ d_ev
+                      ∙ ap (λ n. cond (eqb n 0)
+                          (cond (spr_in_range e.scanline judged e.ctrl_out) 4 0 + 4 * count_on_line (63 - s) (s + 1) e)
+                          (4 - n + 4 * count_on_line (63 - s) (s + 1) e)) st3 in
+                    elim_bool (ltb s 63)
+                      (λ hlt63.
+                        let s63 : s < 63 = (ltb-eq-true_iff s 63).0 hlt63 in
+                        let ne64 : eqb (s + 1) 64 ≡ false = eqb_no (s + 1) 64 (λ q. omega (q, s63)) in
+                        let s1_eq : q3.oam_addr / 4 ≡ s + 1 = ap (λ x. x / 4) oa_eq ∙ omega (s63) in
+                        let rq : rem_bytes q3 (d + 1) ≡ 4 * count_on_line (63 - s) (s + 1) e =
+                          cond_off q3.spr.eval_end _ _ (cp_end ∙ hnoend)
+                          ∙ cond_on (eqb ((d + 1) % 2) 1) _ _ d1_odd
+                          ∙ cond_off (ltb 65 (d + 1) && spr_ends_eval q3) _ _ (λ i. gt65 i && (ends_q3 ∙ ne64) i)
+                          ∙ ap (λ n. cond (eqb n 0) (4 * count_on_line (64 - q3.oam_addr / 4) (q3.oam_addr / 4) q3)
+                              (4 - n + 4 * count_on_line (63 - q3.oam_addr / 4) (q3.oam_addr / 4 + 1) q3)) st1_0
+                          ∙ (λ i. 4 * count_on_line (64 - s1_eq i) (s1_eq i) q3)
+                          ∙ ap (λ x. 4 * x) (count-on-line-same (64 - (s + 1)) (s + 1) q3 e refl refl refl)
+                          ∙ ap (λ k. 4 * count_on_line k (s + 1) e) (omega (s63)) in
+                        omega (rq, re))
+                      (λ hge63.
+                        let s63 : s ≡ 63 = omega (hs64, (ltb-eq-false_iff s 63).0 hge63) in
+                        let eq64 : eqb (s + 1) 64 ≡ true = eqb_yes (s + 1) 64 (omega (s63)) in
+                        let rq : rem_bytes q3 (d + 1) ≡ 0 =
+                          cond_off q3.spr.eval_end _ _ (cp_end ∙ hnoend)
+                          ∙ cond_on (eqb ((d + 1) % 2) 1) _ _ d1_odd
+                          ∙ cond_on (ltb 65 (d + 1) && spr_ends_eval q3) _ _ (λ i. gt65 i && (ends_q3 ∙ eq64) i)
+                          ∙ ap (λ n. cond (eqb n 0) 0 (4 - n)) st1_0 in
+                        let c0 : count_on_line (63 - s) (s + 1) e ≡ 0 =
+                          ap (λ k. count_on_line k (s + 1) e) (omega (s63)) ∙ count-on-line-zero (s + 1) e in
+                        omega (rq, re, c0))) in
+              (ov0, cp_pend, cp_ov, omega (oa_eq, st1_0), omega (cp_a2, rem_eq, hbd)))
+            (λ hns3.
+              let lt3 : step < 3 = omega (hb.12, (eqb-eq-false_iff step 3).0 hns3) in
+              let st1 : q3.spr.eval_copy_step ≡ step + 1 = st_mod ∙ omega (lt3) in
+              let st1_ne0 : eqb q3.spr.eval_copy_step 0 ≡ false = eqb_no _ 0 (λ q. omega (q, st1)) in
+              let in3 : eqb (bit_and e.oam_addr 3) 3 ≡ false =
+                eqb_no (bit_and e.oam_addr 3) 3 (λ q. omega (q, byte_part e.oam_addr, halign, lt3)) in
+              let oa_eq : q3.oam_addr ≡ e.oam_addr + 1 =
+                step-addr-settled cp_e true hb.7
+                ∙ (λ i. addr_after (not (st1_ne0 i) || cp_tail) (not (in3 i)) e.oam_addr)
+                ∙ goes_in e.oam_addr hb.10 (omega (halign, lt3)) in
+              let s1_eq : q3.oam_addr / 4 ≡ s = omega (oa_eq, halign, lt3) in
+              let ends_q3 : spr_ends_eval q3 ≡ false =
+                (λ i. eqb (bit_and e.oam_addr 252) 252 && not (not (in3 i)))
+                ∙ and_false (eqb (bit_and e.oam_addr 252) 252) in
+              let rem_eq : rem_bytes q3 (d + 1) + 1 ≡ rem_bytes e d =
+                elim_bool e.spr.eval_end
+                  (λ hend.
+                    let st_ne : eqb step 0 ≡ false =
+                      elim_bool (eqb step 0)
+                        (λ hs0.
+                          let rng0 = spr_in_range e.scanline judged (spr_ctrl_ahead e0) in
+                          let hit_f : hit ≡ false =
+                            ap (λ b. (eqb step 0 && not b) && rng0) hend ∙ ap (λ b. b && rng0) (and_false (eqb step 0)) in
+                          absurd (true≢false (sym hcp ∙ (λ i. hit_f i || not (hs0 i)))))
+                        (λ f. f) in
+                    let rq : rem_bytes q3 (d + 1) ≡ 4 - (step + 1) =
+                      cond_on q3.spr.eval_end _ _ (cp_end ∙ hend)
+                      ∙ cond_off (eqb q3.spr.eval_copy_step 0) _ _ st1_ne0
+                      ∙ ap (λ n. 4 - n) st1 in
+                    let re : rem_bytes e d ≡ 4 - step =
+                      cond_on e.spr.eval_end _ _ hend ∙ cond_off (eqb step 0) 0 (4 - step) st_ne in
+                    omega (rq, re, lt3))
+                  (λ hnoend.
+                    let rq : rem_bytes q3 (d + 1) ≡ 4 - (step + 1) + 4 * count_on_line (63 - s) (s + 1) e =
+                      cond_off q3.spr.eval_end _ _ (cp_end ∙ hnoend)
+                      ∙ cond_on (eqb ((d + 1) % 2) 1) _ _ d1_odd
+                      ∙ cond_off (ltb 65 (d + 1) && spr_ends_eval q3) _ _ (λ i. gt65 i && ends_q3 i)
+                      ∙ cond_off (eqb q3.spr.eval_copy_step 0) _ _ st1_ne0
+                      ∙ (λ i. 4 - st1 i + 4 * count_on_line (63 - s1_eq i) (s1_eq i + 1) q3)
+                      ∙ ap (λ x. 4 - (step + 1) + 4 * x) (count-on-line-same (63 - s) (s + 1) q3 e refl refl refl) in
+                    let r0 : rem_bytes e d ≡ cond (eqb step 0)
+                        (cond (spr_in_range e.scanline judged e.ctrl_out) 4 0 + 4 * count_on_line (63 - s) (s + 1) e)
+                        (4 - step + 4 * count_on_line (63 - s) (s + 1) e) =
+                      cond_off e.spr.eval_end _ _ hnoend ∙ cond_off (eqb (d % 2) 1) _ _ d_ev in
+                    elim_bool (eqb step 0)
+                      (λ hs0.
+                        let rng_t : spr_in_range e.scanline judged e.ctrl_out ≡ true =
+                          elim_bool (spr_in_range e.scanline judged e.ctrl_out)
+                            (λ t. t)
+                            (λ f.
+                              let hit_f : hit ≡ false =
+                                ap (λ c. eqb step 0 && not e.spr.eval_end && spr_in_range e.scanline judged c) ctrl_eq
+                                ∙ ap (λ b. eqb step 0 && not e.spr.eval_end && b) f
+                                ∙ and_false (eqb step 0 && not e.spr.eval_end) in
+                              absurd (true≢false (sym hcp ∙ (λ i. hit_f i || not (hs0 i))))) in
+                        let re : rem_bytes e d ≡ 4 + 4 * count_on_line (63 - s) (s + 1) e =
+                          r0 ∙ cond_on (eqb step 0) _ _ hs0
+                          ∙ ap (λ b. cond b 4 0 + 4 * count_on_line (63 - s) (s + 1) e) rng_t in
+                        omega (rq, re, (eqb-eq-true_iff step 0).0 hs0))
+                      (λ hns0.
+                        let re : rem_bytes e d ≡ 4 - step + 4 * count_on_line (63 - s) (s + 1) e =
+                          r0 ∙ cond_off (eqb step 0) _ _ hns0 in
+                        omega (rq, re, lt3))) in
+              (ov0, cp_pend, cp_ov, omega (oa_eq, halign, lt3, st1), omega (cp_a2, rem_eq, hbd))) in
+        subst (λ w. Q (spr_only e0 w)) (sym p3_is_q3) q3_ok)
+      (λ hncp.
+        let p2_eq : p2 ≡ p1 = cond_off copies (spr_copy_step p1) p1 hncp in
+        let st0 : step ≡ 0 =
+          elim_bool (eqb step 0)
+            (λ t. (eqb-eq-true_iff step 0).0 t)
+            (λ f. absurd (true≢false (sym (ap (λ b. hit || not b) f
+              ∙ elim_bool hit (λ h. ap (λ b. b || true) h) (λ h. ap (λ b. b || true) h)) ∙ hncp))) in
+        let hit_f : hit ≡ false =
+          elim_bool hit (λ t. absurd (true≢false (sym (ap (λ b. b || not (eqb step 0)) t) ∙ hncp))) (λ f. f) in
+        let q3 = spr_step_addr (record p1 { spr = record p1.spr { eval_copies = false } }) false in
+        let p3_is_q3 : p3 ≡ q3 = λ i. spr_step_addr (record (p2_eq i) { spr = record (p2_eq i).spr { eval_copies = hncp i } }) (hncp i) in
+  let p1_ends = spr_ends_eval (record p1 { spr = record p1.spr { eval_copies = false; eval_from = p1.oam_addr } }) in
+        let p1_ctrl = cond (eqb p1.out_wait 2 && p1.bg.early) p1.ctrl (spr_ctrl_ahead p1) in
+        let counts_f : (not (eqb p1.spr.eval_copy_step 0)
+            || (spr_in_range p1.scanline p1.spr.oam_read_latch p1_ctrl
+                && not p1.spr.eval_end && not p1_ends))
+            ≡ false =
+          elim_bool e.spr.eval_end
+            (λ hend.
+              let sh = spr_in_range p1.scanline p1.spr.oam_read_latch p1_ctrl in
+              (λ i. not (eqb (st0 i) 0) || (sh && not (hend i) && not p1_ends))
+              ∙ ap (λ b. b && not p1_ends) (and_false sh))
+            (λ hnoend.
+              let shows_f : shows ≡ false = λ i. hov i || hnoend i in
+              let rl_eq : p1.spr.oam_read_latch ≡ judged = cond_off shows _ judged shows_f in
+              let c_eq : p1_ctrl ≡ e.ctrl_out =
+                cond_off (eqb p1.out_wait 2 && p1.bg.early) p1.ctrl (spr_ctrl_ahead p1) (ap (λ b. b && p1.bg.early) ow2) ∙ ctrl_eq in
+              let rng_f : spr_in_range e.scanline judged e.ctrl_out ≡ false =
+                elim_bool (spr_in_range e.scanline judged e.ctrl_out)
+                  (λ t.
+                    let h_t : hit ≡ true =
+                      (λ i. eqb (st0 i) 0 && not (hnoend i) && spr_in_range e.scanline judged (ctrl_eq i)) ∙ t in
+                    absurd (true≢false (sym h_t ∙ hit_f)))
+                  (λ f. f) in
+              (λ i. not (eqb (st0 i) 0) || (spr_in_range e.scanline (rl_eq i) (c_eq i) && not e.spr.eval_end && not p1_ends))
+              ∙ ap (λ b. b && not e.spr.eval_end && not p1_ends) rng_f) in
+        let oa_eq : q3.oam_addr ≡ 4 * (s + 1) % 256 =
+          step-addr-settled (record p1 { spr = record p1.spr { eval_copies = false } }) false hb.7
+          ∙ ap (λ c. addr_after c false e.oam_addr) counts_f
+          ∙ goes_on e.oam_addr s refl in
+        let ends_q3 : spr_ends_eval q3 ≡ eqb (s + 1) 64 =
+          and_true (eqb (bit_and e.oam_addr 252) 252) ∙ last_sprite e.oam_addr s refl hs64 in
+        let rem_eq : rem_bytes q3 (d + 1) ≡ rem_bytes e d =
+          elim_bool e.spr.eval_end
+            (λ hend.
+              let rq : rem_bytes q3 (d + 1) ≡ 0 =
+                cond_on q3.spr.eval_end _ _ hend ∙ ap (λ n. cond (eqb n 0) 0 (4 - n)) st0 in
+              let re : rem_bytes e d ≡ 0 =
+                cond_on e.spr.eval_end _ _ hend ∙ ap (λ n. cond (eqb n 0) 0 (4 - n)) st0 in
+              rq ∙ sym re)
+            (λ hnoend.
+              let rng_f : spr_in_range e.scanline judged e.ctrl_out ≡ false =
+                elim_bool (spr_in_range e.scanline judged e.ctrl_out)
+                  (λ t.
+                    let h_t : hit ≡ true =
+                      (λ i. eqb (st0 i) 0 && not (hnoend i) && spr_in_range e.scanline judged (ctrl_eq i)) ∙ t in
+                    absurd (true≢false (sym h_t ∙ hit_f)))
+                  (λ f. f) in
+              let re : rem_bytes e d ≡ 4 * count_on_line (63 - s) (s + 1) e =
+                cond_off e.spr.eval_end _ _ hnoend ∙ cond_off (eqb (d % 2) 1) _ _ d_ev
+                ∙ ap (λ n. cond (eqb n 0)
+                    (cond (spr_in_range e.scanline judged e.ctrl_out) 4 0 + 4 * count_on_line (63 - s) (s + 1) e)
+                    (4 - n + 4 * count_on_line (63 - s) (s + 1) e)) st0
+                ∙ ap (λ b. cond b 4 0 + 4 * count_on_line (63 - s) (s + 1) e) rng_f
+                ∙ omega in
+              elim_bool (ltb s 63)
+                (λ hlt63.
+                  let s63 : s < 63 = (ltb-eq-true_iff s 63).0 hlt63 in
+                  let ne64 : eqb (s + 1) 64 ≡ false = eqb_no (s + 1) 64 (λ q. omega (q, s63)) in
+                  let s1_eq : q3.oam_addr / 4 ≡ s + 1 = ap (λ x. x / 4) oa_eq ∙ omega (s63) in
+                  let rq : rem_bytes q3 (d + 1) ≡ 4 * count_on_line (63 - s) (s + 1) e =
+                    cond_off q3.spr.eval_end _ _ hnoend
+                    ∙ cond_on (eqb ((d + 1) % 2) 1) _ _ d1_odd
+                    ∙ cond_off (ltb 65 (d + 1) && spr_ends_eval q3) _ _ (λ i. gt65 i && (ends_q3 ∙ ne64) i)
+                    ∙ ap (λ n. cond (eqb n 0) (4 * count_on_line (64 - q3.oam_addr / 4) (q3.oam_addr / 4) q3)
+                        (4 - n + 4 * count_on_line (63 - q3.oam_addr / 4) (q3.oam_addr / 4 + 1) q3)) st0
+                    ∙ (λ i. 4 * count_on_line (64 - s1_eq i) (s1_eq i) q3)
+                    ∙ ap (λ x. 4 * x) (count-on-line-same (64 - (s + 1)) (s + 1) q3 e refl refl refl)
+                    ∙ ap (λ k. 4 * count_on_line k (s + 1) e) (omega (s63)) in
+                  rq ∙ sym re)
+                (λ hge63.
+                  let s63 : s ≡ 63 = omega (hs64, (ltb-eq-false_iff s 63).0 hge63) in
+                  let eq64 : eqb (s + 1) 64 ≡ true = eqb_yes (s + 1) 64 (omega (s63)) in
+                  let rq : rem_bytes q3 (d + 1) ≡ 0 =
+                    cond_off q3.spr.eval_end _ _ hnoend
+                    ∙ cond_on (eqb ((d + 1) % 2) 1) _ _ d1_odd
+                    ∙ cond_on (ltb 65 (d + 1) && spr_ends_eval q3) _ _ (λ i. gt65 i && (ends_q3 ∙ eq64) i)
+                    ∙ ap (λ n. cond (eqb n 0) 0 (4 - n)) st0 in
+                  let c0 : count_on_line (63 - s) (s + 1) e ≡ 0 =
+                    ap (λ k. count_on_line k (s + 1) e) (omega (s63)) ∙ count-on-line-zero (s + 1) e in
+                  rq ∙ sym (re ∙ ap (λ x. 4 * x) c0))) in
+        subst (λ w. Q (spr_only e0 w)) (sym p3_is_q3)
+          (ov0, refl, hov, omega (oa_eq, st0), omega (rem_eq, hbd))) in
+  take-row-preserves Q e (spr_visible_step e0 d) d
+    (λ qr. (qr.0, qr.1, qr.2, qr.3,
+      omega (rem-bytes-same (spr_latch_row (spr_visible_step e0 d) e.spr.oam_read_latch (not (eqb e.spr.eval_copy_step 0)))
+        (spr_visible_step e0 d) (d + 1) refl refl refl refl refl refl refl refl refl, qr.4)))
+    (subst Q (sym step_eq) p3_ok)
+
+eval-dots-rem :
+  (n d : ℕ) (p e : Ppu) → 65 ≤ d → 1 ≤ n → d + n ≡ 257 →
+  JudgeBasic p e → e.sprite_overflow_pending ≡ false →
+  e.spr.oam2_overflow ≡ false → e.oam_addr % 4 ≡ e.spr.eval_copy_step →
+  e.spr.oam2_addr + rem_bytes e d < 32 →
+  let e1 = judge_dots n d e in
+  (e1.sprite_overflow ≡ e.sprite_overflow) × (e1.sprite_overflow_pending ≡ false)
+unfolding sprite_dots
+eval-dots-rem zero _ _ _ _ hn _ _ _ _ _ _ = absurd (omega (hn))
+eval-dots-rem (suc zero) d p e hd65 _ hsum hb hpend hov _ _ =
+  let d256 : d ≡ 256 = omega (hsum) in
+  let one = eval-dot-short p e d hd65 (omega (d256)) hb hpend hov (omega (hb.11, d256)) in
+  (one.0, one.1)
+eval-dots-rem (suc (suc k)) d p e hd65 _ hsum hb hpend hov halign hbd =
+  let b1 = eval-dot-basic p e d hd65 (omega (hsum)) hb in
+  elim_bool (eqb (d % 2) 1)
+    (λ hodd.
+      let one = eval-odd-rem p e d hd65 (omega (hsum)) ((eqb-eq-true_iff (d % 2) 1).0 hodd) hb hpend hov halign hbd in
+      let rest = eval-dots-rem (suc k) (d + 1) p (judge_dot e d) (omega (hd65)) omega (omega (hsum))
+          b1.0 one.1 one.2 one.3 one.4 in
+      (rest.0 ∙ one.0, rest.1))
+    (λ hev.
+      let one = eval-even-rem p e d hd65 (omega (hsum)) (omega ((eqb-eq-false_iff (d % 2) 1).0 hev)) hb hpend hov halign hbd in
+      let rest = eval-dots-rem (suc k) (d + 1) p (judge_dot e d) (omega (hd65)) omega (omega (hsum))
+          b1.0 one.1 one.2 one.3 one.4 in
+      (rest.0 ∙ one.0, rest.1))
+
+-- ============================================================================
+-- Section 4: Completing the current line from any dot `0 <= p.dot < 341`
+-- ============================================================================
+
+-- What a visible line leaves at `(line + 1, 0)` (same 22-tuple as `Status.end-339-340`).
+abbrev MidLineOut : Ppu → ℕ → Bool → Bool → List ℕ → ℕ → ℕ → Region → Bool → Type 0
+MidLineOut q line hit over oam ctrl mask reg s0 =
+  (q.dot ≡ 0)
+  × (q.scanline ≡ line + 1)
+  × (q.rendering_active ≡ true)
+  × (settled q ≡ true)
+  × (q.vblank ≡ false)
+  × (q.sprite_overflow_pending ≡ false)
+  × (q.sprite0_hit ≡ hit)
+  × (q.sprite_overflow ≡ over)
+  × (q.oam ≡ oam)
+  × (q.ctrl_out ≡ ctrl)
+  × (q.mask_out ≡ mask)
+  × (q.region ≡ reg)
+  × (q.oam_addr ≡ 0)
+  × (q.spr.oam2_addr ≡ 0)
+  × (q.spr.oam2_overflow ≡ false)
+  × (q.spr.counting_reset_pending ≡ false)
+  × Fresh q
+  × OnlyFirst q
+  × (get_or q.spr.is_zero 0 false ≡ s0)
+  × (length q.spr.secondary_oam ≡ 32)
+  × (length q.pixel.out ≡ 2)
+  × (length q.spr.is_zero ≡ 8)
+
+-- Dot 340 with `counting_reset_pending == true` and `oam_addr == 0`.
+end-340 :
+  (q : Ppu) (c : Cart) (vid : Video) (line : ℕ) (hit over : Bool) (oam : List ℕ)
+  (ctrl mask : ℕ) (reg : Region) (s0 : Bool) →
+  line < 240 →
+  settled q ≡ true → q.rendering_active ≡ true → q.scanline ≡ line → q.dot ≡ 340 →
+  q.vblank ≡ false → q.sprite_overflow_pending ≡ false →
+  q.sprite0_hit ≡ hit → q.sprite_overflow ≡ over →
+  q.oam ≡ oam → q.ctrl_out ≡ ctrl → q.mask_out ≡ mask → q.region ≡ reg →
+  q.oam_addr ≡ 0 → q.spr.counting_reset_pending ≡ true →
+  OnlyFirst q → get_or q.spr.is_zero 0 false ≡ s0 →
+  length q.spr.secondary_oam ≡ 32 → length q.pixel.out ≡ 2 → Sized (shots_of q) → length q.spr.is_zero ≡ 8 →
+  MidLineOut (ppu_dot q c vid).0 line hit over oam ctrl mask reg s0
+unfolding ppu_sprite_latch_body
+end-340 q c vid line hit over oam ctrl mask reg s0 hline hs on hl hd hv hp hhit hover hoam hctrl hmask hreg hoa hcrp honly hiz h32 h2 hsz h8 =
+  let start : q ≡ chip q 340 q q q = settled_is_chip q hs on ∙ (λ i. chip q (hd i) q q q) in
+  let x = chip q 340 (raise q) q q in
+  let u = bg_unused_nt_fetch x 340 c in
+  let no_pend : raise q ≡ q = λ i. record q { sprite_overflow = cond (hp i) true q.sprite_overflow; sprite_overflow_pending = sym hp i } in
+  let e1 = restarted (spr_show_secondary (raise q)) in
+  let s1 = restart_shots q in
+  let f1 = owned (pixel_own_address q) u.0 in
+  let follows : what_follows q 340 u.1 false (chip q 340 (spr_show_secondary (raise q)) u.0 q)
+      ≡ (chip q 340 e1 u.0 s1, u.1) =
+    let w0 = chip q 340 (spr_show_secondary (raise q)) u.0 q in
+    ap (λ w. ppu_open_bus (ppu_tick_sprite_latch w 340 q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0)) q.oam_addr q.spr.oam2_addr) 340 u.1)
+      (reload_is w0 340 false refl refl refl)
+    ∙ ap (λ b. ppu_open_bus (spr_only w0 (cond b (spr_apply_counting_reset w0) w0)) 340 u.1) hcrp
+    ∙ ap (λ w. ppu_open_bus (spr_only w0 (record (spr_restart_secondary w) { spr = record (spr_restart_secondary w).spr { counting_reset_pending = false } })) 340 u.1)
+        (counted-in-chip 8 0 q 340 (spr_show_secondary (raise q)) u.0 q)
+    ∙ bus_still (chip q 340 e1 u.0 s1) 340 u.1 refl in
+  let nl = (q.scanline + 1) % 65536 in
+  let goes_on : leb (region_timing q.region).lines_per_frame nl ≡ false =
+    leb_no (region_timing q.region).lines_per_frame nl (omega (hl, hline, more-lines q.region)) in
+  let adv = advance_over_line q.region false (chip q 340 e1 f1 s1) vid refl goes_on in
+  let q2 = chip (record q { scanline = nl }) 0 e1 f1 s1 in
+  let dot1 : ppu_dot q c vid ≡ (q2, u.1, vid) =
+    ap (λ w. ppu_dot w c vid) start
+    ∙ visible_tick q q q q (spr_show_secondary (raise q)) u.0 q e1 u.0 s1 340 c u.1 vid vid
+        (omega (hl, hline)) (unused-part q 340 c vid omega) follows
+    ∙ (λ i. (adv.0 i, u.1, adv.1 i)) in
+  let nl_eq : nl ≡ line + 1 = omega (hl, hline) in
+  let fresh2 : Fresh q2 = restart_is_fresh q hsz in
+  let res : MidLineOut q2 line hit over oam ctrl mask reg s0 =
+    (refl, nl_eq, refl, chip_settled (record q { scanline = nl }) 0 e1 f1 s1, hv, refl,
+     hhit, ap (λ w. w.sprite_overflow) no_pend ∙ hover, hoam, hctrl, hmask, hreg,
+     hoa, refl, refl, refl, fresh2, honly, hiz, h32, h2, h8) in
+  subst (λ w. MidLineOut w line hit over oam ctrl mask reg s0)
+    (sym (ap (λ (r : Ppu × Cart × Video). r.0) dot1)) res
+
+-- Dots `d..=340` for `321 <= d <= 339` (`TailReady`).
+tail-from-339 :
+  (own : ℕ → Cart → Cart) (q : Ppu) (c : Cart) (vid : Video)
+  (line d : ℕ) (hit over : Bool) (oam : List ℕ) (ctrl mask : ℕ) (reg : Region) (s0 : Bool) →
+  line < 240 → 321 ≤ d → d ≤ 339 →
+  TailReady q line d hit over oam ctrl mask reg s0 →
+  MidLineOut (woven_dot own (341 - d) q c vid).0 line hit over oam ctrl mask reg s0
+tail-from-339 own q c vid line d hit over oam ctrl mask reg s0 hline hd1 hd2 tr =
+  elim_bool (leb d 336)
+    (λ h336.
+      let le336 : d ≤ 336 = (leb-eq-true_iff d 336).0 h336 in
+      let k = 337 - d in
+      let split1 : woven_dot own (341 - d) q c vid
+          ≡ woven_dot (λ j. own (k + j)) 4 (woven_dot own k q c vid).0 (woven_dot own k q c vid).1 (woven_dot own k q c vid).2 =
+        ap (λ n. woven_dot own n q c vid) (omega (le336)) ∙ woven_dot_add own k 4 q c vid in
+      let r337 = woven_dot own k q c vid in
+      let tr337 = subst (λ m. TailReady r337.0 line m hit over oam ctrl mask reg s0) (omega (le336))
+        (ahead-many own k q c vid line d hit over oam ctrl mask reg s0 hline hd1 (omega (le336)) tr) in
+      let own337 : ℕ → Cart → Cart = λ j. own (k + j) in
+      let r338 = ppu_dot r337.0 (own337 0 r337.1) r337.2 in
+      let tr338 = end-337-338 r337.0 (own337 0 r337.1) r337.2 line 337 hit over oam ctrl mask reg s0 hline omega omega tr337 in
+      let own338 : ℕ → Cart → Cart = λ j. own337 (suc j) in
+      let r339 = ppu_dot r338.0 (own338 0 r338.1) r338.2 in
+      let tr339 = end-337-338 r338.0 (own338 0 r338.1) r338.2 line 338 hit over oam ctrl mask reg s0 hline omega omega tr338 in
+      let own339 : ℕ → Cart → Cart = λ j. own338 (suc j) in
+      let res = end-339-340 own339 r339.0 r339.1 r339.2 line hit over oam ctrl mask reg s0 hline tr339 in
+      let chain : woven_dot own (341 - d) q c vid ≡ woven_dot own339 2 r339.0 r339.1 r339.2 =
+        split1 ∙ woven_dot_suc own337 3 r337.0 r337.1 r337.2 ∙ woven_dot_suc own338 2 r338.0 r338.1 r338.2 in
+      subst (λ u. MidLineOut u line hit over oam ctrl mask reg s0)
+        (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain)) res)
+    (λ hgt336.
+      let ge337 : 337 ≤ d = omega ((leb-eq-false_iff d 336).0 hgt336) in
+      elim_bool (eqb d 337)
+        (λ e337.
+          let d337 : d ≡ 337 = (eqb-eq-true_iff d 337).0 e337 in
+          let tr337 = subst (λ m. TailReady q line m hit over oam ctrl mask reg s0) d337 tr in
+          let r338 = ppu_dot q (own 0 c) vid in
+          let tr338 = end-337-338 q (own 0 c) vid line 337 hit over oam ctrl mask reg s0 hline omega omega tr337 in
+          let own338 : ℕ → Cart → Cart = λ j. own (suc j) in
+          let r339 = ppu_dot r338.0 (own338 0 r338.1) r338.2 in
+          let tr339 = end-337-338 r338.0 (own338 0 r338.1) r338.2 line 338 hit over oam ctrl mask reg s0 hline omega omega tr338 in
+          let own339 : ℕ → Cart → Cart = λ j. own338 (suc j) in
+          let res = end-339-340 own339 r339.0 r339.1 r339.2 line hit over oam ctrl mask reg s0 hline tr339 in
+          let chain : woven_dot own (341 - d) q c vid ≡ woven_dot own339 2 r339.0 r339.1 r339.2 =
+            ap (λ n. woven_dot own n q c vid) (omega (d337))
+            ∙ woven_dot_suc own 3 q c vid ∙ woven_dot_suc own338 2 r338.0 r338.1 r338.2 in
+          subst (λ u. MidLineOut u line hit over oam ctrl mask reg s0)
+            (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain)) res)
+        (λ ne337.
+          elim_bool (eqb d 338)
+            (λ e338.
+              let d338 : d ≡ 338 = (eqb-eq-true_iff d 338).0 e338 in
+              let tr338 = subst (λ m. TailReady q line m hit over oam ctrl mask reg s0) d338 tr in
+              let r339 = ppu_dot q (own 0 c) vid in
+              let tr339 = end-337-338 q (own 0 c) vid line 338 hit over oam ctrl mask reg s0 hline omega omega tr338 in
+              let own339 : ℕ → Cart → Cart = λ j. own (suc j) in
+              let res = end-339-340 own339 r339.0 r339.1 r339.2 line hit over oam ctrl mask reg s0 hline tr339 in
+              let chain : woven_dot own (341 - d) q c vid ≡ woven_dot own339 2 r339.0 r339.1 r339.2 =
+                ap (λ n. woven_dot own n q c vid) (omega (d338)) ∙ woven_dot_suc own 2 q c vid in
+              subst (λ u. MidLineOut u line hit over oam ctrl mask reg s0)
+                (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain)) res)
+            (λ ne338.
+              let d339 : d ≡ 339 = omega (ge337, hd2, (eqb-eq-false_iff d 337).0 ne337, (eqb-eq-false_iff d 338).0 ne338) in
+              let tr339 = subst (λ m. TailReady q line m hit over oam ctrl mask reg s0) d339 tr in
+              let res = end-339-340 own q c vid line hit over oam ctrl mask reg s0 hline tr339 in
+              subst (λ u. MidLineOut u line hit over oam ctrl mask reg s0)
+                (sym (ap (λ n. (woven_dot own n q c vid).0) (omega (d339)))) res)))
+
+-- Dots `d..=340` for `257 <= d <= 320` (`FetchReady`).
+fetch-from :
+  (own : ℕ → Cart → Cart) (q : Ppu) (c : Cart) (vid : Video)
+  (line d : ℕ) (hit over : Bool) (oam : List ℕ) (ctrl mask : ℕ) (reg : Region) (s0_in s0_out : Bool) →
+  line < 240 → 257 ≤ d → d ≤ 320 →
+  FetchReady q line d hit over oam ctrl mask reg s0_in →
+  (d ≡ 257 → s0_out ≡ s0_in) → (257 < d → get_or q.spr.is_zero 0 false ≡ s0_out) →
+  MidLineOut (woven_dot own (341 - d) q c vid).0 line hit over oam ctrl mask reg s0_out
+fetch-from own q c vid line d hit over oam ctrl mask reg s0_in s0_out hline hd1 hd2 fr h257 hgt =
+  elim_bool (eqb d 257)
+    (λ e257.
+      let d257 : d ≡ 257 = (eqb-eq-true_iff d 257).0 e257 in
+      let fr0 = subst (λ m. FetchReady q line m hit over oam ctrl mask reg s0_in) d257 fr in
+      let d1 = ppu_dot q (own 0 c) vid in
+      let step1 = sprite-fetch-dot-keeps q (own 0 c) vid line 257 hit over oam ctrl mask reg s0_in hline omega omega fr0 in
+      let own1 : ℕ → Cart → Cart = λ k. own (suc k) in
+      let r321 = woven_dot own1 63 d1.0 d1.1 d1.2 in
+      let step321 = sprite-fetch-many own1 63 d1.0 d1.1 d1.2 line 258 hit over oam ctrl mask reg s0_in s0_out
+          hline omega omega step1.0 (inr step1.1) (step1.2 refl ∙ sym (h257 d257)) in
+      let fr321 = step321.0 in
+      let pend321 : r321.0.sprite_overflow_pending ≡ false =
+        elim fr321.5 [ inl h ↦ h | inr h ↦ absurd (omega (h.0)) ] in
+      let tr321 : TailReady r321.0 line 321 hit over oam ctrl mask reg s0_out =
+        (fr321.0, fr321.1, fr321.2, fr321.3, fr321.4, pend321, fr321.6, fr321.7,
+         fr321.8, fr321.9, fr321.10, fr321.11, step321.1, fr321.13, fr321.15, step321.2,
+         fr321.16, fr321.17, fr321.18, fr321.19) in
+      let own321 : ℕ → Cart → Cart = λ k. own1 (63 + k) in
+      let res = tail-from-339 own321 r321.0 r321.1 r321.2 line 321 hit over oam ctrl mask reg s0_out hline omega omega tr321 in
+      let chain : woven_dot own (341 - d) q c vid ≡ woven_dot own321 20 r321.0 r321.1 r321.2 =
+        ap (λ n. woven_dot own n q c vid) (omega (d257))
+        ∙ woven_dot_suc own 83 q c vid ∙ woven_dot_add own1 63 20 d1.0 d1.1 d1.2 in
+      subst (λ u. MidLineOut u line hit over oam ctrl mask reg s0_out)
+        (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain)) res)
+    (λ ne257.
+      let gt257 : 257 < d = omega (hd1, (eqb-eq-false_iff d 257).0 ne257) in
+      let k = 321 - d in
+      let r321 = woven_dot own k q c vid in
+      let step321 = sprite-fetch-many own k q c vid line d hit over oam ctrl mask reg s0_in s0_out
+          hline gt257 (omega (hd2)) fr (inl (omega (hd2))) (hgt gt257) in
+      let fr321 = subst (λ m. FetchReady r321.0 line m hit over oam ctrl mask reg s0_in) (omega (hd2)) step321.0 in
+      let pend321 : r321.0.sprite_overflow_pending ≡ false =
+        elim fr321.5 [ inl h ↦ h | inr h ↦ absurd (omega (h.0)) ] in
+      let tr321 : TailReady r321.0 line 321 hit over oam ctrl mask reg s0_out =
+        (fr321.0, fr321.1, fr321.2, fr321.3, fr321.4, pend321, fr321.6, fr321.7,
+         fr321.8, fr321.9, fr321.10, fr321.11, step321.1, fr321.13, fr321.15, step321.2,
+         fr321.16, fr321.17, fr321.18, fr321.19) in
+      let own321 : ℕ → Cart → Cart = λ j. own (k + j) in
+      let res = tail-from-339 own321 r321.0 r321.1 r321.2 line 321 hit over oam ctrl mask reg s0_out hline omega omega tr321 in
+      let chain : woven_dot own (341 - d) q c vid ≡ woven_dot own321 20 r321.0 r321.1 r321.2 =
+        ap (λ n. woven_dot own n q c vid) (omega (hd2)) ∙ woven_dot_add own k 20 q c vid in
+      subst (λ u. MidLineOut u line hit over oam ctrl mask reg s0_out)
+        (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain)) res)
+
+-- Dots `d..=340` for `1 <= d <= 256` (`woven-units-from` + `paint-dots-keeps` + `judge-dots` + `fetch-from`).
+picture-from :
+  (own : ℕ → Cart → Cart) (p : Ppu) (c : Cart) (vid : Video) (lines : ℕ) →
+  AmidReady p → 1 ≤ p.dot → p.dot ≤ 256 →
+  MidUnhit lines p → MidOverflowOk p →
+  let q = (woven_dot own (341 - p.dot) p c vid).0 in
+  (s0 : Bool)
+  × MidLineOut q p.scanline p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0
+  × (p.sprite0_hit ≡ false → eqb (bit_and p.mask_out 24) 24 ≡ true → 2 ≤ lines → s0 ≡ false)
+picture-from own p c vid lines ar hd1 hd256 hunhit hover =
+  let d = p.dot in
+  let n = 257 - d in
+  let same = settled_is_chip p ar.3 ar.2 in
+  let crp0 : p.spr.counting_reset_pending ≡ false =
+    ar.6 ∙ eqb_no d 340 (λ q. omega (q, hd256)) in
+  let no1 : (eqb d 1 && p.spr.counting_reset_pending) ≡ false =
+    ap (λ b. eqb d 1 && b) crp0 ∙ and_false (eqb d 1) in
+  let p257_eq = woven-units-from own n p p p p d c vid ar.0 hd1 (omega (hd256)) no1 same same same in
+  let r257 = woven_dot own n p c vid in
+  let ev = judge_dots n d p in
+  let paint_hyps : PaintNoHit p d =
+    elim hunhit [
+      inl ht ↦ inl ht
+      | inr (inl hm) ↦ inr (inl (grind only (ar.3), hm))
+      | inr (inr h0) ↦
+          let cur = h0.0 (omega (hd256)) in
+          let all0 : (j : ℕ) → j < 8 → get_or p.spr.is_zero j false ≡ false = λ j hj.
+            elim_bool (eqb j 0)
+              (λ e0. ap (λ k. get_or p.spr.is_zero k false) ((eqb-eq-true_iff j 0).0 e0) ∙ cur.0)
+              (λ ne0. ar.7 j (omega ((eqb-eq-false_iff j 0).0 ne0)) hj) in
+          let d_or_sp : (d ≡ 1) ⊎ (bit_and p.pixel.sprite 32 ≡ 0) =
+            elim_bool (eqb d 1)
+              (λ e1. inl ((eqb-eq-true_iff d 1).0 e1))
+              (λ ne1. inr (cur.1 (omega (hd1, (eqb-eq-false_iff d 1).0 ne1)))) in
+          inr (inr (all0, d_or_sp))
+    ] in
+  let p_paint = paint-dots-keeps (λ j. window_of (woven-fetch own j d p c).0) n d p vid hd1 (omega (hd256)) ar.14 ar.15 paint_hyps in
+  let hb0 : JudgeBasic p p =
+    (refl, refl, refl, refl, refl, grind only (ar.3), grind only (ar.3), grind only (ar.3),
+     crp0, ar.13, ar.10, ar.11, ar.12) in
+  -- Evaluation through dot 256
+  let ev_all :
+      JudgeBasic p ev
+      × (ev.spr.oam2_addr ≡ 0)
+      × (ev.spr.oam2_overflow ≡ false)
+      × (ev.sprite_overflow ≡ p.sprite_overflow)
+      × ((ev.sprite_overflow_pending ≡ false) ⊎ (p.sprite_overflow ≡ true))
+      × (NextZeroClear p → ev.spr.sprite0_in_next ≡ false) =
+    elim_bool (leb d 64)
+      (λ hle64.
+        let d64 : d ≤ 64 = (leb-eq-true_iff d 64).0 hle64 in
+        let c1 = 65 - d in
+        let split_j : ev ≡ judge_dots 192 65 (judge_dots c1 d p) =
+          ap (λ k. judge_dots k d p) (omega (d64))
+          ∙ sprite_dots_add spr_visible_step c1 192 d p
+          ∙ ap (λ k. judge_dots 192 k (judge_dots c1 d p)) (omega (d64)) in
+        let e65 = judge_dots c1 d p in
+        let cl = clear-dots-to-65 c1 d p p hd1 (omega (d64)) (omega (d64)) hb0 ar.5 in
+        let eb = eval-dots-basic 192 65 p e65 omega omega cl.0 in
+        let end257 = eb.2 omega refl in
+        let ov_res : (ev.sprite_overflow ≡ p.sprite_overflow) × ((ev.sprite_overflow_pending ≡ false) ⊎ (p.sprite_overflow ≡ true)) =
+          elim hover [
+            inl ht ↦ (ap (λ u. u.sprite_overflow) split_j ∙ eb.1 (cl.2 ∙ ht) ∙ sym ht, inr ht)
+            | inr (inl h257) ↦ absurd (omega (d64, h257))
+            | inr (inr (inl h)) ↦ absurd (omega (d64, h.0))
+            | inr (inr (inr (inl h))) ↦ absurd (omega (d64, h.0))
+            | inr (inr (inr (inr (inl (_, hmod, hcnt))))) ↦
+                let rem65 : rem_bytes e65 65 ≡ 4 * count_on_line (64 - p.oam_addr / 4) (p.oam_addr / 4) p =
+                  cond_off e65.spr.eval_end _ _ cl.7
+                  ∙ ap (λ n. cond (eqb n 0) (4 * count_on_line (64 - e65.oam_addr / 4) (e65.oam_addr / 4) e65)
+                      (4 - n + 4 * count_on_line (63 - e65.oam_addr / 4) (e65.oam_addr / 4 + 1) e65)) cl.6
+                  ∙ (λ i. 4 * count_on_line (64 - cl.1 i / 4) (cl.1 i / 4) e65)
+                  ∙ ap (λ x. 4 * x) (count-on-line-same (64 - p.oam_addr / 4) (p.oam_addr / 4) e65 p cl.0.0 cl.0.1 cl.0.2) in
+                let er = eval-dots-rem 192 65 p e65 omega omega refl cl.0 cl.3 cl.5
+                    (omega (cl.1, hmod, cl.6)) (omega (cl.4, rem65, hcnt)) in
+                (ap (λ u. u.sprite_overflow) split_j ∙ er.0 ∙ cl.2,
+                 inl (ap (λ u. u.sprite_overflow_pending) split_j ∙ er.1))
+            | inr (inr (inr (inr (inr h)))) ↦ absurd (omega (d64, h.0))
+          ] in
+        let s0_fn : NextZeroClear p → ev.spr.sprite0_in_next ≡ false = λ hnz.
+          let h64 = hnz.0 d64 in
+          ap (λ u. u.spr.sprite0_in_next) split_j
+          ∙ eval-dots-s0 65 p e65 omega omega cl.0
+              (λ _. inr (inr (cl.1 ∙ h64.0, (λ i. spr_in_range (cl.0.0 i) (get_or (cl.0.1 i) 0 0) (cl.0.2 i)) ∙ h64.1)))
+              (λ bad. absurd (omega (bad))) (λ bad. absurd (omega (bad))) in
+        (subst (JudgeBasic p) (sym split_j) eb.0,
+         ap (λ u. u.spr.oam2_addr) split_j ∙ end257.0,
+         ap (λ u. u.spr.oam2_overflow) split_j ∙ end257.1,
+         ov_res.0, ov_res.1, s0_fn))
+      (λ hgt64.
+        let d65 : 65 ≤ d = omega ((leb-eq-false_iff d 64).0 hgt64) in
+        let eb = eval-dots-basic n d p p d65 (omega (hd256)) hb0 in
+        let end257 = eb.2 (omega (hd256)) (omega (hd256)) in
+        let ov_res : (ev.sprite_overflow ≡ p.sprite_overflow) × ((ev.sprite_overflow_pending ≡ false) ⊎ (p.sprite_overflow ≡ true)) =
+          elim hover [
+            inl ht ↦ (eb.1 ht ∙ sym ht, inr ht)
+            | inr (inl h257) ↦ absurd (omega (hd256, h257))
+            | inr (inr (inl (_, hend, hst))) ↦
+                let ee = eval-dots-ended n d p p d65 (omega (hd256)) hb0 ar.5 hend hst in
+                (ee.0, inl ee.1)
+            | inr (inr (inr (inl (_, hov, hbd)))) ↦
+                let es = eval-dots-short n d p p d65 (omega (hd256)) (omega (hd256)) hb0 ar.5 hov hbd in
+                (es.0, inl es.1)
+            | inr (inr (inr (inr (inl (h64, _, _))))) ↦ absurd (omega (d65, h64))
+            | inr (inr (inr (inr (inr (_, _, hov, hal, hrem))))) ↦
+                let er = eval-dots-rem n d p p d65 (omega (hd256)) (omega (hd256)) hb0 ar.5 hov hal hrem in
+                (er.0, inl er.1)
+          ] in
+        let s0_fn : NextZeroClear p → ev.spr.sprite0_in_next ≡ false = λ hnz.
+          eval-dots-s0 d p p d65 hd256 hb0 hnz.1 hnz.2 (λ h67. hnz.3 h67 (omega (hd256))) in
+        (eb.0, end257.0, end257.1, ov_res.0, ov_res.1, s0_fn)) in
+  let rf = woven-fetch own n d p c in
+  let wp = paint_dots (λ j. window_of (woven-fetch own j d p c).0) n d p vid in
+  let p_257 : r257.0 ≡ chip p (d + n) ev rf.0 wp.0 =
+    ap (λ (r : Ppu × Cart × Video). r.0) (ap (λ u. woven_dot own n u c vid) same ∙ p257_eq) in
+  let q_pend : (r257.0.sprite_overflow_pending ≡ false) ⊎ ((257 ≡ 257) × (p.sprite_overflow ≡ true)) =
+    elim ev_all.4 [
+      inl hp ↦ inl (ap (λ u. u.sprite_overflow_pending) p_257 ∙ hp)
+      | inr ht ↦ inr (refl, ht)
+    ] in
+  let s0 = ev.spr.sprite0_in_next in
+  let fcs : FetchCopySafe r257.0 257 =
+    inr (ap (λ u. u.spr.oam2_overflow) p_257 ∙ ev_all.2,
+         omega (ap (λ u. u.spr.eval_copy_step) p_257, ev_all.0.12),
+         omega (ap (λ u. u.spr.oam2_addr) p_257, ev_all.1, ap (λ u. u.spr.eval_copy_step) p_257, ev_all.0.12)) in
+  let fr257 : FetchReady r257.0 p.scanline 257 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 =
+    (ap settled p_257 ∙ chip_settled p (d + n) ev rf.0 wp.0,
+     ap (λ u. u.rendering_active) p_257,
+     ap (λ u. u.scanline) p_257,
+     ap (λ u. u.dot) p_257 ∙ omega (hd256),
+     ap (λ u. u.vblank) p_257 ∙ ar.4,
+     q_pend,
+     ap (λ u. u.sprite0_hit) p_257 ∙ p_paint.0,
+     ap (λ u. u.sprite_overflow) p_257 ∙ ev_all.3,
+     ap (λ u. u.oam) p_257,
+     ap (λ u. u.ctrl_out) p_257,
+     ap (λ u. u.mask_out) p_257,
+     ap (λ u. u.region) p_257,
+     fcs,
+     ap (λ u. u.spr.counting_reset_pending) p_257 ∙ ev_all.0.8,
+     ap (λ u. u.spr.sprite0_in_next) p_257,
+     λ i h1 h2. ap (λ u. get_or u.spr.is_zero i false) p_257 ∙ ap (λ xs. get_or xs i false) p_paint.1 ∙ ar.7 i h1 h2,
+     ap (λ u. length u.spr.secondary_oam) p_257 ∙ ev_all.0.9,
+     ap (λ u. length u.pixel.out) p_257 ∙ p_paint.2,
+     subst (λ u. Sized (shots_of u)) (sym p_257) p_paint.3,
+     ap (λ u. length u.spr.is_zero) p_257 ∙ ap length p_paint.1 ∙ ar.16) in
+  let own257 : ℕ → Cart → Cart = λ k. own (n + k) in
+  let res = fetch-from own257 r257.0 r257.1 r257.2 p.scanline 257 p.sprite0_hit p.sprite_overflow
+      p.oam p.ctrl_out p.mask_out p.region s0 s0 ar.0 omega omega fr257 (λ _. refl) (λ bad. absurd (omega (bad))) in
+  let chain : woven_dot own (341 - d) p c vid ≡ woven_dot own257 84 r257.0 r257.1 r257.2 =
+    ap (λ k. woven_dot own k p c vid) (omega (hd256)) ∙ woven_dot_add own n 84 p c vid in
+  let s0_off : p.sprite0_hit ≡ false → eqb (bit_and p.mask_out 24) 24 ≡ true → 2 ≤ lines → s0 ≡ false = λ hnh hm h2.
+    elim hunhit [
+      inl ht ↦ absurd (true≢false (sym ht ∙ hnh))
+      | inr (inl hmf) ↦ absurd (true≢false (sym hm ∙ hmf))
+      | inr (inr h0) ↦ ev_all.5 (h0.1 h2).0
+    ] in
+  (s0,
+   subst (λ u. MidLineOut u p.scanline p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0)
+     (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain)) res,
+   s0_off)
+
+-- Whole current line from ANY dot `0 <= p.dot < 341`.
+woven-midline :
+  (own : ℕ → Cart → Cart) (p : Ppu) (c : Cart) (vid : Video) (lines : ℕ) →
+  AmidReady p → MidUnhit lines p → MidOverflowOk p →
+  let q = (woven_dot own (341 - p.dot) p c vid).0 in
+  (s0 : Bool)
+  × MidLineOut q p.scanline p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0
+  × (p.sprite0_hit ≡ false → eqb (bit_and p.mask_out 24) 24 ≡ true → 2 ≤ lines → s0 ≡ false)
+woven-midline own p c vid lines ar hunhit hover =
+  elim_bool (eqb p.dot 0)
+    (λ e0.
+      let d0 : p.dot ≡ 0 = (eqb-eq-true_iff p.dot 0).0 e0 in
+      let crp0 : p.spr.counting_reset_pending ≡ false = ar.6 ∙ ap (λ k. eqb k 340) d0 in
+      let a = bit_and (pt_addr p) 16383 in
+      let no_pend : raise p ≡ p =
+        λ i. record p { sprite_overflow = cond (ar.5 i) true p.sprite_overflow; sprite_overflow_pending = sym ar.5 i } in
+      let p1 = chip p 1 (spr_show_secondary (raise p)) (asked_at a p) p in
+      let step0 : ppu_dot p (own 0 c) vid ≡ (p1, cart_ppu_addr (own 0 c) a, vid) =
+        sym (iter_dot_one p (own 0 c) vid) ∙ first_dot p (own 0 c) vid ar.3 ar.2 ar.0 d0 crp0 in
+      let ov_eq : p1.sprite_overflow ≡ p.sprite_overflow = ap (λ u. u.sprite_overflow) no_pend in
+      let ar1 : AmidReady p1 =
+        (ar.0, omega, refl, chip_settled p 1 (spr_show_secondary (raise p)) (asked_at a p) p, ar.4, refl,
+         crp0, ar.7, λ bad. absurd (omega (bad)), λ bad. absurd (omega (bad)),
+         ar.10, ar.11, ar.12, ar.13, ar.14, ar.15, ar.16) in
+      let hunhit1 : MidUnhit lines p1 =
+        elim hunhit [
+          inl ht ↦ inl ht
+          | inr (inl hm) ↦ inr (inl hm)
+          | inr (inr h0) ↦
+              inr (inr (λ _. ((h0.0 (omega (d0))).0, λ bad. absurd (omega (bad))),
+                λ h2.
+                  let nz = (h0.1 h2).0 in
+                  ((λ _. nz.0 (omega (d0)),
+                    λ bad. absurd (omega (bad)), λ bad. absurd (omega (bad)),
+                    λ bad. absurd (omega (bad)), λ bad. absurd (omega (bad))),
+                   (h0.1 h2).1)))
+        ] in
+      let hover1 : MidOverflowOk p1 =
+        elim hover [
+          inl ht ↦ inl (ov_eq ∙ ht)
+          | inr (inl h257) ↦ absurd (omega (d0, h257))
+          | inr (inr (inl h)) ↦ absurd (omega (d0, h.0))
+          | inr (inr (inr (inl h))) ↦ absurd (omega (d0, h.0))
+          | inr (inr (inr (inr (inl (_, hm, hc))))) ↦
+              inr (inr (inr (inr (inl (omega, hm, omega (count-on-line-same (64 - p.oam_addr / 4) (p.oam_addr / 4) p1 p refl refl refl, hc))))))
+          | inr (inr (inr (inr (inr h)))) ↦ absurd (omega (d0, h.0))
+        ] in
+      let res = picture-from (λ k. own (suc k)) p1 (cart_ppu_addr (own 0 c) a) vid lines ar1 omega omega hunhit1 hover1 in
+      let chain : woven_dot own (341 - p.dot) p c vid
+          ≡ woven_dot (λ k. own (suc k)) 340 p1 (cart_ppu_addr (own 0 c) a) vid =
+        ap (λ n. woven_dot own n p c vid) (omega (d0))
+        ∙ woven_dot_suc own 340 p c vid
+        ∙ ap (λ (r : Ppu × Cart × Video). woven_dot (λ k. own (suc k)) 340 r.0 r.1 r.2) step0 in
+      let mo = subst (λ u. MidLineOut u p.scanline p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region res.0)
+        (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain))
+        (res.1.0, res.1.1, res.1.2, res.1.3, res.1.4, res.1.5, res.1.6, res.1.7 ∙ ov_eq, res.1.8, res.1.9,
+         res.1.10, res.1.11, res.1.12, res.1.13, res.1.14, res.1.15, res.1.16, res.1.17, res.1.18, res.1.19,
+         res.1.20, res.1.21) in
+      (res.0, mo, res.2))
+    (λ ne0.
+      let pos_d : 1 ≤ p.dot = omega ((eqb-eq-false_iff p.dot 0).0 ne0) in
+      elim_bool (leb p.dot 256)
+        (λ hle256. picture-from own p c vid lines ar pos_d ((leb-eq-true_iff p.dot 256).0 hle256) hunhit hover)
+        (λ hgt256.
+          let ge257 : 257 ≤ p.dot = omega ((leb-eq-false_iff p.dot 256).0 hgt256) in
+          elim_bool (leb p.dot 320)
+            (λ hle320.
+              let le320 : p.dot ≤ 320 = (leb-eq-true_iff p.dot 320).0 hle320 in
+              let crp0 : p.spr.counting_reset_pending ≡ false = ar.6 ∙ eqb_no p.dot 340 (λ q. omega (q, le320)) in
+              let fr : FetchReady p p.scanline p.dot p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region p.spr.sprite0_in_next =
+                (ar.3, ar.2, refl, refl, ar.4, inl ar.5, refl, refl, refl, refl, refl, refl,
+                 inl (ar.8 ge257 le320), crp0, refl, ar.7, ar.13, ar.14, ar.15, ar.16) in
+              let s0 = cond (eqb p.dot 257) p.spr.sprite0_in_next (get_or p.spr.is_zero 0 false) in
+              let res = fetch-from own p c vid p.scanline p.dot p.sprite0_hit p.sprite_overflow
+                  p.oam p.ctrl_out p.mask_out p.region p.spr.sprite0_in_next s0 ar.0 ge257 le320 fr
+                  (λ e257. ap (λ b. cond b p.spr.sprite0_in_next (get_or p.spr.is_zero 0 false)) (eqb_yes p.dot 257 e257))
+                  (λ gt257. sym (ap (λ b. cond b p.spr.sprite0_in_next (get_or p.spr.is_zero 0 false)) (eqb_no p.dot 257 (λ q. omega (q, gt257))))) in
+              let s0_off : p.sprite0_hit ≡ false → eqb (bit_and p.mask_out 24) 24 ≡ true → 2 ≤ lines → s0 ≡ false = λ hnh hm h2.
+                elim hunhit [
+                  inl ht ↦ absurd (true≢false (sym ht ∙ hnh))
+                  | inr (inl hmf) ↦ absurd (true≢false (sym hm ∙ hmf))
+                  | inr (inr h0) ↦
+                      let nz = (h0.1 h2).0 in
+                      elim_bool (eqb p.dot 257)
+                        (λ e257.
+                          let d257 : p.dot ≡ 257 = (eqb-eq-true_iff p.dot 257).0 e257 in
+                          cond_on (eqb p.dot 257) _ _ e257 ∙ nz.3 (omega (d257)) (omega (d257)))
+                        (λ ne257.
+                          let ge258 : 258 ≤ p.dot = omega (ge257, (eqb-eq-false_iff p.dot 257).0 ne257) in
+                          cond_off (eqb p.dot 257) _ _ ne257 ∙ nz.4 ge258)
+                ] in
+              (s0, res, s0_off))
+            (λ hgt320.
+              let ge321 : 321 ≤ p.dot = omega ((leb-eq-false_iff p.dot 320).0 hgt320) in
+              let s0 = get_or p.spr.is_zero 0 false in
+              let s0_off : p.sprite0_hit ≡ false → eqb (bit_and p.mask_out 24) 24 ≡ true → 2 ≤ lines → s0 ≡ false = λ hnh hm h2.
+                elim hunhit [
+                  inl ht ↦ absurd (true≢false (sym ht ∙ hnh))
+                  | inr (inl hmf) ↦ absurd (true≢false (sym hm ∙ hmf))
+                  | inr (inr h0) ↦ (h0.1 h2).0.4 (omega (ge321))
+                ] in
+              elim_bool (eqb p.dot 340)
+                (λ e340.
+                  let d340 : p.dot ≡ 340 = (eqb-eq-true_iff p.dot 340).0 e340 in
+                  let crp1 : p.spr.counting_reset_pending ≡ true = ar.6 ∙ e340 in
+                  let res = end-340 p (own 0 c) vid p.scanline p.sprite0_hit p.sprite_overflow
+                      p.oam p.ctrl_out p.mask_out p.region s0 ar.0 ar.3 ar.2 refl d340 ar.4 ar.5
+                      refl refl refl refl refl refl (ar.9 ge321) crp1 ar.7 refl ar.13 ar.14 ar.15 ar.16 in
+                  let one_eq : (woven_dot own (341 - p.dot) p c vid).0 ≡ (ppu_dot p (own 0 c) vid).0 =
+                    ap (λ n. (woven_dot own n p c vid).0) (omega (d340))
+                    ∙ ap (λ (r : Ppu × Cart × Video). r.0) (woven_dot_suc own 0 p c vid ∙ woven_dot_zero (λ k. own (suc k)) _ _ _) in
+                  (s0,
+                   subst (λ u. MidLineOut u p.scanline p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0)
+                     (sym one_eq) res,
+                   s0_off))
+                (λ ne340.
+                  let le339 : p.dot ≤ 339 = omega (ar.1, (eqb-eq-false_iff p.dot 340).0 ne340) in
+                  let crp0 : p.spr.counting_reset_pending ≡ false = ar.6 ∙ ne340 in
+                  let tr : TailReady p p.scanline p.dot p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 =
+                    (ar.3, ar.2, refl, refl, ar.4, ar.5, refl, refl, refl, refl, refl, refl,
+                     ar.9 ge321, crp0, ar.7, refl, ar.13, ar.14, ar.15, ar.16) in
+                  (s0,
+                   tail-from-339 own p c vid p.scanline p.dot p.sprite0_hit p.sprite_overflow
+                     p.oam p.ctrl_out p.mask_out p.region s0 ar.0 ge321 le339 tr,
+                   s0_off)))))
+
+-- ============================================================================
+-- Section 5: Main theorem `amid_flags_steady`
+-- ============================================================================
+
+within-mid-line :
+  (own : ℕ → Cart → Cart) (m total : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  p.scanline < 240 → p.dot < 341 → p.vblank ≡ false → m < 341 - p.dot →
+  let r_end = woven_dot own (341 - p.dot) p c vid in
+  r_end.0.sprite0_hit ≡ p.sprite0_hit → r_end.0.sprite_overflow ≡ p.sprite_overflow →
+  let q = (woven_dot own m p c vid).0 in
+  (q.vblank ≡ false)
+  × (q.sprite0_hit ≡ p.sprite0_hit)
+  × (q.sprite_overflow ≡ p.sprite_overflow)
+  × (q.region ≡ p.region)
+  × (m < total → SafeDot q m total)
+within-mid-line own m total p c vid hl hd hv lt_d hhit_end hover_end =
+  let d_line = 341 - p.dot in
+  let part1 = visible-many-mono own m p c vid hl hd (omega (lt_d)) in
+  let r_m = woven_dot own m p c vid in
+  let sl_m : r_m.0.scanline ≡ p.scanline = part1.6 (omega (lt_d)) in
+  let d_m : r_m.0.dot ≡ p.dot + m = omega (part1.4, part1.5, sl_m) in
+  let rem = d_line - m in
+  let split : woven_dot own d_line p c vid ≡ woven_dot (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2 =
+    ap (λ n. woven_dot own n p c vid) (omega (lt_d)) ∙ woven_dot_add own m rem p c vid in
+  let part2 = visible-many-mono (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2 (omega (sl_m, hl)) part1.5 (omega (d_m, lt_d)) in
+  let end_hit : (woven_dot (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2).0.sprite0_hit ≡ p.sprite0_hit =
+    sym (ap (λ (x : Ppu × Cart × Video). x.0.sprite0_hit) split) ∙ hhit_end in
+  let end_over : (woven_dot (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2).0.sprite_overflow ≡ p.sprite_overflow =
+    sym (ap (λ (x : Ppu × Cart × Video). x.0.sprite_overflow) split) ∙ hover_end in
+  let vb = vbl-bounds p.region in
+  ( part1.0 ∙ hv
+  , flag-sandwich p.sprite0_hit r_m.0.sprite0_hit _ part1.2 part2.2 end_hit
+  , flag-sandwich p.sprite_overflow r_m.0.sprite_overflow _ part1.3 part2.3 end_over
+  , part1.1
+  , λ _ hline. absurd (omega (sl_m, hl, hline, ap (λ r. (region_timing r).vblank_start_line) part1.1, vb.0))
+  )
+
+pub amid_flags_steady :
+  (lines extra : ℕ) (p : Ppu) →
+  AmidReady p → 1 ≤ lines → p.scanline + lines ≤ 240 →
+  MidUnhit lines p → MidOverflowOk p → NoOverflowAfter lines p →
+  (0 < extra → (p.scanline + lines ≡ 240) × (240 * 341 + extra ≤ (region_timing p.region).vblank_start_line * 341 + 1)) →
+  AmidSteady (341 * lines - p.dot + extra) p
+amid_flags_steady lines extra p ar hpos h240 hunhit hover_here hover_after hextra _ =
+  let total = 341 * lines - p.dot + extra in
+  let d_line = 341 - p.dot in
+  (ar.4, settled_is_idle p ar.3, λ own c vid m _ _ hm.
+    let ml = woven-midline own p c vid lines ar hunhit hover_here in
+    let line_end = ml.1 in
+    elim_bool (ltb m d_line)
+      (λ hlt. within-mid-line own m total p c vid ar.0 ar.1 ar.4 ((ltb-eq-true_iff m d_line).0 hlt) line_end.6 line_end.7)
+      (λ hge.
+        let ge_d : d_line ≤ m = (ltb-eq-false_iff m d_line).0 hge in
+        let r1 = woven_dot own d_line p c vid in
+        let m1 = m - d_line in
+        let own1 : ℕ → Cart → Cart = λ j. own (d_line + j) in
+        let split : woven_dot own m p c vid ≡ woven_dot own1 m1 r1.0 r1.1 r1.2 =
+          ap (λ n. woven_dot own n p c vid) (omega (ge_d)) ∙ woven_dot_add own d_line m1 p c vid in
+        let eq_q : (woven_dot own m p c vid).0 ≡ (woven_dot own1 m1 r1.0 r1.1 r1.2).0 =
+          ap (λ (x : Ppu × Cart × Video). x.0) split in
+        elim_bool (eqb lines 1)
+          (λ e1.
+            let l1 : lines ≡ 1 = (eqb-eq-true_iff lines 1).0 e1 in
+            elim_bool (eqb extra 0)
+              (λ ez.
+                let ex0 : extra ≡ 0 = (eqb-eq-true_iff extra 0).0 ez in
+                let zm1 : m1 ≡ 0 = omega (hm, ge_d, l1, ex0) in
+                let at_end : (woven_dot own m p c vid).0 ≡ r1.0 =
+                  eq_q ∙ ap (λ n. (woven_dot own1 n r1.0 r1.1 r1.2).0) zm1
+                  ∙ ap (λ (x : Ppu × Cart × Video). x.0) (woven_dot_zero own1 r1.0 r1.1 r1.2) in
+                (ap (λ u. u.vblank) at_end ∙ line_end.4,
+                 ap (λ u. u.sprite0_hit) at_end ∙ line_end.6,
+                 ap (λ u. u.sprite_overflow) at_end ∙ line_end.7,
+                 ap (λ u. u.region) at_end ∙ line_end.11,
+                 λ hlt. absurd (omega (hlt, ge_d, l1, ex0))))
+              (λ enz.
+                let ex_pos : 0 < extra = omega ((eqb-eq-false_iff extra 0).0 enz) in
+                let hex = hextra ex_pos in
+                let sl240 : r1.0.scanline ≡ 240 = line_end.1 ∙ omega (l1, hex.0) in
+                let reg_eq : (region_timing r1.0.region).vblank_start_line ≡ (region_timing p.region).vblank_start_line =
+                  ap (λ r. (region_timing r).vblank_start_line) line_end.11 in
+                let bw = blank-dots-walk own1 extra m1 r1.0 r1.1 r1.2
+                    line_end.3 line_end.5 line_end.4 (omega (sl240)) (omega (line_end.0))
+                    (omega (hm, ge_d, l1, ar.1))
+                    (inl (omega (sl240, line_end.0, hex.1, reg_eq))) in
+                (ap (λ u. u.vblank) eq_q ∙ bw.0,
+                 ap (λ u. u.sprite0_hit) eq_q ∙ bw.1 ∙ line_end.6,
+                 ap (λ u. u.sprite_overflow) eq_q ∙ bw.2 ∙ line_end.7,
+                 ap (λ u. u.region) eq_q ∙ bw.3 ∙ line_end.11,
+                 λ hlt hl.
+                   let s = bw.4 (omega (hlt, ge_d, l1, ar.1))
+                       (ap (λ u. u.scanline) (sym eq_q) ∙ hl ∙ ap (λ u. (region_timing u.region).vblank_start_line) eq_q) in
+                   (λ q. s.0 (ap (λ u. u.dot) (sym eq_q) ∙ q),
+                    λ q. s.1 (ap (λ u. u.dot) (sym eq_q) ∙ q),
+                    λ q. s.2 (ap (λ u. u.dot) (sym eq_q) ∙ q),
+                    λ q. omega (s.3 (ap (λ u. u.dot) (sym eq_q) ∙ q), ge_d, l1, ar.1)))))
+          (λ ne1.
+            let ge2 : 2 ≤ lines = omega (hpos, (eqb-eq-false_iff lines 1).0 ne1) in
+            let k1 = lines - 1 in
+            let sl_lt : r1.0.scanline < 240 = omega (line_end.1, h240, ge2) in
+            let lr1 : LineReady r1.0 =
+              (omega (line_end.0), sl_lt, line_end.2, line_end.3, line_end.4, line_end.5,
+               line_end.12, line_end.13, line_end.14, line_end.15, line_end.16, line_end.17,
+               line_end.19, line_end.20, line_end.21) in
+            let hunhit1 : Unhit k1 r1.0 =
+              elim hunhit [
+                inl h ↦ inl (line_end.6 ∙ h)
+                | inr (inl hm1) ↦ inr (inl (ap (λ x. eqb (bit_and x 24) 24) line_end.10 ∙ hm1))
+                | inr (inr h0) ↦
+                    elim_bool p.sprite0_hit
+                      (λ ht. inl (line_end.6 ∙ ht))
+                      (λ hnh.
+                        elim_bool (eqb (bit_and p.mask_out 24) 24)
+                          (λ hmt.
+                            let s0_f : ml.0 ≡ false = ml.2 hnh hmt ge2 in
+                            let off0 : get_or r1.0.spr.is_zero 0 false ≡ false = line_end.18 ∙ s0_f in
+                            let on_or : (r1.0.sprite0_hit || not (get_or r1.0.spr.is_zero 0 false)
+                                || not (eqb (bit_and r1.0.mask_out 24) 24)) ≡ true =
+                              grind only (off0) in
+                            let zb0 : zero_bits r1.0 ≡ 0 =
+                              cond_on (r1.0.sprite0_hit || not (get_or r1.0.spr.is_zero 0 false)
+                                || not (eqb (bit_and r1.0.mask_out 24) 24)) 0 _ on_or in
+                            inr (inr (λ _. zb0, λ j hj1 hj2.
+                              let e_l : r1.0.scanline + j - 1 ≡ p.scanline + (j + 1) - 1 = omega (line_end.1, hj1) in
+                              (λ i. spr_in_range (e_l i) (get_or (line_end.8 i) 0 0) (line_end.9 i))
+                              ∙ (h0.1 ge2).1 (j + 1) (omega (hj1)) (omega (hj2, ge2)))))
+                          (λ hmf. inr (inl (ap (λ x. eqb (bit_and x 24) 24) line_end.10 ∙ hmf))))
+              ] in
+            let hover1 : NoOverflow k1 r1.0 =
+              elim hover_after [
+                inl h ↦ inl (line_end.7 ∙ h)
+                | inr hf ↦ inr (λ j hj.
+                    overflows-same 64 0 0 (record r1.0 { scanline = r1.0.scanline + j }) (record p { scanline = p.scanline + (j + 1) })
+                      (omega (line_end.1)) line_end.8 line_end.9
+                    ∙ hf (j + 1) omega (omega (hj, ge2)))
+              ] in
+            let hex1 : 0 < extra → (r1.0.scanline + k1 ≡ 240) × (240 * 341 + extra ≤ (region_timing r1.0.region).vblank_start_line * 341 + 1) =
+              λ ex_pos.
+                let hex = hextra ex_pos in
+                (omega (line_end.1, hex.0, ge2),
+                 omega (hex.1, ap (λ r. (region_timing r).vblank_start_line) line_end.11)) in
+            let rest = visible-lines-walk own1 k1 extra m1 r1.0 r1.1 r1.2
+                lr1 (omega (line_end.1, h240, ge2)) hunhit1 hover1 hex1 (omega (ge2))
+                (omega (hm, ge_d, ar.1, line_end.0, ge2)) in
+            (ap (λ u. u.vblank) eq_q ∙ rest.0,
+             ap (λ u. u.sprite0_hit) eq_q ∙ rest.1 ∙ line_end.6,
+             ap (λ u. u.sprite_overflow) eq_q ∙ rest.2 ∙ line_end.7,
+             ap (λ u. u.region) eq_q ∙ rest.3 ∙ line_end.11,
+             λ hlt hl.
+               let s = rest.4 (omega (hlt, ge_d, ar.1, line_end.0, ge2))
+                   (ap (λ u. u.scanline) (sym eq_q) ∙ hl ∙ ap (λ u. (region_timing u.region).vblank_start_line) eq_q) in
+               (λ q. s.0 (ap (λ u. u.dot) (sym eq_q) ∙ q),
+                λ q. s.1 (ap (λ u. u.dot) (sym eq_q) ∙ q),
+                λ q. s.2 (ap (λ u. u.dot) (sym eq_q) ∙ q),
+                λ q. omega (s.3 (ap (λ u. u.dot) (sym eq_q) ∙ q), ge_d, ar.1, line_end.0, ge2))))))
