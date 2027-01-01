@@ -1,0 +1,305 @@
+//! liftcheck route ROM FILE: checks a route (crates/lift/src/route.rt) for the same cartridges as
+//! `liftcheck places` does. If it holds, then one byte of the console's RAM does not get its value
+//! before so many frames have ended since power-on, whatever the player does.
+//!
+//! The file is only read here. What it says is judged by `lift::route::route`, and the theorem
+//! about that function is in crates/lift/proofs. All numbers have the low byte first, and a list
+//! begins with its length as u32:
+//!
+//!   8 bytes "TOUR0001"; the claim: cell u16, value u8, 0, ticks u32
+//!   the parts: of each its length in bytes as u32, and a table as in places.rt, with its own claim
+//!   the rolls: of each its cells, each u16, and its rows, each a time u32 and facts
+//!   the deals: of each how it is shown, its open cells, each u16, its ground facts, the seat of its
+//!     entry, and the seats of its exits
+//!     how: kind u32, which is 0 for a chain and 1 for a stretch; part, from, exit, upto, each u32
+//!   the plan: its roots, each u32, for the deals and then for the legs; its knots, each ask u16, 0 u16, from u32, upto u32; its keys, each the
+//!     key u32 and the knot u32 that it leads to; its hints, each kind u32 and four numbers u32
+//!     kind 0 leave, 1 through, 2 fan, 3 join, 4 done; a mark is roll, from, upto, late
+//!   the legs: of each its ground facts, its seats, the number u32 of the seat where the doors begin,
+//!     and its doors, each u32
+//!
+//!   facts: a list, each cell u16, value, mask
+//!   a seat: A X Y S P as value and mask, PC u16, the chip's six registers; on, up, due, held, loud;
+//!     bounded, late, loan, soon, seen, glow, dusk; two bytes 0; ticks, lo, hi, rung, since, each
+//!     u32; its facts; its marks, each four u32
+//!
+//! https://www.nesdev.org/wiki/MMC2
+#![dialect(Rust)]
+
+use std::process::ExitCode;
+
+use hash::sha256::sha256;
+use lift::Hour;
+use lift::deal::{Deal, Mark, Roll, Row, Seat, Stand};
+use lift::fact::Fact;
+use lift::plan::{Hint, Knot, Plan};
+use lift::route::{Fault, Leg, fault, route};
+use lift::seal::{How, Part};
+use lift::walk::Claim;
+use movie::sha256::to_hex;
+
+use crate::places::{eight, flag, long, parts, read, registers, serial, short, suits};
+
+/// The file, and how far it has been read.
+struct Feed {
+    d: Vec<u8>,
+    at: usize,
+    two: bool,
+}
+
+struct File {
+    claim: Claim,
+    parts: Vec<Part>,
+    rolls: Vec<Roll>,
+    deals: Vec<Deal>,
+    how: Vec<How>,
+    plan: Plan,
+    legs: Vec<Leg>,
+}
+
+const SEAT: usize = 52;
+
+impl Feed {
+    /// The place of the next `n` bytes.
+    fn take(&mut self, n: usize) -> Result<usize, String> {
+        let at = self.at;
+        if n > self.d.len() - at { return Err(format!("the file ends behind byte {}", at)); }
+        self.at = at + n;
+        Ok(at)
+    }
+
+    fn number(&mut self) -> Result<u32, String> {
+        let at = self.take(4)?;
+        Ok(long(&self.d, at))
+    }
+
+    /// The length of a list whose members take `size` bytes at least.
+    fn count(&mut self, size: usize) -> Result<usize, String> {
+        let n = self.number()? as usize;
+        if n > (self.d.len() - self.at) / size {
+            return Err(format!("the list at byte {} is too long", self.at));
+        }
+        Ok(n)
+    }
+
+    fn numbers(&mut self) -> Result<Vec<u32>, String> {
+        let n = self.count(4)?;
+        let mut out: Vec<u32> = Vec::with_capacity(n);
+        while out.len() < n { out.push(self.number()?); }
+        Ok(out)
+    }
+
+    fn cells(&mut self) -> Result<Vec<u16>, String> {
+        let n = self.count(2)?;
+        let mut out: Vec<u16> = Vec::with_capacity(n);
+        while out.len() < n {
+            let at = self.take(2)?;
+            out.push(short(&self.d, at));
+        }
+        Ok(out)
+    }
+
+    fn facts(&mut self) -> Result<Vec<Fact>, String> {
+        let n = self.count(4)?;
+        let mut out: Vec<Fact> = Vec::with_capacity(n);
+        while out.len() < n {
+            let at = self.take(4)?;
+            out.push(Fact { cell: short(&self.d, at), val: self.d[at + 2], mask: self.d[at + 3] });
+        }
+        Ok(out)
+    }
+
+    fn mark(&mut self) -> Result<Mark, String> {
+        let at = self.take(16)?;
+        let d = &self.d;
+        Ok(Mark { roll: long(d, at), from: long(d, at + 4), upto: long(d, at + 8), late: long(d, at + 12) })
+    }
+
+    fn marks(&mut self) -> Result<Vec<Mark>, String> {
+        let n = self.count(16)?;
+        let mut out: Vec<Mark> = Vec::with_capacity(n);
+        while out.len() < n { out.push(self.mark()?); }
+        Ok(out)
+    }
+
+    fn seat(&mut self) -> Result<Seat, String> {
+        let at = self.take(SEAT)?;
+        let d = &self.d;
+        let chip = if self.two { eight(d, at + 12)? } else { serial(d, at + 12)? };
+        let nmi = d[at + 26];
+        let hour = Hour {
+            ticks: long(d, at + 32), lo: long(d, at + 36), hi: long(d, at + 40),
+            bounded: flag(d, at + 23)?, late: flag(d, at + 24)?, loan: flag(d, at + 25)?,
+            soon: nmi % 4, seen: flag(d, at + 27)?, rung: long(d, at + 44), glow: d[at + 28],
+            dusk: d[at + 29], sure: nmi / 16, owed: nmi / 4 % 4,
+        };
+        let stand = Stand {
+            regs: registers(d, at), chip, on: flag(d, at + 18)?, up: d[at + 19], due: d[at + 20],
+            held: d[at + 21], loud: flag(d, at + 22)?, hour,
+        };
+        let since = long(d, at + 48);
+        Ok(Seat { stand, facts: self.facts()?, marks: self.marks()?, since })
+    }
+
+    fn seats(&mut self) -> Result<Vec<Seat>, String> {
+        let n = self.count(SEAT + 8)?;
+        let mut out: Vec<Seat> = Vec::with_capacity(n);
+        while out.len() < n { out.push(self.seat()?); }
+        Ok(out)
+    }
+
+    fn part(&mut self) -> Result<Part, String> {
+        let size = self.number()? as usize;
+        let at = self.take(size)?;
+        let t = parts(&self.d[at..at + size], self.two)?;
+        Ok(Part { nodes: t.table, scripts: t.scripts, lines: t.lines })
+    }
+
+    fn roll(&mut self) -> Result<Roll, String> {
+        let cells = self.cells()?;
+        let n = self.count(8)?;
+        let mut rows: Vec<Row> = Vec::with_capacity(n);
+        while rows.len() < n {
+            let time = self.number()?;
+            rows.push(Row { facts: self.facts()?, time });
+        }
+        Ok(Roll { cells, rows })
+    }
+
+    fn how(&mut self) -> Result<How, String> {
+        let at = self.take(20)?;
+        let d = &self.d;
+        match long(d, at) {
+            0 => Ok(How::Chain),
+            1 => Ok(How::Stretch(long(d, at + 4), long(d, at + 8), long(d, at + 12), long(d, at + 16))),
+            n => Err(format!("no such kind of deal at byte {}: {}", at, n)),
+        }
+    }
+
+    fn deal(&mut self) -> Result<Deal, String> {
+        let open = self.cells()?;
+        let ground = self.facts()?;
+        let entry = self.seat()?;
+        Ok(Deal { open, ground, entry, exits: self.seats()? })
+    }
+
+    fn hint(&mut self) -> Result<Hint, String> {
+        let kind = self.number()?;
+        let m = self.mark()?;
+        match kind {
+            0 => Ok(Hint::Leave(m.roll)),
+            1 => Ok(Hint::Through(m.roll)),
+            2 => Ok(Hint::Fan(m.roll)),
+            3 => Ok(Hint::Join(m)),
+            4 => Ok(Hint::Done),
+            n => Err(format!("no such kind of hint before byte {}: {}", self.at, n)),
+        }
+    }
+
+    fn plan(&mut self) -> Result<Plan, String> {
+        let roots = self.numbers()?;
+        let n = self.count(12)?;
+        let mut knots: Vec<Knot> = Vec::with_capacity(n);
+        while knots.len() < n {
+            let at = self.take(12)?;
+            let d = &self.d;
+            knots.push(Knot { ask: short(d, at), from: long(d, at + 4), upto: long(d, at + 8) });
+        }
+        let m = self.count(8)?;
+        let mut keys: Vec<u32> = Vec::with_capacity(m);
+        let mut tos: Vec<u32> = Vec::with_capacity(m);
+        while keys.len() < m {
+            keys.push(self.number()?);
+            tos.push(self.number()?);
+        }
+        let h = self.count(20)?;
+        let mut hints: Vec<Hint> = Vec::with_capacity(h);
+        while hints.len() < h { hints.push(self.hint()?); }
+        Ok(Plan { roots, knots, keys, tos, hints })
+    }
+
+    fn leg(&mut self) -> Result<Leg, String> {
+        let ground = self.facts()?;
+        let seats = self.seats()?;
+        let inner = self.number()?;
+        Ok(Leg { ground, seats, inner, doors: self.numbers()? })
+    }
+}
+
+fn file(d: Vec<u8>, two: bool) -> Result<File, String> {
+    if d.len() < 16 || &d[..8] != b"TOUR0001" { return Err("not a route".to_string()); }
+    let claim = Claim { cell: short(&d, 8), value: d[10], ticks: long(&d, 12) };
+    let mut f = Feed { d, at: 16, two };
+    let mut pieces: Vec<Part> = Vec::new();
+    let n = f.count(4)?;
+    while pieces.len() < n { pieces.push(f.part()?); }
+    let mut rolls: Vec<Roll> = Vec::new();
+    let n = f.count(8)?;
+    while rolls.len() < n { rolls.push(f.roll()?); }
+    let mut deals: Vec<Deal> = Vec::new();
+    let mut how: Vec<How> = Vec::new();
+    let n = f.count(SEAT)?;
+    while deals.len() < n {
+        how.push(f.how()?);
+        deals.push(f.deal()?);
+    }
+    let plan = f.plan()?;
+    let mut legs: Vec<Leg> = Vec::new();
+    let n = f.count(16)?;
+    while legs.len() < n { legs.push(f.leg()?); }
+    if f.at != f.d.len() { return Err(format!("the route ends at byte {} of {}", f.at, f.d.len())); }
+    Ok(File { claim, parts: pieces, rolls, deals, how, plan, legs })
+}
+
+/// Only the first thing that is wrong, to help whoever wrote the file.
+fn wrong(prg: &[u8], two: bool, f: &File) -> String {
+    match fault(prg, two, &f.claim, &f.parts, &f.rolls, &f.deals, &f.how, &f.plan, &f.legs) {
+        Fault::Cell => "no theorem speaks of this byte".to_string(),
+        Fault::Start => "the first seat is not the console at power-on".to_string(),
+        Fault::Rolls => "a row names a cell that its roll does not".to_string(),
+        Fault::Deal(k) => format!("deal {}", k),
+        Fault::Row(k, r) => format!("deal {}, row {} of its part", k, r),
+        Fault::Entry(k) => format!("deal {}, its entry", k),
+        Fault::Way(k) => format!("deal {}, a way out", k),
+        Fault::Seat(i, j) => format!("seat {} of leg {}", j, i),
+        Fault::Leg(i) => format!("the doors of leg {}", i),
+    }
+}
+
+fn check(args: &[String]) -> Result<String, String> {
+    if args.len() != 4 { return Err("usage: liftcheck route ROM FILE".to_string()); }
+    let rom = match cart::parse(&read(&args[2])?) {
+        Ok(rom) => rom,
+        Err(_) => return Err("invalid ROM image".to_string()),
+    };
+    let two = suits(&rom)?;
+    let f = file(read(&args[3])?, two)?;
+    if !route(&rom.prg, two, &f.claim, &f.parts, &f.rolls, &f.deals, &f.how, &f.plan, &f.legs) {
+        return Err(format!("the route does not hold: {}", wrong(&rom.prg, two, &f)));
+    }
+    let mut seats: usize = 0;
+    let mut i: usize = 0;
+    while i < f.legs.len() {
+        seats += f.legs[i].seats.len();
+        i += 1;
+    }
+    Ok(format!(
+        "route ram[{}]={} not-before={} legs={} seats={} deals={} parts={} clock=from-power-on region=NTSC \
+         mapper={} ram_fill=0 cartridge_ram={} prg_len={} prg_sha256={}",
+        f.claim.cell, f.claim.value, f.claim.ticks, f.legs.len(), seats, f.deals.len(), f.parts.len(),
+        rom.header.mapper, if two { 0 } else { 8192 }, rom.prg.len(), to_hex(&sha256(&rom.prg))
+    ))
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    match check(args) {
+        Ok(msg) => {
+            println!("{}", msg);
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("rejected: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}

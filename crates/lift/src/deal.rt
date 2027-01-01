@@ -1,0 +1,308 @@
+//! Contracts between places. A seat says where the machine stands, by a short list of facts, and
+//! what has been paid in ticks for getting there. A deal says: if the ways out are good, then so is
+//! the way in, whatever the other cells of the RAM are and whenever it begins. A rider is a seat
+//! with a whole page of memory, which goes from deal to deal. The meaning is in specs/Deal.antt.
+//! https://www.nesdev.org/wiki/CPU_memory_map
+#![dialect(Rust)]
+
+use crate::abs::{AbsRegs, tb_subsumes};
+use crate::fact::{Fact, Page, apart, forget, knows, learn};
+use crate::hour::{Hour, spans};
+use crate::socket::Socket;
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// Where the machine stands, without its memory: the registers, the board's registers, the lines
+/// of the NMI as in `Spot`, and the time.
+/// https://www.nesdev.org/wiki/NMI
+#[derive(Copy, Clone)]
+pub struct Stand {
+    pub regs: AbsRegs,
+    pub chip: Socket,
+    pub on: bool,
+    pub up: u8,
+    pub due: u8,
+    pub held: u8,
+    pub loud: bool,
+    pub hour: Hour,
+}
+
+/// What some bytes may be together, and the ticks that it takes at least to come there.
+pub struct Row {
+    pub facts: Vec<Fact>,
+    pub time: u32,
+}
+
+/// A list of rows that speak of the same cells.
+pub struct Roll {
+    pub cells: Vec<u16>,
+    pub rows: Vec<Row>,
+}
+
+/// One of the rows `from` up to `upto` of a roll holds, and since the start at least `late` ticks
+/// more than that row's time have gone by.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Mark {
+    pub roll: u32,
+    pub from: u32,
+    pub upto: u32,
+    pub late: u32,
+}
+
+/// At least `since` ticks have gone by since the start.
+pub struct Seat {
+    pub stand: Stand,
+    pub facts: Vec<Fact>,
+    pub marks: Vec<Mark>,
+    pub since: u32,
+}
+
+/// Only the cells in `open` may change on the way. The facts in `ground` hold at every seat.
+pub struct Deal {
+    pub open: Vec<u16>,
+    pub ground: Vec<Fact>,
+    pub entry: Seat,
+    pub exits: Vec<Seat>,
+}
+
+pub struct Rider {
+    pub stand: Stand,
+    pub page: Page,
+    pub marks: Vec<Mark>,
+    pub since: u32,
+}
+
+fn regs_above(p: &AbsRegs, q: &AbsRegs) -> bool
+    ensures sem { result ≡ specs.abs_regs_subsumes p.now q.now }
+{
+    p.a.subsumes(q.a) && p.x.subsumes(q.x) && p.y.subsumes(q.y) && p.s.subsumes(q.s)
+        && p.p.subsumes(q.p) && (!p.pc_known || (q.pc_known && p.pc == q.pc))
+}
+
+/// Whether `p` holds wherever `q` does, but for the time.
+pub(crate) fn above(p: &Stand, q: &Stand) -> bool
+    ensures sem { result ≡ true → specs.deal.Above p.now q.now }
+{
+    p.on == q.on && p.loud == q.loud && tb_subsumes(p.up, q.up) && tb_subsumes(p.due, q.due)
+        && tb_subsumes(p.held, q.held) && p.chip.fits(&q.chip) && regs_above(&p.regs, &q.regs)
+}
+
+/// A mark that has been paid `shift` ticks later than `m` asks for pays for it.
+fn pays(a: &Mark, m: &Mark, shift: u32) -> bool
+    ensures sem { result ≡ true → specs.deal.Pays a.now m.now shift }
+{
+    a.roll == m.roll && m.from <= a.from && a.upto <= m.upto && a.late >= shift
+        && m.late <= a.late - shift
+}
+
+fn paid(have: &[Mark], m: &Mark, shift: u32) -> bool
+    ensures sem {
+        result ≡ true → (i : ℕ) × (a : types.deal-Mark) × (get_elem? have.now i ≡ some a)
+        × specs.deal.Pays a m.now shift
+    }
+{
+    let mut i: usize = 0;
+    while i < have.len() {
+        if pays(&have[i], m, shift) { return true; }
+        i += 1;
+    }
+    false
+}
+
+/// So for all that are asked for.
+fn all_paid(have: &[Mark], want: &[Mark], shift: u32) -> bool
+    ensures sem { result ≡ true → specs.deal.PaidFor have.now want.now shift }
+{
+    let mut i: usize = 0;
+    while i < want.len() {
+        if !paid(have, &want[i], shift) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// All that the seat asks holds for the rider, but for the time, if the seat counts from a start
+/// `shift` ticks later.
+fn meets(z: &Rider, ground: &[Fact], e: &Seat, shift: u32) -> bool
+    ensures sem { result ≡ true → specs.deal.Meets z.now ground.now e.now shift }
+{
+    above(&e.stand, &z.stand) && z.since >= shift && e.since <= z.since - shift
+        && knows(&z.page, ground) && knows(&z.page, &e.facts) && all_paid(&z.marks, &e.marks, shift)
+}
+
+/// The rider has come to this seat.
+pub(crate) fn sits(z: &Rider, ground: &[Fact], e: &Seat) -> bool
+    ensures sem { result ≡ true → specs.deal.Arrives z.now ground.now e.now }
+{
+    spans(&e.stand.hour, &z.stand.hour) && meets(z, ground, e, 0)
+}
+
+/// The same time, with the ticks counted from now on.
+pub(crate) fn anew(h: &Hour) -> Hour
+    ensures sem { result ≡ specs.deal.anew h.now }
+{
+    let mut g = *h;
+    g.ticks = 0;
+    g
+}
+
+/// The rider is at this seat, at the moment that the seat's clock counts from.
+pub(crate) fn reaches(z: &Rider, ground: &[Fact], e: &Seat) -> bool
+    ensures sem { result ≡ true → specs.deal.Arrives z.now ground.now (specs.deal.at_rest e.now) }
+{
+    spans(&anew(&e.stand.hour), &z.stand.hour) && meets(z, ground, e, 0)
+}
+
+/// The rider may take this deal, which then counts from a start `shift` ticks later.
+fn takes(z: &Rider, d: &Deal, shift: u32) -> bool
+    ensures sem { result ≡ true → specs.deal.Enters z.now d.now shift }
+{
+    !z.stand.hour.late && spans(&d.entry.stand.hour, &anew(&z.stand.hour))
+        && meets(z, &d.ground, &d.entry, shift)
+}
+
+fn more(a: u32, b: u32) -> u32
+    ensures sem { (result ≤ a) ⊎ (result ≤ b) }
+{
+    if a < b { b } else { a }
+}
+
+/// A mark of the rider stays as long as the deal leaves the cells of its roll alone.
+fn stays(rolls: &[Roll], m: &Mark, loose: &[u16]) -> bool
+    ensures sem { result ≡ true → specs.deal.Stays rolls.now loose.now m.now }
+{
+    let r = m.roll as usize;
+    if r >= rolls.len() { return false; }
+    apart(&rolls[r].cells, loose)
+}
+
+fn carry(rolls: &[Roll], have: &[Mark], loose: &[u16], ticks: u32, out: &mut Vec<Mark>)
+    ensures sem { specs.deal.Carried rolls.now have.now loose.now ticks out.old out.new }
+{
+    let mut i: usize = 0;
+    while i < have.len() {
+        let m = have[i];
+        if stays(rolls, &m, loose) {
+            out.push(Mark { roll: m.roll, from: m.from, upto: m.upto, late: m.late.saturating_add(ticks) });
+        }
+        i += 1;
+    }
+}
+
+fn shifted(new: &[Mark], shift: u32, out: &mut Vec<Mark>)
+    ensures sem { specs.deal.Shifted new.now shift out.old out.new }
+{
+    let mut i: usize = 0;
+    while i < new.len() {
+        let m = new[i];
+        out.push(Mark { roll: m.roll, from: m.from, upto: m.upto, late: m.late.saturating_add(shift) });
+        i += 1;
+    }
+}
+
+/// The rider at a way out of the deal. None if it can't come there.
+fn after(rolls: &[Roll], z: &Rider, d: &Deal, x: &Seat, shift: u32) -> Option<Rider>
+    ensures sem {
+        specs.deal.Neat rolls.now → specs.deal.Comes rolls.now z.now d.now x.now shift result
+    }
+{
+    let mut page = z.page;
+    forget(&mut page, &d.open);
+    if !learn(&mut page, &d.ground) || !learn(&mut page, &x.facts) { return None; }
+    let ticks = x.stand.hour.ticks;
+    let mut marks: Vec<Mark> = Vec::new();
+    carry(rolls, &z.marks, &d.open, ticks, &mut marks);
+    shifted(&x.marks, shift, &mut marks);
+    let mut stand = x.stand;
+    stand.hour.ticks = z.stand.hour.ticks.saturating_add(ticks);
+    let since = more(z.since.saturating_add(ticks), x.since.saturating_add(shift));
+    Some(Rider { stand, page, marks, since })
+}
+
+/// Takes the deal. What can come behind it goes onto the list.
+pub(crate) fn through(
+    rolls: &[Roll], z: &Rider, d: &Deal, shift: u32, todo: &mut Vec<Rider>,
+) -> bool
+    ensures sem {
+        result ≡ true → specs.deal.Neat rolls.now →
+        specs.deal.Through rolls.now z.now d.now todo.old todo.new
+    }
+{
+    if !takes(z, d, shift) { return false; }
+    let mut i: usize = 0;
+    while i < d.exits.len() {
+        if let Some(c) = after(rolls, z, d, &d.exits[i], shift) { todo.push(c); }
+        i += 1;
+    }
+    true
+}
+
+fn copied(have: &[Mark], j: usize, i: u32) -> Vec<Mark>
+    ensures sem { specs.deal.Chosen have.now j i result }
+{
+    let mut out: Vec<Mark> = Vec::new();
+    let mut a: usize = 0;
+    while a < have.len() {
+        let m = have[a];
+        if a == j {
+            out.push(Mark { roll: m.roll, from: i, upto: i.saturating_add(1), late: m.late });
+        } else {
+            out.push(m);
+        }
+        a += 1;
+    }
+    out
+}
+
+/// The rider with row `i` of its mark number `j`. None if that row does not fit.
+fn with_row(z: &Rider, j: usize, m: &Mark, i: u32, w: &Row) -> Option<Rider>
+    ensures sem {
+        (rolls : List types.deal-Roll) → get_elem? z.now.marks j ≡ some m.now →
+        specs.deal.Holds rolls z.now m.now i w.now result
+    }
+{
+    let mut page = z.page;
+    if !learn(&mut page, &w.facts) { return None; }
+    let since = more(z.since, w.time.saturating_add(m.late));
+    Some(Rider { stand: z.stand, page, marks: copied(&z.marks, j, i), since })
+}
+
+/// Goes on with one rider for each row that mark number `j` allows.
+pub(crate) fn fan(rolls: &[Roll], z: &Rider, j: usize, todo: &mut Vec<Rider>) -> bool
+    ensures sem { result ≡ true → specs.deal.Fanned rolls.now z.now todo.old todo.new }
+{
+    if j >= z.marks.len() { return false; }
+    let m = z.marks[j];
+    if m.roll as usize >= rolls.len() { return false; }
+    let rows = &rolls[m.roll as usize].rows;
+    let mut i = m.from;
+    while i < m.upto && (i as usize) < rows.len() {
+        if let Some(c) = with_row(z, j, &m, i, &rows[i as usize]) { todo.push(c); }
+        i += 1;
+    }
+    true
+}
+
+/// The rider has paid for this mark with row `i`, as far as is known of it.
+fn earns(rolls: &[Roll], z: &Rider, m: &Mark, i: u32) -> bool
+    ensures sem { result ≡ true → specs.deal.Earns rolls.now z.now m.now }
+{
+    if m.roll as usize >= rolls.len() || i < m.from || i >= m.upto { return false; }
+    let rows = &rolls[m.roll as usize].rows;
+    if i as usize >= rows.len() { return false; }
+    let w = &rows[i as usize];
+    w.time <= z.since && m.late <= z.since - w.time && knows(&z.page, &w.facts)
+}
+
+/// Gives the rider one mark more, for a row that holds.
+pub(crate) fn join(rolls: &[Roll], z: &Rider, m: Mark, i: u32, todo: &mut Vec<Rider>) -> bool
+    ensures sem { result ≡ true → specs.deal.Fanned rolls.now z.now todo.old todo.new }
+{
+    if !earns(rolls, z, &m, i) { return false; }
+    let mut marks: Vec<Mark> = Vec::new();
+    shifted(&z.marks, 0, &mut marks);
+    marks.push(m);
+    todo.push(Rider { stand: z.stand, page: z.page, marks, since: z.since });
+    true
+}

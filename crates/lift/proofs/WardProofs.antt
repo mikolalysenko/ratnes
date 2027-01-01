@@ -1,0 +1,264 @@
+-- The contracts of src/ward.rt: which cells an instruction writes, by its row on the bus
+-- (ActMem.antt, ActFlow.antt), and that the check of the code finds them all.
+-- https://www.nesdev.org/6502_cpu.txt
+-- https://www.nesdev.org/wiki/CPU_addressing_modes
+-- https://www.nesdev.org/wiki/Stack
+from RattleGenerated.Prelude use ThisTarget
+mod WardProofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_nmi
+from Rattle.cpu.specs.Instructions use
+    Instr, MAcc, MImm, MImp, MJmpAbs, MJmpInd, MPull, MRel, MRti, MRts, Mem, Regs, branch_tag,
+    branch_target, decode_official, is_rmw, is_store, mode_tag, push_s, stack_addr, wrap16_add
+from Rattle.cpu.specs.Ops use branch_cond
+from Rattle.lift.crate.needs {𝓁} use
+    ward-does-returns-clause-sem-goal, ward-drops-returns-clause-sem-goal,
+    ward-impl-Ward-frees-returns-clause-sem-goal, ward-piles-returns-clause-sem-goal,
+    ward-pushes-returns-clause-sem-goal, ward-pushes-returns-then-whole-clause-sem-goal,
+    ward-reaches-returns-clause-sem-goal, ward-reaches-returns-then-kind-eq0-clause-sem-goal,
+    ward-spares-returns-clause-sem-goal, ward-spares-returns-then-whole-clause-sem-goal,
+    ward-taken-returns-clause-sem-goal, ward-tidy-returns-clause-sem-goal,
+    ward-tidy-returns-then-mode-eq31-clause-sem-goal,
+    ward-tidy-returns-then-mode-ne28-clause-sem-goal, ward-tidy-returns-then-mute-clause-sem-goal
+from Rattle.lift.crate.proofs.AbsProofs use
+    bit_and_2047_eq_mod2048, byte_in_abs_exact_eq, get_or_of_get_elem?
+from Rattle.lift.crate.proofs.ActFlow use hop, jsr-shape, push-shape, rel-shape
+from Rattle.lift.crate.proofs.ActMem use load-row, loads, modifies, modify-row, store-row
+from Rattle.lift.crate.proofs.Aim use exact
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.Ward use acted-pinned, taken-pinned
+from Rattle.lift.specs.Act use InMemory, kind_of
+from Rattle.lift.specs.Cert use regs_in_abs
+from Rattle.lift.specs.Interp use decode_result_ok, no_zpy_rmw
+from Rattle.lift.specs.Machine use cpu_trace_instr
+from Rattle.lift.specs.Spot use Sees
+from Rattle.lift.specs.Trail use lead, reach, reads
+from Rattle.lift.specs.Ward use Clean, Dropping, Freed, Mute, Open, Piled
+from Rattle.lift.types use spot-Spot as Spot, ward-Ward as Ward
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, true, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Bool use true≢false
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Rows
+-- ============================================================================
+
+clean-behind : (w : Ward) (ats : List ℕ) (ys : List BusOp) → Clean w ys → Clean w (reads ats ++ ys)
+clean-behind w [] ys clean = clean
+clean-behind w (a ∷ ats) ys clean = clean-behind w ats ys clean
+
+clean-reads : (w : Ward) (ats : List ℕ) → Clean w (reads ats)
+clean-reads w [] = tt
+clean-reads w (a ∷ ats) = clean-reads w ats
+
+-- A ward over the whole table keeps no cell.
+clean-whole : (w : Ward) → w.whole ≡ true → (xs : List BusOp) → Clean w xs
+clean-whole w on [] = tt
+clean-whole w on (Read a ∷ xs) = clean-whole w on xs
+clean-whole w on (Write a v ∷ xs) =
+    (λ _ shut. true≢false (sym on ∙ shut.0), clean-whole w on xs)
+
+-- An instruction that goes to memory for its operand writes there or nowhere.
+-- https://www.nesdev.org/wiki/CPU_addressing_modes
+clean-memory : (img : List ℕ) (w : Ward) (p : Spot) (r : Regs) (m : Mem) (k : Instr) (way kind : ℕ) →
+    regs_in_abs p.regs r → Sees p img m → InMemory way kind k →
+    (kind ≡ 0) ⊎ Dropping img w p way → Clean w (cpu_trace_instr r m k)
+clean-memory img w p r m k way kind file sees (here, same, sort) may =
+    let a = reach r m k.mode in
+    elim may [
+        inl load ↦
+            let (plain, whole) = loads k.op (sort ∙ load) in
+            subst (Clean w) (sym (load-row r m k here plain whole))
+                (clean-behind w (lead r m k.mode false) (Read a ∷ []) tt)
+      | inr drops ↦
+            let free : Freed w a = drops r m k.mode file sees same in
+            elim (cases-bit (is_store k.op)) [
+                inl on ↦ subst (Clean w) (sym (store-row r m k here on))
+                    (clean-behind w (lead r m k.mode true) _ (free, tt))
+              | inr off ↦ elim (cases-bit (is_rmw k.op)) [
+                  inl both ↦ subst (Clean w) (sym (modify-row r m k here off both))
+                    (clean-behind w (lead r m k.mode true) _ (free, (free, tt)))
+                | inr neither ↦ subst (Clean w) (sym (load-row r m k here off neither))
+                    (clean-behind w (lead r m k.mode false) (Read a ∷ []) tt) ] ] ]
+
+-- Neither do a register operation, a branch, a jump, a return and a pull write anything.
+clean-others : (w : Ward) (r : Regs) (m : Mem) (k : Instr) (n : ℕ) → mode_tag k.mode k.op ≡ n →
+    Mute n → Clean w (cpu_trace_instr r m k)
+clean-others w r m k n tag (out, no_call, no_push, no_break) =
+    elim k.mode as (λ md. mode_tag md k.op ≡ n →
+        Clean w (cpu_trace_instr r m (record { op = k.op; mode = md }))) [
+      | MImp ↦ λ _. tt
+      | MAcc ↦ λ _. tt
+      | MImm ↦ λ _. tt
+      | MJmpAbs ↦ λ _. tt
+      | MJmpInd ↦ λ _. tt
+      | MRts ↦ λ _. tt
+      | MRti ↦ λ _. tt
+      | MPull ↦ λ _. tt
+      | MRel ↦ λ _.
+          let j : Instr = record { op = k.op; mode = MRel } in
+          let pc1 = wrap16_add r.pc 1 in
+          let pc2 = wrap16_add r.pc 2 in
+          let to = branch_target pc2 (m pc1) in
+          let far = r.pc ∷ pc1 ∷ pc2 ∷ hop pc2 to in
+          let near = r.pc ∷ pc1 ∷ [] in
+          subst (Clean w) (sym (rel-shape r m j refl).0)
+              (elim (branch_cond (branch_tag k.op) r.p) as
+                  (λ b. Clean w (cond b (reads far) (reads near))) [
+                  | true ↦ clean-reads w far
+                  | false ↦ clean-reads w near ])
+      | _ ↦ λ t. absurd (grind_qf only (t, out, no_call, no_push, no_break))
+    ] tag
+
+-- ============================================================================
+-- Cells
+-- ============================================================================
+
+pub ward-impl-Ward-frees-returns-clause-sem : ward-impl-Ward-frees-returns-clause-sem-goal
+ward-impl-Ward-frees-returns-clause-sem k ok _ shut =
+    let w = k.args.self.now in
+    let v = k.element-value.value in
+    let at : k.i.result ≡ k.args.at % 2048 = k.i.is ∙ bit_and_2047_eq_mod2048 k.args.at in
+    let found : get_elem? w.open k.i.result ≡ some v =
+        grind_qf only (k.deref.ensures.value, k.element-value.is) in
+    let byte : get_or w.open k.i.result 0 ≡ v = get_or_of_get_elem? w.open k.i.result v 0 found in
+    let none_ : v ≡ 0 = sym byte ∙ ap (λ i. get_or w.open i 0) at ∙ shut.2 in
+    absurd (grind only (ok, none_))
+
+pub ward-piles-returns-clause-sem : ward-piles-returns-clause-sem-goal
+ward-piles-returns-clause-sem k ok r file =
+    let p = k.args.p.now in
+    let w = k.args.w.now in
+    elim k.after-if-is_exact.branch [
+        inl y ↦
+            let whole : p.regs.s.mask ≡ 255 = grind_qf only (y.if-is_exact.is, k.is_exact.ensures.sem) in
+            let same : r.s ≡ p.regs.s.val = byte_in_abs_exact_eq p.regs.s r.s whole file.3 in
+            let a = 256 + y.wrapping_sub.result in
+            let small : a < 512 = omega in
+            let at : a % 2048 ≡ 256 + (r.s + (256 - k.args.deep)) % 256 =
+                omega only (same, y.wrapping_sub.ensures.value, k.requires.few, file.3.0, small) in
+            let free : Freed w a = y.frees.ensures.sem y.if-frees.is in
+            subst (Open w) at (free (grind only small))
+      | inr n ↦ absurd (grind only (ok, n.value-is)) ]
+
+-- A store to such a cell, by its address on the bus.
+freed : (w : Ward) (p : Spot) (r : Regs) (deep a : ℕ) → Piled w p deep → regs_in_abs p.regs r →
+    a ≡ 256 + (r.s + (256 - deep)) % 256 → Freed w a
+freed w p r deep a piled file at _ =
+    subst (Open w) (omega only at) (piled r file)
+
+pub ward-drops-returns-clause-sem : ward-drops-returns-clause-sem-goal
+ward-drops-returns-clause-sem k ok r m md file sees same =
+    let w = k.args.w.now in
+    let a = k.in-Some.field-0 in
+    elim k.after-if-sure.branch [
+        inl y ↦
+            let (_, _, _, _, hits) = k.aim-a.ensures.sem a k.in-Some.is r m md file sees same in
+            let at : reach r m md ≡ a.at = grind only (hits, y.if-sure.is) in
+            subst (Freed w) (sym at) (y.frees.ensures.sem y.if-frees.is)
+      | inr n ↦ absurd (grind only (ok, n.value-is)) ]
+
+-- ============================================================================
+-- Instructions
+-- ============================================================================
+
+pub ward-reaches-returns-then-kind-eq0-clause-sem :
+    ward-reaches-returns-then-kind-eq0-clause-sem-goal
+ward-reaches-returns-then-kind-eq0-clause-sem k ok s r m i place sees tag =
+    clean-memory k.args.img.now k.args.w.now k.args.p.now s.regs m i k.sort-way.result.0
+        k.sort-way.result.1 place.0 sees (k.sort-way.ensures.sem i tag k.if-way-eq8.is)
+        (inl k.if-kind-eq0.is)
+
+pub ward-reaches-returns-clause-sem : ward-reaches-returns-clause-sem-goal
+ward-reaches-returns-clause-sem k ok s r m i place sees tag =
+    clean-memory k.args.img.now k.args.w.now k.args.p.now s.regs m i k.sort-way.result.0
+        k.sort-way.result.1 place.0 sees (k.sort-way.ensures.sem i tag k.if-way-eq8.is)
+        (inr (k.drops.ensures.sem ok))
+
+pub ward-tidy-returns-then-mute-clause-sem : ward-tidy-returns-then-mute-clause-sem-goal
+ward-tidy-returns-then-mute-clause-sem k ok s r m i place sees tag =
+    clean-others k.args.w.now s.regs m i k.args.mode tag.0 (k.mute.ensures.sem k.if-mute.is)
+
+-- A push puts one byte on the stack.
+-- https://www.nesdev.org/wiki/Stack
+pub ward-tidy-returns-then-mode-eq31-clause-sem : ward-tidy-returns-then-mode-eq31-clause-sem-goal
+ward-tidy-returns-then-mode-eq31-clause-sem k ok s r m i place sees tag =
+    let p = k.args.p.now in
+    let w = k.args.w.now in
+    let one = freed w p s.regs 0 (stack_addr s.regs.s) (k.piles.ensures.sem ok)
+        place.0 omega in
+    subst (Clean w) (sym (push-shape s.regs m i (tag.0 ∙ k.if-mode-eq31.is)).0) (one, tt)
+
+pub ward-tidy-returns-then-mode-ne28-clause-sem : ward-tidy-returns-then-mode-ne28-clause-sem-goal
+ward-tidy-returns-then-mode-ne28-clause-sem k ok = k.reaches.ensures.sem ok
+
+-- A call puts two there.
+pub ward-tidy-returns-clause-sem : ward-tidy-returns-clause-sem-goal
+ward-tidy-returns-clause-sem k ok s r m i place sees tag =
+    let p = k.args.p.now in
+    let w = k.args.w.now in
+    let one = freed w p s.regs 0 (stack_addr s.regs.s) (k.piles-2.ensures.sem k.if-not-piles.is)
+        place.0 omega in
+    let two = freed w p s.regs 1 (stack_addr (push_s s.regs.s)) (k.piles-3.ensures.sem ok)
+        place.0 omega in
+    subst (Clean w) (sym (jsr-shape s.regs m i (tag.0 ∙ k.if-mode-ne28.is)).0) (one, (two, tt))
+
+pub ward-spares-returns-then-whole-clause-sem : ward-spares-returns-then-whole-clause-sem-goal
+ward-spares-returns-then-whole-clause-sem k _ s r m i place sees is =
+    clean-whole k.args.w.now k.if-whole.is (cpu_trace_instr s.regs m i)
+
+pub ward-spares-returns-clause-sem : ward-spares-returns-clause-sem-goal
+ward-spares-returns-clause-sem k ok s r m i place sees is =
+    let p = k.args.p.now in
+    let img = k.args.img.now in
+    let b = k.peek-code.result in
+    let whole : b.mask ≡ 255 = grind_qf only (k.is_exact.ensures.sem, k.if-not-is_exact.is) in
+    let at : s.regs.pc ≡ p.regs.pc = place.0.5 k.if-not-pc_known.is in
+    let byte : m s.regs.pc ≡ b.val =
+        ap m at ∙ exact p img m p.regs.pc b sees (omega only k.if-pc-gt65533.is)
+            k.peek-code.ensures.sem whole in
+    let pair = k.in-Some.field-0 in
+    let told : decode_result_ok b.val (some pair) ≡ true =
+        subst (λ o. decode_result_ok b.val o ≡ true) k.in-Some.is k.decode_official-mode.ensures.sem in
+    let here : decode_official b.val ≡ some i = subst (λ v. decode_official v ≡ some i) byte is in
+    let mode : mode_tag i.mode i.op ≡ pair.0 = grind_qf only (told, here) in
+    let calm : no_zpy_rmw i = grind_qf only (told, here) in
+    k.tidy.ensures.sem ok s r m i place sees (mode, calm)
+
+-- The entry to an NMI puts three bytes on the stack.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+pub ward-pushes-returns-then-whole-clause-sem : ward-pushes-returns-then-whole-clause-sem-goal
+ward-pushes-returns-then-whole-clause-sem k _ s r place =
+    clean-whole k.args.w.now k.if-whole.is (trace_nmi s.regs)
+
+pub ward-pushes-returns-clause-sem : ward-pushes-returns-clause-sem-goal
+ward-pushes-returns-clause-sem k ok s r place =
+    let p = k.args.p.now in
+    let w = k.args.w.now in
+    let one = freed w p s.regs 0 (stack_addr s.regs.s) (k.piles.ensures.sem k.if-not-piles.is)
+        place.0 omega in
+    let two = freed w p s.regs 1 (stack_addr (push_s s.regs.s))
+        (k.piles-2.ensures.sem k.if-not-piles-2.is) place.0 omega in
+    let three = freed w p s.regs 2 (stack_addr (push_s (push_s s.regs.s))) (k.piles-3.ensures.sem ok)
+        place.0 omega in
+    (one, (two, (three, tt)))
+
+-- ============================================================================
+-- Under a pin
+-- ============================================================================
+
+pub ward-does-returns-clause-sem : ward-does-returns-clause-sem-goal
+ward-does-returns-clause-sem k a is f =
+    acted-pinned k.args.img.now k.args.w.now f k.args.p.old k.args.view k.args.p.new a
+        (k.act.ensures.sem a is) (k.spares.ensures.sem k.if-not-spares.is)
+
+pub ward-taken-returns-clause-sem : ward-taken-returns-clause-sem-goal
+ward-taken-returns-clause-sem k ok f =
+    taken-pinned k.args.img.now k.args.w.now f k.args.p.old k.args.p.new
+        (k.interrupt.ensures.sem ok) (k.pushes.ensures.sem k.if-not-pushes.is)
