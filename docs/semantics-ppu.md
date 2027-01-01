@@ -1522,8 +1522,10 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
      its store. A read of `$2004` then finds the copied byte, and if the store comes in dot 0 itself, the last byte that the
      sprite unit showed (`registers::shown_before`).
 
-   This was read from the netlist with sprite DMAs from the PPU's registers (ROM `oam`, `REGISTERS TO OAM`), and 400 random
-   programs of that kind in four positions gave the same bytes here as there. No console's record of it is known.
+   This was read from the netlist with sprite DMAs from the PPU's registers (ROM `oam`, `REGISTERS TO OAM`). Of 220 random
+   programs of that kind, each in four positions, 878 of 880 runs gave the same bytes here as there. **Not explained yet:** the
+   other two, both in position 3, where `$2003` is written before a DMA that runs from the vertical blank into the picture. Three
+   and seven bytes of sprite memory differ there. No console's record of any of this is known.
 
    With RAM, the cartridge or the sound chip in the next cycle nothing is different. ratnes therefore stores
    at once and corrects the store in the next cycle if that accesses a register (`registers::replaced`,
