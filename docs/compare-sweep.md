@@ -846,7 +846,7 @@ its RAM equals Mesen's neither at the same sample point nor at the one a dot ear
 **The matching start.** Mesen at `25/8/8/1016` (`--mesen-start`) is ratnes at `power-on.dot-offset 1`, and ratnes's own
 default start is Mesen's `24/8/8/1016`. Four numbers are needed: the CPU's and the PPU's clock, the half of the APU's
 cycle, and the count of the DMC's timer. On PAL the picture of Mesen begins elsewhere, and the pair is `27/8/8/1016` and
-`power-on.alignment 3` with `power-on.dot-offset 1` (Section 0.12).
+`power-on.alignment 3` with `power-on.dot-offset 1` (Section 0.12). On the Dendy it is `25/8/8/1016` and ratnes's default start.
 
 **A soft reset** puts both of Mesen's clocks back to its own start, whatever the start was. For ratnes that is
 `--reset-dot-offset 1` with the reset in the first half of an APU cycle. On a console both are chance.
@@ -1081,6 +1081,13 @@ the processor sees the interrupt. It is 9 master clocks in Mesen and 6 in ratnes
 all four places of the clocks; carried over to the 2A07's clock in nanoseconds they give 6 or 7. No program that somebody ran on a PAL console shows it, so it
 is **believed and not measured**. In *Banana Prince*, *Elite*, *Parasol Stars*, *Street Gangs* and others, which count in a loop
 until the interrupt comes, one turn of the loop more or less gives other random numbers.
+
+**The Dendy's games (1 January 2027).** 19 games whose header names the Dendy, 18 pictures of each, Mesen from `25/8/8/1016` and ratnes from its
+default start, with the UA6538's registers as read from the chip's drawings. 16 are the same in all pictures. The other three are *Shang Gu Shen Jian*
+(above, our own setup) and *Wang Zi Fu Chou Ji* and *Gardman*. Their traces are the same for the first 216,822 and 98,082 instructions. Then a
+vertical blank begins in the last cycle of a taken branch that stays in its page, and Mesen takes the NMI right after the branch: N1 of
+[Section 0.6](#06-leads-class-d-first-differing-instruction-and-what-nesdev-says), which the simulated 2A03 decides for ratnes. No console stands behind the
+Dendy's instants yet. `tools/hwtests/regions.py` makes a ROM that shows them on one.
 
 In *Parodius* it is also the same cycle as in *Kick Master*: a 2A03 from after the middle of 1990 fetches twice there. The wiki says that
 nobody knows whether [the 2A07 does](https://www.nesdev.org/wiki/DMA).
