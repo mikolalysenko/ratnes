@@ -141,6 +141,7 @@ Elián’s [3,389-frame *Super Mario Bros.* replay](docs/optimality.md#the-3389-
 | **Contra** | [`runs/contra-4598.rnm`](runs/contra-4598.rnm) | `1:16.51` (`4,598f`) | `ratnes`, `tools/clocked`, Mesen 2.1.1 | 2-player Stage 1 warp; requires `dot-offset 0`, `get-first 0` (set in `.rnm`; use `--frames 10500` for credits) |
 | **Karnov** | [`runs/karnov-1485.rnm`](runs/karnov-1485.rnm) | `0:24.709` (`1,485f`) | `ratnes`, Mesen 2.1.1 | Stage select to stage 3, then a jump to the real ending. Works in 20 of 24 power-on phases. [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
 | **Mike Tyson's Punch-Out!!** | [`926`](runs/punchout-926.rnm) · [`5856`](runs/punchout-5856.rnm) | `0:15.408` / `1:37.440` | `ratnes`, Mesen 2.1.1, all 24 power-on phases | Staff credits by their password, [proved](games/punchout/README.md) to be the fastest for any input; Tyson beaten, by his password, without a lower bound so far |
+| **Castlevania III** | [`runs/castlevania3-17306.rnm`](runs/castlevania3-17306.rnm) | `4:47.959` (`17,306f`) | `ratnes` | Clock Tower to the staff credits, by throwing a weapon that doesn't exist. Works in 4 of 24 power-on phases. [Not shortened yet](games/castlevania3/README.md), no lower bound so far |
 
 See **[runs/README.md](runs/README.md)** for contact sheets, ROM hashes, caveats, and exact replay commands.
 
@@ -153,6 +154,7 @@ These movies build on decades of work by runners, researchers, judges, console v
 - ***Battletoads*:** builds on [MESHUGGAH, feos, and Koh1fds’ movie](https://tasvideos.org/3528M) through the Level 3 restart; the new search covers the final 30 frames.
 - ***Karnov*:** uses no published movie; if this jump to the ending was known before, [please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
 - ***Mike Tyson's Punch-Out!!*:** uses no published movie; if someone was faster, [please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
+- ***Castlevania III*:** uses no published movie; if this jump to the credits was known before, [please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
 
 Full credits: [publication credits](runs/README.md#publication-credits) (50 SMB movies + Zelda, Battletoads, Contra) · [hardware test credits](docs/test-roms.md#benchmark-credits).
 
