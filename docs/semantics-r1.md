@@ -1358,6 +1358,17 @@ Two kinds of places stand for many at once, and keep the table short:
   can be one. A run that leaves the loop leaves the ladder from some rung,
   and `Rungs` splits off the first ones.
 
+One rule is about an NMI that can not be left out. Once the PPU has the
+program's bit for NMIs, the entry behind the end of a frame comes within two
+more instructions, unless one of them reads the status register, stores to the
+control register, or starts a sprite DMA from the PPU's own registers. A place
+counts these instructions down, and the last `Step` needs no place for what
+comes without the entry. The PPU ignores the control register for about a
+frame [after power-on](https://www.nesdev.org/wiki/PPU_power_up_state), so the
+rule only counts a store behind the second tick. Without it a table has to
+follow runs in which the program goes on for a whole frame as if the NMI had
+never come.
+
 What `act.rt` does with one instruction is proved from the list of its bus
 accesses ([`Trail`](../crates/lift/specs/Trail.antt)), not from the
 addressing modes one by one: if all accesses but the last can change

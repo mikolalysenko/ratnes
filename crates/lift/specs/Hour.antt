@@ -8,11 +8,14 @@
 -- time. From then on `brisk` counts: the lower side takes the accesses of the program alone, and
 -- the upper side what they can cost with the most that the channel takes (proofs/BankSample.antt).
 --
--- Two things more go with the time. A ladder is a place at many times, all of one distance: the
+-- Three things more go with the time. A ladder is a place at many times, all of one distance: the
 -- passes of a loop. And bit 6 of the status register, the flag of the sprite 0 hit, can not change
 -- from a tick until the pre-render line takes it down (proofs/BankWhole.antt). While the sprites
 -- are off nothing raises it, so where a load has found it down then, it stays down over any number
--- of ticks (proofs/BankDusk.antt).
+-- of ticks (proofs/BankDusk.antt). And an NMI that the console owes comes promptly
+-- (proofs/BankPrompt.antt): behind a tick with NMIs on, the operation that holds the tick and at
+-- most two more run before the entry, if none of them touches the flags behind the NMI. `Watch`
+-- keeps what is needed to tell that.
 -- https://www.nesdev.org/wiki/PPU_frame_timing
 -- https://www.nesdev.org/wiki/DMA
 -- https://www.nesdev.org/wiki/NMI
@@ -22,11 +25,24 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.cpu.specs.Cycles use BusOp
 from Rattle.cpu.specs.Instructions use Instr
-from Rattle.lift.specs.Act use Took, darker, ended, fed, looked, painted, steered, tolls
+from Rattle.lift.specs.Act use
+    Took, darker, ended, fed, looked, painted, steered, strayed, tolls
 from Rattle.lift.specs.R1 use Idle, Kind, Normal, TakeNmi
 from Rattle.lift.types use act-Act as Act, hour-Hour as Hour
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, leb, length, not, true, ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+
+-- What is known of an NMI that the console owes. `ticks`: how many have passed, counted up to two.
+-- `apart`: no sprite DMA was started from the PPU's own registers. `agreed`: the machine's bit for
+-- NMIs is that of the PPU, since a store to the control register came after the PPU had warmed up.
+-- `owed`: 0 says nothing, 1 that only the entry can come, and each more allows one operation more.
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+-- https://www.nesdev.org/wiki/CPU_interrupts
+pub record Watch : Type 0 where
+    pub ticks : ℕ
+    pub apart : Bool
+    pub agreed : Bool
+    pub owed : ℕ
 
 -- The cycles since the last tick, with those that a sprite DMA still takes, lie from `lo` to
 -- `hi`. `loan` is false if there are none of that kind. `seen`: the flag of the vertical blank is
@@ -44,6 +60,7 @@ pub record Beat : Type 0 where
     pub loud : Bool
     pub glow : ℕ
     pub dusk : ℕ
+    pub watch : Watch
 
 -- ============================================================================
 -- From one window to the next
@@ -124,7 +141,8 @@ calm b tick q xs sight = record {
     soon = expected b tick q xs;
     loud = false;
     glow = dimmed b tick sight;
-    dusk = darker b.dusk xs sight
+    dusk = darker b.dusk xs sight;
+    watch = b.watch
 }
 
 -- After it was switched on. What the sprites being off says does not depend on the time.
@@ -137,7 +155,8 @@ brisk b tick q xs sight = record {
     soon = expected b tick q xs;
     loud = true;
     glow = 1;
-    dusk = darker b.dusk xs sight
+    dusk = darker b.dusk xs sight;
+    watch = b.watch
 }
 
 -- What the calm count is worth to the other one, right behind the store that switches the channel
@@ -151,14 +170,38 @@ waken b = record {
     soon = b.soon;
     loud = true;
     glow = 1;
-    dusk = b.dusk
+    dusk = b.dusk;
+    watch = b.watch
 }
 
 -- `on`: the channel is switched on behind the window.
-abbrev pub onward : Beat → Bool → Kind → List BusOp → ℕ → Bool → Beat
-onward b tick q xs sight on =
+abbrev pub paced : Beat → Bool → Kind → List BusOp → ℕ → Bool → Beat
+paced b tick q xs sight on =
     cond b.loud (brisk b tick q xs sight)
         (cond on (waken (calm b tick q xs sight)) (calm b tick q xs sight))
+
+-- An operation less until the entry to the NMI. While the CPU is held none goes by.
+abbrev pub pressing : ℕ → Kind → ℕ
+pressing zero _ = 0
+pressing (suc o) (Normal _) = o
+pressing (suc o) Idle = suc o
+pressing (suc o) _ = 0
+
+-- The watch for the NMI goes on beside the clock, in the same way whether the channel is on or not.
+-- `gate`: NMIs are on in front of the window.
+-- https://www.nesdev.org/wiki/NMI
+abbrev pub watched : Watch → Bool → Kind → List BusOp → Bool → Watch
+watched v tick q xs gate = record {
+    ticks = lesser (v.ticks + cond tick 1 0) 2;
+    apart = v.apart && not (strayed xs);
+    agreed = v.agreed || (leb 2 v.ticks && steered xs);
+    owed = cond (v.apart && not (looked xs) && not (steered xs) && not (strayed xs))
+        (cond tick (cond (v.agreed && gate) 3 0) (pressing v.owed q)) 0
+}
+
+abbrev pub onward : Beat → Bool → Kind → List BusOp → ℕ → Bool → Bool → Beat
+onward b tick q xs sight gate on =
+    record (paced b tick q xs sight on) { watch = watched b.watch tick q xs gate }
 
 -- What the clock allows of a window, and when an NMI can come.
 abbrev pub Calm : Beat → Bool → Kind → List BusOp → Type 0
@@ -174,9 +217,11 @@ Brisk b tick q xs =
     × ((brisk b tick q xs 1).lo ≤ 29780)
     × (entering q ≡ true → (tick ≡ false) × (0 < b.soon))
 
+-- No instruction comes where the entry to an NMI has to. That holds while the channel is silent.
 abbrev pub Allowed : Beat → Bool → Kind → List BusOp → Type 0
 Allowed b tick q xs =
     (b.loud ≡ false → Calm b tick q xs) × (b.loud ≡ true → Brisk b tick q xs)
+    × (b.loud ≡ false → b.watch.owed ≡ 1 → (i : Instr) → q ≡ Normal i → ⊥)
 
 -- What is so in every run. The lower side is never above the upper one. And bit 6 gets the mark
 -- 128 only from a load behind the pre-render line, so it stands no earlier than that.
@@ -221,8 +266,22 @@ Marked h b =
 abbrev pub Since : ℕ → Hour → ℕ → Beat → Type 0
 Since frame h t b = ((k : ℕ) × (x : ℕ) × Counted frame h k (x * h.rung) t b) × Marked h b
 
+abbrev pub Clocked : Hour → ℕ → Beat → Type 0
+Clocked h t b = Since (period b.loud) h t b
+
+-- And what it says of an NMI that is owed. `sure`: 0 nothing, 1 that `apart` holds, 2 that `agreed`
+-- does too. `owed`: if it is not 0, the entry comes within so many operations. In a late place that
+-- says nothing. And the watch never counts fewer ticks than have passed, up to two.
+abbrev pub Minded : Hour → ℕ → Watch → Type 0
+Minded h t v =
+    (lesser t 2 ≤ v.ticks) × (1 ≤ h.sure → v.apart ≡ true) × (2 ≤ h.sure → v.agreed ≡ true)
+    × (h.late ≡ false → h.owed ≢ 0 →
+        (v.apart ≡ true) × (0 < v.owed) × (v.owed ≤ h.owed))
+
 abbrev pub Timed : Hour → ℕ → Beat → Type 0
-Timed h t b = Since (period b.loud) h t b
+Timed h t b =
+    ((k : ℕ) × (x : ℕ) × Counted (period b.loud) h k (x * h.rung) t b) × Marked h b
+    × Minded h t b.watch
 
 abbrev pub top : Hour → ℕ
 top h = cond h.bounded h.hi 30295
@@ -269,8 +328,14 @@ Briskly h g t u b tick q xs sight =
 
 abbrev pub Rightly : Bool → Bool → Way
 Rightly was is h g t u b tick q xs sight =
-    (on : Bool) → b.loud ≡ was → on ≡ is → Sound b → Timed h t b → Allowed b tick q xs →
-    Timed g u (onward b tick q xs sight on)
+    (on gate : Bool) → b.loud ≡ was → on ≡ is → Sound b → Timed h t b → Allowed b tick q xs →
+    Timed g u (onward b tick q xs sight gate on)
+
+-- The same where it may matter that NMIs are on: they are if `nmis` is true.
+abbrev pub Openly : Bool → Bool → Bool → Way
+Openly nmis was is h g t u b tick q xs sight =
+    (on gate : Bool) → (nmis ≡ true → gate ≡ true) → b.loud ≡ was → on ≡ is → Sound b →
+    Timed h t b → Allowed b tick q xs → Timed g u (onward b tick q xs sight gate on)
 
 -- Only an instruction that reads the status register loads bit 6 from there. Then it finds `bit`,
 -- if that is not 1.
@@ -300,7 +365,7 @@ Landed way h w g =
 abbrev pub Entered : Way → Hour → Hour → Type 0
 Entered way h g =
     (t : ℕ) (b : Beat) (xs : List BusOp) → h.late ≡ false →
-    length xs ≡ 7 → fed xs ≡ false → tolls xs ≤ 7 → painted xs ≡ false →
+    length xs ≡ 7 → fed xs ≡ false → tolls xs ≤ 7 → painted xs ≡ false → strayed xs ≡ false →
     way h g t t b false TakeNmi xs 1
 
 -- A tick while the CPU is held, between two instructions.
@@ -326,6 +391,7 @@ Wider h g up =
     × (h.bounded ≡ true → (g.bounded ≡ true) × (g.hi ≤ h.hi + up))
     × (g.loan ≡ true → h.loan ≡ true) × (g.soon ≤ h.soon) × (h.seen ≡ true → g.seen ≡ true)
     × (h.glow ≢ 1 → g.glow ≡ h.glow) × (h.dusk ≤ g.dusk)
+    × (h.sure ≤ g.sure) × ((h.owed ≡ 0) ⊎ ((g.owed ≢ 0) × (g.owed ≤ h.owed)))
 
 -- So all that `h` says of the time, `g` says too.
 abbrev pub Looser : Hour → Hour → Type 0
@@ -396,3 +462,33 @@ deepened h w bit =
         (cond (eqb h.dusk 0) (cond w.repaints 1 0)
             (cond (eqb h.dusk 1) (cond (w.repaints || w.sets) 1 2)
                 (cond (eqb h.dusk 2 && not (w.looks && eqb bit 0)) 2 3)))
+
+-- ============================================================================
+-- An NMI that is owed
+-- ============================================================================
+
+-- What is known behind an instruction of the PPU's bit for NMIs. Once the PPU has warmed up, which
+-- takes less than two ticks, each store to the control register sets both bits alike.
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+abbrev pub trusted : Hour → Act → ℕ
+trusted h w =
+    cond (w.strays || eqb h.sure 0) 0 (cond (leb 2 h.sure || (leb 2 h.ticks && w.sets)) 2 1)
+
+-- An instruction that may touch the flags behind the NMI.
+abbrev pub meddles : Act → Bool
+meddles w = w.looks || w.sets || w.strays
+
+-- How near the entry is behind an instruction without a tick.
+abbrev pub nearer : Hour → Act → Bool → ℕ
+nearer h w loud = cond (loud || meddles w) 0 (h.owed - 1)
+
+-- Behind a tick with NMIs on, and behind an instruction that holds one.
+abbrev pub due : Hour → Bool → ℕ
+due h nmis = cond (nmis && leb 2 h.sure) 3 0
+
+abbrev pub pressed : Hour → Act → Bool → Bool → ℕ
+pressed h w nmis loud = cond (loud || meddles w) 0 (due h nmis)
+
+-- No instruction can come here: the entry has to.
+abbrev pub Cornered : Hour → Bool → Type 0
+Cornered h loud = (h.owed ≡ 1) × (loud ≡ false)
