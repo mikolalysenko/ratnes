@@ -73,8 +73,8 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 153 | 0 |
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 2803 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; base64; the time arithmetic | 94 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 286 | 0 |
-| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 161 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 297 | 0 |
+| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 169 | 0 |
 | `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 582 | 0 |
 | `crates/hash` | SHA-256, MD5 and MurmurHash3 | 15 | 0 |
 | `crates/search` | The table of seen states, the search tree, the beam's heap | 26 | 0 |
