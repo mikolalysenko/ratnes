@@ -40,7 +40,7 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 10 | x 512 in 1-2 | the same, with Mario’s position until x 1,088 on the ground | 2,239 | **accepted** |
 | 11 | x 512 in 1-2 | the same, and his position on the whole way over the ground | up to about 110 more | in work; see below |
 | 11 | x 512 in 1-2 | the same, and that Mario starts from rest in 1-1 | about 12 more | in work; see below |
-| 11 | about x 640 in 1-2 | the same, with the time since control as the count in 1-2 | about 40 more | in work; see below |
+| 11 | about x 608 in 1-2 | the same, with the time since control as the count in 1-2 | about 40 more | in work; see below |
 
 Only the first ten numbers are proved. The others are calculated from the books that exist or are
 planned, and can still change.
@@ -90,8 +90,9 @@ accepted. Two are missing, and they also have to show that he can’t get past t
 ## How the proof is put together
 
 **The pieces.** One table that is true for the whole level would say too little about any single
-moment. So the way is cut into pieces. In front stands a list of 112,347 situations: from power-on
-through the title to the first moment of play, and the black screens after a lost life. Behind it
+moment. So the way is cut into pieces. In front stand two lists of situations:
+161,186 from power-on until the level begins, 152 frames after the first Start press, and 112,347 for
+the title screen, the start of the level and the black screens after a lost life. Behind them
 come 105 **books of contracts** with 56 million rows. A book says for every instruction that the
 game can reach in its stretch which values each byte can have, whatever is pressed on the two
 controllers.
@@ -139,11 +140,12 @@ table", "Sums" and "Gates".
 **False versions.** A mistake in making the books can only lead to a refusal. But a file could still
 claim something other than we think. So the checker also gets copies with one deliberate mistake
 each, and has to refuse them at the place of the mistake. For the joined file of 2,214 frames
-these were 49: the whole claim one frame higher, 20 books that promise one frame too many, 21 wrong bytes
+there were 49: the whole claim one frame higher, 20 books that promise one frame too many, 21 wrong bytes
 in start rows, four games with one changed instruction, one of them three times with other books in front,
-and a situation behind the title screen that assumes too much. The file of 2,239 frames has one new book,
-and nine more were made for it. The checker refused every one of them, 53 at the place that we had
-predicted and five at another place of the same kind. Most books had such tests of their own before they were joined, from 2 to 57.
+and a situation behind the title screen that assumes too much. For the file of 2,239 frames nine more were
+made: the whole claim one frame higher, a changed starting fact, and seven for the new book and its borders.
+The checker refused all 58, 53 of them at the place that we had predicted and five at another place of the
+same kind. Most books had such tests of their own before they were joined, from 2 to 57.
 
 ## Where the 2,239 frames come from
 
@@ -203,25 +205,26 @@ can’t happen.
 
 ## Checking
 
-You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, PRG SHA-256
+You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, an iNES file. Its program part, the
+32,768 bytes behind the header of 16 bytes, has the SHA-256
 `5374abb64cfb9b5d961856c60166cedc55859164cf2b8867730e144fa2bdd594`. No ROM data is in this folder
 or in the releases.
 
 The [record of the 2,239-frame check](checkpoints/2239.json) has the names, sizes and SHA-256 of all
 files, the commands and the results. The files themselves are in the release
 [`smb-proof-2239`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2239), together with
-the proved checker. On Linux on x86-64 with Python 3.9, `zstd` and 7 GB of memory for the checker (with 6 threads; more need more):
+the proved checker. Load both archives into one folder; unpacked they take about 6 GB. On Linux on x86-64 with Python 3.9, `zstd` and 7 GB of memory for the checker (with 6 threads; more need more):
 
 ```sh
-tar --zstd -xf checker-2239.tar.zst; tar --zstd -xf proof-2239.tar.zst
+tar --zstd -xf checker-2239.tar.zst && tar --zstd -xf proof-2239.tar.zst
 cd checker-2239
-python3 -B replay.py 2239 --packet ../proof-2239 --checker ./liftcheck --image /path/to/your.nes
+python3 -B replay.py 2239 --packet ../proof-2239 --checker ./liftcheck --image /path/to/your.nes --threads 6
 ```
 
 This compares every file with the record. Then it checks the claim, the claim one frame higher and
 a changed starting fact; the last two have to be refused. The first took 46 minutes and the second 2 seconds,
-with 6 threads on a small server. The tool uses all cores, at most 14; with `--threads N` you can set
-a smaller number, which needs less memory and more time.
+with 6 threads on a small server. At the end stands `Claim and both controls matched`. Without `--threads` the
+tool uses all cores, at most 14; that is faster and needs more memory.
 
 The statement about 1-1 has its own [record](checkpoints/unfinished/5839.json) and its own release,
 [`smb-proof-1-1-5839`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839). It is checked in the same way, with `5839 --unfinished` in place of

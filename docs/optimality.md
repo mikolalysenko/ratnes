@@ -1,8 +1,8 @@
 # The fastest completion of Super Mario Bros.: what is to be proved, and how
 
 This page fixes the statement of the result this project is built for, what it trusts, and the
-chain of reductions that makes a proof possible. Nothing here is proved yet unless the status
-table at the end says so. Tracked in issue #25.
+chain of reductions that makes a proof possible. What is proved so far stands in the
+[status table](#status). Tracked in issue #25.
 
 ## The statement
 
@@ -35,7 +35,7 @@ not a fact about the game.
 | Clock start | The first frame in which Start is held on either controller, on any CPU cycle of it, whether or not the program reads the port | Waiting at the title screen is free, so the state of the game when Start is pressed (its random numbers, its timers) is chosen by the player. Frames are the movie's own: frame 0 runs from power-on to the first vertical blank. |
 | Clock end | The first frame at whose end `$0770 == 2` and `$075F == 7`, with the whole closing text after it; both ends count (`end − start + 1`). For a finish at the axe of 8-4 also `$075C == 3` | The mode the game enters when the axe in 8-4 is touched, in the eighth world. The level test (`$075C`) tells a finish at the axe from one reached anywhere else. It also excludes a moment after 7-4 when the first two hold but no finish follows (section 2). The frame can end in the middle of an instruction; the test is on RAM as it is then. |
 | Region | NTSC | PAL and Dendy tables are mostly `UNPINNED`; Dendy's `vblank_start_line` (`291`, [#27](https://github.com/mikolalysenko/ratnes/issues/27)) is fixed in `crates/ppu/src/timing.rt:86` and pinned by `tests/test_ppu_regions.py`. |
-| Other power-on parameters | Every `Choice` and `Picture` in `R1Choices.span` | The bound must hold on every console. `R1.Picture` also spans the PPU's whole-dot lead at power-on (R264): every lead below nine dots since 2026-12-22, when the console's own lead became 6 to 8 (`clock::RELEASE_LEAD`), and 0 to 2 before. The certificates below that were accepted before this change came through executables proved against the older statement, so they speak for leads of 0 to 2 until an executable of the newer one has accepted them again. The composed `182` has been accepted again (run `51187032166`), and `184` was accepted by such an executable from the start: both hold for every lead of 0 to 8. For the controllers' shift registers at power-on, `R1Seeded.lower` (R276) extends an accepted V1 certificate to all 65,536 initial shift pairs when both of the certificate's root masks are zero. That theorem speaks of a finish at the axe; `R1Shifted.single` and `R1Shifted.lower` say it of any goal a certificate lists. The published `166` certificate has masks `00 ff 00 ff`, so it fixes both shift registers at zero, so it covers empty shift registers only; the `168` certificate below has zero root masks and covers every pair ([#33](https://github.com/mikolalysenko/ratnes/issues/33)). With no assumption about them, enumeration alone gives `168` (the composed `432` in the table below holds for every pair too): the proof-checked `liftcheck` of hosted run `50776528171` (tested tree `593b71c`, landed on `main` as `a3e7451`, SHA-256 `7c565ded0d38f26e1c3204476becd142cc5e3811eb55051384937d5dae430676`) accepted a `168`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (`R314`; same goal, flags and image; `15,718,281` members, root masks zero; `17,484.2 s`, `2,869,572 KiB`; controls with a corrupted `AllStates` member and with a non-zero shift mask rejected). Before that it was `159`: the proof-checked `liftcheck` of hosted run `50772671796` (`main` commit `8b86b86`, SHA-256 `c47751a4c9c3eb55e48f2d57da269499c28b7e99af6462e456ab05a326133ce2`) accepted a `159`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (same goal, flags and image; `216,127` members, root masks zero; `52.2 s`, `681,028 KiB`; a control with one corrupted `AllStates` member and one with a nonzero shift mask were both refused; run by the R1 owner as `R292`; held privately, meta SHA-256 `4ea9e97cdabbab9a073fd1919a9ebba6c4a38e7863dba12db2457ea1a70d6673`, pages SHA-256 `91356247a5b5be5620cbd09cfda2852f1aa064c3e7a93ff8f7e9577506f0a02e`). The executable console does not yet take the dot lead as a power-on parameter ([#14](https://github.com/mikolalysenko/ratnes/issues/14)). |
+| Other power-on parameters | Every `Choice` and `Picture` in `R1Choices.span` | The bound must hold on every console. `R1.Picture` also spans the PPU's whole-dot lead at power-on (R264): every lead below nine dots since 2026-12-22, when the console's own lead became 6 to 8 (`clock::RELEASE_LEAD`), and 0 to 2 before. The certificates below that were accepted before this change came through executables proved against the older statement, so they speak for leads of 0 to 2 until an executable of the newer one has accepted them again. The composed `182` has been accepted again (run `51187032166`), and `184` was accepted by such an executable from the start: both hold for every lead of 0 to 8. For the controllers' shift registers at power-on, `R1Seeded.lower` (R276) extends an accepted V1 certificate to all 65,536 initial shift pairs when both of the certificate's root masks are zero. That theorem speaks of a finish at the axe; `R1Shifted.single` and `R1Shifted.lower` say it of any goal a certificate lists. The published `166` certificate has masks `00 ff 00 ff`, so it fixes both shift registers at zero, so it covers empty shift registers only; the `168` certificate below has zero root masks and covers every pair ([#33](https://github.com/mikolalysenko/ratnes/issues/33)). With no assumption about them, enumeration alone gives `168` (the composed bounds in the table below hold for every pair too, up to the newest one): the proof-checked `liftcheck` of hosted run `50776528171` (tested tree `593b71c`, landed on `main` as `a3e7451`, SHA-256 `7c565ded0d38f26e1c3204476becd142cc5e3811eb55051384937d5dae430676`) accepted a `168`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (`R314`; same goal, flags and image; `15,718,281` members, root masks zero; `17,484.2 s`, `2,869,572 KiB`; controls with a corrupted `AllStates` member and with a non-zero shift mask rejected). Before that it was `159`: the proof-checked `liftcheck` of hosted run `50772671796` (`main` commit `8b86b86`, SHA-256 `c47751a4c9c3eb55e48f2d57da269499c28b7e99af6462e456ab05a326133ce2`) accepted a `159`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (same goal, flags and image; `216,127` members, root masks zero; `52.2 s`, `681,028 KiB`; a control with one corrupted `AllStates` member and one with a nonzero shift mask were both refused; run by the R1 owner as `R292`; held privately, meta SHA-256 `4ea9e97cdabbab9a073fd1919a9ebba6c4a38e7863dba12db2457ea1a70d6673`, pages SHA-256 `91356247a5b5be5620cbd09cfda2852f1aa064c3e7a93ff8f7e9577506f0a02e`). The executable console does not yet take the dot lead as a power-on parameter ([#14](https://github.com/mikolalysenko/ratnes/issues/14)). |
 
 **`PowerOn` in `crates/nes/src/lib.rt` holds `ram`, `alignment`, `ane_magic`, `lxa_magic`,
 `unexpected_dmc_reload`, the GET/PUT parity `get_first` (which starts the whole APU one CPU cycle
@@ -97,7 +97,7 @@ about the console once, or is checked on every step of a certificate by a small 
 
 ## The reductions
 
-### 1. The lifted machine (to be proved once, about the NTSC console, for any NROM program)
+### 1. The lifted machine (proved once, about the NTSC console, for any NROM program)
 
 The console steps in master-clock cycles and has a PPU, an APU and a bus with decaying
 capacitance. A game does not see most of that. The lifted machine **L** has only:
@@ -1586,7 +1586,7 @@ establish a bound.
 | Attack on the lifted machine | `3.99 × 10⁹` steps (`3,993,115,992`) with both controllers free across R1–R3 (`3.48 × 10⁹` R1-safety checked): **0** faster runs, **0** R1 safety or control-flow violations, and **6** real console-confirmed SMB anomalies (springboard scroll leak, W4-4 loopback underflow & 5-slot object-scan overflow, display-buffer overflows up to 79 B, W4-2 vine L+R jump, W1-2 wrong warps). Observations, not proofs ([lift-attack.md](lift-attack.md)) |
 | Current proved bound | **[2,239 frames from Start](#the-2239-frame-check)** for all 65,536 initial controller shift-register pairs. The gap to [Elián’s 3,389-frame replay](#the-3389-frame-replay) is **1,150 frames**. The gap to `17,826` at the axe is `15,587`. |
 
-The [World 1-1 work in progress](../wip/smb-1-1/) describes the remaining level and its proposed bounds. The opening check below leaves the full level and the fastest possible finish open. See [issue #25](https://github.com/mikolalysenko/ratnes/issues/25).
+The [World 1-1 work in progress](../wip/smb-1-1/) describes how the proof is put together and what comes next. The checks below leave the fastest possible finish open. See [issue #25](https://github.com/mikolalysenko/ratnes/issues/25).
 
 ### The 2,239-frame check
 
@@ -1605,8 +1605,9 @@ right of its left edge at the last drawing. The book for the ground behind colum
 when he is at x 1,088, column 85 is the last one that can have been drawn; before, it was column 86 at x
 1,024. That way his own position counts for 64 pixels more, and more of the drawing still lies ahead of
 him. Over the ground the flagpole can now be touched in frame 1,035 at the earliest, before in frame
-1,009; through the pipe in frame 1,142. The other 104 books are the same files as in the certificate for
-2,214.
+1,009; through the pipe in frame 1,142. The new book replaces two of the
+certificate for 2,214. Ten more differ from their older files only in the numbers of the books and starting
+situations that come behind them; the other 94 are the same files.
 
 | Frames | Sum | Part |
 | ---: | ---: | --- |

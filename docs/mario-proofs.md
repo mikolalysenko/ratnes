@@ -65,7 +65,7 @@ Console RAM observables used by the game (verified against the 17,868-frame trac
 
 ### A. Already Proved on the Machine
 
-**Theorem 1 — Well-Defined Execution (`Proved` across [all nine machine crates](properties.md#proved))**
+**Theorem 1 — Well-Defined Execution (`Proved` across [all eleven machine crates](properties.md#proved))**
 For every console state $s$, cartridge, and input sequence $\vec{u} \in \text{Input}^*$:
 
 $$\forall\, s : \text{Nes},\ \forall\, \vec{u} : \text{Input}^*,\quad \text{run}(s, \vec{u})\downarrow$$
@@ -306,7 +306,7 @@ for interactive proof-guided search.
 ```mermaid
 flowchart BT
     subgraph Silicon["Layer 1 · Chip Totality & Specs (crates/)"]
-        T1["All 9 crates total (3,697 fns, 0 partial) ✓"]
+        T1["All 11 crates total (5,712 fns, 0 partial) ✓"]
         T2["APU 69/69 sem + 26 codec + 55/101 ObsEq ✓"]
         T3["Cart 49 board modules (607 mappers) + NROM Immut ✓"]
         T4["Movie .rnm/FM2 + Search SeenTable ✓"]
