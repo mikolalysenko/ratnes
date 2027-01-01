@@ -1,7 +1,8 @@
 //! Chains of deals. A rider starts at a seat and takes one deal after the other, until every rider
 //! that it has led to sits at a way out. So a chain is a deal of its own. A tour is a list of seats
 //! where each leads to others of the list, at least one tick later: then all of them are good for
-//! ever. What to do next is a guess (src/plan.rt), and only the checks here count.
+//! ever. A claim says nothing of what comes after so many ticks, here `end`, so a rider that has
+//! counted them is good too. What to do next is a guess (src/plan.rt), and only the checks here count.
 //! The meaning is in specs/Chain.antt.
 #![dialect(Rust)]
 
@@ -28,7 +29,7 @@ fn copy_marks(have: &[Mark]) -> Vec<Mark>
 }
 
 /// A rider that allows every RAM with the facts of this seat. None if there is none.
-fn fill(ground: &[Fact], e: &Seat) -> Option<Rider>
+pub(crate) fn fill(ground: &[Fact], e: &Seat) -> Option<Rider>
     ensures sem { specs.chain.Filled ground.now e.now result }
 {
     let mut page = Page::blank();
@@ -61,31 +62,33 @@ fn pass(
 
 /// One rider goes on.
 fn step(
-    rolls: &[Roll], deals: &[Deal], plan: &Plan, loose: &[u16], marks: &[u8], ground: &[Fact],
-    exits: &[Seat], z: &Rider, todo: &mut Vec<Rider>,
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, tree: usize, loose: &[u16], marks: &[u8], ground: &[Fact],
+    exits: &[Seat], end: u32, z: &Rider, todo: &mut Vec<Rider>,
 ) -> bool
     ensures sem {
         result ≡ true →
-        specs.chain.Onward rolls.now deals.now loose.now marks.now ground.now exits.now z.now todo.old todo.new
+        specs.chain.Onward rolls.now deals.now loose.now marks.now ground.now exits.now end z.now todo.old
+            todo.new
     }
 {
-    match guess(plan, rolls, deals, z) {
+    match guess(plan, tree, rolls, deals, z) {
         Move::Leave(j) => leave(z, ground, exits, j),
         Move::Through(j, shift) => pass(rolls, deals, marks, z, j, shift, todo),
         Move::Fan(j) => fan(rolls, z, j as usize, todo),
         Move::Join(m, row) => join(rolls, z, m, row, todo),
+        Move::Done => z.since >= end,
         Move::Stop => false,
     }
 }
 
 /// Whether the rider gets to the ways out from everywhere, over these deals.
 fn chain(
-    rolls: &[Roll], deals: &[Deal], plan: &Plan, loose: &[u16], marks: &[u8], ground: &[Fact],
-    exits: &[Seat], start: Rider,
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, tree: usize, loose: &[u16], marks: &[u8], ground: &[Fact],
+    exits: &[Seat], end: u32, start: Rider,
 ) -> bool
     ensures sem {
         result ≡ true →
-        specs.chain.Chained rolls.now deals.now loose.now marks.now ground.now exits.now start
+        specs.chain.Chained rolls.now deals.now loose.now marks.now ground.now exits.now end start
     }
 {
     let mut todo: Vec<Rider> = Vec::new();
@@ -93,22 +96,22 @@ fn chain(
     let mut left = FUEL;
     while left > 0 {
         let Some(z) = todo.pop() else { return true };
-        if !step(rolls, deals, plan, loose, marks, ground, exits, &z, &mut todo) { return false; }
+        if !step(rolls, deals, plan, tree, loose, marks, ground, exits, end, &z, &mut todo) { return false; }
         left -= 1;
     }
     false
 }
 
 /// Whether deal number `k` follows from those before it.
-pub fn follows(rolls: &[Roll], deals: &[Deal], plan: &Plan, k: usize) -> bool
-    ensures sem { result ≡ true → specs.chain.Follows rolls.now deals.now k }
+pub fn follows(rolls: &[Roll], deals: &[Deal], plan: &Plan, end: u32, k: usize) -> bool
+    ensures sem { result ≡ true → specs.chain.Follows rolls.now deals.now end k }
 {
     if k >= deals.len() { return false; }
     let d = &deals[k];
     let marks = marked(&d.open);
     if !within(&d.open, &marks) { return false; }
     let Some(z) = fill(&d.ground, &d.entry) else { return true };
-    chain(rolls, &deals[..k], plan, &d.open, &marks, &d.ground, &d.exits, z)
+    chain(rolls, &deals[..k], plan, k, &d.open, &marks, &d.ground, &d.exits, end, z)
 }
 
 fn all_cells() -> Vec<u16>
@@ -124,7 +127,7 @@ fn all_cells() -> Vec<u16>
 }
 
 /// A seat of a tour is a way out with one tick on its clock, and every tick has been counted.
-fn steady(e: &Seat) -> bool
+pub(crate) fn steady(e: &Seat) -> bool
     ensures sem { result ≡ true → specs.chain.Steady e.now }
 {
     !e.stand.hour.late && e.stand.hour.ticks == 1
@@ -132,30 +135,30 @@ fn steady(e: &Seat) -> bool
 
 /// From seat `i` the run gets to seats of the list only, with a tick on the way.
 fn round(
-    rolls: &[Roll], deals: &[Deal], plan: &Plan, loose: &[u16], marks: &[u8], ground: &[Fact],
-    seats: &[Seat], i: usize,
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, tree: usize, loose: &[u16], marks: &[u8], ground: &[Fact],
+    seats: &[Seat], end: u32, i: usize,
 ) -> bool
     requires inside { i < length seats.now }
     ensures sem {
         result ≡ true →
-        specs.chain.Round rolls.now deals.now loose.now marks.now ground.now seats.now i
+        specs.chain.Round rolls.now deals.now loose.now marks.now ground.now seats.now end i
     }
 {
     let e = &seats[i];
     if !steady(e) { return false; }
     let Some(mut z) = fill(ground, e) else { return true };
     z.stand.hour.ticks = 0;
-    chain(rolls, deals, plan, loose, marks, ground, seats, z)
+    chain(rolls, deals, plan, tree, loose, marks, ground, seats, end, z)
 }
 
 /// The same for the seats from `first` up to `last`, so that several threads can share the list.
 pub fn rounds(
-    rolls: &[Roll], deals: &[Deal], plan: &Plan, ground: &[Fact], seats: &[Seat], first: usize,
-    last: usize,
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, tree: usize, ground: &[Fact], seats: &[Seat], end: u32,
+    first: usize, last: usize,
 ) -> bool
     ensures sem {
         result ≡ true → (i : ℕ) → first ≤ i → i < last →
-        specs.chain.Rounded rolls.now deals.now ground.now seats.now i
+        specs.chain.Rounded rolls.now deals.now ground.now seats.now end i
     }
 {
     if last > seats.len() { return false; }
@@ -164,7 +167,7 @@ pub fn rounds(
     if !within(&loose, &marks) { return false; }
     let mut i = first;
     while i < last {
-        if !round(rolls, deals, plan, &loose, &marks, ground, seats, i) { return false; }
+        if !round(rolls, deals, plan, tree, &loose, &marks, ground, seats, end, i) { return false; }
         i += 1;
     }
     true
