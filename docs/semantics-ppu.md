@@ -1155,8 +1155,13 @@ photographs of the die on which the transistors are marked. ratnes does the same
   ratnes does: the NMI still comes if `$2000` is switched off in the cycle in which the vertical blank begins.
 - **Rendering is switched by the pixel clock.** The new state is taken over at the first middle of a dot after M2's fall
   and handed on a dot later (`registers::switch_wait`, `timing::switches_early`). **UNPINNED.**
-- **Not modelled:** a write to `$2003` is held for the pixel clock, and one more latch keeps what turns OAM off when
-  rendering ends. What a program could see of them is less than a dot.
+- **OAMADDR turns no row in the middle of an access.** A write to `$2003` is held for the pixel clock, and one more latch lets
+  OAM's address change only at the start of a dot when rendering goes off. So the rows that a 2C02G copies then
+  (`SpriteState::addr_copies`) stay whole: "It is known that in the 2C03, 2C04, 2C05, and 2C07, OAMADDR works as
+  intended" ([PPU_registers](https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions),
+  [PPU_variants](https://www.nesdev.org/wiki/PPU_variants)). `Ppu::set_oam_addr_copies` leaves the switch off where
+  `timing::late_bits` holds. The delay of the two latches is **not modelled**: what a program could see of it is less
+  than a dot.
 
 `quiet::beam_cycles` gives 0 while `late_wait` runs: the line can still move, so no block of instructions may start.
 

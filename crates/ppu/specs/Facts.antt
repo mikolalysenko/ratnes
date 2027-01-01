@@ -24,20 +24,22 @@ from Rattle.ppu.specs.Background use
     bg_unused_nt_fetch, nt_addr, pt_addr
 from Rattle.ppu.specs.Ppu use
     dot_only, keeps_board, line_only, ppu_begin_dot, ppu_clear_flags, ppu_end_dot, ppu_finish,
-    ppu_line_body, ppu_nmi, ppu_open_bus, ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body,
-    ppu_reload_v, ppu_sprite_fetch_body, ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask,
+    nmi_enabled, ppu_line_body, ppu_nmi, ppu_open_bus, ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body,
+    ppu_reload_v, ppu_restart, ppu_sprite_fetch_body, ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask,
     ppu_tick_pre_render, ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible,
     ppu_visible_body, ppu_visible_d0_body
-from Rattle.ppu.specs.Choice use and_false
+from Rattle.ppu.specs.Choice use and_false, eqb_no
 from Rattle.ppu.specs.Pixel use pixel_own_address, pixel_step, pixel_step_body
 from Rattle.ppu.specs.Registers use
     access_wait, address_step, data_only, decay_steps, in_render_line, loses_second, mask_wait,
     refresh_age_steps, reg_begin_access, reg_begin_body, reg_copy_again, reg_finish_access, reg_finish_body,
-    reg_inc_v_after_data, reg_locked, reg_misses_set, reg_read, reg_read_data, reg_read_data_body, reg_read_oam_data,
+    reg_inc_v_after_data, reg_late_wait, reg_locked, reg_misses_set, reg_read, reg_read_data, reg_read_data_body,
+    reg_read_oam_data,
     reg_read_status, reg_refresh_latch, reg_reload_again, reg_seen, reg_shown, reg_store, reg_tick_decay, reg_write, reg_write_addr,
     reg_write_data, reg_write_data_body,
     reg_write_mask, reg_write_oam_addr,
-    reg_store_late, reg_take_back, reg_write_after, reg_write_oam_data, reg_write_scroll, reg_write_with_bus, some_moment, with_column, with_line
+    reg_store_late, reg_take_back, reg_write_after, reg_write_oam_data, reg_write_scroll, reg_write_with_bus, some_moment,
+    switch_wait, with_column, with_line
 from Rattle.ppu.specs.Sprites use
     spr_apply_counting_reset, spr_fetch_body, spr_fetch_oam, spr_fetch_step, spr_pattern_addr,
     spr_pattern_body
@@ -48,10 +50,11 @@ from Rattle.ppu.specs.Theorems use
     TickNmiRiseOnlyAt241_1, TickPreRenderDot1ClearsNmi, TickWarmupClearAtPreRenderDot1,
     VblankSetOnlyAt241_1, VblankSuppressedAt241_1, WriteCtrlClearBit7ClearsNmi, WriteWarmupKeepsCtrlAndNmi
 from Rattle.ppu.specs.Timing use
-    advance_dot_ppu, dots_to_vblank, finish_frame_ppu, lines_for, next_pos, ppu_is_rendering, region_timing,
+    advance_dot_ppu, dots_to_vblank, finish_frame_ppu, late_bits, lines_for, next_pos, ppu_is_rendering, region_timing,
     skip_last_dot
 from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment, timing-RegionTiming as RegionTiming
 from RattleGenerated.Prelude use Bool, List, Option, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ⊤, ◌&&◌, ◌||◌
+from native.Bool use eqb-eq-true_iff
 from native.List use get_or, length, set
 from std.Bool use true≢false
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
@@ -78,6 +81,55 @@ cond-map :
   f x ≡ u → f y ≡ v → f (cond b x y) ≡ cond b u v
 cond-map true _ _ _ _ _ hx _ = hx
 cond-map false _ _ _ _ _ _ hy = hy
+
+-- ---- The NMI line ----
+
+-- PPUs that agree in the five fields that make the line have the same one.
+pub nmi_same :
+  (p q : Ppu) →
+  q.region ≡ p.region → q.vblank ≡ p.vblank → q.ctrl ≡ p.ctrl → q.nmi_on ≡ p.nmi_on →
+  q.suppress_nmi ≡ p.suppress_nmi → ppu_nmi q ≡ ppu_nmi p
+nmi_same p q hr hv hc ho hs =
+  λ i. (hv i && cond (late_bits (hr i)) (ho i) (not (eqb (bit_and (hc i) 128) 0))) && not (hs i)
+
+-- The line is up if the flag and the enable bit are, and no read of `$2002` keeps it down.
+pub nmi_up : (p : Ppu) → p.vblank ≡ true → nmi_enabled p ≡ true → p.suppress_nmi ≡ false → ppu_nmi p ≡ true
+nmi_up p hv he hs = λ i. (hv i && he i) && not (hs i)
+
+nmi-parts : (v on s : Bool) → ((v && on) && not s) ≡ true → (v ≡ true) × (on ≡ true) × (s ≡ false)
+nmi-parts true true false _ = (refl, refl, refl)
+nmi-parts true true true bad = absurd (true≢false (sym bad))
+nmi-parts true false _ bad = absurd (true≢false (sym bad))
+nmi-parts false _ _ bad = absurd (true≢false (sym bad))
+
+nmi-none : (v s : Bool) → ((v && false) && not s) ≡ false
+nmi-none true _ = refl
+nmi-none false _ = refl
+
+-- Without the enable bit the line is down.
+pub nmi_off : (p : Ppu) → nmi_enabled p ≡ false → ppu_nmi p ≡ false
+nmi_off p h = (λ i. (p.vblank && h i) && not p.suppress_nmi) ∙ nmi-none p.vblank p.suppress_nmi
+
+-- On a 2C02 the enable bit is the one in the register.
+pub nmi_enabled_at_once :
+  (p : Ppu) → late_bits p.region ≡ false → nmi_enabled p ≡ not (eqb (bit_and p.ctrl 128) 0)
+nmi_enabled_at_once p h = ap (λ b. cond b p.nmi_on (not (eqb (bit_and p.ctrl 128) 0))) h
+
+-- On a 2C07 or UA6538 it is the one that has got to the output.
+pub nmi_enabled_late : (p : Ppu) → late_bits p.region ≡ true → nmi_enabled p ≡ p.nmi_on
+nmi_enabled_late p h = ap (λ b. cond b p.nmi_on (not (eqb (bit_and p.ctrl 128) 0))) h
+
+-- So the line of a 2C02 is made of the register alone.
+pub nmi_at_once :
+  (p : Ppu) → late_bits p.region ≡ false →
+  ppu_nmi p ≡ ((p.vblank && not (eqb (bit_and p.ctrl 128) 0)) && not p.suppress_nmi)
+nmi_at_once p h = ap (λ b. (p.vblank && b) && not p.suppress_nmi) (nmi_enabled_at_once p h)
+
+bit-set : (x : ℕ) → not (eqb x 0) ≡ true → x ≢ 0
+bit-set x h = λ z. true≢false (sym h ∙ ap (λ (y : ℕ). not (eqb y 0)) z)
+
+set-bit : (x : ℕ) → x ≢ 0 → not (eqb x 0) ≡ true
+set-bit x h = ap (λ b. not b) (eqb_no x 0 h)
 
 -- ---- What the small steps leave alone ----
 --
@@ -284,7 +336,8 @@ read-others-keep {A = A} f h hl hd p r moment c =
       (let d = (reg_read_data_body p moment c).0 in hl (data_only p d) d.latch_follows ∙ hd p d)
       refl)
 
-read-nmi-fields :
+-- What a read of a register does to the fields that make the NMI line.
+pub read-nmi-fields :
   (p : Ppu) (reg : ℕ) (moment : Moment) (c : Cart) →
   let q = (reg_read p reg moment c).0 in
   let t = region_timing p.region in
@@ -294,6 +347,8 @@ read-nmi-fields :
     × (q.vblank ≡ cond is_status false p.vblank)
     × (q.suppress_nmi ≡ cond (is_status && win && (reg_misses_set p moment || eqb p.dot 2 || eqb p.dot 3)) true p.suppress_nmi)
     × (q.suppress_vbl ≡ cond (is_status && win && reg_misses_set p moment) true p.suppress_vbl)
+    × (q.nmi_on ≡ p.nmi_on)
+    × (q.late_wait ≡ p.late_wait)
 read-nmi-fields p reg moment c =
   let r = bit_and reg 7 in
   let t = region_timing p.region in
@@ -307,7 +362,9 @@ read-nmi-fields p reg moment c =
    ∙ suppress-shape (eqb r 2) win (reg_misses_set p moment) (eqb p.dot 2) (eqb p.dot 3) p.suppress_nmi,
    cond-map (eqb r 2) _ _ (λ (q : Ppu × Cart × ℕ). q.0.suppress_vbl) _ p.suppress_vbl hs.3
      (read-others-keep (λ q. q.suppress_vbl) (λ _ _ _. refl) (λ _ _. refl) (λ _ _. refl) p r moment c)
-   ∙ suppress-shape1 (eqb r 2) win (reg_misses_set p moment) p.suppress_vbl)
+   ∙ suppress-shape1 (eqb r 2) win (reg_misses_set p moment) p.suppress_vbl,
+   read-keeps (λ q. q.nmi_on) (λ _ _ _ _ _ _ _. refl) (λ _ _. refl) (λ _ _. refl) p reg moment c,
+   read-keeps (λ q. q.late_wait) (λ _ _ _ _ _ _ _. refl) (λ _ _. refl) (λ _ _. refl) p reg moment c)
 
 -- ---- Register writes ----
 
@@ -326,6 +383,7 @@ write_only p q = record (data_only p q) {
   spr = q.spr;
   pixel = q.pixel;
   out_wait = q.out_wait;
+  late_wait = q.late_wait;
 }
 
 write-mask-keeps :
@@ -337,12 +395,15 @@ write-mask-keeps f h p byte prev_bus moment =
   cond-eq (reg_locked p moment) _ _ f (f p) refl
     (h p (record p {
        mask = byte;
-       pixel = record p.pixel { mask = reg_shown byte prev_bus moment p.slow_rise };
+       pixel = record p.pixel {
+         mask = cond (late_bits p.region) p.pixel.mask (reg_shown byte prev_bus moment p.slow_rise);
+       };
        out_wait = mask_wait moment;
+       late_wait = reg_late_wait p.region moment;
        bg = record p.bg { early = ltb moment.middles moment.starts };
        spr = record p.spr { row_turns = p.spr.addr_copies && moment.row_turns };
        mask_next_active = cond switches want p.mask_next_active;
-       mask_delay = cond switches (mask_wait moment) p.mask_delay;
+       mask_delay = cond switches (switch_wait p.region moment) p.mask_delay;
      }))
 
 write-scroll-keeps :
@@ -412,8 +473,10 @@ write-latch f h p byte =
 
 write-keeps :
   {A : Type 0} (f : Ppu → A) → ((q r : Ppu) → f (write_only q r) ≡ f q) →
-  ((q : Ppu) (b w t v : ℕ) (s e : Bool) →
-    f (record q { ctrl = b; out_wait = w; t = t; v = v; suppress_nmi = s; bg = record q.bg { early = e } }) ≡ f q) →
+  ((q : Ppu) (b w l t v : ℕ) (s e : Bool) →
+    f (record q {
+      ctrl = b; out_wait = w; late_wait = l; t = t; v = v; suppress_nmi = s; bg = record q.bg { early = e };
+    }) ≡ f q) →
   (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   f (reg_write_with_bus p reg byte prev_bus moment c).0 ≡ f p
 write-keeps {A = A} f h hc p reg byte prev_bus moment c =
@@ -422,9 +485,38 @@ write-keeps {A = A} f h hc p reg byte prev_bus moment c =
   let F : (Ppu × Cart) → A = λ q. f q.0 in
   cond-eq (eqb r 0) _ _ F (f p1)
     (cond-eq (reg_locked p1 moment) _ _ f (f p1) refl
-      (hc p1 byte _ _ _ (p1.suppress_nmi || p1.warming_up) (ltb moment.middles moment.starts)))
+      (hc p1 byte _ _ _ _ (p1.suppress_nmi || p1.warming_up) (ltb moment.middles moment.starts)))
     (write-others-keep f h p1 r byte prev_bus moment c)
   ∙ write-latch f h p byte
+
+-- A write to any register but `$2000` and `$2001` leaves the wait of the late bits alone.
+rest-keeps-late :
+  (p : Ppu) (r byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  (cond (eqb r 3) (reg_write_oam_addr p byte prev_bus moment, c)
+      (cond (eqb r 4) (reg_write_oam_data p byte moment, c)
+      (cond (eqb r 5) (reg_write_scroll p byte prev_bus moment, c)
+      (cond (eqb r 6) (reg_write_addr p byte prev_bus moment, c)
+      (cond (eqb r 7) (reg_write_data p byte moment c) (p, c)))))).0.late_wait ≡ p.late_wait
+rest-keeps-late p r byte prev_bus moment c =
+  let F : (Ppu × Cart) → ℕ = λ q. q.0.late_wait in
+  let L : Ppu → ℕ = λ q. q.late_wait in
+  let locked = reg_locked p moment in
+  cond-eq (eqb r 3) _ _ F p.late_wait refl
+    (cond-eq (eqb r 4) _ _ F p.late_wait refl
+    (cond-eq (eqb r 5) _ _ F p.late_wait
+      (cond-eq locked _ _ L p.late_wait refl refl)
+    (cond-eq (eqb r 6) _ _ F p.late_wait
+      (cond-eq locked _ _ L p.late_wait refl (cond-eq (not p.w) _ _ L p.late_wait refl refl))
+    (cond-eq (eqb r 7) _ _ F p.late_wait refl refl))))
+
+late-shape :
+  (at0 at1 shut : Bool) (new old : ℕ) →
+  cond at0 (cond shut old new) (cond at1 (cond shut old new) old) ≡ cond ((at0 || at1) && not shut) new old
+late-shape true _ true _ _ = refl
+late-shape true _ false _ _ = refl
+late-shape false true true _ _ = refl
+late-shape false true false _ _ = refl
+late-shape false false _ _ _ = refl
 
 ctrl-shape :
   {A : Type 0} (at0 shut : Bool) (new old : A) → cond at0 (cond shut old new) old ≡ cond (at0 && not shut) new old
@@ -479,34 +571,50 @@ pub reg_write_with_bus_nmi_fields :
         (p.suppress_nmi || p.warming_up) p.suppress_nmi)
     × (q.suppress_vbl ≡ p.suppress_vbl)
     × (q.ctrl ≡ cond (eqb (bit_and reg 7) 0 && not (reg_locked p moment)) byte p.ctrl)
+    × (q.nmi_on ≡ p.nmi_on)
+    × (q.late_wait ≡ cond ((eqb (bit_and reg 7) 0 || eqb (bit_and reg 7) 1) && not (reg_locked p moment))
+        (reg_late_wait p.region moment) p.late_wait)
 reg_write_with_bus_nmi_fields p reg byte prev_bus moment c =
   let p1 = reg_refresh_latch p byte 255 in
   let r = bit_and reg 7 in
   let F : (Ppu × Cart) → ℕ = λ q. q.0.ctrl in
   let S : (Ppu × Cart) → Bool = λ q. q.0.suppress_nmi in
+  let L : (Ppu × Cart) → ℕ = λ q. q.0.late_wait in
   let shut = reg_locked p1 moment in
   let hl : shut ≡ reg_locked p moment = write-latch (λ q. reg_locked q moment) (λ _ _. refl) p byte in
   let hw : p1.warming_up ≡ p.warming_up = write-latch (λ q. q.warming_up) (λ _ _. refl) p byte in
   let hn : p1.suppress_nmi ≡ p.suppress_nmi = write-latch (λ q. q.suppress_nmi) (λ _ _. refl) p byte in
   let hc : p1.ctrl ≡ p.ctrl = write-latch (λ q. q.ctrl) (λ _ _. refl) p byte in
+  let hr : p1.region ≡ p.region = write-latch (λ q. q.region) (λ _ _. refl) p byte in
+  let ho : p1.late_wait ≡ p.late_wait = latch-keeps (λ q. q.late_wait) (λ _ _ _. refl) p byte 255 in
   let kept : Bool = p1.suppress_nmi || p1.warming_up in
-  (write-keeps (λ q. q.vblank) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+  let wait = reg_late_wait p1.region moment in
+  (write-keeps (λ q. q.vblank) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
    cond-map (eqb r 0) _ _ S (cond shut p1.suppress_nmi kept) p1.suppress_nmi
      (cond-map shut _ _ (λ (q : Ppu). q.suppress_nmi) p1.suppress_nmi kept refl refl)
      (write-others-keep (λ q. q.suppress_nmi) (λ _ _. refl) p1 r byte prev_bus moment c)
    ∙ (λ i. cond (eqb r 0) (cond (hl i) (hn i) (hn i || hw i)) (hn i))
    ∙ ctrl-shape (eqb r 0) (reg_locked p moment) (p.suppress_nmi || p.warming_up) p.suppress_nmi,
-   write-keeps (λ q. q.suppress_vbl) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.suppress_vbl) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
    cond-map (eqb r 0) _ _ F (cond shut p1.ctrl byte) p1.ctrl
      (cond-map shut _ _ (λ (q : Ppu). q.ctrl) p1.ctrl byte refl refl)
      (write-others-keep (λ q. q.ctrl) (λ _ _. refl) p1 r byte prev_bus moment c)
    ∙ (λ i. cond (eqb r 0) (cond (hl i) (hc i) byte) (hc i))
-   ∙ ctrl-shape (eqb r 0) (reg_locked p moment) byte p.ctrl)
+   ∙ ctrl-shape (eqb r 0) (reg_locked p moment) byte p.ctrl,
+   write-keeps (λ q. q.nmi_on) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   cond-map (eqb r 0) _ _ L (cond shut p1.late_wait wait) (cond (eqb r 1) (cond shut p1.late_wait wait) p1.late_wait)
+     (cond-map shut _ _ (λ (q : Ppu). q.late_wait) p1.late_wait wait refl refl)
+     (cond-map (eqb r 1) _ _ L (cond shut p1.late_wait wait) p1.late_wait
+       (cond-map shut _ _ (λ (q : Ppu). q.late_wait) p1.late_wait wait refl refl)
+       (rest-keeps-late p1 r byte prev_bus moment c))
+   ∙ (λ i. cond (eqb r 0) (cond (hl i) (ho i) (reg_late_wait (hr i) moment))
+       (cond (eqb r 1) (cond (hl i) (ho i) (reg_late_wait (hr i) moment)) (ho i)))
+   ∙ late-shape (eqb r 0) (eqb r 1) (reg_locked p moment) (reg_late_wait p.region moment) p.late_wait)
 
 pub reg_write_with_bus_keeps_frame :
   (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   (reg_write_with_bus p reg byte prev_bus moment c).0.frame ≡ p.frame
-reg_write_with_bus_keeps_frame = write-keeps (λ q. q.frame) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl)
+reg_write_with_bus_keeps_frame = write-keeps (λ q. q.frame) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl)
 
 pub reg_write_keeps_frame :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.frame ≡ p.frame
@@ -515,7 +623,7 @@ reg_write_keeps_frame p reg byte c = reg_write_with_bus_keeps_frame p reg byte b
 pub reg_write_with_bus_keeps_region :
   (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   (reg_write_with_bus p reg byte prev_bus moment c).0.region ≡ p.region
-reg_write_with_bus_keeps_region = write-keeps (λ q. q.region) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl)
+reg_write_with_bus_keeps_region = write-keeps (λ q. q.region) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl)
 
 pub reg_write_keeps_region :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.region ≡ p.region
@@ -538,13 +646,13 @@ reg_write_keeps_frame_and_region p reg byte c =
 pub reg_write_with_bus_keeps_warming :
   (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   (reg_write_with_bus p reg byte prev_bus moment c).0.warming_up ≡ p.warming_up
-reg_write_with_bus_keeps_warming = write-keeps (λ q. q.warming_up) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl)
+reg_write_with_bus_keeps_warming = write-keeps (λ q. q.warming_up) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl)
 
 pub reg_write_with_bus_keeps_restart :
   (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   (reg_write_with_bus p reg byte prev_bus moment c).0.restart_dot ≡ p.restart_dot
 reg_write_with_bus_keeps_restart =
-  write-keeps (λ q. q.restart_dot) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl)
+  write-keeps (λ q. q.restart_dot) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl)
 
 pub reg_write_keeps_warming :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.warming_up ≡ p.warming_up
@@ -557,10 +665,10 @@ pub reg_write_with_bus_keeps_beam :
     × (q.odd_frame ≡ p.odd_frame) × (q.vblanks ≡ p.vblanks)
 reg_write_with_bus_keeps_beam p reg byte prev_bus moment c =
   (reg_write_with_bus_keeps_region p reg byte prev_bus moment c,
-   write-keeps (λ q. q.scanline) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
-   write-keeps (λ q. q.dot) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
-   write-keeps (λ q. q.odd_frame) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
-   write-keeps (λ q. q.vblanks) (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c)
+   write-keeps (λ q. q.scanline) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.dot) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.odd_frame) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.vblanks) (λ _ _. refl) (λ _ _ _ _ _ _ _ _. refl) p reg byte prev_bus moment c)
 
 pub reg_write_keeps_beam : RegWriteKeepsBeam
 reg_write_keeps_beam p reg byte c = reg_write_with_bus_keeps_beam p reg byte byte some_moment c
@@ -583,10 +691,15 @@ reg_write_keeps_vblank_false p reg byte c hv =
   reg_write_with_bus_keeps_vblank_false p reg byte byte some_moment c hv
 
 pub nmi_condition : NmiCondition
-nmi_condition ppu h = grind
+nmi_condition ppu h =
+  let parts = nmi-parts ppu.vblank (nmi_enabled ppu) ppu.suppress_nmi h in
+  (parts.0, parts.1, parts.2,
+   λ prompt. bit-set (bit_and ppu.ctrl 128) (sym (nmi_enabled_at_once ppu prompt) ∙ parts.1))
 
 pub read_status_clears_nmi : ReadStatusClearsNmi
-read_status_clears_nmi p moment = grind only ((status-flags p moment).0)
+read_status_clears_nmi p moment =
+  let q = (reg_read_status p moment).0 in
+  ap (λ b. (b && nmi_enabled q) && not q.suppress_nmi) (status-flags p moment).0
 
 pub read_status_clears : ReadStatusClears
 read_status_clears p moment = ((status-flags p moment).0, (status-flags p moment).1)
@@ -602,8 +715,10 @@ reg_read_keeps_nmi_false p reg moment c hf =
   let hv : q.vblank ≡ cond is_status false p.vblank = h.1 in
   let hs : q.suppress_nmi ≡ cond late true p.suppress_nmi = h.2 in
   let hc : q.ctrl ≡ p.ctrl = h.0 in
-  (λ i. ((hv i && not (eqb (bit_and (hc i) 128) 0)) && not (hs i)))
-  ∙ read-off is_status late p.vblank (not (eqb (bit_and p.ctrl 128) 0)) p.suppress_nmi hf
+  let hr : q.region ≡ p.region = reg_read_keeps_region p reg moment c in
+  let ho : q.nmi_on ≡ p.nmi_on = h.4 in
+  (λ i. (hv i && cond (late_bits (hr i)) (ho i) (not (eqb (bit_and (hc i) 128) 0))) && not (hs i))
+  ∙ read-off is_status late p.vblank (nmi_enabled p) p.suppress_nmi hf
   where
     read-off : (status late v n s : Bool) → ((v && n) && not s) ≡ false →
       ((cond status false v && n) && not (cond late true s)) ≡ false
@@ -622,6 +737,7 @@ pub reg_write_with_bus_nmi_rise_only_ctrl :
 reg_write_with_bus_nmi_rise_only_ctrl p reg byte prev_bus moment c hf ht =
   let q = (reg_write_with_bus p reg byte prev_bus moment c).0 in
   let h = reg_write_with_bus_nmi_fields p reg byte prev_bus moment c in
+  let hr : q.region ≡ p.region = reg_write_with_bus_keeps_region p reg byte prev_bus moment c in
   let hn = nmi_condition q ht in
   let hv : p.vblank ≡ true = sym h.0 ∙ hn.0 in
   let counts = eqb (bit_and reg 7) 0 && not (reg_locked p moment) in
@@ -630,18 +746,30 @@ reg_write_with_bus_nmi_rise_only_ctrl p reg byte prev_bus moment c hf ht =
   let es : q.suppress_nmi ≡ cond counts kept p.suppress_nmi = h.1 in
   let first : (a b : Bool) → (a && b) ≡ true → a ≡ true = λ a b x. grind only (x) in
   let neither : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false) = λ a b x. grind only (x) in
-  elim-bool counts
-    (λ on.
-      let hb : q.ctrl ≡ byte = e ∙ ap (λ b. cond b byte p.ctrl) on in
-      let h0 : eqb (bit_and reg 7) 0 ≡ true = first (eqb (bit_and reg 7) 0) (not (reg_locked p moment)) on in
-      let none = neither p.suppress_nmi p.warming_up
-        (sym (es ∙ ap (λ b. cond b kept p.suppress_nmi) on) ∙ hn.2) in
-      (grind only (h0), none.1, subst (λ x. bit_and x 128 ≢ 0) hb hn.1, hv, none.0))
-    (λ off.
-      let hb : q.ctrl ≡ p.ctrl = e ∙ ap (λ b. cond b byte p.ctrl) off in
-      let hs : p.suppress_nmi ≡ false = sym (es ∙ ap (λ b. cond b kept p.suppress_nmi) off) ∙ hn.2 in
-      let hk : bit_and p.ctrl 128 ≢ 0 = subst (λ x. bit_and x 128 ≢ 0) hb hn.1 in
-      grind only (hf, hv, hs, hk))
+  let none : counts ≡ true → (p.suppress_nmi ≡ false) × (p.warming_up ≡ false) =
+    λ on. neither p.suppress_nmi p.warming_up (sym (es ∙ ap (λ b. cond b kept p.suppress_nmi) on) ∙ hn.2) in
+  let same : counts ≡ false → p.suppress_nmi ≡ false =
+    λ off. sym (es ∙ ap (λ b. cond b kept p.suppress_nmi) off) ∙ hn.2 in
+  let down : nmi_enabled p ≡ true → p.suppress_nmi ≡ false → ⊥ =
+    λ on hs. true≢false (sym (nmi_up p hv on hs) ∙ hf) in
+  elim-bool (late_bits p.region)
+    (λ late.
+      -- A 2C07 or UA6538 asks the bit at the output, and no write moves that one.
+      let hs : p.suppress_nmi ≡ false = elim-bool counts (λ on. (none on).0) same in
+      let on : nmi_enabled p ≡ true =
+        nmi_enabled_late p late ∙ sym h.4 ∙ sym (nmi_enabled_late q (ap late_bits hr ∙ late)) ∙ hn.1 in
+      absurd (down on hs))
+    (λ prompt.
+      let high : bit_and q.ctrl 128 ≢ 0 = hn.3 (ap late_bits hr ∙ prompt) in
+      elim-bool counts
+        (λ on.
+          let hb : q.ctrl ≡ byte = e ∙ ap (λ b. cond b byte p.ctrl) on in
+          let h0 : eqb (bit_and reg 7) 0 ≡ true = first (eqb (bit_and reg 7) 0) (not (reg_locked p moment)) on in
+          (grind only (h0), (none on).1, subst (λ x. bit_and x 128 ≢ 0) hb high, hv, (none on).0))
+        (λ off.
+          let hb : q.ctrl ≡ p.ctrl = e ∙ ap (λ b. cond b byte p.ctrl) off in
+          let hk : bit_and p.ctrl 128 ≢ 0 = subst (λ x. bit_and x 128 ≢ 0) hb high in
+          absurd (down (nmi_enabled_at_once p prompt ∙ set-bit (bit_and p.ctrl 128) hk) (same off))))
 
 pub reg_write_nmi_rise_only_ctrl : RegWriteNmiRiseOnlyCtrl
 reg_write_nmi_rise_only_ctrl p reg byte c hf ht =
@@ -665,12 +793,16 @@ reg_write_nmi_rise_only_ctrl_enable p reg byte c hf ht =
   reg_write_with_bus_nmi_rise_only_ctrl_enable p reg byte byte some_moment c hf ht
 
 pub write_ctrl_clear_bit7_clears_nmi : WriteCtrlClearBit7ClearsNmi
-write_ctrl_clear_bit7_clears_nmi p reg byte c hr hw hb =
+write_ctrl_clear_bit7_clears_nmi p reg byte c prompt hr hw hb =
+  let q = (reg_write p reg byte c).0 in
   let h = reg_write_with_bus_nmi_fields p reg byte byte some_moment c in
   let first : eqb (bit_and reg 7) 0 ≡ true = grind only (hr) in
   let open_ = warm_is_unlocked p some_moment hw in
-  let hc : (reg_write p reg byte c).0.ctrl ≡ byte = h.3 ∙ (λ i. cond (first i && not (open_ i)) byte p.ctrl) in
-  grind only (hc, hb)
+  let hc : q.ctrl ≡ byte = h.3 ∙ (λ i. cond (first i && not (open_ i)) byte p.ctrl) in
+  nmi_off q
+    (nmi_enabled_at_once q (ap late_bits (reg_write_keeps_region p reg byte c) ∙ prompt)
+     ∙ (λ i. not (eqb (bit_and (hc i) 128) 0))
+     ∙ ap (λ (x : ℕ). not (eqb x 0)) hb)
 
 -- (d) After a write to `$2000`, `ctrl` holds the written byte, or the write is
 --     ignored and then only because the PPU is locked, which it is while it warms up
@@ -705,7 +837,7 @@ write_warmup_keeps_ctrl_and_nmi p reg byte c hw =
   let hs : (reg_write p reg byte c).0.suppress_nmi ≡ p.suppress_nmi =
     h.1 ∙ ap (λ b. cond b (p.suppress_nmi || p.warming_up) p.suppress_nmi) lost in
   (hc, h.0, hs, h.2,
-   λ i. ((h.0 i && not (eqb (bit_and (hc i) 128) 0)) && not (hs i)))
+   nmi_same p (reg_write p reg byte c).0 (reg_write_keeps_region p reg byte c) h.0 hc h.4 hs)
 
 -- ---- One dot ----
 
@@ -879,6 +1011,37 @@ tick-flags p c vid =
    ∙ (λ i. cond vis (hb i) (cond pre (hb i) (cond starts ((hb i + 1) % 18446744073709551616) (hb i))))
    ∙ count-shape p.region line first ((p.vblanks + 1) % 18446744073709551616) p.vblanks)
 
+-- What one dot does to the wait of the late bits after a write to `$2000` or `$2001`, and to the enable bit of
+-- the NMI, which gets to the output at the end of it (`ppu_follow_writes`).
+pub tick_follows_writes :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  let q = (ppu_tick p c vid).0 in
+  (q.nmi_on ≡ cond (eqb p.late_wait 1) (not (eqb (bit_and p.ctrl 128) 0)) p.nmi_on)
+    × (q.late_wait ≡ p.late_wait - 1)
+tick_follows_writes p c vid =
+  let t = region_timing p.region in
+  let p0 = ppu_begin_dot p in
+  let r = ppu_tick_line p0 p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (record e.0 { pixel = record e.0.pixel { own = pixel_own_address p } }) e.1 in
+  let hc : p0.ctrl ≡ p.ctrl = decay-keeps (λ q. q.ctrl) (λ _ _ _. refl) p in
+  let hl : p0.late_wait ≡ p.late_wait = decay-keeps (λ q. q.late_wait) (λ _ _ _. refl) p in
+  let ho : p0.nmi_on ≡ p.nmi_on = decay-keeps (λ q. q.nmi_on) (λ _ _ _. refl) p in
+  (advance-keeps (λ q. q.nmi_on) m.0 t (λ _ _ _ _. refl)
+   ∙ (λ i. cond (eqb (hl i) 1) (not (eqb (bit_and (hc i) 128) 0)) (ho i)),
+   advance-keeps (λ q. q.late_wait) m.0 t (λ _ _ _ _. refl)
+   ∙ ap (λ (n : ℕ). n - 1) hl)
+
+-- A dot always preserves `region` (no beam-validity premise required).
+pub ppu_tick_keeps_region :
+  (p : Ppu) (c : Cart) (vid : Video) → (ppu_tick p c vid).0.region ≡ p.region
+ppu_tick_keeps_region p c vid =
+  let t = region_timing p.region in
+  let r = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (record e.0 { pixel = record e.0.pixel { own = pixel_own_address p } }) e.1 in
+  advance-keeps (λ q. q.region) m.0 t (λ _ _ _ _. refl) ∙ decay-keeps (λ q. q.region) (λ _ _ _. refl) p
+
 -- ---- VBlank, NMI and warm-up under a dot ----
 
 pub vblank_set_only_at_241_1 : VblankSetOnlyAt241_1
@@ -935,16 +1098,17 @@ tick_prerender_dot1_clears_vblank p c vid hl hd =
 pub tick_prerender_dot1_clears_nmi : TickPreRenderDot1ClearsNmi
 tick_prerender_dot1_clears_nmi p c vid hl hd =
   let q = (ppu_tick p c vid).0 in
-  ap (λ b. (b && not (eqb (bit_and q.ctrl 128) 0)) && not q.suppress_nmi)
-    (tick_prerender_dot1_clears_vblank p c vid hl hd)
+  ap (λ b. (b && nmi_enabled q) && not q.suppress_nmi) (tick_prerender_dot1_clears_vblank p c vid hl hd)
 
--- (e) NMI output does not rise on a dot or an access unless vblank starts there
---     or that access enables NMI in the control register.
+-- (e) NMI output does not rise on a dot or an access unless vblank starts there,
+--     that access enables NMI in the control register, or on a 2C07 or UA6538 the
+--     enable bit of an earlier access gets to the output in that dot.
 pub tick_nmi_rise_only_at_vbl_start : TickNmiRiseOnlyAt241_1
 tick_nmi_rise_only_at_vbl_start p c vid hl hd hf ht =
   let t = region_timing p.region in
   let q = (ppu_tick p c vid).0 in
   let h = tick-flags p c vid in
+  let hr : q.region ≡ p.region = ppu_tick_keeps_region p c vid in
   let hn = nmi_condition q ht in
   let pre1 = eqb p.scanline t.pre_render_line && eqb p.dot 1 in
   elim-bool pre1
@@ -952,13 +1116,31 @@ tick_nmi_rise_only_at_vbl_start p c vid hl hd hf ht =
       let at_vbl1 = eqb p.scanline t.vblank_start_line && eqb p.dot 1 in
       let e : q.vblank ≡ false =
         h.1 ∙ ap (λ b. cond b false (cond at_vbl1 (cond (not p.suppress_vbl) true p.vblank) p.vblank)) on in
-      let hv : q.vblank ≡ true = hn.0 in
-      grind only (e, hv))
+      absurd (true≢false (sym hn.0 ∙ e)))
     (λ off.
       let hs : p.suppress_nmi ≡ false = sym (h.2 ∙ ap (λ b. cond b false p.suppress_nmi) off) ∙ hn.2 in
-      let hc : bit_and p.ctrl 128 ≢ 0 = subst (λ x. bit_and x 128 ≢ 0) h.0 hn.1 in
-      let hv : p.vblank ≡ false = grind only (hf, hs, hc) in
-      vblank_set_only_at_241_1 p c vid hl hd hv hn.0)
+      elim-bool p.vblank
+        (λ hv.
+          -- The flag was up before, so it is the enable bit that came with this dot.
+          let high = not (eqb (bit_and p.ctrl 128) 0) in
+          let down : nmi_enabled p ≡ true → ⊥ = λ on. true≢false (sym (nmi_up p hv on hs) ∙ hf) in
+          elim-bool (late_bits p.region)
+            (λ late.
+              let hb : q.nmi_on ≡ true = sym (nmi_enabled_late q (ap late_bits hr ∙ late)) ∙ hn.1 in
+              let ho = (tick_follows_writes p c vid).0 in
+              elim-bool (eqb p.late_wait 1)
+                (λ one.
+                  let came : high ≡ true = sym (ho ∙ ap (λ b. cond b high p.nmi_on) one) ∙ hb in
+                  inr (late, (eqb-eq-true_iff p.late_wait 1).0 one, bit-set (bit_and p.ctrl 128) came))
+                (λ more.
+                  let was : p.nmi_on ≡ true = sym (ho ∙ ap (λ b. cond b high p.nmi_on) more) ∙ hb in
+                  absurd (down (nmi_enabled_late p late ∙ was))))
+            (λ prompt.
+              let hb : not (eqb (bit_and q.ctrl 128) 0) ≡ true =
+                sym (nmi_enabled_at_once q (ap late_bits hr ∙ prompt)) ∙ hn.1 in
+              let hc : p.ctrl ≡ q.ctrl = sym h.0 in
+              absurd (down (nmi_enabled_at_once p prompt ∙ (λ i. not (eqb (bit_and (hc i) 128) 0)) ∙ hb))))
+        (λ hv. inl (vblank_set_only_at_241_1 p c vid hl hd hv hn.0)))
 
 pub tick_warming_clear_at_prerender_dot1 : TickWarmupClearAtPreRenderDot1
 tick_warming_clear_at_prerender_dot1 p c vid _ _ = (tick-flags p c vid).4
@@ -992,16 +1174,6 @@ tick_warming_before_vblank p c vid region line _ =
   (tick-flags p c vid).4 ∙ ap (λ b. cond b false p.warming_up) off
 
 -- ---- The beam under a dot ----
-
--- A dot always preserves `region` (no beam-validity premise required).
-pub ppu_tick_keeps_region :
-  (p : Ppu) (c : Cart) (vid : Video) → (ppu_tick p c vid).0.region ≡ p.region
-ppu_tick_keeps_region p c vid =
-  let t = region_timing p.region in
-  let r = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t c vid in
-  let e = ppu_end_dot r.0 p.oam_addr r.1 in
-  let m = ppu_tick_mask (record e.0 { pixel = record e.0.pixel { own = pixel_own_address p } }) e.1 in
-  advance-keeps (λ q. q.region) m.0 t (λ _ _ _ _. refl) ∙ decay-keeps (λ q. q.region) (λ _ _ _. refl) p
 
 -- The dot at which a reset would put the beam stays too.
 pub ppu_tick_keeps_restart :
@@ -1226,10 +1398,17 @@ ntsc_prerender_step_valid p c vid hreg hv =
 
 pub ppu_nmi_semantics : PpuNmiSemantics
 ppu_nmi_semantics =
-  (λ p. (refl, refl, refl, refl, grind),
+  (λ p.
+     (refl, refl, refl, refl,
+      nmi_off (ppu_restart p)
+        (cond-eq (late_bits p.region) false (not (eqb (bit_and 0 128) 0)) (λ (b : Bool). b) false refl refl),
+      refl, refl),
    read-nmi-fields,
    λ p reg byte c. reg_write_with_bus_nmi_fields p reg byte byte some_moment c,
-   λ p c vid _ _. let h = tick-flags p c vid in (h.0, h.1, h.2, h.3))
+   λ p c vid _ _.
+     let h = tick-flags p c vid in
+     let l = tick_follows_writes p c vid in
+     (h.0, h.1, h.2, h.3, l.0, l.1))
 
 keeps-board-refl : (c : Cart) → keeps_board c c
 keeps-board-refl c =
