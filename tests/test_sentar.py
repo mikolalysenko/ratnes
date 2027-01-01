@@ -20,10 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from harness import RATNES, ines
-from test_pipe import solid_color_rom, wait_vbl, write_ppu_byte
+from harness import RATNES
+from test_pipe import solid_color_rom
 from tools.sentar.capture import Capture, RGB_SIZE, centered_crop, decode
 from tools.sentar.cli import arguments, pads
+from tools.sentar.demo import H, sprite_rom
 from tools.sentar.refine import Sweep
 from tools.sentar.replay import unpack_rom
 from tools.sentar.review import Gallery
@@ -34,46 +35,6 @@ from tools.video.movie_util import format_pad_str
 from tools.video.pipe_client import PipeSession, pixels_to_rgb24
 
 SENTAR = ROOT / "tools" / "sentar"
-H = bytes.fromhex
-
-
-def sprite_rom(delayed=False, two_players=False):
-    """Eight independent moving sprites, plus a clock sprite to distinguish missing pictures."""
-    # https://www.nesdev.org/wiki/PPU_power_up_state
-    # https://www.nesdev.org/wiki/PPU_registers
-    reset = bytearray(H("78 D8 A2 FF 9A A9 00 85 00 85 01 85 02 2C 02 20"))
-    wait_vbl(reset)
-    wait_vbl(reset)
-    write_ppu_byte(reset, 0x3F00, 0x0F)
-    write_ppu_byte(reset, 0x3F11, 0x30)
-    reset += H("A2 00 A9 FF 9D 00 02 E8 D0 FA")  # hide every sprite
-    reset += H("2C 02 20 A9 80 8D 00 20")        # enable NMI
-    idle = len(reset)
-    reset += bytes((0x4C, idle, 0x80))
-
-    # https://www.nesdev.org/wiki/Controller_reading
-    # Read eight bits from $4016, or the first four from each controller
-    # ($4016 and $4017), then optionally use the preceding sample.
-    nmi = bytearray(H("A5 00 85 01 A2 01 8E 16 40 CA 8E 16 40"))
-    if two_players:
-        nmi += H("A2 04 AD 16 40 4A 66 00 CA D0 F7 A2 04 AD 17 40 4A 66 00 CA D0 F7")
-    else:
-        nmi += H("A2 08 AD 16 40 4A 66 00 CA D0 F7")
-    nmi += bytes((0xA5, int(delayed), 0x85, 0x03))
-    # https://www.nesdev.org/wiki/PPU_OAM
-    # Put each sprite at one of two heights. The ninth moves 4 pixels per NMI.
-    for i in range(9):
-        base = i * 4
-        nmi += H("46 03 A9 40 90 02 A9 60") if i < 8 else H("A9 A0")
-        nmi += bytes((0x8D, base, 2, 0xA9, 1, 0x8D, base + 1, 2, 0xA9, 0, 0x8D, base + 2, 2))
-        nmi += bytes((0xA9, 20 + i * 30)) if i < 8 else H("E6 02 A5 02 0A 0A")
-        nmi += bytes((0x8D, base + 3, 2))
-    nmi += H("A9 00 8D 03 20 A9 02 8D 14 40 A9 14 8D 01 20 40")
-    prg = bytearray(16384)
-    prg[:len(reset)] = reset
-    prg[0x100:0x100 + len(nmi)] = nmi
-    prg[-6:] = H("00 81 00 80 00 80")
-    return ines(prg, bytes(16) + b"\xff" * 8)
 
 
 def frames(rom, keys, start=7):

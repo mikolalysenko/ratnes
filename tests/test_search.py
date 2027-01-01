@@ -101,6 +101,16 @@ def observed_search(tmp_dir):
         return ExitCode::FAILURE;
     }
 """ + start)
+    beam = "    let root = nes.clone();"
+    if code.count(beam) != 1:
+        raise AssertionError("beam search root moved")
+    code = code.replace(beam, """
+    let mut root_bytes = Vec::new();
+    nes.save(&mut root_bytes);
+    if std::fs::write("beam-root.bin", &root_bytes).is_err() {
+        return ExitCode::FAILURE;
+    }
+""" + beam)
     code = code.replace(candidate, """
             let mut path_moves = tree.path(goal_node);
             if !path_moves.is_empty() {
@@ -1242,6 +1252,15 @@ class SearchTests(unittest.TestCase):
                     self.assertEqual(b"host supplies the boot state" in result.stdout, fill != "fill:00")
                     root = folder / "root.bin"
                     self.assertEqual(root.read_bytes(), state.read_bytes())
+                    beam = subprocess.run(
+                        [search, "search", self.rom, "--start-movie", movie,
+                         "--start-frames", str(count), "--buttons", "-", "--max-depth", "0",
+                         "--beam", "1", "--score", "0010", "--goal", "eq:0010:00", "--goal", "eq:0010:01"],
+                        cwd=tmp, capture_output=True, timeout=60)
+                    self.assertEqual(beam.returncode, 1, beam.stderr + beam.stdout)
+                    beam_root = folder / "beam-root.bin"
+                    self.assertEqual(beam_root.read_bytes(), state.read_bytes())
+                    beam_root.unlink()
                     root.unlink()
                     state.unlink()
             out = folder / "must-not-exist.rnm"
@@ -1623,6 +1642,43 @@ class SearchTests(unittest.TestCase):
         self.assertIn("peek 0010=04\n", r_out)
         self.assertIn("peek 0011=01\n", r_out)
         self.assertEqual(count_rnm_frames(out_movie), 3 + 5)
+
+    def test_beam_preserves_order_and_partial_holds_on_many_workers(self):
+        # Enough children to split the layer, including inputs that produce
+        # the same key, ties and a winner partway through a held move.
+        for hold, cap in ((1, 1000), (2, 1000), (3, 1000), (1, 3)):
+            traces = []
+            for threads in (1, 2, 5):
+                movie = Path(self.tmp.name) / f"workers-{hold}-{cap}-{threads}.rnm"
+                proc = harness.ratnes(
+                    "search", self.dead_end_rom, "--start-movie", self.start_movie,
+                    "--buttons", "-,R,D,A,B,L,U,RA,RB,DA,DB,LA,LB,UA,UB,AB",
+                    "--goal", "eq:0010:04", "--goal", "eq:0011:01",
+                    "--avoid", "eq:0010:07", "--beam", 12, "--score", "0012",
+                    "--max-depth", 7, "--hold", hold, "--max-states", cap,
+                    "--threads", threads, "--write-movie", movie)
+                self.assertIn(proc.returncode, (0, 1, 2), proc.stderr)
+                traces.append((proc.returncode, proc.stdout, proc.stderr,
+                               movie.read_bytes() if movie.exists() else None))
+            with self.subTest(hold=hold, cap=cap):
+                self.assertEqual(traces[0], traces[1])
+                self.assertEqual(traces[0], traces[2])
+                if cap == 3:
+                    self.assertEqual(traces[0][0], 2)
+                elif hold == 1:
+                    self.assertEqual(traces[0][0], 0)
+                    self.assertIsNotNone(traces[0][3])
+
+    def test_beam_workers_require_a_valid_count_and_a_beam(self):
+        args = ("search", self.rom, "--start-movie", self.start_movie, "--buttons", "-,R",
+                "--goal", "eq:0010:04", "--max-depth", 2)
+        for flags in (("--threads", 2), ("--threads", 0, "--beam", 2, "--score", "0010"),
+                      ("--threads", 65, "--beam", 2, "--score", "0010"),
+                      ("--threads", 1, "--threads", 2, "--beam", 2, "--score", "0010")):
+            proc = harness.ratnes(*args, *flags)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"--threads", proc.stderr)
+            self.assertNotIn(b"found depth", proc.stdout)
 
     def test_beam_max_states_applies_before_selection(self):
         proc = harness.ratnes(
