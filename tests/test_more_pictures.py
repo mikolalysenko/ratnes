@@ -8,6 +8,7 @@ References:
 - https://www.nesdev.org/wiki/Sachen_8259
 - https://www.nesdev.org/wiki/Sachen_8259#Errata
 - https://www.nesdev.org/wiki/INES_Mapper_141
+- https://www.nesdev.org/wiki/INES_Mapper_077
 """
 import os
 import random
@@ -376,6 +377,267 @@ def build_m141_rom(schedule, chr_rom_size=262144, seed=141):
     return nes2(prg, b"", mapper=141, submapper=0, chr_ram_shift=7)
 
 
+def build_m77_rom(schedule, four_screen=True, seed=77):
+    """Builds a synthetic mapper 77 (Irem LROG017) ROM.
+    https://www.nesdev.org/wiki/INES_Mapper_077
+
+    - 64 KiB PRG ROM (2 x 32 KiB banks with bus-conflict identity table).
+    - 32 KiB CHR ROM (16 x 2 KiB banks at $0000-$07FF via bits 7..4 of latch).
+    - 8 KiB CHR RAM beside ROM (mapped at $0800-$1FFF).
+    - Four-screen nametables (`cart.vram`, 4 KiB) when `four_screen=True`.
+    Schedule rows: `(ctrl, latch, mid_latch, sx, sy)` (`mid_latch = 0xFF` skips mid-picture write).
+    """
+    n = len(schedule)
+    a = Asm(0x8000)
+
+    a.label("delay_x")
+    a.emit(DEX)
+    a.br(BNE, "delay_x")
+    a.emit(RTS)
+
+    a.label("delay_y_pages")
+    a.imm(LDX_IMM, 0x00)
+    a.abs_label(JSR, "delay_x")
+    a.emit(DEY)
+    a.br(BNE, "delay_y_pages")
+    a.emit(RTS)
+
+    a.label("reset")
+    a.emit(SEI, CLD)
+    a.imm(LDX_IMM, 0xDF)
+    a.emit(TXS)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2000)
+    a.abs(STA_ABS, 0x2001)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x4017)
+    a.imm(LDA_IMM, 0x00)
+    for zp in range(0x10):
+        a.imm(STA_ZP, zp)
+    # Latch bank 0 (bus-conflict safe via tbl_bus[0] == 0).
+    a.imm(LDX_IMM, 0x00)
+    a.emit(TXA)
+    a.abs_label(STA_ABSX, "tbl_bus")
+
+    for w in ("vbl1", "vbl2"):
+        a.label(w)
+        a.abs(BIT_ABS, 0x2002)
+        a.br(BPL, w)
+
+    # Populate 6 KiB CHR RAM at $0800-$1FFF (24 pages) with varied opaque tiles.
+    a.imm(LDA_IMM, 0x08)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDY_IMM, 0x18)
+    a.imm(LDX_IMM, 0x00)
+    a.label("fill_m77_chrram")
+    a.emit(TXA)
+    a.imm(EOR_IMM, 0x6B)
+    a.emit(CLC)
+    a.imm(ADC_IMM, 0x19)
+    a.abs(STA_ABS, 0x2007)
+    a.emit(INX)
+    a.br(BNE, "fill_m77_chrram")
+    a.emit(DEY)
+    a.br(BNE, "fill_m77_chrram")
+    # Solid tile at $1000..$101F (tile 0 of upper pattern table) for sprite 0 hits.
+    a.imm(LDA_IMM, 0x10)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0xFF)
+    a.imm(LDX_IMM, 0x20)
+    a.label("solid_m77_hi")
+    a.abs(STA_ABS, 0x2007)
+    a.emit(DEX)
+    a.br(BNE, "solid_m77_hi")
+
+    # Fill all 4 nametables ($2000..$2FFF, 16 pages) with distinct tiles spanning BOTH
+    # CHR ROM ($00..$7F) and CHR RAM ($80..$FF) when BG is in $0000!
+    a.imm(LDA_IMM, 0x20)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDY_IMM, 0x10)
+    a.imm(LDX_IMM, 0x00)
+    a.label("fill_m77_nt")
+    a.emit(TYA)
+    a.emit(CLC)
+    a.imm(ADC_IMM, 0x31)
+    a.imm(EOR_IMM, 0xA5)
+    a.emit(CLC)
+    a.imm(ADC_IMM, 0x07)
+    a.abs(STA_ABS, 0x2007)
+    a.emit(INX)
+    a.br(BNE, "fill_m77_nt")
+    a.emit(DEY)
+    a.br(BNE, "fill_m77_nt")
+
+    # Put alternating CHR-ROM ($00..$7F) and CHR-RAM ($80..$FF) tiles in NT0..NT3 top rows,
+    # with solid tile 0 at $2040..$20BF for sprite 0 hits.
+    a.imm(LDA_IMM, 0x20)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.imm(LDX_IMM, 0x80)
+    a.label("fill_m77_hit")
+    a.abs(STA_ABS, 0x2007)
+    a.emit(DEX)
+    a.br(BNE, "fill_m77_hit")
+
+    # Fill NT0 rows 8..11 with sequential tile IDs 0x00..0xFF (hits both $0000-$07FF ROM and $0800-$0FFF RAM).
+    a.imm(LDA_IMM, 0x21)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDX_IMM, 0x00)
+    a.label("fill_m77_mix")
+    a.emit(TXA)
+    a.abs(STA_ABS, 0x2007)
+    a.emit(INX)
+    a.br(BNE, "fill_m77_mix")
+
+    # Palettes ($3F00..$3F1F).
+    a.imm(LDA_IMM, 0x3F)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    for i in range(32):
+        a.imm(LDA_IMM, (i * 5 + 2) & 0x3F)
+        a.abs(STA_ABS, 0x2007)
+
+    # OAM shadow buffer: mix low tiles ($00..$7F -> CHR ROM in $0000) and high tiles ($80..$FF -> CHR RAM!).
+    a.imm(LDA_IMM, 0xFF)
+    a.imm(LDX_IMM, 0x00)
+    a.label("clear_m77_oam")
+    a.abs(STA_ABSX, 0x0200)
+    a.emit(INX)
+    a.br(BNE, "clear_m77_oam")
+    m77_sprites = [
+        (20, 0x00, 0x00, 24),
+        (48, 0x02, 0x00, 16), (48, 0x03, 0x01, 32), (48, 0x82, 0x02, 48), (48, 0x83, 0x03, 64),
+        (48, 0x90, 0x40, 80), (48, 0x91, 0x81, 96), (48, 0xA4, 0xC2, 112),
+        (96, 0x10, 0x00, 8), (96, 0x11, 0x01, 24), (96, 0x80, 0x02, 40), (96, 0x81, 0x03, 56),
+        (96, 0xB0, 0x00, 72), (96, 0xB1, 0x01, 88), (96, 0xC0, 0x02, 104), (96, 0xC1, 0x03, 120),
+        (96, 0xD0, 0x00, 136),
+    ]
+    for idx, (y, tile, attr, x) in enumerate(m77_sprites):
+        base = 0x0200 + idx * 4
+        for off, val in enumerate((y, tile, attr, x)):
+            a.imm(LDA_IMM, val)
+            a.abs(STA_ABS, base + off)
+
+    a.abs(BIT_ABS, 0x2002)
+    a.imm(LDA_IMM, CTRL_NMI)
+    a.abs(STA_ABS, 0x2000)
+    a.emit(CLI)
+
+    # Main loop: optional mid-picture latch write (bus-conflict safe).
+    a.label("main_wait")
+    a.imm(LDA_ZP, 0x02)
+    a.br(BEQ, "main_wait")
+    a.imm(LDA_IMM, 0x00)
+    a.imm(STA_ZP, 0x02)
+
+    a.imm(LDX_ZP, 0x01)
+    a.abs_label(LDA_ABSX, "tbl_mid_latch")
+    a.imm(CMP_IMM, 0xFF)
+    a.br(BEQ, "main_idle")
+    a.imm(LDY_IMM, 0x0A)
+    a.abs_label(JSR, "delay_y_pages")
+    a.imm(LDX_ZP, 0x01)
+    a.abs_label(LDA_ABSX, "tbl_mid_latch")
+    a.emit(TAX)
+    a.abs_label(STA_ABSX, "tbl_bus")
+
+    a.label("main_idle")
+    a.imm(LDA_ZP, 0x02)
+    a.br(BEQ, "main_idle")
+    a.abs_label(JMP_ABS, "main_wait")
+
+    a.label("nmi")
+    a.emit(PHA, TXA, PHA, TYA, PHA)
+    a.abs(LDA_ABS, 0x2002)
+    a.emit(PHA)
+    a.imm(LDX_ZP, 0x00)
+    a.emit(TXA)
+    a.imm(CMP_IMM, 64)
+    a.br(BCC, "save_2002")
+    a.emit(PLA)
+    a.abs_label(JMP_ABS, "after_2002")
+    a.label("save_2002")
+    a.emit(PLA)
+    a.abs(STA_ABSX, 0x07C0)
+    a.label("after_2002")
+
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2001)
+    a.imm(LDA_IMM, 0x02)
+    a.abs(STA_ABS, 0x4014)
+
+    a.imm(LDY_ZP, 0x00)
+    a.imm(INC_ZP, 0x00)
+    a.emit(TYA)
+    a.label("mod_n")
+    a.imm(CMP_IMM, n)
+    a.br(BCC, "idx_ok")
+    a.emit(CLC)
+    a.imm(ADC_IMM, (-n) & 0xFF)
+    a.abs_label(JMP_ABS, "mod_n")
+    a.label("idx_ok")
+    a.emit(TAY)
+    a.imm(STY_ZP, 0x01)
+
+    # Also tweak one byte in CHR RAM ($0800 + frame) during VBlank to exercise live CHR RAM updates.
+    a.imm(LDA_IMM, 0x08)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_ZP, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_ZP, 0x00)
+    a.imm(EOR_IMM, 0xC3)
+    a.abs(STA_ABS, 0x2007)
+
+    # Write M77 latch (bus-conflict safe via tbl_bus[val] == val).
+    a.emit(TYA, TAX)
+    a.abs_label(LDA_ABSX, "tbl_latch")
+    a.emit(TAX)
+    a.abs_label(STA_ABSX, "tbl_bus")
+
+    a.emit(TYA, TAX)
+    a.abs_label(LDA_ABSX, "tbl_ctrl")
+    a.abs(STA_ABS, 0x2000)
+    a.abs(BIT_ABS, 0x2002)
+    a.abs_label(LDA_ABSX, "tbl_sx")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(LDA_ABSX, "tbl_sy")
+    a.abs(STA_ABS, 0x2005)
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+
+    a.imm(LDA_IMM, 0x01)
+    a.imm(STA_ZP, 0x02)
+    a.emit(PLA, TAY, PLA, TAX, PLA, RTI)
+
+    a.label("irq")
+    a.emit(RTI)
+
+    for idx, name in enumerate(("ctrl", "latch", "mid_latch", "sx", "sy")):
+        a.data(f"tbl_{name}", [row[idx] for row in schedule])
+    a.data("tbl_bus", list(range(256)))
+
+    bank = a.finish(32768, "nmi", "reset", "irq")
+    # 64 KiB PRG (two identical 32 KiB code banks so latch bit 0 PRG switches stay safe).
+    prg = bank + bank
+    # 32 KiB CHR ROM = 16 x 2 KiB banks with distinct patterns; solid tile 0 in every 2 KiB bank.
+    chr_buf = bytearray(_tagged_chr(32768, seed + 20))
+    for bk in range(16):
+        for i in range(32):
+            chr_buf[bk * 2048 + i] = 0xFF
+    return nes2(prg, bytes(chr_buf), mapper=77, submapper=0, four_screen=four_screen)
+
+
 class MorePicturesTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -449,6 +711,37 @@ class MorePicturesTests(unittest.TestCase):
                 with self.subTest(variant=label, region=region):
                     self._compare(
                         rom, len(schedule) + extra, "--region", region,
+                        min_nmi_frames=len(schedule) + 1,
+                        expect_sprite0_hit=True,
+                    )
+
+    def test_mapper_77_mixed_chr_and_four_screen(self):
+        """Mapper 77 (Irem LROG017): 2 KiB CHR ROM banks ($0000-$07FF) beside 6 KiB CHR RAM
+        ($0800-$1FFF), four-screen nametables (`cart.vram`) and standard CIRAM, mid-picture bank
+        writes with bus conflicts, 8x8 and 8x16 sprites from both halves, across NTSC, PAL, and Dendy."""
+        # (ctrl, latch, mid_latch, sx, sy); high nibble = 2 KiB CHR ROM bank 0..15, low bit = PRG bank 0..1
+        schedule = [
+            # 8x8 BG low (mixes CHR ROM + CHR RAM!) / spr high (CHR RAM), NT0, no mid-write.
+            (CTRL_NMI | CTRL_SPR_HI, 0x00, 0xFF, 0, 0),
+            # 8x8 BG low / spr low (both mix CHR ROM + CHR RAM!), NT1, mid-picture bank switch 0x30 -> 0xB1.
+            (CTRL_NMI | 0x01, 0x30, 0xB1, 12, 8),
+            # 8x8 BG high (CHR RAM) / spr low (CHR ROM + CHR RAM), NT2, mid-picture switch 0x71 -> 0xE0.
+            (CTRL_NMI | CTRL_BG_HI | 0x02, 0x71, 0xE0, 24, 16),
+            # 8x8 both high (CHR RAM), NT3, scroll across four-screen boundaries.
+            (CTRL_NMI | CTRL_BG_HI | CTRL_SPR_HI | 0x03, 0xA0, 0xFF, 40, 24),
+            # 8x16 sprites (both halves, ROM & RAM) + BG low, mid-picture switch 0x50 -> 0xF1.
+            (CTRL_NMI | CTRL_TALL | 0x01, 0x50, 0xF1, 16, 32),
+            # 8x16 sprites + BG high, NT2, bank 0xC1 -> 0x20 mid-picture.
+            (CTRL_NMI | CTRL_TALL | CTRL_BG_HI | 0x02, 0xC1, 0x20, 32, 48),
+            # 8x16 sprites + BG low, NT3, long multi-line jump on bank 0x90.
+            (CTRL_NMI | CTRL_TALL | 0x03, 0x90, 0xFF, 8, 12),
+        ]
+        for label, four_screen in (("four_screen", True), ("ciram", False)):
+            rom = build_m77_rom(schedule, four_screen=four_screen, seed=77)
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(nametables=label, region=region):
+                    self._compare(
+                        rom, len(schedule) + 10, "--region", region,
                         min_nmi_frames=len(schedule) + 1,
                         expect_sprite0_hit=True,
                     )
