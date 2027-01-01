@@ -1,0 +1,452 @@
+//! Fast rendering paths for Tengen's RAMBO-1 (mapper 64) and mapper 158.
+//!
+//! RAMBO-1 samples PPU A12 on every fall of M2 (`cart::many::mixes` is true): in CPU-cycle mode
+//! it counts every 4 CPU cycles, and in PPU-A12 mode it clocks on a rise of A12 after 16 low CPU
+//! cycles (`regs[10]`). Between consecutive upper-half tiles or sprites A12 is low for 4 PPU dots
+//! (1 or 2 CPU cycles, never 16) and then high for 4 PPU dots (always >= 1 CPU cycle on NTSC, PAL,
+//! and Dendy), which resets `regs[10]` to 0 before the next fall. Thus the sparse A12 turns of
+//! `clocks::{line, line_early, line_late, line_low_zero, pre_render}` leave RAMBO-1 bit-for-bit
+//! identical to single dots in both clock modes and every IRQ state.
+//!
+//! https://www.nesdev.org/wiki/RAMBO-1
+//! https://www.nesdev.org/wiki/INES_Mapper_158
+//! https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+//! https://www.nesdev.org/wiki/Cycle_reference_chart
+#![dialect(Rust)]
+
+use cart::board::paged::PagedKind;
+use cart::{Board, Cart};
+use nes::clock;
+use nes::{Nes, Output};
+use ppu::many::decay;
+use ppu::{Ppu, Video};
+use crate::clocks::{self, Beat};
+use crate::jump;
+use crate::lag;
+use crate::line;
+use crate::look::{self, Look};
+
+/// Whether the cartridge is a RAMBO-1 board (mapper 64 or mapper 158).
+/// https://www.nesdev.org/wiki/RAMBO-1
+/// https://www.nesdev.org/wiki/INES_Mapper_158
+pub fn has(cart: &Cart) -> bool
+    ensures sem { result ≡ true → specs.IsRambo cart.now }
+{
+    match &cart.board {
+        Board::Paged(b) => match b.kind {
+            PagedKind::M64 | PagedKind::M158 => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Lines with rendering on for RAMBO-1: pre-render line, deferred line 0, and visible lines.
+pub(crate) fn drawn(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let pre = pre_render(nes, left, out);
+    if pre != 0 {
+        return pre;
+    }
+    let first = deferred_line0(nes, left, out);
+    if first != 0 {
+        return first;
+    }
+    drawn_visible(nes, left, out)
+}
+
+/// Visible lines on RAMBO-1: finish a mid-line remainder, take late half at dot 257, take as many
+/// whole lines as fit (multi-line via `jump::drawn` or single lines), then early half if it fits.
+fn drawn_visible(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let a = if nes.ppu.dot > 1 && nes.ppu.dot != 257 { lag::one_by_one(nes, left, out) } else { 0 };
+    if a == left {
+        return a;
+    }
+    let b = if nes.ppu.dot == 257 { late_half(nes, left - a, out) } else { 0 };
+    let ab = a + b;
+    if ab == left {
+        return ab;
+    }
+    let c = counted(nes, left - ab, out);
+    let abc = ab + c;
+    if abc == left {
+        return abc;
+    }
+    abc + early_half(nes, left - abc, out)
+}
+
+/// Whole visible lines on RAMBO-1, taking many at once via `several` whenever enough fit.
+fn counted(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    if !has(&nes.cart) || !look::covers(&nes.cart) {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let mut done: u32 = 0;
+    while done < left {
+        let many = several(nes, &look, left - done, out);
+        let over = if many != 0 { many } else { one_line(nes, &look, left - done, out) };
+        if over == 0 {
+            return done;
+        }
+        done += over;
+    }
+    done
+}
+
+/// Many whole visible lines on RAMBO-1, drawn in one step (`jump::drawn`) beside `lag::count`.
+fn several(nes: &mut Nes, look: &Look, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    requires board { specs.Sees look.now nes.old.cart × specs.IsRambo nes.old.cart }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+    ensures board { specs.Sees look.now nes.new.cart × specs.IsRambo nes.new.cart }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::starts(&nes.ppu) || wait == 0 || wait > length {
+        return 0;
+    }
+    let owed = lag::dots_in(left as u64 * length, wait, step);
+    if owed < 341 {
+        return 0;
+    }
+    let more = jump::room(&nes.ppu, owed);
+    if more == 0 {
+        return 0;
+    }
+    let lines = more + 1;
+    let over = lag::count(nes, lines, left);
+    jump::drawn(&mut nes.ppu, &nes.cart, look, &mut out.video, more);
+    let dots = 341 * lines as u32;
+    decay(&mut nes.ppu, dots);
+    over
+}
+
+/// One whole visible line on RAMBO-1 from dot 0 or 1.
+fn one_line(nes: &mut Nes, look: &Look, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    requires board { specs.Sees look.now nes.old.cart × specs.IsRambo nes.old.cart }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+    ensures board { specs.Sees look.now nes.new.cart × specs.IsRambo nes.new.cart }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::starts(&nes.ppu) || wait == 0 || wait > length {
+        return 0;
+    }
+    let from = nes.ppu.dot as u32;
+    let next = wait + (341 - from) as u64 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    whole(&mut nes.ppu, &mut nes.cart, look, &beat, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// Dots 0 or 1 to 256 of a visible line on RAMBO-1 (`over` always reaches past dot 257).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn early_half(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::starts(&nes.ppu)
+        || wait == 0
+        || wait > length
+        || !has(&nes.cart)
+        || !look::covers(&nes.cart)
+    {
+        return 0;
+    }
+    let from = nes.ppu.dot as u32;
+    let next = wait + (257 - from) as u64 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    early(&mut nes.ppu, &mut nes.cart, &look, &beat, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// Dots 257 to 340 of a visible line on RAMBO-1.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn late_half(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::late_starts(&nes.ppu)
+        || wait == 0
+        || wait > length
+        || !has(&nes.cart)
+        || !look::covers(&nes.cart)
+    {
+        return 0;
+    }
+    let next = wait + 84 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from: 257 };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    late(&mut nes.ppu, &mut nes.cart, &look, &beat, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// The rest of the pre-render line on RAMBO-1 from dot 2, 3 or 4.
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+fn pre_render(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if nes.ppu.dot > 4
+        || !line::pre_render_starts(&nes.ppu)
+        || wait == 0
+        || wait > length
+        || !has(&nes.cart)
+        || !look::covers(&nes.cart)
+    {
+        return 0;
+    }
+    let from = nes.ppu.dot as u32;
+    let short = line::skips_last(&nes.ppu);
+    let end: u32 = if short { 340 } else { 341 };
+    let next = wait + (end - from) as u64 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    pre_step(&mut nes.ppu, &mut nes.cart, &look, &beat, short, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// Line 0 after a skipped pre-render dot (`counting_reset_pending = true`) on RAMBO-1.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+fn deferred_line0(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::deferred_starts(&nes.ppu)
+        || wait == 0
+        || wait > length
+        || !has(&nes.cart)
+        || !look::covers(&nes.cart)
+    {
+        return 0;
+    }
+    let from = nes.ppu.dot as u32;
+    let next = wait + (341 - from) as u64 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    deferred_step(&mut nes.ppu, &mut nes.cart, &look, &beat, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// One whole visible line from dot 0 or 1 on RAMBO-1, with latch decay.
+fn whole(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u32, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.IsRambo cart.old }
+    requires starts { specs.Starts ppu.old }
+    requires regular { specs.Regular beat.now }
+    requires from { beat.now.from ≡ ppu.old.dot }
+    requires enough { specs.past beat.now 341 ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new) ≡ specs.after_line beat.now over (ppu.old, cart.old, video.old))
+        × specs.IsRambo cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    line::front(ppu, cart, look, video);
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::after(ppu, cart, look, video);
+    clocks::line(cart, beat, tiles, &sprites, over);
+    decay(ppu, 341 - beat.from);
+}
+
+/// Dots 0 or 1 to 256 of a visible line on RAMBO-1 (`over ≥ past beat 258` so dot 257's cycle runs).
+fn early(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u32, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.IsRambo cart.old }
+    requires starts { specs.Starts ppu.old }
+    requires regular { specs.Regular beat.now }
+    requires from { beat.now.from ≡ ppu.old.dot }
+    requires enough { specs.past beat.now 258 ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new) ≡ specs.after_early beat.now over (ppu.old, cart.old, video.old))
+        × specs.IsRambo cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    line::to_257(ppu, cart, look, video);
+    clocks::line_early(cart, beat, tiles, over);
+    decay(ppu, 257 - beat.from);
+}
+
+/// Dots 257 to 340 of a visible line on RAMBO-1, with latch decay.
+fn late(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u32, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.IsRambo cart.old }
+    requires starts { specs.LateStarts ppu.old }
+    requires beat { specs.LateBeat beat.now }
+    requires enough { specs.past beat.now 341 ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new) ≡ specs.after_late beat.now over (ppu.old, cart.old, video.old))
+        × specs.IsRambo cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::to_end(ppu, cart, look, video);
+    clocks::line_late(cart, beat, tiles, &sprites, over);
+    decay(ppu, 84);
+}
+
+/// Rest of the pre-render line on RAMBO-1 from dot 2, 3 or 4, with latch decay.
+fn pre_step(
+    ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, short: bool, over: u32, video: &mut Video,
+)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.IsRambo cart.old }
+    requires starts { specs.PreStarts ppu.old }
+    requires beat { specs.PreBeat beat.now }
+    requires from { beat.now.from ≡ ppu.old.dot }
+    requires short { short ≡ specs.skips_last ppu.old }
+    requires enough { specs.past beat.now (cond short 340 341) ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new)
+            ≡ specs.after_pre_render beat.now short over (ppu.old, cart.old, video.old))
+        × specs.IsRambo cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::run_pre_render(ppu, cart, look, short, video);
+    clocks::pre_render(cart, beat, tiles, &sprites, short, over);
+    let end: u32 = if short { 340 } else { 341 };
+    decay(ppu, end - beat.from);
+}
+
+/// Deferred line 0 on RAMBO-1, with latch decay.
+fn deferred_step(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u32, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.IsRambo cart.old }
+    requires starts { specs.DeferredStarts ppu.old }
+    requires regular { specs.Regular beat.now }
+    requires from { beat.now.from ≡ ppu.old.dot }
+    requires enough { specs.past beat.now 341 ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new) ≡ specs.after_line beat.now over (ppu.old, cart.old, video.old))
+        × specs.IsRambo cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    let back = line::bg_zero(ppu);
+    let spr = line::front_zero(ppu);
+    let hit0 = line::hit_zero(ppu, back, spr);
+    let pixel0 = line::pixel_zero(ppu, back, spr);
+    line::prepare_deferred(ppu, hit0);
+    line::front(ppu, cart, look, video);
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::after(ppu, cart, look, video);
+    clocks::line_low_zero(cart, beat, tiles, &sprites, over);
+    line::put_pixel0(video, pixel0);
+    decay(ppu, 341 - beat.from);
+}

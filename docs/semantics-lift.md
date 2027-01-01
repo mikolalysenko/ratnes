@@ -1741,6 +1741,12 @@ that know different things. The list of a callee has to be within that of the
 caller, byte by byte, unless the caller marks the byte. The three bytes that an
 interrupt pushes have to be marked.
 
+Many contracts leave in the same states, and a state takes more than four
+kilobytes. The check keeps each such row once
+([`typed_store.rt`](../crates/lift/src/typed_store.rt)), and a contract has the
+numbers of its exits. [`full`](../crates/lift/specs/TypedStore.antt) gives the
+contracts back with their exits, and all that is shown is said of those.
+
 What an accepted file means is [`joint`](../crates/lift/proofs/TypedJoint.antt).
 Take any run from a state that obeys the table and is in the chosen entry of every
 book. Then either every state of the run obeys the table and the last one is safe
