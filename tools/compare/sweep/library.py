@@ -63,14 +63,16 @@ PADS = ([[f, f + 3, START] for f in range(200, 900, 90)]
 CLOSE = PIXELS // 1000
 # ratnes's own start in Mesen's terms (docs/compare-sweep.md, Section 0.9).
 MESEN_START = "24/8/8/1016"
-# There the two clocks of a PAL console stand against each other as in this state of ratnes, which isn't its default.
-MESEN_PAL = ["alignment 3"]
+# On a PAL console no start of ratnes goes with that one: there Mesen's picture begins at dot 27. An odd count of CPU cycles, as
+# Mesen has by itself, would put its sample channel's timer on the wrong half of the APU's cycle (docs/compare-sweep.md, Section 0.12).
+MESEN_PAL_START = "27/8/8/1016"
+MESEN_PAL = ["alignment 3", "dot-offset 1"]
 CLASSES = ["same", "late", "parts", "differs", "blank", "error"]
 
 
 def library(args):
     games = commercial.load_supported_roms(args.index, args.zips)
-    return [g for g in games if args.only in g["id"]]
+    return [g for g in games if args.only in g["id"] and args.region in ("", region(g))]
 
 
 def image_of(game):
@@ -119,7 +121,7 @@ def play_mesen(game, store, binary_path):
             image.write(data)
         env = dict(os.environ, RATNES_PIC_OUT=out, RATNES_PIC_FRAMES=",".join(map(str, SAMPLES)),
                    RATNES_PIC_PADS=",".join("%d-%d:%02X" % tuple(p) for p in PADS),
-                   RATNES_MESEN_START=MESEN_START)
+                   RATNES_MESEN_START=MESEN_PAL_START if region(game) == "pal" else MESEN_START)
         env.pop("RATNES_PIC_START", None)
         command = [binary, "--testrunner", "--timeout=240"]
         command += ["--%s=%s" % item for item in settings.items()]
@@ -373,6 +375,7 @@ def main():
         action.set_defaults(run=run)
         action.add_argument("--store", required=True, help="folder outside the repository")
         action.add_argument("--only", default="", help="only games whose result name contains this text")
+        action.add_argument("--region", default="", help="only games whose header names it: ntsc, pal or dendy")
         action.add_argument("--index", default=common.env_path("RATNES_GAMES_INDEX", common.DEFAULT_GAMES_INDEX))
         action.add_argument("--zips", default=common.env_path("RATNES_GAMES_ZIPS", common.DEFAULT_GAMES_ZIPS))
         action.add_argument("--jobs", type=int, default=3)

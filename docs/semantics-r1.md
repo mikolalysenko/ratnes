@@ -1820,7 +1820,7 @@ One parsed image supplies the replay and the PRG used by the
 lower checker. Both pad-pair and RNM brackets accept raw RLFT
 v1, v2 and v3. V2 adds checked affine potentials and v3 the potentials of
 [the v3 checker](semantics-lift.md). A v3 certificate is pinned in a pad-pair bracket
-(`test_bracket_with_24bit_v3_cert`) but not yet in an RNM bracket. For packed v1 put
+(`test_bracket_with_24bit_v3_cert`) and in an RNM one (`test_bracket_with_a_v3_cert_and_a_movie_of_cycles`). For packed v1 put
 the metadata file in the `CERT` position and append `--blocks FILE`
 after any launch settings, before `--cycles` if present. Keep both
 files for reproduction. Packed and raw checks give the same
