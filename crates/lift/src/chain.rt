@@ -1,0 +1,208 @@
+//! Chains of deals. A rider starts at a seat and takes one deal after the other, until every rider
+//! that it has led to sits at a way out. So a chain is a deal of its own. A tour is a list of seats
+//! where each leads to others of the list, at least one tick later: then all of them are good for
+//! ever. What to do next is a guess (src/plan.rt), and only the checks here count.
+//! The meaning is in specs/Chain.antt.
+#![dialect(Rust)]
+
+use crate::deal::{Deal, Mark, Rider, Roll, Seat, fan, join, sits, through};
+use crate::fact::{Fact, Page, learn, listed, marked, within};
+use crate::plan::{Move, Plan, guess};
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// No chain may take more steps.
+const FUEL: u32 = 0x1000_0000;
+
+fn copy_marks(have: &[Mark]) -> Vec<Mark>
+    ensures sem { result ≡ have.now }
+{
+    let mut out: Vec<Mark> = Vec::new();
+    let mut i: usize = 0;
+    while i < have.len() {
+        out.push(have[i]);
+        i += 1;
+    }
+    out
+}
+
+/// A rider that allows every RAM with the facts of this seat. None if there is none.
+fn fill(ground: &[Fact], e: &Seat) -> Option<Rider>
+    ensures sem { specs.chain.Filled ground.now e.now result }
+{
+    let mut page = Page::blank();
+    if !learn(&mut page, ground) || !learn(&mut page, &e.facts) { return None; }
+    Some(Rider { stand: e.stand, page, marks: copy_marks(&e.marks), since: e.since })
+}
+
+fn leave(z: &Rider, ground: &[Fact], exits: &[Seat], j: u32) -> bool
+    ensures sem {
+        result ≡ true → (x : types.deal-Seat) × (get_elem? exits.now j ≡ some x)
+        × specs.deal.Arrives z.now ground.now x
+    }
+{
+    (j as usize) < exits.len() && sits(z, ground, &exits[j as usize])
+}
+
+fn pass(
+    rolls: &[Roll], deals: &[Deal], marks: &[u8], z: &Rider, j: u32, shift: u32,
+    todo: &mut Vec<Rider>,
+) -> bool
+    ensures sem {
+        result ≡ true → specs.chain.Passed rolls.now deals.now marks.now z.now todo.old todo.new
+    }
+{
+    let i = j as usize;
+    if i >= deals.len() { return false; }
+    if !within(&deals[i].open, marks) { return false; }
+    through(rolls, z, &deals[i], shift, todo)
+}
+
+/// One rider goes on.
+fn step(
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, loose: &[u16], marks: &[u8], ground: &[Fact],
+    exits: &[Seat], z: &Rider, todo: &mut Vec<Rider>,
+) -> bool
+    ensures sem {
+        result ≡ true →
+        specs.chain.Onward rolls.now deals.now loose.now marks.now ground.now exits.now z.now todo.old todo.new
+    }
+{
+    match guess(plan, rolls, deals, z) {
+        Move::Leave(j) => leave(z, ground, exits, j),
+        Move::Through(j, shift) => pass(rolls, deals, marks, z, j, shift, todo),
+        Move::Fan(j) => fan(rolls, z, j as usize, todo),
+        Move::Join(m, row) => join(rolls, z, m, row, todo),
+        Move::Stop => false,
+    }
+}
+
+/// Whether the rider gets to the ways out from everywhere, over these deals.
+fn chain(
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, loose: &[u16], marks: &[u8], ground: &[Fact],
+    exits: &[Seat], start: Rider,
+) -> bool
+    ensures sem {
+        result ≡ true →
+        specs.chain.Chained rolls.now deals.now loose.now marks.now ground.now exits.now start
+    }
+{
+    let mut todo: Vec<Rider> = Vec::new();
+    todo.push(start);
+    let mut left = FUEL;
+    while left > 0 {
+        let Some(z) = todo.pop() else { return true };
+        if !step(rolls, deals, plan, loose, marks, ground, exits, &z, &mut todo) { return false; }
+        left -= 1;
+    }
+    false
+}
+
+/// Whether deal number `k` follows from those before it.
+pub fn follows(rolls: &[Roll], deals: &[Deal], plan: &Plan, k: usize) -> bool
+    ensures sem { result ≡ true → specs.chain.Follows rolls.now deals.now k }
+{
+    if k >= deals.len() { return false; }
+    let d = &deals[k];
+    let marks = marked(&d.open);
+    if !within(&d.open, &marks) { return false; }
+    let Some(z) = fill(&d.ground, &d.entry) else { return true };
+    chain(rolls, &deals[..k], plan, &d.open, &marks, &d.ground, &d.exits, z)
+}
+
+fn all_cells() -> Vec<u16>
+    ensures sem { specs.chain.Every result }
+{
+    let mut out: Vec<u16> = Vec::new();
+    let mut i: u16 = 0;
+    while i < 2048 {
+        out.push(i);
+        i += 1;
+    }
+    out
+}
+
+/// A seat of a tour is a way out with one tick on its clock, and every tick has been counted.
+fn steady(e: &Seat) -> bool
+    ensures sem { result ≡ true → specs.chain.Steady e.now }
+{
+    !e.stand.hour.late && e.stand.hour.ticks == 1
+}
+
+/// From seat `i` the run gets to seats of the list only, with a tick on the way.
+fn round(
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, loose: &[u16], marks: &[u8], ground: &[Fact],
+    seats: &[Seat], i: usize,
+) -> bool
+    requires inside { i < length seats.now }
+    ensures sem {
+        result ≡ true →
+        specs.chain.Round rolls.now deals.now loose.now marks.now ground.now seats.now i
+    }
+{
+    let e = &seats[i];
+    if !steady(e) { return false; }
+    let Some(mut z) = fill(ground, e) else { return true };
+    z.stand.hour.ticks = 0;
+    chain(rolls, deals, plan, loose, marks, ground, seats, z)
+}
+
+/// The same for the seats from `first` up to `last`, so that several threads can share the list.
+pub fn rounds(
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, ground: &[Fact], seats: &[Seat], first: usize,
+    last: usize,
+) -> bool
+    ensures sem {
+        result ≡ true → (i : ℕ) → first ≤ i → i < last →
+        specs.chain.Rounded rolls.now deals.now ground.now seats.now i
+    }
+{
+    if last > seats.len() { return false; }
+    let loose = all_cells();
+    let marks = marked(&loose);
+    if !within(&loose, &marks) { return false; }
+    let mut i = first;
+    while i < last {
+        if !round(rolls, deals, plan, &loose, &marks, ground, seats, i) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// The rows of a roll speak of its cells alone.
+fn neat_row(cells: &[u16], facts: &[Fact]) -> bool
+    ensures sem {
+        result ≡ true → (j : ℕ) (c : types.fact-Fact) → get_elem? facts.now j ≡ some c →
+        (a : ℕ) × (get_elem? cells.now a ≡ some c.cell)
+    }
+{
+    let mut j: usize = 0;
+    while j < facts.len() {
+        if !listed(facts[j].cell, cells) { return false; }
+        j += 1;
+    }
+    true
+}
+
+fn neat_roll(l: &Roll) -> bool
+    ensures sem { result ≡ true → specs.chain.NeatRoll l.now }
+{
+    let mut i: usize = 0;
+    while i < l.rows.len() {
+        if !neat_row(&l.cells, &l.rows[i].facts) { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn neat(rolls: &[Roll]) -> bool
+    ensures sem { result ≡ true → specs.deal.Neat rolls.now }
+{
+    let mut k: usize = 0;
+    while k < rolls.len() {
+        if !neat_roll(&rolls[k]) { return false; }
+        k += 1;
+    }
+    true
+}
