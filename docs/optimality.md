@@ -1642,7 +1642,8 @@ with the checker and a short guide. You need Linux on x86-64, 5 GB of memory for
 with 6 threads (more threads need more), and your own copy of the game. The [inventory](../wip/smb-1-1/checkpoints/2192.json)
 records the hashes, commands and results.
 
-**What comes next.** The rest of [World 1-2](../wip/smb-1-2/), and then Mario’s position in the rest of 1-1.
+**What comes next.** Mario’s position in the rest of 1-1, and the rest of [World 1-2](../wip/smb-1-2/). Both are
+[in work](../wip/smb-1-1/README.md#how-it-goes-on).
 
 | Item | SHA-256 |
 |---|---|

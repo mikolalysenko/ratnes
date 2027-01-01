@@ -17,7 +17,7 @@ thread is starved, and performs no IO. `#[partial]` opts a single function out o
 A crate's proofs live in `proofs/` next to `src/`. Bazel's `rattle_library` and `rattle_binary`
 rules pick up that folder automatically; no `BUILD.bazel` edit is needed.
 
-Current status in this repository (all ten machine crates are proved `#![total]` with zero
+Current status in this repository (all eleven machine crates are proved `#![total]` with zero
 `#[partial]` and zero axioms; see [properties.md](properties.md) for full function and
 specification counts):
 
@@ -30,6 +30,7 @@ specification counts):
 | `crates/ppu` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `StateCodec.antt`, `Theorems.antt`, … |
 | `crates/nes` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Theorems.antt`, … |
 | `crates/quick` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Dots.antt`, `Lines.antt`, `Clocks.antt`, `Draw.antt`, `Run.antt`, … |
+| `crates/hash` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Sha256.antt`, `Md5.antt`, `Murmur3.antt`, … |
 | `crates/search` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `TableFunctional.antt`, … |
 | `crates/exact` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Direct.antt`, … |
 | `crates/lift` | `#![total]` | 0 | `proofs/Lib.antt`, `R1Console.antt`, `CertCheckProofs.antt`, `TypedJoint.antt`, … |
@@ -191,7 +192,7 @@ Examples from the codebase:
 - `crates/cpu/src/lib.rt:72-79`: private `struct Seq` holding `mode`, `op`, `step` with
   `valid_mode`, `valid_op`, `valid_step` (`step ≤ 7`, not `6` — `izx_rmw` and `izy_rmw` run an
   8th cycle at `step == 7`).
-- `crates/movie/src/md5.rt:34` and `sha256.rt:26`: `ghost buf_ok: { buf_len < 64 }`.
+- `crates/hash/src/md5.rt:34` and `sha256.rt:26`: `ghost buf_ok: { buf_len < 64 }`.
 - `crates/movie/src/time.rt:32`:
   `ghost valid: { (rem_den > 0) × (rem_num < rem_den) × (nat_gcd rem_num rem_den ≡ 1) }`,
   importing `ghost { from native.Gcd use gcd as nat_gcd };` at line 10.
@@ -219,7 +220,7 @@ Examples from the codebase:
 Rattle checks struct invariants at every `&mut self` call and on return (including `Err`
 returns). Three small behaviour-preserving rewrites solved this:
 
-- In `crates/movie/src/md5.rt:62,97` (and `sha256.rt`), set `self.buf_len = 0;` **before**
+- In `crates/hash/src/md5.rt:73,112` (and `sha256.rt`), set `self.buf_len = 0;` **before**
   calling `self.compress(&block);` so `buf_ok` (`buf_len < 64`) holds at the call boundary.
 - In `crates/ppu/src/state.rt:324-375` (`load_regs_and_flags`), decode and validate into locals
   before writing to `ppu.*` so an early `Err` never leaves `ppu` invalid.
@@ -310,7 +311,7 @@ unchanged field and also contains a loop, carry that equality inside `loop-VAR` 
   loop-i-measure = λ now. 8 - now.i;
 ```
 
-For multi-phase loops (like `Md5::update` in `crates/movie/proofs/Invariants.antt:95-105`), a
+For multi-phase loops (like `Md5::update` in `crates/hash/proofs/Invariants.antt`), a
 disjunction such as `(now.self.old.buf_len ≡ 0) ⊎ (now.pos ≡ now.len)` separates the full-block
 loop from the tail loop cleanly.
 

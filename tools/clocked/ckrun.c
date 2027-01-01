@@ -34,6 +34,10 @@ static void changed(void *user, const CkState *s, uint16_t pc, uint16_t addr, ui
 /* The offset in PRG ROM of B:AAAA. Banks have the size that the board switches; its fixed part is written as the last bank. */
 static long offset(const CkRom *r, unsigned bank, unsigned addr) {
     uint32_t size = r->mapper == 2 ? 0x4000u : 0x8000u;
+    if (r->mapper == 9) { /* clocked.h says how its banks are laid out */
+        if (addr < 0x8000u || bank > 15u || (addr >= 0xA000u && bank != 9u + (addr >> 13))) return -1;
+        return (long)(addr >= 0xC000u ? 0x40000u + (addr & 0x3FFFu) : (addr >= 0xA000u ? 0u : bank * 0x4000u) + (addr & 0x3FFFu));
+    }
     if (r->mapper == 0 || r->mapper == 3) return addr < 0x8000u ? -1 : (long)((addr - 0x8000u) % r->prg_len);
     return addr < 0x8000u || (bank + 1u) * size > r->prg_len ? -1 : (long)(bank * size + (addr & (size - 1u)));
 }
@@ -42,6 +46,16 @@ static long offset(const CkRom *r, unsigned bank, unsigned addr) {
 static int covered(const char *path) {
     FILE *f = path ? fopen(path, "w") : 0;
     if (!f) { if (path) fprintf(stderr, "cannot write %s\n", path); return !path; }
+    if (rom.mapper == 9) {
+        for (uint32_t p = 0; p < 0x20000u; p++) {
+            uint32_t b = p >> 13, low = p & 0x1FFFu, n = 0;
+            if (b < 13u) n = ran[b * 0x4000u + low];
+            else if (b > 13u) n = ran[0x40000u + (b - 14u) * 0x2000u + low];
+            else for (uint32_t k = 0; k < 16u; k++) n += ran[k * 0x4000u + 0x2000u + low];
+            if (n) fprintf(f, "%02X:%04X %u\n", b, (unsigned)((b < 13u ? 0x8000u : b * 0x2000u - 0x10000u) + low), n);
+        }
+        return !fclose(f);
+    }
     uint32_t unit = rom.mapper == 7 ? 0x8000u : 0x4000u;
     for (uint32_t p = 0; p < rom.prg_len; p++) {
         if (ran[p]) fprintf(f, "%02X:%04X %u\n", p / unit, (unsigned)((unit == 0x4000u && p + unit >= rom.prg_len ? 0xC000u : 0x8000u) + p % unit), ran[p]);

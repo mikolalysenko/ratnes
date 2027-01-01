@@ -47,9 +47,10 @@ CRATE_DEPS: dict[str, set[str]] = {
     "ppu": {"cart"},
     "apu": set(),
     "nes": {"cart", "cpu", "ppu", "apu"},
+    "hash": set(),
     "movie": set(),
-    "search": set(),
-    "exact": {"cart", "cpu", "ppu", "apu", "nes", "search"},
+    "search": {"hash"},
+    "exact": {"cart", "cpu", "ppu", "apu", "nes", "hash", "search"},
     "quick": {"cart", "cpu", "ppu", "apu", "nes"},
     "lift": {"cart", "cpu", "ppu", "apu", "nes", "movie"},
 }
@@ -60,10 +61,10 @@ TARGET_CRATES: dict[str, set[str]] = {
     "cpucheck": {"cpu"},
     "cartcheck": {"cart"},
     "ppucheck": {"cart", "ppu"},
-    "statecheck": {"cart", "cpu", "ppu", "apu", "nes", "search"},
-    "liftcheck": {"cart", "cpu", "ppu", "apu", "nes", "movie", "lift"},
-    "dev": {"cart", "cpu", "ppu", "apu", "nes", "movie", "search", "exact", "quick"},
-    "fast": {"cart", "cpu", "ppu", "apu", "nes", "movie", "search", "exact", "quick"},
+    "statecheck": {"cart", "cpu", "ppu", "apu", "nes", "hash", "search"},
+    "liftcheck": {"cart", "cpu", "ppu", "apu", "nes", "hash", "movie", "lift"},
+    "dev": {"cart", "cpu", "ppu", "apu", "nes", "hash", "movie", "search", "exact", "quick"},
+    "fast": {"cart", "cpu", "ppu", "apu", "nes", "hash", "movie", "search", "exact", "quick"},
 }
 
 TARGET_OUTPUTS: dict[str, tuple[str, str]] = {

@@ -89,6 +89,39 @@ class FaultTests(gate.ThreeBooks):
                 self.assertTrue(result.stderr.endswith(" [b1]\n"), result.stderr)
 
 
+class ManyContractsTests(Alike, gate.ThreeBooks):
+    """One file with more contracts than a thread takes at once. Each run is compared with
+    the one without the option."""
+
+    def with_faults(self, faults):
+        bonds = [self.one] * 9
+        for i, to in faults.items():
+            bonds[i] = (name(1), [0], [to])
+        self.books[1].bonds = bonds
+        return self.run_gates(self.gates, self.books)
+
+    def setUp(self):
+        super().setUp()
+        [self.one] = self.books[1].bonds
+
+    def test_accepted(self):
+        self.accepts(self.with_faults({}))
+
+    def test_one_fault(self):
+        for i in range(9):
+            with self.subTest(contract=i):
+                self.assertEqual(self.with_faults({i: name(9)}).returncode, 1)
+
+    def test_the_first_of_two_is_named(self):
+        # An exit in the wrong row, and one in a row that there is not.
+        inside, nowhere = self.with_faults({4: name(0)}).stderr, self.with_faults({4: name(9)}).stderr
+        self.assertNotEqual(inside, nowhere)
+        for i, k in ((0, 8), (1, 2), (3, 4), (6, 7)):
+            with self.subTest(contracts=(i, k)):
+                self.assertEqual(self.with_faults({i: name(0), k: name(9)}).stderr, inside)
+                self.assertEqual(self.with_faults({i: name(9), k: name(0)}).stderr, nowhere)
+
+
 class FirstLookTests(gate.ThreeBooks):
     """With `--gates-first`, what the gates ask is compared before the rows of any book are
     read. Here a book has a wrong row too, and the answer doesn't name it."""
