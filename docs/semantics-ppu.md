@@ -1140,6 +1140,26 @@ findings 3, 10, and NTSC line 241 dot 1):
    - Immediate `t -> v` outside rendering on `$2006` write 2 is left unchanged and marked
      `UNPINNED` in `crates/ppu/src/registers.rt` (hardware delay is 1–1.5 alignment-dependent dots).
 
+## The registers of a 2C07
+
+Three things that a write to `$2000` or `$2001` sets in motion go another way in the PAL PPU than in the 2C02. The
+source is the project [breaks](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md), with
+photographs of the die on which the transistors are marked. ratnes does the same for `Region::Pal`
+(`timing::late_bits`), and nothing of it for the Dendy, whose PPU nobody has photographed like that.
+
+- **Greyscale and the NMI's enable bit wait for the end of the write.** `Ppu::late_wait` counts the dots until they follow:
+  `PixelState::mask` and bit 7 of `ctrl_out`. `Moment::late` has the number, from M2's fall and `clock::LATE_WAY`.
+  `Ppu::nmi` therefore asks `ctrl_out` on PAL and `ctrl` elsewhere. Emphasis goes with greyscale, since a pixel takes both
+  from the same place. Pinned for greyscale by a console's picture (`tests/test_host.py`,
+  `test_nmi_sync_pal_finding`). For the NMI it follows from the circuit alone, and `tests/test_pal_registers.py` only holds what
+  ratnes does: the NMI still comes if `$2000` is switched off in the cycle in which the vertical blank begins.
+- **Rendering is switched by the pixel clock.** The new state is taken over at the first middle of a dot after M2's fall
+  and handed on a dot later (`registers::switch_wait`, `timing::switches_early`). **UNPINNED.**
+- **Not modelled:** a write to `$2003` is held for the pixel clock, and one more latch keeps what turns OAM off when
+  rendering ends. What a program could see of them is less than a dot.
+
+`quiet::beam_cycles` gives 0 while `late_wait` runs: the line can still move, so no block of instructions may start.
+
 ## PPUMASK delay and left-column clipping (`mask30`, issue #30 task 2)
 
 *Record of an earlier state: where it differs from [The chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks), that section holds (issue #42). The delay is no longer a constant but follows from the position of the clocks.*
@@ -1367,8 +1387,9 @@ consoles come first where there are any: with these rules ratnes passes Accuracy
 positions, prints for blargg's `dmc_dma_during_read4` in each position one of the results that its
 readmes list, and has the values that the readme of
 [NES-INC2007Alignment](https://github.com/100thCoin/NES-INC2007Alignment) gives for each. The
-netlists are not in this repository. PAL consoles and the Dendy have no published netlist, so the
-same rules there are UNPINNED.
+netlists are not in this repository. For PAL consoles and the Dendy there is no netlist that one could run, so the
+same rules there are UNPINNED. What photographs of the 2C07's die show is in
+[The registers of a 2C07](#the-registers-of-a-2c07).
 
 The four positions, by the numbers of `tests/test_clock_edges.py`. The last two columns say where in
 a dot the PPU sees M2's edges:
@@ -1467,7 +1488,7 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    ([test-roms.md](test-roms.md#two-tests-that-consoles-fail)), and ratnes gives the same result. For DMA from
    the page `$20` there is one too: number 67 of `test_ppu_read_buffer.nes` wants each byte in its own place, and
    failed on two consoles in every run. For a read right after a write no record is known (UNPINNED on
-   consoles), nor for the 2C07 and the UA6538, whose netlists nobody has published.
+   consoles), nor for the 2C07 and the UA6538, of which there is no netlist to run.
 
    Whether the *second* write of `INC $2004` stores as well is open. The pulse that ends the first
    store also clears the latch, and if it outlasts the second write, that write is lost. In the netlist

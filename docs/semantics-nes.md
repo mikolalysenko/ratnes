@@ -573,12 +573,13 @@ NES/Famicom hardware variant:
   - *What it assumes:* the sub-cycle constants in `timing_spec`
     ([`Clock.antt`](../crates/nes/specs/Clock.antt)), which count master clocks from the start of a
     CPU cycle: `flag_at` 2, `read_at` 5, `byte_at` 5, `write_at` 7, `lines_at` 7 of 12 on NTSC;
-    1, 7, 15, 15, 15 of 16 on PAL; 2, 6, 6, 8, 9 of 15 on the Dendy.
+    4, 7, 7, 10, 10 of 16 on PAL; 2, 6, 6, 8, 9 of 15 on the Dendy.
   - *Why it is not a hardware requirement:* on the 2A03
     ([`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout)), every CPU cycle is either a read
     (`R/W` high) or a write (`R/W` low), never both, so hardware defines no ordering between
     the instants of the two. What pins each NTSC instant is in [`pinning.md`](pinning.md#the-cpus-cycle-among-the-dots);
-    of PAL's only the difference `byte_at - flag_at` is pinned, and the Dendy's are all `UNPINNED`.
+    of PAL's only the time from `flag_at` to the change of greyscale (`LATE_WAY`) is pinned, and the Dendy's are all
+    `UNPINNED`.
   - *Changed 2026-12-23:* until then the theorem said `read_at < write_at < lines_at < cpu_div`,
     of `5, 7, 11, 12` on NTSC. The tests that run in all four positions of the clocks need
     `write_at` and `lines_at` to be equal, so the middle `<` became `≤`.
@@ -831,9 +832,10 @@ with `run_frame` on both acceptance and rejection.
   ~2,273 cycles Dendy).
 - **Sub-cycle instants for PAL and Dendy (`UNPINNED`, #28 undecided list):**
   [`crates/nes/src/clock.rt`](../crates/nes/src/clock.rt) assumes PAL `(cpu_div=16, ppu_div=5,
-  read_at=7, write_at=15, byte_at=15, lines_at=15, flag_at=1)` and Dendy `(cpu_div=15, ppu_div=5,
-  read_at=6, write_at=8, byte_at=6, lines_at=9, flag_at=2)`. Only PAL's `byte_at - flag_at` is
-  pinned, to 13 or 14, by `nmi_sync/demo_pal.nes` ([pinning.md](pinning.md#pal-and-the-dendy)).
+  read_at=7, write_at=10, byte_at=7, lines_at=10, flag_at=4)` and Dendy `(cpu_div=15, ppu_div=5,
+  read_at=6, write_at=8, byte_at=6, lines_at=9, flag_at=2)`. PAL's follow from NTSC's and the shape of the 2A07's clock. Only
+  the time from `flag_at` to the change of greyscale is pinned, to 15 or 16, by `nmi_sync/demo_pal.nes`
+  ([pinning.md](pinning.md#pal-and-the-dendy)).
 - **When a board takes a write (`access_at` in [`crates/nes/src/lib.rt`](../crates/nes/src/lib.rt)
   and [`CpuView.antt`](../crates/nes/specs/CpuView.antt); `UNPINNED`):** "For both reads and writes,
   data is only guaranteed or required to be valid at the falling edge of this signal"

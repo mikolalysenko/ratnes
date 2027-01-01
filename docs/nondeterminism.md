@@ -147,8 +147,8 @@ differences that ratnes currently fixes to the commonest NTSC console:
   [semantics-ppu.md](semantics-ppu.md#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks)).
   They agree with the 2A03 and 2C02 netlists run as one console with a console's delay between the chips. What
   differs is listed there under "Known differences". The delay is one number for all consoles here; whether
-  real ones differ in it is not known. The instants of PAL consoles and the Dendy are `UNPINNED` but for one
-  difference on PAL. A board takes a write later, when M2 falls (`UNPINNED`, see
+  real ones differ in it is not known. The instants of PAL consoles and the Dendy are `UNPINNED` but for the time
+  from PAL's `flag_at` to the change of greyscale ([pinning.md](pinning.md#pal-and-the-dendy)). A board takes a write later, when M2 falls (`UNPINNED`, see
   [semantics-nes.md](semantics-nes.md)).
 - `SH*` (`$93`/`$9B`/`$9C`/`$9E`/`$9F`) high-byte corruption formula (AND with `A & X & (H + 1)`).
 - `$4016`/`$4017` open-bus upper 3 bits (bits 7–5 open bus, bits 4–0 driven).
