@@ -5,9 +5,10 @@ to the end goal stated in [properties.md](properties.md#where-this-is-going-and-
 and the certificate-based reduction plan in [optimality.md](optimality.md):
 finding and proving the fastest possible completion of *Super Mario Bros.* (World, NROM, NTSC).
 
-The published interval comes from [`liftcheck bracket`](semantics-r1.md#what-the-bracket-means).
-It checks the lower certificate and replays the winning movie against
-the same image, clock and ending condition. [`R1Console`](../crates/lift/proofs/R1Console.antt)
+The lower end of the published interval comes from `liftcheck`, which checks the proof files of the
+[release](optimality.md#the-2239-frame-check). The upper end is a recorded run that `ratnes` replays. Both
+use the same image, the same clock and the same ending condition. For an older pair,
+[`liftcheck bracket`](semantics-r1.md#what-the-bracket-means) checked both ends in one go. [`R1Console`](../crates/lift/proofs/R1Console.antt)
 transfers the lower bound to the console. A strict gap between the
 two endpoints leaves optimality open.
 
@@ -57,7 +58,7 @@ Console RAM observables used by the game (verified against the 17,868-frame trac
 | `Vx(s)` | 1 signed RAM byte | Signed horizontal velocity (`vx / 16` px/frame) |
 | `Rule(s)` | 1 RAM byte | 21-frame-rule interval countdown (`20 → 0 → 20`) |
 | `Start(u)` | Either pad holds bit 3 for at least one executed cycle of the frame | `press-any:T`. With pad 2 released this equals the controller 1 split `press:T`. |
-| `Victory(s)` | End condition of [optimality.md](optimality.md) | Bowser's axe hit in World 8-4 |
+| `Victory(s)` | End condition of [optimality.md](optimality.md) | Final game mode in world 8, on any level; the axe in 8-4 is one way to it |
 
 ---
 

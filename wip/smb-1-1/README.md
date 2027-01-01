@@ -3,6 +3,10 @@
 The question: how many frames after the first Start press does *Super Mario Bros.* (World, NTSC)
 need at least until it shows its ending, whatever both players press in every CPU cycle?
 
+As the ending counts the moment when the game enters its final mode in world 8 (`$0770 = 02` together with
+`$075F = 07`), on any level. The closing text comes later. The console starts with cleared memory, has standard
+controllers and is never reset ([the exact statement](../../docs/optimality.md#the-statement)).
+
 State of 1 January 2027:
 
 - **Checked: at least 2,239 frames** ([what was checked](../../docs/optimality.md#the-2239-frame-check)).
@@ -13,7 +17,7 @@ State of 1 January 2027:
   of 1-1, in the bonus room and behind the pipe for those who take it, and again in 1-2.
 - **Fastest known finish: 3,389 frames**, [Elián’s replay](../../docs/optimality.md#the-3389-frame-replay).
   That leaves 1,150 frames between the two.
-- **Checked: no ending in the first 5,839 frames unless 1-1 was finished before**
+- **Checked: no ending before frame 5,839 unless 1-1 was finished before**
   ([what was checked](../../docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames)).
   So a shortcut out of 1-1, known or not, can't beat the fastest known finish. This was checked on a
   copy of the game in which 1-1 can't be finished; a short argument carries it over to the real game.
@@ -254,7 +258,7 @@ liftcheck smb.nes p152/p152-meta.rlft --blocks p152/p152-pages.rblk --jobs 1 \
 ```
 
 The goal in these checks is game mode 2 (`0770`) in world 8 (`075F` = 7), at any level. So the
-bound holds for every kind of finish.
+bound holds for a finish on any level, and not only for one in 8-4.
 
 ## What is in the folder
 

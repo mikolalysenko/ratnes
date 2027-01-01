@@ -16,8 +16,8 @@ The [lower bound](#the-2239-frame-check) covers every allowed input.
 That leaves **1,150 frames** between them. Finding the minimum remains open.
 
 A [second checked statement](#no-ending-before-world-1-1-is-finished-for-5839-frames) is about shortcuts
-from World 1-1. As long as the game hasn’t counted 1-1 as finished, its ending can’t come in the
-first 5,839 frames.
+from World 1-1. As long as the game hasn’t counted 1-1 as finished, its ending can’t come before
+frame 5,839.
 
 We also time finishes at the axe in 8-4 separately. The best such movie
 checked here takes 17,826 frames, counting the first Start press at frame 40
@@ -33,9 +33,9 @@ not a fact about the game.
 | Reset button | Never pressed, one power-on | Reset keeps RAM, so with it the warm-start path of the reset routine is reachable and the row above stops meaning anything. With Reset allowed the question is a different one. |
 | Controllers | Both ports, any of the 256 button combinations at any time, including Left+Right; nothing else on the ports (bits 1 to 4 of a port read are zero) | A standard pad cannot press opposite directions; the port can carry them. The game also polls the second controller. Expansion hardware that drives the other bits is outside the statement. |
 | Clock start | The first frame in which Start is held on either controller, on any CPU cycle of it, whether or not the program reads the port | Waiting at the title screen is free, so the state of the game when Start is pressed (its random numbers, its timers) is chosen by the player. Frames are the movie's own: frame 0 runs from power-on to the first vertical blank. |
-| Clock end | The first frame at whose end `$0770 == 2` and `$075F == 7`, with the whole closing text after it; both ends count (`end − start + 1`). For a finish at the axe of 8-4 also `$075C == 3` | The mode the game enters when the axe in 8-4 is touched, in the eighth world. The level test (`$075C`) tells a finish at the axe from one reached anywhere else. It also excludes a moment after 7-4 when the first two hold but no finish follows (section 2). The frame can end in the middle of an instruction; the test is on RAM as it is then. |
+| Clock end | The first frame at whose end `$0770 == 2` and `$075F == 7`; both ends count (`end − start + 1`). This is the moment when the game enters its final mode in the eighth world, and not yet the closing text. The checker looks only at these two bytes. For a recorded run we also ask for the whole closing text after it. For a finish at the axe of 8-4 also `$075C == 3` | The mode the game enters when the axe in 8-4 is touched, in the eighth world. The level test (`$075C`) tells a finish at the axe from one reached anywhere else. It also excludes a moment after 7-4 when the first two hold but no finish follows (section 2). The frame can end in the middle of an instruction; the test is on RAM as it is then. |
 | Region | NTSC | PAL and Dendy tables are mostly `UNPINNED`; Dendy's `vblank_start_line` (`291`, [#27](https://github.com/mikolalysenko/ratnes/issues/27)) is fixed in `crates/ppu/src/timing.rt:86` and pinned by `tests/test_ppu_regions.py`. |
-| Other power-on parameters | Every `Choice` and `Picture` in `R1Choices.span` | The bound must hold on every console. `R1.Picture` also spans the PPU's whole-dot lead at power-on (R264): every lead below nine dots since 2026-12-22, when the console's own lead became 6 to 8 (`clock::RELEASE_LEAD`), and 0 to 2 before. The certificates below that were accepted before this change came through executables proved against the older statement, so they speak for leads of 0 to 2 until an executable of the newer one has accepted them again. The composed `182` has been accepted again (run `51187032166`), and `184` was accepted by such an executable from the start: both hold for every lead of 0 to 8. For the controllers' shift registers at power-on, `R1Seeded.lower` (R276) extends an accepted V1 certificate to all 65,536 initial shift pairs when both of the certificate's root masks are zero. That theorem speaks of a finish at the axe; `R1Shifted.single` and `R1Shifted.lower` say it of any goal a certificate lists. The published `166` certificate has masks `00 ff 00 ff`, so it fixes both shift registers at zero, so it covers empty shift registers only; the `168` certificate below has zero root masks and covers every pair ([#33](https://github.com/mikolalysenko/ratnes/issues/33)). With no assumption about them, enumeration alone gives `168` (the composed bounds in the table below hold for every pair too, up to the newest one): the proof-checked `liftcheck` of hosted run `50776528171` (tested tree `593b71c`, landed on `main` as `a3e7451`, SHA-256 `7c565ded0d38f26e1c3204476becd142cc5e3811eb55051384937d5dae430676`) accepted a `168`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (`R314`; same goal, flags and image; `15,718,281` members, root masks zero; `17,484.2 s`, `2,869,572 KiB`; controls with a corrupted `AllStates` member and with a non-zero shift mask rejected). Before that it was `159`: the proof-checked `liftcheck` of hosted run `50772671796` (`main` commit `8b86b86`, SHA-256 `c47751a4c9c3eb55e48f2d57da269499c28b7e99af6462e456ab05a326133ce2`) accepted a `159`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (same goal, flags and image; `216,127` members, root masks zero; `52.2 s`, `681,028 KiB`; a control with one corrupted `AllStates` member and one with a nonzero shift mask were both refused; run by the R1 owner as `R292`; held privately, meta SHA-256 `4ea9e97cdabbab9a073fd1919a9ebba6c4a38e7863dba12db2457ea1a70d6673`, pages SHA-256 `91356247a5b5be5620cbd09cfda2852f1aa064c3e7a93ff8f7e9577506f0a02e`). The executable console does not yet take the dot lead as a power-on parameter ([#14](https://github.com/mikolalysenko/ratnes/issues/14)). |
+| Other power-on parameters | Every `Choice` and `Picture` in `R1Choices.span` | The bound must hold on every console. `R1.Picture` also spans the PPU's whole-dot lead at power-on (R264): every lead below nine dots since 2026-12-22, when the console's own lead became 6 to 8 (`clock::RELEASE_LEAD`), and 0 to 2 before. The certificates below that were accepted before this change came through executables proved against the older statement, so they speak for leads of 0 to 2 until an executable of the newer one has accepted them again. The composed `182` has been accepted again (run `51187032166`), and `184` was accepted by such an executable from the start: both hold for every lead of 0 to 8. For the controllers' shift registers at power-on, `R1Seeded.lower` (R276) extends an accepted V1 certificate to all 65,536 initial shift pairs when both of the certificate's root masks are zero. That theorem speaks of a finish at the axe; `R1Shifted.single` and `R1Shifted.lower` say it of any goal a certificate lists. The published `166` certificate has masks `00 ff 00 ff`, so it fixes both shift registers at zero, so it covers empty shift registers only; the `168` certificate below has zero root masks and covers every pair ([#33](https://github.com/mikolalysenko/ratnes/issues/33)). With no assumption about them, enumeration alone gives `168` (the composed bounds in the table below hold for every pair too, up to the newest one): the proof-checked `liftcheck` of hosted run `50776528171` (tested tree `593b71c`, landed on `main` as `a3e7451`, SHA-256 `7c565ded0d38f26e1c3204476becd142cc5e3811eb55051384937d5dae430676`) accepted a `168`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (`R314`; same goal, flags and image; `15,718,281` members, root masks zero; `17,484.2 s`, `2,869,572 KiB`; controls with a corrupted `AllStates` member and with a non-zero shift mask rejected). Before that it was `159`: the proof-checked `liftcheck` of hosted run `50772671796` (`main` commit `8b86b86`, SHA-256 `c47751a4c9c3eb55e48f2d57da269499c28b7e99af6462e456ab05a326133ce2`) accepted a `159`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (same goal, flags and image; `216,127` members, root masks zero; `52.2 s`, `681,028 KiB`; a control with one corrupted `AllStates` member and one with a nonzero shift mask were both refused; run by the R1 owner as `R292`; held privately, meta SHA-256 `4ea9e97cdabbab9a073fd1919a9ebba6c4a38e7863dba12db2457ea1a70d6673`, pages SHA-256 `91356247a5b5be5620cbd09cfda2852f1aa064c3e7a93ff8f7e9577506f0a02e`). The executable console takes the dot lead as `dot_offset`. |
 
 **`PowerOn` in `crates/nes/src/lib.rt` holds `ram`, `alignment`, `ane_magic`, `lxa_magic`,
 `unexpected_dmc_reload`, the GET/PUT parity `get_first` (which starts the whole APU one CPU cycle
@@ -89,6 +89,9 @@ and 26 power-on tests apply to that recording alone.
   hardware test ROMs and compared with other emulators ([docs/properties.md](properties.md),
   [docs/comparison.md](comparison.md)).
 - The Rattle compiler and proof checker.
+- The part of `liftcheck` around the proved functions: it reads the arguments and files, compares the
+  digests, calls the proved functions and prints the answer ([what it does](semantics-lift.md)). And the
+  computer that runs it.
 - The statement above.
 
 Nothing else. In particular not the program that searches, not any abstraction of the game, and
@@ -1967,8 +1970,8 @@ records the hashes, commands and results.
 On 30 December 2026 the [proof-checked `liftcheck` binary](https://github.com/mikolalysenko/ratnes/actions/runs/52809867561) accepted a second statement,
 **152 + 5,687 = 5,839 frames**. It stands beside the bound for the whole game:
 
-> From the first Start press, whatever is pressed on both controllers, the game doesn’t show its
-> ending in the first 5,839 frames unless it has counted World 1-1 as finished before.
+> From the first Start press, whatever is pressed on both controllers, the game doesn’t come to its
+> ending before frame 5,839 unless it has counted World 1-1 as finished before.
 
 This isn’t a lower bound for every finish. The fastest known one takes 3,389 frames, and it finishes
 1-1 and ends in 1-2, so the statement doesn’t speak about it. It says that a way that ends the game
@@ -1979,20 +1982,19 @@ come? It can’t be asked “before the level is finished”. So it is asked abo
 with one changed instruction**. The game counts 1-1 as finished with a single instruction, at
 `$B2FD`. In the copy the player loses a life there instead. So in the copy 1-1 can’t be finished:
 whoever gets through the castle starts again. For this copy the checker accepted that no ending
-comes in the first 5,839 frames, under the
+comes before frame 5,839, under the
 [same assumptions as the 428-frame check](#the-428-frame-check).
 
 **What that says about the real game.** This step is an argument and not part of the check:
 
-1. Only six of the books, those for the castle, run the changed instruction, in one row each. No
-   other row of the proof runs one of the three bytes or reads one from a known address. Where the
-   address of a read isn’t known, the checker takes every value as possible, so such a row is right for
-   both games.
+1. Only six of the books, those for the castle, run the changed instruction, in one row each. All
+   other rows are right for the real game too: the checker has accepted them with the untouched image as
+   well, as described below.
 2. So the whole proof except these six rows is right for the real game too, and a run of the real game
    stays inside it until it gets to that instruction.
-3. An ending before that moment is therefore ruled out for the real game in the same 5,839 frames.
+3. An ending before that moment is therefore ruled out for the real game before frame 5,839 too.
 
-The checker has accepted line 1 with the real game as well: the way to the start of 1-1, the list of
+What the checker has accepted with the real game: the way to the start of 1-1, the list of
 situations in front of the books and 54 books as parts of the
 [2,020-frame proof](#the-2020-frame-check) (13 of them with other numbers for the books that they lead
 to), six more books one by one, and in the six castle books everything except the changed instruction.
@@ -2560,7 +2562,7 @@ An independent replay requires the certificate, the matching cartridge and the c
 
 ### Checked lower-bound milestone log (`from-start` clock, packed V1)
 
-The gap column measures the distance to the 17,826-frame axe run. Subtract 14,437 from a listed gap to get the distance to [Elián’s 3,389-frame finish](#the-3389-frame-replay). Every run below was accepted by a proof-checked `liftcheck` binary from CI; each certificate is derived from the game's ROM and held privately (controls with a corrupted `AllStates` member — and non-zero shift mask where `any` is asserted — were rejected).
+The gap column measures the distance to the 17,826-frame axe run. Subtract 14,437 from a listed gap to get the distance to [Elián’s 3,389-frame finish](#the-3389-frame-replay). Every run below was accepted by a proof-checked `liftcheck` binary from CI; the proof files from 1,965 on are in the [releases](https://github.com/mikolalysenko/ratnes/releases), the older certificates are derived from the game's ROM and held privately (controls with a corrupted `AllStates` member — and non-zero shift mask where `any` is asserted — were rejected).
 
 | Bound | Shift registers | Gap to `17,826` | CI run / commit (`liftcheck` SHA-256) | Members / size | Time / peak RSS | Notes & cert hashes (meta / pages SHA-256) |
 | ---: | --- | ---: | --- | --- | --- | --- |
