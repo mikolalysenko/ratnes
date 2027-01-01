@@ -63,7 +63,7 @@ from Rattle.cart.specs.Ntbank use
     flash_clean, flash_clean_at, ntbank_cpu_write_reg, ntbank_cpu_write_vram, ntbank_is_busy, ntbank_prg_page,
     ntbank_ram_readable, ntbank_ram_writable, ntbank_reg, ntbank_rewritable, ntbank_rom_answers, ntbank_writes_flash
 from Rattle.cart.specs.Sides use
-    Like, bare, bare_through, chr_seen, flash_vram, flashing, latch_unheard, licensed, lone_sided, multi_sided,
+    Like, bare, bare_through, chr_seen, flash_vram, flashing, latch_unheard, licensed, lone_sided,
     not_gtrom, ntbank_licensed, ntbank_paged, ntbank_sided, paged_sided, paged_unheard, read_rests, rom_top, worked
 from Rattle.cart.specs.Sound use mmc5_sound_read, mmc5_sound_write
 from Rattle.cart.types use
@@ -122,7 +122,7 @@ rom_paged b = elim b [
     | Board.Irem78 _ ↦ true
     | Board.Unrom180 _ ↦ true
     | Board.Latch _ ↦ true
-    | Board.Multi u ↦ multi_sided u.kind
+    | Board.Multi _ ↦ true
     | Board.Paged u ↦ paged_whole u.kind
     | Board.Vrc24 _ ↦ true
     | Board.Fcg _ ↦ true
@@ -280,14 +280,18 @@ ntbank_place b len vram addr =
 -- Whether a multicart board maps plain program ROM at `addr` ($8000-$FFFF):
 -- - 188: $C000-$FFFF always, $8000-$BFFF when bit 4 of reg 2 is set (internal ROM).
 -- - 228: absent when chip 2 is selected (`(lines >> 11) & 3 == 2`).
+-- - 234: absent when chip 1 is selected (`reg 2 & 0x20 != 0`) and disabled or image <= 512 KiB.
 -- - 59: jumpers replace ROM when A8 (`lines & 0x100`) is set.
 -- - 227 submapper 1 / 242 / 242-two: solder pads override low address lines when A10/A8 is set.
--- Sources: https://www.nesdev.org/wiki/INES_Mapper_059, _188, _227, _228, _242.
-abbrev pub multi_rom_here : Multi → (addr : ℕ) → Bool
-multi_rom_here b addr =
+-- Sources: https://www.nesdev.org/wiki/INES_Mapper_059, _188, _227, _228, _234, _242.
+abbrev pub multi_rom_here : Multi → (len addr : ℕ) → Bool
+multi_rom_here b len addr =
     elim b.kind [
         MultiKind.M188 ↦ leb 49152 addr || not (eqb (bit_and (multi_reg b 2) 16) 0)
         | MultiKind.M228 ↦ not (eqb (bit_and (multi_lines b / 2048) 3) 2)
+        | MultiKind.M234 ↦
+            eqb (bit_and (multi_reg b 2) 32) 0
+            || (eqb (bit_and (multi_reg b 2) 16) 0 && ltb 524288 len)
         | MultiKind.M59 ↦ eqb (bit_and (multi_lines b) 256) 0
         | MultiKind.M242 ↦ eqb (bit_and (multi_lines b) 256) 0
         | MultiKind.M242Two ↦ eqb (bit_and (multi_lines b) 256) 0
@@ -297,7 +301,7 @@ multi_rom_here b addr =
 
 abbrev pub multi_place : Multi → (len addr : ℕ) → ℕ
 multi_place b len addr =
-    cond (multi_rom_here b addr)
+    cond (multi_rom_here b len addr)
         (bank_offset len 8192 (multi_page b addr) addr)
         4294967295
 
@@ -342,7 +346,7 @@ rom_here b len vram addr = elim b [
     Board.Mmc1 u ↦ mmc1_rom_settled u len
     | Board.Ntbank u ↦ ntbank_rom_here u len vram addr
     | Board.Mmc5 u ↦ not (mmc5_prg_slot_mapping u addr).0
-    | Board.Multi u ↦ multi_rom_here u addr
+    | Board.Multi u ↦ multi_rom_here u len addr
     | Board.Lone u ↦ lone_rom_here u len addr
     | _ ↦ true
 ]
@@ -553,20 +557,23 @@ mmc5_rom_reads c b a high here h0 h1 =
 
 multi_reads :
     (c : Cart) (b : Multi) (a : ℕ)
-    → multi_sided b.kind ≡ true
-    → multi_rom_here b a ≡ true
+    → multi_rom_here b (length c.rom.prg) a ≡ true
     → leb 32768 a ≡ true
     → eqb (length c.rom.prg) 0 ≡ false
     → cart_cpu_read (record c { board = Board.Multi b }) a
         ≡ get_elem? c.rom.prg (multi_place b (length c.rom.prg) a)
-multi_reads c b a s here h0 h1 =
+multi_reads c b a here h0 h1 =
     elim b.kind as (λ (k : MultiKind). let u = record b { kind = k } in
-        multi_sided k ≡ true
-        → multi_rom_here u a ≡ true
+        multi_rom_here u (length c.rom.prg) a ≡ true
         → cart_cpu_read (record c { board = Board.Multi u }) a
             ≡ get_elem? c.rom.prg (multi_place u (length c.rom.prg) a)) [
-        MultiKind.M234 ↦ λ bad _. absurd (cc only (bad))
-        | MultiKind.M188 ↦ λ _ ans.
+        MultiKind.M234 ↦ λ ans.
+            let absent :
+                (not (eqb (bit_and (multi_reg b 2) 32) 0)
+                    && (not (eqb (bit_and (multi_reg b 2) 16) 0) || leb (length c.rom.prg) 524288)) ≡ false =
+                grind (ans) in
+            rw (h0, h1, absent, ans) refl
+        | MultiKind.M188 ↦ λ ans.
             let absent :
                 (ltb a 49152 && eqb (bit_and (multi_reg b 2) 16) 0 && leb (length c.rom.prg) 131072) ≡ false =
                 elim (either (leb 49152 a)) [
@@ -580,16 +587,16 @@ multi_reads c b a s here h0 h1 =
                         rw (is_low, bit4) refl
                 ] in
             rw (h0, h1, absent, ans) refl
-        | MultiKind.M228 ↦ λ _ ans.
+        | MultiKind.M228 ↦ λ ans.
             let present : eqb (bit_and (multi_lines b / 2048) 3) 2 ≡ false =
                 unflipped (eqb (bit_and (multi_lines b / 2048) 3) 2) ans in
             rw (h0, h1, present) refl
-        | MultiKind.M59 ↦ λ _ ans. rw (h0, h1, ans) refl
-        | MultiKind.M242 ↦ λ _ ans. rw (h0, h1, ans) refl
-        | MultiKind.M242Two ↦ λ _ ans. rw (h0, h1, ans) refl
-        | MultiKind.M227Pads ↦ λ _ ans. rw (h0, h1, ans) refl
-        | _ ↦ λ _ _. rw (h0, h1) refl
-    ] s here
+        | MultiKind.M59 ↦ λ ans. rw (h0, h1, ans) refl
+        | MultiKind.M242 ↦ λ ans. rw (h0, h1, ans) refl
+        | MultiKind.M242Two ↦ λ ans. rw (h0, h1, ans) refl
+        | MultiKind.M227Pads ↦ λ ans. rw (h0, h1, ans) refl
+        | _ ↦ λ _. rw (h0, h1) refl
+    ] here
 
 lone_reads :
     (c : Cart) (b : Lone) (a : ℕ)
@@ -656,7 +663,7 @@ rom_read c a hb here ha under hl =
         | Board.Irem78 _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Unrom180 _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Latch _ ↦ λ _ _ _. rw (h0, h1) refl
-        | Board.Multi b ↦ λ s ans _. multi_reads c b a s ans h0 h1
+        | Board.Multi b ↦ λ _ ans _. multi_reads c b a ans h0 h1
         | Board.Paged b ↦ λ w _ lt. paged_reads c b a w lt h0 h1
         | Board.Vrc24 _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Fcg _ ↦ λ _ _ _. rw (h0, h1) refl
@@ -744,7 +751,13 @@ pub hollow_stays : (c : Cart) (a : ℕ) → hollow c.board ≡ true → a < 2457
 hollow_stays c a h low =
     let under : leb 32768 a ≡ false = grind (low) in
     elim c.board as (λ (k : Board). hollow k ≡ true → read_rests (record c { board = k }) a ≡ true) [
-        Board.Ntbank u ↦ λ m. elim u.kind as (λ (k : NtbankKind). ntbank_mute k ≡ true
+        Board.Multi u ↦ λ _.
+            elim u.kind as (λ (k : MultiKind).
+                elim k [ MultiKind.M234 ↦ ltb a 65408 | _ ↦ true ] ≡ true) [
+                MultiKind.M234 ↦ grind (low)
+                | _ ↦ refl
+            ]
+        | Board.Ntbank u ↦ λ m. elim u.kind as (λ (k : NtbankKind). ntbank_mute k ≡ true
             → read_rests (record c { board = Board.Ntbank (record u { kind = k }) }) a ≡ true) [
             NtbankKind.N163 ↦ λ bad. absurd (cc only (bad))
             | NtbankKind.Gtrom ↦ λ bad. absurd (cc only (bad))
@@ -2091,10 +2104,10 @@ latch_page b len a hl hlen =
     place_16k len (latch_prg_bank b len a) a hl hlen
     ∙ ap (λ (n : ℕ). bank_offset len 16384 n (page_of a) + a % 4096) bank
 
-multi_here_same : (b : Multi) (a : ℕ) → multi_rom_here b a ≡ multi_rom_here b (page_of a)
-multi_here_same b a =
+multi_here_same : (b : Multi) (len a : ℕ) → multi_rom_here b len a ≡ multi_rom_here b len (page_of a)
+multi_here_same b len a =
     elim b.kind as (λ (k : MultiKind).
-        multi_rom_here (record b { kind = k }) a ≡ multi_rom_here (record b { kind = k }) (page_of a)) [
+        multi_rom_here (record b { kind = k }) len a ≡ multi_rom_here (record b { kind = k }) len (page_of a)) [
         MultiKind.M188 ↦
             ap (λ (t : Bool). t || not (eqb (bit_and (multi_reg b 2) 16) 0)) (above 49152 a refl)
         | _ ↦ refl
@@ -2122,10 +2135,10 @@ multi_page_same b a =
     λ i. at (upper i) (slot i)
 
 multi_place_page :
-    (b : Multi) (len a : ℕ) → multi_rom_here b a ≡ true → 0 < len → len % 4096 ≡ 0
+    (b : Multi) (len a : ℕ) → multi_rom_here b len a ≡ true → 0 < len → len % 4096 ≡ 0
     → multi_place b len a ≡ multi_place b len (page_of a) + a % 4096
 multi_place_page b len a here hl hlen =
-    let here1 : multi_rom_here b (page_of a) ≡ true = sym (multi_here_same b a) ∙ here in
+    let here1 : multi_rom_here b len (page_of a) ≡ true = sym (multi_here_same b len a) ∙ here in
     if_true (bank_offset len 8192 (multi_page b a) a) 4294967295 here
     ∙ place_8k len (multi_page b a) a hl hlen
     ∙ ap (λ (p : ℕ). bank_offset len 8192 p (page_of a) + a % 4096) (multi_page_same b a)
@@ -2361,7 +2374,7 @@ no_rom_page mmc1a b len vram a other ha =
             if_true 4294967295
                 (bank_offset len 8192 (mmc5_prg_slot_mapping u (page_of a)).1 (page_of a)) there
         | Board.Multi u ↦ λ silent.
-            let off : multi_rom_here u (page_of a) ≡ false = sym (multi_here_same u a) ∙ silent in
+            let off : multi_rom_here u len (page_of a) ≡ false = sym (multi_here_same u len a) ∙ silent in
             if_false (bank_offset len 8192 (multi_page u (page_of a)) (page_of a)) 4294967295 off
         | Board.Lone u ↦ λ silent.
             let slot : a / 8192 ≡ page_of a / 8192 = omega in
@@ -2540,10 +2553,11 @@ mmc5_mapped_half b a ha h8 =
     let slot : (a + 4096 - 32768) / 8192 ≡ (a - 32768) / 8192 = omega (ha, h8) in
     ap (mmc5_window b) slot
 
-multi_here_half : (b : Multi) (a : ℕ) → a % 8192 ≡ 0 → multi_rom_here b (a + 4096) ≡ multi_rom_here b a
-multi_here_half b a h8 =
+multi_here_half : (b : Multi) (len a : ℕ) → a % 8192 ≡ 0
+    → multi_rom_here b len (a + 4096) ≡ multi_rom_here b len a
+multi_here_half b len a h8 =
     elim b.kind as (λ (k : MultiKind).
-        multi_rom_here (record b { kind = k }) (a + 4096) ≡ multi_rom_here (record b { kind = k }) a) [
+        multi_rom_here (record b { kind = k }) len (a + 4096) ≡ multi_rom_here (record b { kind = k }) len a) [
         MultiKind.M188 ↦
             ap (λ (t : Bool). t || not (eqb (bit_and (multi_reg b 2) 16) 0)) (above_half 49152 a refl h8)
         | _ ↦ refl
@@ -2590,7 +2604,7 @@ rom_here_half b len vram a ha h8 =
     elim b as (λ k. rom_here k len vram (a + 4096) ≡ rom_here k len vram a) [
         Board.Ntbank u ↦ ntbank_here_half u len vram a h8
         | Board.Mmc5 u ↦ ap (λ (w : Bool × ℕ). not w.0) (mmc5_mapped_half u a ha h8)
-        | Board.Multi u ↦ multi_here_half u a h8
+        | Board.Multi u ↦ multi_here_half u len a h8
         | Board.Lone u ↦
             let slot : (a + 4096) / 8192 ≡ a / 8192 = omega (h8) in
             ap (λ (x : ℕ). elim (lone_rom_page u len (bit_and x 3)) [ Some _ ↦ true | None ↦ false ]) slot
@@ -2822,7 +2836,7 @@ rom_place_half mmc1a b len vram a here ha h8 hl hlen =
         | Board.Unrom180 u ↦ λ _. place_first_half len u.prg_bank a h8 hl hlen
         | Board.Latch u ↦ λ _. latch_half u len a h8 hl hlen
         | Board.Multi u ↦ λ ans.
-            let ans1 : multi_rom_here u (a + 4096) ≡ true = multi_here_half u a h8 ∙ ans in
+            let ans1 : multi_rom_here u len (a + 4096) ≡ true = multi_here_half u len a h8 ∙ ans in
             if_true (bank_offset len 8192 (multi_page u (a + 4096)) (a + 4096)) 4294967295 ans1
             ∙ place_8k_half len (multi_page u (a + 4096)) a h8 hl hlen
             ∙ ap (λ (p : ℕ). bank_offset len 8192 p a + 4096) (multi_page_half u a h8)
@@ -3083,7 +3097,7 @@ rom_here_by b lic len fv addr = elim b [
     Board.Mmc1 u ↦ mmc1_rom_settled u len
     | Board.Ntbank u ↦ ntbank_here_by u lic len fv addr
     | Board.Mmc5 u ↦ not (mmc5_prg_slot_mapping u addr).0
-    | Board.Multi u ↦ multi_rom_here u addr
+    | Board.Multi u ↦ multi_rom_here u len addr
     | Board.Lone u ↦ lone_rom_here u len addr
     | _ ↦ true
 ]

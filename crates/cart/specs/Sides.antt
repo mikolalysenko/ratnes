@@ -80,7 +80,7 @@ from Rattle.cart.types use
     board-paged-Paged as Paged, board-paged-PagedKind as PagedKind, board-txsrom-Txsrom as Txsrom
 from RattleGenerated.Prelude use
     Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌||◌
-from native.Bits use bit_and-div-two-pow
+from native.Bits use bit_and-div-two-pow, bit_and-le_left
 from native.List use length-set, set
 from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
@@ -186,7 +186,7 @@ two_sided board =
         | Board.Menu _ ↦ true
         | Board.Outer _ ↦ true
         | Board.Latch _ ↦ true
-        | Board.Multi b ↦ multi_sided b.kind
+        | Board.Multi _ ↦ true
         | Board.Paged b ↦ paged_sided b.kind
         | Board.Vrc24 _ ↦ true
         | Board.Fcg _ ↦ true
@@ -273,11 +273,19 @@ paged_unmoved b a s =
         | _ ↦ λ _. refl
     ] s
 
-multi_unmoved : (b : Multi) (a v : ℕ) → multi_sided b.kind ≡ true → multi_cpu_read_ack b a v ≡ b
+multi_unmoved : (b : Multi) (a v : ℕ)
+    → elim b.kind [ MultiKind.M234 ↦ ltb a 65408 | _ ↦ true ] ≡ true
+    → multi_cpu_read_ack b a v ≡ b
 multi_unmoved b a v s =
-    elim b.kind as (λ (k : MultiKind). multi_sided k ≡ true
+    elim b.kind as (λ (k : MultiKind).
+        elim k [ MultiKind.M234 ↦ ltb a 65408 | _ ↦ true ] ≡ true
         → multi_cpu_read_ack (record b { kind = k }) a v ≡ record b { kind = k }) [
-        MultiKind.M234 ↦ λ bad. absurd (cc only (bad))
+        MultiKind.M234 ↦ λ lt.
+            let lt1 : a < 65408 = grind (lt) in
+            let below : bit_and a 65504 < 65408 = omega (bit_and-le_left a 65504, lt1) in
+            let not_first : eqb (bit_and a 65504) 65408 ≡ false = grind (below) in
+            let not_second : leb 65512 a ≡ false = grind (lt1) in
+            rw (not_first, not_second) refl
         | _ ↦ λ _. refl
     ] s
 
@@ -330,20 +338,24 @@ flash_vram c = elim c.board [ Board.Ntbank b ↦ cond (ntbank_rewritable b) c.vr
 abbrev pub read_rests : Cart → ℕ → Bool
 read_rests c a =
     elim c.board [
-        Board.Ntbank b ↦ ntbank_stays b a
+        Board.Multi b ↦ elim b.kind [ MultiKind.M234 ↦ ltb a 65408 | _ ↦ true ]
+        | Board.Ntbank b ↦ ntbank_stays b a
         | Board.Mmc5 _ ↦ mmc5_rests (bit_and (mmc5_vram_byte c.vram 1050) 1) a
         | _ ↦ true
     ]
 
 -- Past the last address at which a board doesn't take note of a read or override its page.
 -- An MMC5 leaves the frame when the processor takes the address of the NMI's program; G0151-1 (246)
--- forces PRG A17 high on `$FFE4-$FFFF` so the vectors sit in a fixed bank.
+-- forces PRG A17 high on `$FFE4-$FFFF` so the vectors sit in a fixed bank; mapper 234 latches
+-- registers on reads of `$FF80-$FF9F` and `$FFE8-$FFF7`.
 -- https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
 -- https://www.nesdev.org/wiki/INES_Mapper_246
+-- https://www.nesdev.org/wiki/INES_Mapper_234
 abbrev pub rom_top : Board → ℕ
 rom_top b = elim b [
     Board.Mmc5 _ ↦ 65530
     | Board.Paged u ↦ elim u.kind [ PagedKind.M246 ↦ 65508 | _ ↦ 65536 ]
+    | Board.Multi u ↦ elim u.kind [ MultiKind.M234 ↦ 65408 | _ ↦ 65536 ]
     | _ ↦ 65536
 ]
 
@@ -352,7 +364,14 @@ pub rom_stays : (c : Cart) (a : ℕ) → converting c ≡ 0 → flashing c.board
 rom_stays c a deaf idle low high =
     elim c.board as (λ (k : Board). converting (record c { board = k }) ≡ 0 → flashing k ≡ false
         → a < rom_top k → read_rests (record c { board = k }) a ≡ true) [
-        Board.Ntbank u ↦ λ _ quiet under.
+        Board.Multi u ↦ λ _ _ under.
+            elim u.kind as (λ (k : MultiKind).
+                a < elim k [ MultiKind.M234 ↦ 65408 | _ ↦ 65536 ]
+                → elim k [ MultiKind.M234 ↦ ltb a 65408 | _ ↦ true ] ≡ true) [
+                MultiKind.M234 ↦ λ lt. grind (lt)
+                | _ ↦ λ _. refl
+            ] under
+        | Board.Ntbank u ↦ λ _ quiet under.
             let both : (leb 24576 a && ltb a 65536) ≡ true = grind (low, under) in
             let hi : (leb 32768 a && ltb a 65536) ≡ true = grind (low, under) in
             elim u.kind as (λ (k : NtbankKind). let v = record u { kind = k } in
@@ -373,7 +392,13 @@ pub work_stays : (c : Cart) (a : ℕ) → converting c ≡ 0 → not_gtrom c.boa
 work_stays c a deaf ok low high =
     elim c.board as (λ (k : Board). converting (record c { board = k }) ≡ 0 → not_gtrom k ≡ true
         → read_rests (record c { board = k }) a ≡ true) [
-        Board.Ntbank u ↦ λ _ ng.
+        Board.Multi u ↦ λ _ _.
+            elim u.kind as (λ (k : MultiKind).
+                elim k [ MultiKind.M234 ↦ ltb a 65408 | _ ↦ true ] ≡ true) [
+                MultiKind.M234 ↦ grind (high)
+                | _ ↦ refl
+            ]
+        | Board.Ntbank u ↦ λ _ ng.
             let both : (leb 24576 a && ltb a 65536) ≡ true = grind (low, high) in
             let under : leb 32768 a ≡ false = grind (high) in
             elim u.kind as (λ (k : NtbankKind). let v = record u { kind = k } in
@@ -648,7 +673,7 @@ pub read_leaves : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → read
 read_leaves c a v t stays =
     elim c.board as (λ (k : Board). two_sided k ≡ true → read_rests (record c { board = k }) a ≡ true
         → cart_cpu_read_ack (record c { board = k }) a v ≡ record c { board = k }) [
-        Board.Multi b ↦ λ s _. ap (λ (x : Multi). record c { board = Board.Multi x }) (multi_unmoved b a v s)
+        Board.Multi b ↦ λ _ h. ap (λ (x : Multi). record c { board = Board.Multi x }) (multi_unmoved b a v h)
         | Board.Paged b ↦ λ s _. ap (λ (x : Paged). record c { board = Board.Paged x }) (paged_unmoved b a s)
         | Board.Lone b ↦ λ s _. ap (λ (x : Lone). record c { board = Board.Lone x }) (lone_unmoved b a s)
         | Board.Event _ ↦ λ _ _. refl
