@@ -1,0 +1,947 @@
+-- Partial clear and sprite evaluation across pairs of an odd and an even dot (`line::pass_over`).
+-- Each pair advances `judge_dots` by two dots without a sprite copy or a ninth-sprite search:
+--   1. `cleared_some`: dots 1..=64, filling a slice of secondary OAM with `$FF`.
+--   2. `skipped_some`: dots 67..=254, passing over sprites that are not on the line (`NoneOn`).
+--   3. `idled_some`: dots 67..=254, after all 64 sprites have been seen (`eval_end || spr_ends_eval`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.ppu.specs.Choice use
+    and_false, and_true, cond_holds, cond_off, cond_on, cond_out, cond_same, elim_bool, eqb_no,
+    eqb_yes, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Evaluation use
+    eval_hit, eval_reads, eval_writes, goes_on, on_line, pair_of, plain_byte, sprite_part
+from Rattle.ppu.specs.Lines use sprite_dots_add
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.Search use NoneOn
+from Rattle.ppu.specs.Sprites use
+    spr_clear_body, spr_clear_step, spr_close_eval, spr_copy_step, spr_ctrl_ahead, spr_ends_eval,
+    spr_eval_body, spr_eval_last, spr_eval_step, spr_in_range, spr_inc_oam2_addr, spr_latch_row,
+    spr_only, spr_primary_byte, spr_restart_secondary, spr_row_of, spr_step_addr, spr_visible_step
+from Rattle.ppu.specs.Units use judge_dot, judge_dots, raise, sprite_dot, sprite_dots, take_row
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one, bit_or-zero
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, set, set-set
+from std.Bool use true≢false
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Small boolean and settled helpers ----
+
+or-true : (b : Bool) → (b || true) ≡ true
+or-true true = refl
+or-true false = refl
+
+end-from-or : (a b : Bool) → (a || b) ≡ true → cond b true a ≡ true
+end-from-or true _ _ = cond_same _ true
+end-from-or false b h = cond_on b true false h
+
+-- What `settled` guarantees about the three delay fields read by `judge_dot`.
+pub settled_fields :
+  (p : Ppu) → settled p ≡ true →
+  (p.mask_delay ≡ 0) × (p.out_wait ≡ 0) × (p.spr.addr_held ≡ 0)
+settled_fields p h = (grind only (h), grind only (h), grind only (h))
+
+-- `judge_dot` leaves `settled` and `scanline` untouched.
+clear-keeps-held : (x : Ppu) (d : ℕ) → (spr_clear_step x d).spr.addr_held ≡ x.spr.addr_held
+unfolding spr_clear_body
+clear-keeps-held x d =
+  let odd = eqb (bit_and d 1) 1 in
+  let p1 = cond odd
+    (record x { spr = record x.spr { oam_read_latch = 255 } })
+    (spr_inc_oam2_addr (record x { spr = record x.spr {
+       secondary_oam = set x.spr.secondary_oam (bit_and x.spr.oam2_addr 31) 255;
+       oam_read_latch = 255;
+     } })) in
+  let h1 : p1.spr.addr_held ≡ x.spr.addr_held =
+    cond_holds (λ (q : Ppu). q.spr.addr_held ≡ x.spr.addr_held) odd _ _ refl refl in
+  let p2 = record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } } in
+  cond_holds (λ (q : Ppu). q.spr.addr_held ≡ x.spr.addr_held) (eqb d 64)
+    (spr_restart_secondary p2) p2 h1 h1
+
+eval-keeps-held : (x : Ppu) (d : ℕ) → (spr_eval_step x d).spr.addr_held ≡ x.spr.addr_held
+unfolding spr_eval_body
+eval-keeps-held x d =
+  let judged = x.spr.oam_read_latch in
+  let at = bit_and x.spr.oam2_addr 31 in
+  let shows = x.spr.oam2_overflow || x.spr.eval_end in
+  let hit = eqb x.spr.eval_copy_step 0 && not x.spr.eval_end
+    && spr_in_range x.scanline judged (spr_ctrl_ahead x) in
+  let copies = hit || not (eqb x.spr.eval_copy_step 0) in
+  let p1 = record x { spr = record x.spr {
+    oam_read_latch = cond shows (get_or x.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows x.spr.secondary_oam (set x.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb d 66) hit x.spr.sprite0_in_next;
+  } } in
+  let p2 = cond copies (spr_copy_step p1) p1 in
+  let h2 : p2.spr.addr_held ≡ x.spr.addr_held =
+    cond_holds (λ (q : Ppu). q.spr.addr_held ≡ x.spr.addr_held) copies (spr_copy_step p1) p1 refl refl in
+  let p3 = spr_step_addr (record p2 { spr = record p2.spr { eval_copies = copies } }) copies in
+  let h3 : p3.spr.addr_held ≡ x.spr.addr_held = h2 in
+  let h4 : (cond (eqb d 256) (spr_restart_secondary (spr_close_eval p3 true)) p3).spr.addr_held
+      ≡ x.spr.addr_held =
+    cond_holds (λ (q : Ppu). q.spr.addr_held ≡ x.spr.addr_held) (eqb d 256)
+      (spr_restart_secondary (spr_close_eval p3 true)) p3 h3 h3 in
+  cond_holds (λ (q : Ppu). q.spr.addr_held ≡ x.spr.addr_held) (eqb (bit_and d 1) 1) _ _ refl h4
+
+eval-last-keeps-held : (x : Ppu) (d : ℕ) (early : Bool) → (spr_eval_last x d early).spr.addr_held ≡ x.spr.addr_held
+eval-last-keeps-held x d _ =
+  let p1 = spr_eval_step x d in
+  let h1 : p1.spr.addr_held ≡ x.spr.addr_held = eval-keeps-held x d in
+  cond_holds (λ (q : Ppu). q.spr.addr_held ≡ x.spr.addr_held) (eqb (bit_and d 1) 0)
+    (spr_close_eval p1 true) p1 h1 h1
+
+pub judge_dot_keeps :
+  (p : Ppu) (d : ℕ) → (settled (judge_dot p d) ≡ settled p) × ((judge_dot p d).scanline ≡ p.scanline)
+judge_dot_keeps p d =
+  let x = raise p in
+  let q = spr_visible_step x d in
+  let hheld : q.spr.addr_held ≡ p.spr.addr_held =
+    cond_holds (λ (y : Ppu). y.spr.addr_held ≡ p.spr.addr_held) (leb d 64)
+      (spr_clear_step x d)
+      (cond (eqb x.mask_delay 1 && not x.mask_next_active) (spr_eval_last x d x.bg.early) (spr_eval_step x d))
+      (clear-keeps-held x d)
+      (cond_holds (λ (y : Ppu). y.spr.addr_held ≡ p.spr.addr_held) (eqb x.mask_delay 1 && not x.mask_next_active)
+        (spr_eval_last x d x.bg.early) (spr_eval_step x d)
+        (eval-last-keeps-held x d x.bg.early) (eval-keeps-held x d)) in
+  let hset : settled q ≡ settled p =
+    ap (λ (a : ℕ). settled (record p { spr = record p.spr { addr_held = a } })) hheld in
+  cond_holds (λ (y : Ppu). (settled y ≡ settled p) × (y.scanline ≡ p.scanline))
+    (eqb (bit_and d 7) 2)
+    (spr_latch_row q p.spr.oam_read_latch (not (eqb p.spr.eval_copy_step 0))) q
+    (hset, refl) (hset, refl)
+
+pub judge_dots_keeps :
+  (n d : ℕ) (p : Ppu) → (settled (judge_dots n d p) ≡ settled p) × ((judge_dots n d p).scanline ≡ p.scanline)
+unfolding sprite_dots
+judge_dots_keeps zero _ _ = (refl, refl)
+judge_dots_keeps (suc n) d p =
+  let one = judge_dot_keeps p d in
+  let rest = judge_dots_keeps n (d + 1) (judge_dot p d) in
+  (rest.0 ∙ one.0, rest.1 ∙ one.1)
+
+-- ---- `last_row` and `row_over` ----
+
+-- Of `k` pairs of dots from odd dot `dot` on, the index of the last pair ending in a dot `8m + 2`;
+-- `k` if none does.
+abbrev pub last_row_idx : ℕ → ℕ → ℕ
+last_row_idx dot k =
+  let back = (dot + 2 * k - 3) % 8 / 2 in
+  cond (ltb back k) (k - 1 - back) k
+
+-- `(fetch_row, fetch_tile)` after `k` pairs from odd dot `dot`, where pair `j` would latch `f j`.
+abbrev pub row_over : ℕ → ℕ → (ℕ → ℕ × ℕ) → (ℕ × ℕ) → (ℕ × ℕ)
+row_over dot k f old =
+  let j = last_row_idx dot k in
+  cond (ltb j k) (f j) old
+
+-- Adding one pair at the end updates `row_over` by testing whether its even dot is `2 mod 8`.
+pub row_over_step :
+  (dot k : ℕ) (f : ℕ → ℕ × ℕ) (old : ℕ × ℕ) →
+  1 ≤ dot → dot % 2 ≡ 1 →
+  cond (eqb (bit_and (dot + 2 * k + 1) 7) 2) (f k) (row_over dot k f old)
+    ≡ row_over dot (suc k) f old
+row_over_step dot k f old hdot hodd =
+  let e = dot + 2 * k + 1 in
+  let mod8 : bit_and e 7 ≡ e % 8 = bit_and-two-pow-sub-one 3 e in
+  let takes = eqb (bit_and e 7) 2 in
+  let back = (dot + 2 * suc k - 3) % 8 / 2 in
+  elim_bool takes
+    (λ ht.
+      let e2 : e % 8 ≡ 2 = sym mod8 ∙ (eqb-eq-true_iff (bit_and e 7) 2).0 ht in
+      let b0 : back ≡ 0 = omega (e2, hdot) in
+      let j_eq : last_row_idx dot (suc k) ≡ k =
+        (λ i. cond (ltb (b0 i) (suc k)) (suc k - 1 - b0 i) (suc k))
+        ∙ cond_on (ltb 0 (suc k)) (suc k - 1 - 0) (suc k) (ltb_yes 0 (suc k) omega)
+        ∙ omega in
+      let j_lt : ltb (last_row_idx dot (suc k)) (suc k) ≡ true =
+        ap (λ x. ltb x (suc k)) j_eq ∙ ltb_yes k (suc k) omega in
+      cond_on takes (f k) (row_over dot k f old) ht
+      ∙ ap f (sym j_eq)
+      ∙ sym (cond_on (ltb (last_row_idx dot (suc k)) (suc k)) (f (last_row_idx dot (suc k))) old j_lt))
+    (λ hf.
+      let ne2 : e % 8 ≢ 2 = λ eq. (eqb-eq-false_iff (bit_and e 7) 2).0 hf (mod8 ∙ eq) in
+      let b_pos : 1 ≤ back = omega (ne2, hdot, hodd) in
+      cond_off takes (f k) (row_over dot k f old) hf
+      ∙ step-off k b_pos)
+  where
+    step-off : (m : ℕ) → 1 ≤ (dot + 2 * suc m - 3) % 8 / 2 →
+      row_over dot m f old ≡ row_over dot (suc m) f old
+    step-off zero bp =
+      let lt0 : ltb (last_row_idx dot 0) 0 ≡ false = ltb_no (last_row_idx dot 0) 0 omega in
+      let no1 : ltb ((dot + 2 * 1 - 3) % 8 / 2) 1 ≡ false = ltb_no ((dot + 2 * 1 - 3) % 8 / 2) 1 bp in
+      let j1 : last_row_idx dot 1 ≡ 1 = cond_off _ _ 1 no1 in
+      let lt1 : ltb (last_row_idx dot 1) 1 ≡ false = ap (λ x. ltb x 1) j1 in
+      cond_off (ltb (last_row_idx dot 0) 0) (f (last_row_idx dot 0)) old lt0
+      ∙ sym (cond_off (ltb (last_row_idx dot 1) 1) (f (last_row_idx dot 1)) old lt1)
+    step-off (suc m) bp =
+      let b_old = (dot + 2 * suc m - 3) % 8 / 2 in
+      let b_new = (dot + 2 * suc (suc m) - 3) % 8 / 2 in
+      let b_rel : b_new ≡ b_old + 1 = omega (bp, hdot, hodd) in
+      elim_bool (ltb b_old (suc m))
+        (λ hlt.
+          let lo : b_old < suc m = (ltb-eq-true_iff b_old (suc m)).0 hlt in
+          let lo_new : ltb b_new (suc (suc m)) ≡ true = ltb_yes b_new (suc (suc m)) (omega (lo, b_rel)) in
+          let j_old = suc m - 1 - b_old in
+          let e_old : last_row_idx dot (suc m) ≡ j_old = cond_on (ltb b_old (suc m)) j_old (suc m) hlt in
+          let e_new : last_row_idx dot (suc (suc m)) ≡ j_old =
+            cond_on (ltb b_new (suc (suc m))) (suc (suc m) - 1 - b_new) (suc (suc m)) lo_new ∙ omega (b_rel) in
+          let lt_o : ltb (last_row_idx dot (suc m)) (suc m) ≡ true =
+            ap (λ x. ltb x (suc m)) e_old ∙ ltb_yes j_old (suc m) omega in
+          let lt_n : ltb (last_row_idx dot (suc (suc m))) (suc (suc m)) ≡ true =
+            ap (λ x. ltb x (suc (suc m))) e_new ∙ ltb_yes j_old (suc (suc m)) omega in
+          cond_on _ (f (last_row_idx dot (suc m))) old lt_o
+          ∙ ap f (e_old ∙ sym e_new)
+          ∙ sym (cond_on _ (f (last_row_idx dot (suc (suc m)))) old lt_n))
+        (λ hge.
+          let hi : suc m ≤ b_old = (ltb-eq-false_iff b_old (suc m)).0 hge in
+          let hi_new : ltb b_new (suc (suc m)) ≡ false = ltb_no b_new (suc (suc m)) (omega (hi, b_rel)) in
+          let e_old : last_row_idx dot (suc m) ≡ suc m = cond_off (ltb b_old (suc m)) _ (suc m) hge in
+          let e_new : last_row_idx dot (suc (suc m)) ≡ suc (suc m) =
+            cond_off (ltb b_new (suc (suc m))) _ (suc (suc m)) hi_new in
+          let lt_o : ltb (last_row_idx dot (suc m)) (suc m) ≡ false =
+            ap (λ x. ltb x (suc m)) e_old ∙ ltb_no (suc m) (suc m) omega in
+          let lt_n : ltb (last_row_idx dot (suc (suc m))) (suc (suc m)) ≡ false =
+            ap (λ x. ltb x (suc (suc m))) e_new ∙ ltb_no (suc (suc m)) (suc (suc m)) omega in
+          cond_off _ (f (last_row_idx dot (suc m))) old lt_o
+          ∙ sym (cond_off _ (f (last_row_idx dot (suc (suc m)))) old lt_n))
+
+-- Single-pair special case of `row_over_step`.
+pub row_over_one :
+  (dot : ℕ) (f : ℕ → ℕ × ℕ) (old : ℕ × ℕ) →
+  1 ≤ dot → dot % 2 ≡ 1 →
+  cond (eqb (bit_and (dot + 1) 7) 2) (f 0) old ≡ row_over dot 1 f old
+row_over_one dot f old h1 hodd =
+  let d_add : dot + 1 ≡ dot + 2 * 0 + 1 = omega in
+  let r0 : old ≡ row_over dot 0 f old =
+    sym (cond_off (ltb (last_row_idx dot 0) 0) (f (last_row_idx dot 0)) old (ltb_no (last_row_idx dot 0) 0 omega)) in
+  (λ i. cond (eqb (bit_and (d_add i) 7) 2) (f 0) (r0 i)) ∙ row_over_step dot 0 f old h1 hodd
+
+-- `take_row` when `out_wait == 0` and `eval_copy_step == 0`.
+take-row-plain :
+  (x1 q : Ppu) (d : ℕ) →
+  q.out_wait ≡ 0 → x1.spr.eval_copy_step ≡ 0 →
+  let takes = eqb (bit_and d 7) 2 in
+  let r : ℕ × ℕ = cond takes (spr_row_of q.scanline x1.spr.oam_read_latch q.ctrl_out false, q.spr.oam_read_latch)
+            (q.spr.fetch_row, q.spr.fetch_tile) in
+  take_row x1 q d ≡ record q { spr = record q.spr { fetch_row = r.0; fetch_tile = r.1 } }
+take-row-plain x1 q d ho hc =
+  let takes = eqb (bit_and d 7) 2 in
+  let ctrl : spr_ctrl_ahead q ≡ q.ctrl_out = λ i. cond (eqb (ho i) 1) q.ctrl q.ctrl_out in
+  let ncopy : not (eqb x1.spr.eval_copy_step 0) ≡ false = λ i. not (eqb (hc i) 0) in
+  let pair : ℕ × ℕ = (spr_row_of q.scanline x1.spr.oam_read_latch q.ctrl_out false, q.spr.oam_read_latch) in
+  let old : ℕ × ℕ = (q.spr.fetch_row, q.spr.fetch_tile) in
+  let put : (ℕ × ℕ) → Ppu = λ r. record q { spr = record q.spr { fetch_row = r.0; fetch_tile = r.1 } } in
+  cond_out takes pair old put (spr_latch_row q x1.spr.oam_read_latch (not (eqb x1.spr.eval_copy_step 0))) q
+    (λ i. record q { spr = record q.spr {
+      fetch_row = spr_row_of q.scanline x1.spr.oam_read_latch (ctrl i) (ncopy i);
+      fetch_tile = q.spr.oam_read_latch;
+    } })
+    refl
+
+-- ---- 1. Partial clear (`clear_some`) ----
+
+-- `l` with indices `from .. from + k` set to `$FF`.
+unfoldable pub cleared_range : ℕ → ℕ → List ℕ → List ℕ
+cleared_range _ zero l = l
+cleared_range from (suc k) l = set (cleared_range from k l) (from + k) 255
+
+pub cleared_range_zero : (from : ℕ) (l : List ℕ) → cleared_range from 0 l ≡ l
+unfolding cleared_range
+cleared_range_zero _ _ = refl
+
+pub cleared_range_suc : (from k : ℕ) (l : List ℕ) → cleared_range from (suc k) l ≡ set (cleared_range from k l) (from + k) 255
+unfolding cleared_range
+cleared_range_suc _ _ _ = refl
+
+abbrev pub clear_row : Ppu → (ℕ × ℕ)
+clear_row p = (spr_row_of p.scanline 255 p.ctrl_out false, 255)
+
+-- State after `k` pairs of clear dots from odd dot `dot` on (`k ≥ 1`).
+abbrev pub cleared_some : ℕ → ℕ → Ppu → Ppu
+cleared_some dot k p =
+  let from = p.spr.oam2_addr in
+  let over = eqb (from + k) 32 in
+  let ends = eqb (dot + 2 * k) 65 in
+  let r = row_over dot k (λ _. clear_row p) (p.spr.fetch_row, p.spr.fetch_tile) in
+  record p {
+    spr = record p.spr {
+      secondary_oam = cleared_range from k p.spr.secondary_oam;
+      oam2_addr = cond (over || ends) 0 (from + k);
+      oam2_overflow = over && not ends;
+      oam_read_latch = 255;
+      eval_end = false;
+      fetch_row = r.0;
+      fetch_tile = r.1;
+    };
+  }
+
+clear-dot-step :
+  (x : Ppu) (d : ℕ) → x.sprite_overflow_pending ≡ false → d ≤ 64 →
+  judge_dot x d ≡ take_row x (record x { spr = (spr_clear_body x d).spr }) d
+clear-dot-step x d hq hd =
+  let hr : raise x ≡ x =
+    λ i. record x { sprite_overflow = cond (hq i) true x.sprite_overflow; sprite_overflow_pending = sym hq i } in
+  let early : leb d 64 ≡ true = leb_yes d 64 hd in
+  (λ i. take_row x (spr_visible_step (hr i) d) d)
+  ∙ (λ i. take_row x (spr_only x (cond (early i) (spr_clear_step x d)
+      (cond (eqb x.mask_delay 1 && not x.mask_next_active) (spr_eval_last x d x.bg.early) (spr_eval_step x d)))) d)
+
+-- One pair of clear dots (`d` odd, `d + 1 ≤ 64`).
+clear-one-pair :
+  (x : Ppu) (d : ℕ) →
+  1 ≤ d → d ≤ 63 → d % 2 ≡ 1 →
+  x.out_wait ≡ 0 → x.sprite_overflow_pending ≡ false → x.spr.eval_copy_step ≡ 0 →
+  x.spr.oam2_overflow ≡ false → x.spr.oam2_addr < 32 →
+  let from = x.spr.oam2_addr in
+  let over = eqb (from + 1) 32 in
+  let ends = eqb (d + 2) 65 in
+  let r : ℕ × ℕ = cond (eqb (bit_and (d + 1) 7) 2) (clear_row x) (x.spr.fetch_row, x.spr.fetch_tile) in
+  judge_dots 2 d x ≡ record x {
+    spr = record x.spr {
+      secondary_oam = set x.spr.secondary_oam from 255;
+      oam2_addr = cond (over || ends) 0 (from + 1);
+      oam2_overflow = over && not ends;
+      oam_read_latch = 255;
+      eval_end = false;
+      fetch_row = r.0;
+      fetch_tile = r.1;
+    };
+  }
+unfolding sprite_dots spr_clear_body
+clear-one-pair x d h1 h63 hodd ho hq hc hov haddr =
+  let from = x.spr.oam2_addr in
+  let odd_d : eqb (bit_and d 1) 1 ≡ true =
+    ap (λ n. eqb n 1) (bit_and-two-pow-sub-one 1 d ∙ hodd) in
+  let mod_d1 : (d + 1) % 2 ≡ 0 = omega (hodd) in
+  let even_d1 : eqb (bit_and (d + 1) 1) 1 ≡ false =
+    ap (λ n. eqb n 1) (bit_and-two-pow-sub-one 1 (d + 1) ∙ mod_d1) in
+  let norow_d : eqb (bit_and d 7) 2 ≡ false =
+    eqb_no (bit_and d 7) 2 (λ e. omega (e, hodd, bit_and-two-pow-sub-one 3 d)) in
+  let not64_d : eqb d 64 ≡ false = eqb_no d 64 (λ e. omega (e, h63)) in
+  let x1 : Ppu = record x {
+    spr = record x.spr { oam_read_latch = 255; eval_copy_step = 0; eval_end = false };
+  } in
+  let d1_step : judge_dot x d ≡ x1 =
+    clear-dot-step x d hq (omega (h63))
+    ∙ cond_off (eqb (bit_and d 7) 2) _ _ norow_d
+    ∙ (λ i.
+        let p1 = cond (odd_d i)
+          (record x { spr = record x.spr { oam_read_latch = 255 } })
+          (spr_inc_oam2_addr (record x { spr = record x.spr {
+            secondary_oam = set x.spr.secondary_oam (bit_and x.spr.oam2_addr 31) 255;
+            oam_read_latch = 255;
+          } })) in
+        let p2 = record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } } in
+        record x { spr = (cond (not64_d i) (spr_restart_secondary p2) p2).spr }) in
+  let place_eq : bit_and from 31 ≡ from = bit_and-two-pow-sub-one 5 from ∙ omega (haddr) in
+  let next_raw = bit_and ((from + 1) % 256) 31 in
+  let over = eqb (from + 1) 32 in
+  let ends = eqb (d + 2) 65 in
+  let eq64 : eqb (d + 1) 64 ≡ ends =
+    elim_bool ends
+      (λ e. eqb_yes (d + 1) 64 (omega ((eqb-eq-true_iff (d + 2) 65).0 e)) ∙ sym e)
+      (λ e. eqb_no (d + 1) 64 (λ eq. (eqb-eq-false_iff (d + 2) 65).0 e (omega (eq))) ∙ sym e) in
+  let next_eq : (next_raw ≡ cond over 0 (from + 1)) × (eqb next_raw 0 ≡ over) =
+    elim_bool over
+      (λ e.
+        let f31 : from + 1 ≡ 32 = (eqb-eq-true_iff (from + 1) 32).0 e in
+        let nr : next_raw ≡ 0 = bit_and-two-pow-sub-one 5 ((from + 1) % 256) ∙ omega (f31) in
+        (nr ∙ sym (cond_on over 0 (from + 1) e), ap (λ n. eqb n 0) nr ∙ sym e))
+      (λ e.
+        let lt32 : from + 1 < 32 = omega (haddr, (eqb-eq-false_iff (from + 1) 32).0 e) in
+        let nr : next_raw ≡ from + 1 = bit_and-two-pow-sub-one 5 ((from + 1) % 256) ∙ omega (lt32) in
+        (nr ∙ sym (cond_off over 0 (from + 1) e),
+         ap (λ n. eqb n 0) nr ∙ eqb_no (from + 1) 0 (λ z. omega (z)) ∙ sym e)) in
+  let q_end : Ppu = record x {
+    spr = record x.spr {
+      secondary_oam = set x.spr.secondary_oam from 255;
+      oam2_addr = cond (over || ends) 0 (from + 1);
+      oam2_overflow = over && not ends;
+      oam_read_latch = 255;
+      eval_copy_step = 0;
+      eval_end = false;
+    };
+  } in
+  let addr_comb : cond ends 0 (cond over 0 (from + 1)) ≡ cond (over || ends) 0 (from + 1) =
+    elim_bool over
+      (λ e. (λ i. cond ends 0 (cond (e i) 0 (from + 1))) ∙ cond_same ends 0 ∙ sym (λ i. cond (e i || ends) 0 (from + 1)))
+      (λ e. (λ i. cond ends 0 (cond (e i) 0 (from + 1))) ∙ (λ i. cond (sym e i || ends) 0 (from + 1))) in
+  let ov_comb : cond ends false over ≡ (over && not ends) =
+    elim_bool ends
+      (λ e. (λ i. cond (e i) false over) ∙ sym (and_false over) ∙ (λ i. over && not (sym e i)))
+      (λ e. (λ i. cond (e i) false over) ∙ sym (and_true over) ∙ (λ i. over && not (sym e i))) in
+  let p2_mid : Ppu = record x {
+    spr = record x.spr {
+      secondary_oam = set x.spr.secondary_oam from 255;
+      oam2_addr = cond over 0 (from + 1);
+      oam2_overflow = over;
+      oam_read_latch = 255;
+      eval_copy_step = 0;
+      eval_end = false;
+    };
+  } in
+  let restart_eq : record x1 { spr = (cond ends (spr_restart_secondary p2_mid) p2_mid).spr } ≡ q_end =
+    elim_bool ends
+      (λ e.
+        let r0 : cond ends (spr_restart_secondary p2_mid) p2_mid ≡ spr_restart_secondary p2_mid =
+          cond_on ends (spr_restart_secondary p2_mid) p2_mid e in
+        ap (λ (y : Ppu). record x1 { spr = y.spr }) r0
+        ∙ (λ i. record x {
+            spr = record x.spr {
+              secondary_oam = set x.spr.secondary_oam from 255;
+              oam2_addr = (sym (cond_on ends 0 (cond over 0 (from + 1)) e) ∙ addr_comb) i;
+              oam2_overflow = (sym (cond_on ends false over e) ∙ ov_comb) i;
+              oam_read_latch = 255;
+              eval_copy_step = 0;
+              eval_end = false;
+            };
+          }))
+      (λ e.
+        let r0 : cond ends (spr_restart_secondary p2_mid) p2_mid ≡ p2_mid =
+          cond_off ends (spr_restart_secondary p2_mid) p2_mid e in
+        ap (λ (y : Ppu). record x1 { spr = y.spr }) r0
+        ∙ (λ i. record x {
+            spr = record x.spr {
+              secondary_oam = set x.spr.secondary_oam from 255;
+              oam2_addr = (sym (cond_off ends 0 (cond over 0 (from + 1)) e) ∙ addr_comb) i;
+              oam2_overflow = (sym (cond_off ends false over e) ∙ ov_comb) i;
+              oam_read_latch = 255;
+              eval_copy_step = 0;
+              eval_end = false;
+            };
+          })) in
+  let d2_body : record x1 { spr = (spr_clear_body x1 (d + 1)).spr } ≡ q_end =
+    (λ i.
+      let p1 = cond (even_d1 i)
+        (record x1 { spr = record x1.spr { oam_read_latch = 255 } })
+        (record x1 { spr = record x1.spr {
+          secondary_oam = set x.spr.secondary_oam (place_eq i) 255;
+          oam_read_latch = 255;
+          oam2_addr = cond (hov i) from (next_eq.0 i);
+          oam2_overflow = cond (hov i) true (next_eq.1 i);
+        } }) in
+      let p2 = record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } } in
+      record x1 { spr = (cond (eq64 i) (spr_restart_secondary p2) p2).spr })
+    ∙ restart_eq in
+  let r : ℕ × ℕ = cond (eqb (bit_and (d + 1) 7) 2) (clear_row x) (x.spr.fetch_row, x.spr.fetch_tile) in
+  ap (λ y. judge_dot y (d + 1)) d1_step
+  ∙ clear-dot-step x1 (d + 1) hq (omega (h63))
+  ∙ ap (λ y. take_row x1 y (d + 1)) d2_body
+  ∙ take-row-plain x1 q_end (d + 1) ho refl
+  ∙ (λ i. record x {
+      spr = record x.spr {
+        secondary_oam = set x.spr.secondary_oam from 255;
+        oam2_addr = cond (over || ends) 0 (from + 1);
+        oam2_overflow = over && not ends;
+        oam_read_latch = 255;
+        eval_copy_step = sym hc i;
+        eval_end = false;
+        fetch_row = r.0;
+        fetch_tile = r.1;
+      };
+    })
+
+clear-some-ind :
+  (m dot : ℕ) (p : Ppu) →
+  1 ≤ dot → dot % 2 ≡ 1 → dot + 2 * suc m ≤ 65 →
+  p.out_wait ≡ 0 → p.sprite_overflow_pending ≡ false → p.spr.eval_copy_step ≡ 0 →
+  p.spr.oam2_overflow ≡ false → p.spr.oam2_addr + suc m ≤ 32 →
+  judge_dots (2 * suc m) dot p ≡ cleared_some dot (suc m) p
+clear-some-ind zero dot p h1 hodd h65 ho hq hc hov haddr =
+  let f = λ (_ : ℕ). clear_row p in
+  let old : ℕ × ℕ = (p.spr.fetch_row, p.spr.fetch_tile) in
+  let z_add : p.spr.oam2_addr ≡ p.spr.oam2_addr + 0 = omega in
+  let d2_eq : dot + 2 ≡ dot + 2 * 1 = omega in
+  let r_eq : cond (eqb (bit_and (dot + 1) 7) 2) (clear_row p) old ≡ row_over dot 1 f old =
+    row_over_one dot f old h1 hodd in
+  let c1 : set p.spr.secondary_oam p.spr.oam2_addr 255 ≡ cleared_range p.spr.oam2_addr 1 p.spr.secondary_oam =
+    ap (λ n. set p.spr.secondary_oam n 255) z_add
+    ∙ sym (cleared_range_suc p.spr.oam2_addr 0 p.spr.secondary_oam
+           ∙ ap (λ l. set l (p.spr.oam2_addr + 0) 255) (cleared_range_zero p.spr.oam2_addr p.spr.secondary_oam)) in
+  clear-one-pair p dot h1 (omega (h65)) hodd ho hq hc hov (omega (haddr))
+  ∙ (λ i. record p {
+      spr = record p.spr {
+        secondary_oam = c1 i;
+        oam2_addr = cond (eqb (p.spr.oam2_addr + 1) 32 || eqb (d2_eq i) 65) 0 (p.spr.oam2_addr + 1);
+        oam2_overflow = eqb (p.spr.oam2_addr + 1) 32 && not (eqb (d2_eq i) 65);
+        oam_read_latch = 255;
+        eval_end = false;
+        fetch_row = (r_eq i).0;
+        fetch_tile = (r_eq i).1;
+      };
+    })
+clear-some-ind (suc m) dot p h1 hodd h65 ho hq hc hov haddr =
+  let k = suc m in
+  let from = p.spr.oam2_addr in
+  let f = λ (_ : ℕ). clear_row p in
+  let old : ℕ × ℕ = (p.spr.fetch_row, p.spr.fetch_tile) in
+  let ih = clear-some-ind m dot p h1 hodd (omega (h65)) ho hq hc hov (omega (haddr)) in
+  let q = cleared_some dot k p in
+  let not_over : eqb (from + k) 32 ≡ false = eqb_no (from + k) 32 (λ e. omega (e, haddr)) in
+  let not_ends : eqb (dot + 2 * k) 65 ≡ false = eqb_no (dot + 2 * k) 65 (λ e. omega (e, h65)) in
+  let q_addr : q.spr.oam2_addr ≡ from + k = λ i. cond (not_over i || not_ends i) 0 (from + k) in
+  let q_ov : q.spr.oam2_overflow ≡ false = λ i. not_over i && not (not_ends i) in
+  let d = dot + 2 * k in
+  let one = clear-one-pair q d (omega (h1)) (omega (h65)) (omega (hodd)) ho hq hc q_ov (omega (q_addr, haddr)) in
+  let split : 2 * suc k ≡ 2 * k + 2 = omega in
+  let r_eq : cond (eqb (bit_and (d + 1) 7) 2) (clear_row p) (row_over dot k f old)
+      ≡ row_over dot (suc k) f old =
+    row_over_step dot k f old h1 hodd in
+  let next_from : q.spr.oam2_addr + 1 ≡ from + suc k = omega (q_addr) in
+  let sum_dot : d + 2 ≡ dot + 2 * suc k = omega in
+  let c_eq : set (cleared_range from k p.spr.secondary_oam) q.spr.oam2_addr 255
+      ≡ cleared_range from (suc k) p.spr.secondary_oam =
+    ap (λ n. set (cleared_range from k p.spr.secondary_oam) n 255) q_addr
+    ∙ sym (cleared_range_suc from k p.spr.secondary_oam) in
+  ap (λ n. judge_dots n dot p) split
+  ∙ sprite_dots_add spr_visible_step (2 * k) 2 dot p
+  ∙ ap (judge_dots 2 d) ih
+  ∙ one
+  ∙ (λ i. record p {
+      spr = record p.spr {
+        secondary_oam = c_eq i;
+        oam2_addr = cond (eqb (next_from i) 32 || eqb (sum_dot i) 65) 0 (next_from i);
+        oam2_overflow = eqb (next_from i) 32 && not (eqb (sum_dot i) 65);
+        oam_read_latch = 255;
+        eval_end = false;
+        fetch_row = (r_eq i).0;
+        fetch_tile = (r_eq i).1;
+      };
+    })
+
+pub clear_some_spec :
+  (dot k : ℕ) (p : Ppu) →
+  1 ≤ dot → dot % 2 ≡ 1 → 1 ≤ k → dot + 2 * k ≤ 65 →
+  p.out_wait ≡ 0 → p.sprite_overflow_pending ≡ false → p.spr.eval_copy_step ≡ 0 →
+  p.spr.oam2_overflow ≡ false → p.spr.oam2_addr + k ≤ 32 →
+  judge_dots (2 * k) dot p ≡ cleared_some dot k p
+clear_some_spec _ zero _ _ _ hk _ _ _ _ _ _ = absurd (omega (hk))
+clear_some_spec dot (suc m) p h1 hodd _ h65 ho hq hc hov haddr =
+  clear-some-ind m dot p h1 hodd h65 ho hq hc hov haddr
+
+-- ---- 2. Skipping non-matching sprites (`pass_over` active search) ----
+
+abbrev pub skip_row : Ppu → ℕ → ℕ → (ℕ × ℕ)
+skip_row p first j =
+  let y = get_or p.oam (4 * (first + j)) 0 in
+  (spr_row_of p.scanline y p.ctrl_out false, y)
+
+abbrev pub skipped_some : ℕ → ℕ → ℕ → Ppu → Ppu
+skipped_some dot first k p =
+  let at = first + k in
+  let y = get_or p.oam (4 * (at - 1)) 0 in
+  let r = row_over dot k (skip_row p first) (p.spr.fetch_row, p.spr.fetch_tile) in
+  record p {
+    oam_addr = (4 * at) % 256;
+    spr = record p.spr {
+      secondary_oam = set p.spr.secondary_oam (bit_and p.spr.oam2_addr 31) y;
+      oam_read_latch = y;
+      eval_from = 4 * (at - 1);
+      eval_copies = false;
+      fetch_row = r.0;
+      fetch_tile = r.1;
+    };
+  }
+
+skip-one-pair :
+  (x : Ppu) (d n : ℕ) →
+  67 ≤ d → d ≤ 253 → d % 2 ≡ 1 →
+  x.mask_delay ≡ 0 → x.out_wait ≡ 0 → x.spr.addr_held ≡ 0 →
+  x.sprite_overflow_pending ≡ false → x.spr.eval_copy_step ≡ 0 →
+  x.spr.eval_end ≡ false → spr_ends_eval x ≡ false → x.spr.oam2_overflow ≡ false →
+  x.oam_addr ≡ 4 * n → n < 64 → on_line x n ≡ false →
+  let y = get_or x.oam (4 * n) 0 in
+  let r : ℕ × ℕ = cond (eqb (bit_and (d + 1) 7) 2) (spr_row_of x.scanline y x.ctrl_out false, y)
+            (x.spr.fetch_row, x.spr.fetch_tile) in
+  judge_dots 2 d x ≡ record x {
+    oam_addr = (4 * (n + 1)) % 256;
+    spr = record x.spr {
+      secondary_oam = set x.spr.secondary_oam (bit_and x.spr.oam2_addr 31) y;
+      oam_read_latch = y;
+      eval_from = 4 * n;
+      eval_copies = false;
+      fetch_row = r.0;
+      fetch_tile = r.1;
+    };
+  }
+unfolding eval_hit
+skip-one-pair x d n h67 h253 hodd hm ho hh hq hc hend hends hov ha hn hoff =
+  let a = 4 * n in
+  let y = get_or x.oam a 0 in
+  let place = bit_and x.spr.oam2_addr 31 in
+  let late : ltb 65 d ≡ true = ltb_yes 65 d (omega (h67)) in
+  let not66 : eqb (d + 1) 66 ≡ false = eqb_no (d + 1) 66 (λ e. omega (e, h67)) in
+  let not256 : eqb (d + 1) 256 ≡ false = eqb_no (d + 1) 256 (λ e. omega (e, h253)) in
+  let byte_eq : spr_primary_byte x x.oam_addr ≡ y =
+    ap (spr_primary_byte x) ha ∙ plain_byte x a (λ e. omega (e)) in
+  let x1 = spr_only x (eval_reads (ltb 65 d) x) in
+  let x1_is : x1 ≡ record x { spr = record x.spr { oam_read_latch = y; eval_end = false; eval_from = 0 } } =
+    λ i. record x { spr = record x.spr {
+      oam_read_latch = byte_eq i;
+      eval_end = cond (late i && hends i) true (hend i);
+      eval_from = 0;
+    } } in
+  let ctrl_eq : spr_ctrl_ahead x1 ≡ x.ctrl_out = λ i. cond (eqb (ho i) 1) x.ctrl x.ctrl_out in
+  let hit_eq : eval_hit x1 ≡ false =
+    (λ i. eqb (hc i) 0 && not (ap (λ (q : Ppu). q.spr.eval_end) x1_is i)
+            && spr_in_range x.scanline (ap (λ (q : Ppu). q.spr.oam_read_latch) x1_is i) (ctrl_eq i))
+    ∙ hoff in
+  let copies_eq : (eval_hit x1 || not (eqb x1.spr.eval_copy_step 0)) ≡ false =
+    λ i. hit_eq i || not (eqb (hc i) 0) in
+  let q_end : Ppu = record x {
+    oam_addr = (4 * (n + 1)) % 256;
+    spr = record x.spr {
+      secondary_oam = set x.spr.secondary_oam place y;
+      oam_read_latch = y;
+      eval_from = a;
+      eval_copies = false;
+    };
+  } in
+  let addr_next : bit_or ((bit_and a 252 + 4) % 256) 0 ≡ (4 * (n + 1)) % 256 =
+    goes_on a n omega in
+  let write_eq : spr_only x1 (eval_writes (eqb (d + 1) 66) (eqb (d + 1) 256) (eval_hit x1)
+                    (eval_hit x1 || not (eqb x1.spr.eval_copy_step 0)) x1) ≡ q_end =
+    (λ i. spr_only (x1_is i) (eval_writes (not66 i) (not256 i) (hit_eq i) (copies_eq i) (x1_is i)))
+    ∙ (λ i.
+        let latch_i = cond (hov i || false) (get_or x.spr.secondary_oam place 0) y in
+        let p1 = record x { spr = record x.spr {
+          oam_read_latch = latch_i;
+          secondary_oam = cond (hov i || false) x.spr.secondary_oam (set x.spr.secondary_oam place y);
+          eval_end = false;
+          eval_from = 0;
+          eval_copies = false;
+        } } in
+        let back = eqb (hh i) 2 in
+        let ctrl = cond (eqb (ho i) 2 && x.bg.early) x.ctrl (cond (eqb (ho i) 1) x.ctrl x.ctrl_out) in
+        let shown_in = spr_in_range x.scanline latch_i ctrl in
+        let p1_from = record p1 { spr = record p1.spr { eval_from = ha i } } in
+        let counts = not (eqb (hc i) 0) || (shown_in && true && not (spr_ends_eval p1_from)) in
+        let from_ = cond back 0 (ha i) in
+        let low = cond counts (bit_and (cond back from_ ((from_ + 1) % 256)) 3) 0 in
+        let stays = back || false in
+        let high = cond stays (bit_and from_ 252) ((bit_and from_ 252 + 4) % 256) in
+        record p1_from { oam_addr = bit_or high low })
+    ∙ (λ i. record x {
+        oam_addr = (ap (λ b. bit_or ((bit_and a 252 + 4) % 256)
+                      (cond (b && true && not (spr_ends_eval (record x { spr = record x.spr {
+                        oam_read_latch = y;
+                        secondary_oam = set x.spr.secondary_oam place y;
+                        eval_end = false;
+                        eval_from = a;
+                        eval_copies = false;
+                      } })))
+                        (bit_and ((a + 1) % 256) 3) 0)) hoff ∙ addr_next) i;
+        spr = record x.spr {
+          secondary_oam = set x.spr.secondary_oam place y;
+          oam_read_latch = y;
+          eval_end = sym hend i;
+          eval_from = a;
+          eval_copies = false;
+        };
+      }) in
+  pair_of x d hm hq (omega (h67)) hodd
+  ∙ ap (λ q. take_row x1 q (d + 1)) write_eq
+  ∙ take-row-plain x1 q_end (d + 1) ho hc
+  ∙ (λ i.
+      let row_i : ℕ × ℕ = cond (eqb (bit_and (d + 1) 7) 2)
+        (spr_row_of x.scanline (ap (λ (q : Ppu). q.spr.oam_read_latch) x1_is i) x.ctrl_out false, y)
+        (x.spr.fetch_row, x.spr.fetch_tile) in
+      record q_end { spr = record q_end.spr { fetch_row = row_i.0; fetch_tile = row_i.1 } })
+
+skip-some-ind :
+  (m dot first : ℕ) (p : Ppu) →
+  67 ≤ dot → dot % 2 ≡ 1 → dot + 2 * suc m ≤ 255 →
+  p.mask_delay ≡ 0 → p.out_wait ≡ 0 → p.spr.addr_held ≡ 0 →
+  p.sprite_overflow_pending ≡ false → p.spr.eval_copy_step ≡ 0 →
+  p.spr.eval_end ≡ false → spr_ends_eval p ≡ false → p.spr.oam2_overflow ≡ false →
+  p.oam_addr ≡ 4 * first → first + suc m ≤ 64 → NoneOn p first (first + suc m) →
+  judge_dots (2 * suc m) dot p ≡ skipped_some dot first (suc m) p
+skip-some-ind zero dot first p h67 hodd h255 hm ho hh hq hc hend hends hov ha h64 hnone =
+  let f = skip_row p first in
+  let old : ℕ × ℕ = (p.spr.fetch_row, p.spr.fetch_tile) in
+  let r_eq : cond (eqb (bit_and (dot + 1) 7) 2) (skip_row p first 0) old ≡ row_over dot 1 f old =
+    row_over_one dot f old (omega (h67)) hodd in
+  let z0 : first ≡ first + 0 = omega in
+  let z1 : first ≡ first + 1 - 1 = omega in
+  skip-one-pair p dot first h67 (omega (h255)) hodd hm ho hh hq hc hend hends hov ha (omega (h64))
+    (hnone first omega omega)
+  ∙ (λ i.
+      let y = get_or p.oam (4 * z1 i) 0 in
+      let row0 : ℕ × ℕ = cond (eqb (bit_and (dot + 1) 7) 2) (spr_row_of p.scanline (get_or p.oam (4 * z0 i) 0) p.ctrl_out false, get_or p.oam (4 * z0 i) 0) old in
+      record p {
+        oam_addr = (4 * (first + 1)) % 256;
+        spr = record p.spr {
+          secondary_oam = set p.spr.secondary_oam (bit_and p.spr.oam2_addr 31) y;
+          oam_read_latch = y;
+          eval_from = 4 * z1 i;
+          eval_copies = false;
+          fetch_row = row0.0;
+          fetch_tile = row0.1;
+        };
+      })
+  ∙ (λ i. record (skipped_some dot first 1 p) { spr = record (skipped_some dot first 1 p).spr {
+      fetch_row = (r_eq i).0; fetch_tile = (r_eq i).1;
+    } })
+skip-some-ind (suc m) dot first p h67 hodd h255 hm ho hh hq hc hend hends hov ha h64 hnone =
+  let k = suc m in
+  let f = skip_row p first in
+  let old : ℕ × ℕ = (p.spr.fetch_row, p.spr.fetch_tile) in
+  let hnone_prev : NoneOn p first (first + k) = λ j h1 h2. hnone j h1 (omega (h2)) in
+  let ih = skip-some-ind m dot first p h67 hodd (omega (h255)) hm ho hh hq hc hend hends hov ha (omega (h64)) hnone_prev in
+  let q = skipped_some dot first k p in
+  let n = first + k in
+  let d = dot + 2 * k in
+  let q_addr : q.oam_addr ≡ 4 * n = omega (h64) in
+  let q_ends : spr_ends_eval q ≡ false =
+    let ef = 4 * (n - 1) in
+    let not252 : eqb (bit_and ef 252) 252 ≡ false =
+      eqb_no (bit_and ef 252) 252 (λ e. omega (e, sprite_part ef, h64)) in
+    λ i. not252 i && true in
+  let one = skip-one-pair q d n (omega (h67)) (omega (h255)) (omega (hodd)) hm ho hh hq hc hend q_ends hov q_addr
+              (omega (h64)) (hnone n omega omega) in
+  let split : 2 * suc k ≡ 2 * k + 2 = omega in
+  let place = bit_and p.spr.oam2_addr 31 in
+  let y_prev = get_or p.oam (4 * (n - 1)) 0 in
+  let y = get_or p.oam (4 * n) 0 in
+  let sec_eq : set (set p.spr.secondary_oam place y_prev) place y ≡ set p.spr.secondary_oam place y =
+    set-set p.spr.secondary_oam place y_prev y in
+  let r_eq : cond (eqb (bit_and (d + 1) 7) 2) (skip_row p first k) (row_over dot k f old)
+      ≡ row_over dot (suc k) f old =
+    row_over_step dot k f old (omega (h67)) hodd in
+  let n_suc : n + 1 ≡ first + suc k = omega in
+  let n_prev : n ≡ first + suc k - 1 = omega in
+  ap (λ t. judge_dots t dot p) split
+  ∙ sprite_dots_add spr_visible_step (2 * k) 2 dot p
+  ∙ ap (judge_dots 2 d) ih
+  ∙ one
+  ∙ (λ i. record p {
+      oam_addr = (4 * n_suc i) % 256;
+      spr = record p.spr {
+        secondary_oam = sec_eq i;
+        oam_read_latch = get_or p.oam (4 * n_prev i) 0;
+        eval_from = 4 * n_prev i;
+        eval_copies = false;
+        fetch_row = (r_eq i).0;
+        fetch_tile = (r_eq i).1;
+      };
+    })
+  ∙ (λ i. record (skipped_some dot first (suc k) p) {
+      spr = record (skipped_some dot first (suc k) p).spr {
+        secondary_oam = set p.spr.secondary_oam place (get_or p.oam (4 * n_prev i) 0);
+      };
+    })
+
+pub skip_some_spec :
+  (dot first k : ℕ) (p : Ppu) →
+  67 ≤ dot → dot % 2 ≡ 1 → 1 ≤ k → dot + 2 * k ≤ 255 →
+  p.mask_delay ≡ 0 → p.out_wait ≡ 0 → p.spr.addr_held ≡ 0 →
+  p.sprite_overflow_pending ≡ false → p.spr.eval_copy_step ≡ 0 →
+  p.spr.eval_end ≡ false → spr_ends_eval p ≡ false → p.spr.oam2_overflow ≡ false →
+  p.oam_addr ≡ 4 * first → first + k ≤ 64 → NoneOn p first (first + k) →
+  judge_dots (2 * k) dot p ≡ skipped_some dot first k p
+skip_some_spec _ _ zero _ _ _ hk _ _ _ _ _ _ _ _ _ _ _ _ = absurd (omega (hk))
+skip_some_spec dot first (suc m) p h67 hodd _ h255 hm ho hh hq hc hend hends hov ha h64 hnone =
+  skip-some-ind m dot first p h67 hodd h255 hm ho hh hq hc hend hends hov ha h64 hnone
+
+-- ---- 3. Idle pairs after all sprites have been seen (`idle`) ----
+
+abbrev pub idle_addr : ℕ → ℕ → ℕ
+idle_addr from j = cond (eqb j 0) from ((bit_and from 252 + 4 * j) % 256)
+
+abbrev pub idle_row : Ppu → ℕ → (ℕ × ℕ)
+idle_row p j =
+  let shown = get_or p.spr.secondary_oam (bit_and p.spr.oam2_addr 31) 0 in
+  (spr_row_of p.scanline (spr_primary_byte p (idle_addr p.oam_addr j)) p.ctrl_out false, shown)
+
+abbrev pub idled_some : ℕ → ℕ → Ppu → Ppu
+idled_some dot k p =
+  let from = p.oam_addr in
+  let base = bit_and from 252 in
+  let shown = get_or p.spr.secondary_oam (bit_and p.spr.oam2_addr 31) 0 in
+  let r = row_over dot k (idle_row p) (p.spr.fetch_row, p.spr.fetch_tile) in
+  record p {
+    oam_addr = (base + 4 * k) % 256;
+    spr = record p.spr {
+      eval_end = true;
+      oam_read_latch = shown;
+      eval_from = idle_addr from (k - 1);
+      eval_copies = false;
+      fetch_row = r.0;
+      fetch_tile = r.1;
+    };
+  }
+
+idle-one-pair :
+  (x : Ppu) (d : ℕ) →
+  67 ≤ d → d ≤ 253 → d % 2 ≡ 1 →
+  x.mask_delay ≡ 0 → x.out_wait ≡ 0 → x.spr.addr_held ≡ 0 →
+  x.sprite_overflow_pending ≡ false → x.spr.eval_copy_step ≡ 0 →
+  (x.spr.eval_end || spr_ends_eval x) ≡ true →
+  let shown = get_or x.spr.secondary_oam (bit_and x.spr.oam2_addr 31) 0 in
+  let y = spr_primary_byte x x.oam_addr in
+  let r : ℕ × ℕ = cond (eqb (bit_and (d + 1) 7) 2) (spr_row_of x.scanline y x.ctrl_out false, shown)
+            (x.spr.fetch_row, x.spr.fetch_tile) in
+  judge_dots 2 d x ≡ record x {
+    oam_addr = (bit_and x.oam_addr 252 + 4) % 256;
+    spr = record x.spr {
+      eval_end = true;
+      oam_read_latch = shown;
+      eval_from = x.oam_addr;
+      eval_copies = false;
+      fetch_row = r.0;
+      fetch_tile = r.1;
+    };
+  }
+unfolding eval_hit
+idle-one-pair x d h67 h253 hodd hm ho hh hq hc hdone =
+  let place = bit_and x.spr.oam2_addr 31 in
+  let shown = get_or x.spr.secondary_oam place 0 in
+  let y = spr_primary_byte x x.oam_addr in
+  let late : ltb 65 d ≡ true = ltb_yes 65 d (omega (h67)) in
+  let not66 : eqb (d + 1) 66 ≡ false = eqb_no (d + 1) 66 (λ e. omega (e, h67)) in
+  let not256 : eqb (d + 1) 256 ≡ false = eqb_no (d + 1) 256 (λ e. omega (e, h253)) in
+  let closed : cond (ltb 65 d && spr_ends_eval x) true x.spr.eval_end ≡ true =
+    (λ i. cond (late i && spr_ends_eval x) true x.spr.eval_end) ∙ end-from-or x.spr.eval_end (spr_ends_eval x) hdone in
+  let x1 = spr_only x (eval_reads (ltb 65 d) x) in
+  let x1_is : x1 ≡ record x { spr = record x.spr { oam_read_latch = y; eval_end = true; eval_from = 0 } } =
+    λ i. record x { spr = record x.spr { oam_read_latch = y; eval_end = closed i; eval_from = 0 } } in
+  let hit_eq : eval_hit x1 ≡ false =
+    λ i. eqb (hc i) 0 && not (ap (λ (q : Ppu). q.spr.eval_end) x1_is i)
+           && spr_in_range x.scanline x1.spr.oam_read_latch (spr_ctrl_ahead x1) in
+  let copies_eq : (eval_hit x1 || not (eqb x1.spr.eval_copy_step 0)) ≡ false =
+    λ i. hit_eq i || not (eqb (hc i) 0) in
+  let q_end : Ppu = record x {
+    oam_addr = (bit_and x.oam_addr 252 + 4) % 256;
+    spr = record x.spr {
+      eval_end = true;
+      oam_read_latch = shown;
+      eval_from = x.oam_addr;
+      eval_copies = false;
+    };
+  } in
+  let shows_eq : (x.spr.oam2_overflow || true) ≡ true = or-true x.spr.oam2_overflow in
+  let write_eq : spr_only x1 (eval_writes (eqb (d + 1) 66) (eqb (d + 1) 256) (eval_hit x1)
+                    (eval_hit x1 || not (eqb x1.spr.eval_copy_step 0)) x1) ≡ q_end =
+    (λ i. spr_only (x1_is i) (eval_writes (not66 i) (not256 i) (hit_eq i) (copies_eq i) (x1_is i)))
+    ∙ (λ i.
+        let latch_i = cond (shows_eq i) shown y in
+        let p1 = record x { spr = record x.spr {
+          oam_read_latch = latch_i;
+          secondary_oam = cond (shows_eq i) x.spr.secondary_oam (set x.spr.secondary_oam place y);
+          eval_end = true;
+          eval_from = 0;
+          eval_copies = false;
+        } } in
+        let back = eqb (hh i) 2 in
+        let ctrl = cond (eqb (ho i) 2 && x.bg.early) x.ctrl (cond (eqb (ho i) 1) x.ctrl x.ctrl_out) in
+        let shown_in = spr_in_range x.scanline latch_i ctrl in
+        let p1_from = record p1 { spr = record p1.spr { eval_from = x.oam_addr } } in
+        let counts = not (eqb (hc i) 0) || (shown_in && false && not (spr_ends_eval p1_from)) in
+        let from_ = cond back 0 x.oam_addr in
+        let low = cond counts (bit_and (cond back from_ ((from_ + 1) % 256)) 3) 0 in
+        let stays = back || false in
+        let high = cond stays (bit_and from_ 252) ((bit_and from_ 252 + 4) % 256) in
+        record p1_from { oam_addr = bit_or high low })
+    ∙ (λ i.
+        let p1_end = record x { spr = record x.spr {
+          oam_read_latch = shown;
+          eval_end = true;
+          eval_from = x.oam_addr;
+          eval_copies = false;
+        } } in
+        let low = cond (and_false (spr_in_range x.scanline shown x.ctrl_out) i && not (spr_ends_eval p1_end))
+          (bit_and ((x.oam_addr + 1) % 256) 3) 0 in
+        record p1_end { oam_addr = bit_or ((bit_and x.oam_addr 252 + 4) % 256) low })
+    ∙ (λ i. record q_end { oam_addr = bit_or-zero ((bit_and x.oam_addr 252 + 4) % 256) i }) in
+  pair_of x d hm hq (omega (h67)) hodd
+  ∙ ap (λ q. take_row x1 q (d + 1)) write_eq
+  ∙ take-row-plain x1 q_end (d + 1) ho hc
+
+-- `(base + 4 * k) % 256` is aligned to 4 bytes when `base = bit_and from 252`.
+aligned-base : (from k : ℕ) → bit_and ((bit_and from 252 + 4 * k) % 256) 252 ≡ (bit_and from 252 + 4 * k) % 256
+aligned-base from k =
+  let base = bit_and from 252 in
+  let b4 : base % 4 ≡ 0 = omega (sprite_part from) in
+  let a = (base + 4 * k) % 256 in
+  omega (sprite_part a, b4)
+
+idle-some-ind :
+  (m dot : ℕ) (p : Ppu) →
+  67 ≤ dot → dot % 2 ≡ 1 → dot + 2 * suc m ≤ 255 →
+  p.mask_delay ≡ 0 → p.out_wait ≡ 0 → p.spr.addr_held ≡ 0 →
+  p.sprite_overflow_pending ≡ false → p.spr.eval_copy_step ≡ 0 →
+  (p.spr.eval_end || spr_ends_eval p) ≡ true →
+  judge_dots (2 * suc m) dot p ≡ idled_some dot (suc m) p
+idle-some-ind zero dot p h67 hodd h255 hm ho hh hq hc hdone =
+  let f = idle_row p in
+  let old : ℕ × ℕ = (p.spr.fetch_row, p.spr.fetch_tile) in
+  let r_eq : cond (eqb (bit_and (dot + 1) 7) 2) (idle_row p 0) old ≡ row_over dot 1 f old =
+    row_over_one dot f old (omega (h67)) hodd in
+  let a1 : (bit_and p.oam_addr 252 + 4) % 256 ≡ (bit_and p.oam_addr 252 + 4 * 1) % 256 = omega in
+  idle-one-pair p dot h67 (omega (h255)) hodd hm ho hh hq hc hdone
+  ∙ (λ i. record (idled_some dot 1 p) {
+      oam_addr = a1 i;
+      spr = record (idled_some dot 1 p).spr {
+        fetch_row = (r_eq i).0;
+        fetch_tile = (r_eq i).1;
+      };
+    })
+idle-some-ind (suc m) dot p h67 hodd h255 hm ho hh hq hc hdone =
+  let k = suc m in
+  let f = idle_row p in
+  let old : ℕ × ℕ = (p.spr.fetch_row, p.spr.fetch_tile) in
+  let ih = idle-some-ind m dot p h67 hodd (omega (h255)) hm ho hh hq hc hdone in
+  let q = idled_some dot k p in
+  let d = dot + 2 * k in
+  let one = idle-one-pair q d (omega (h67)) (omega (h255)) (omega (hodd)) hm ho hh hq hc refl in
+  let split : 2 * suc k ≡ 2 * k + 2 = omega in
+  let base = bit_and p.oam_addr 252 in
+  let q_base : (bit_and q.oam_addr 252 + 4) % 256 ≡ (base + 4 * suc k) % 256 =
+    ap (λ n. (n + 4) % 256) (aligned-base p.oam_addr k) ∙ omega in
+  let k_ne0 : eqb k 0 ≡ false = eqb_no k 0 (λ e. omega (e)) in
+  let at_k : q.oam_addr ≡ idle_addr p.oam_addr k =
+    sym (cond_off (eqb k 0) p.oam_addr q.oam_addr k_ne0) in
+  let r_eq : cond (eqb (bit_and (d + 1) 7) 2) (idle_row p k) (row_over dot k f old)
+      ≡ row_over dot (suc k) f old =
+    row_over_step dot k f old (omega (h67)) hodd in
+  let shown = get_or p.spr.secondary_oam (bit_and p.spr.oam2_addr 31) 0 in
+  let r_match : cond (eqb (bit_and (d + 1) 7) 2) (spr_row_of p.scanline (spr_primary_byte p q.oam_addr) p.ctrl_out false, shown)
+        (row_over dot k f old) ≡ row_over dot (suc k) f old =
+    (λ i. cond (eqb (bit_and (d + 1) 7) 2)
+      (spr_row_of p.scanline (spr_primary_byte p (at_k i)) p.ctrl_out false, shown)
+      (row_over dot k f old))
+    ∙ r_eq in
+  let k_prev : idle_addr p.oam_addr k ≡ idle_addr p.oam_addr (suc k - 1) =
+    ap (idle_addr p.oam_addr) omega in
+  ap (λ t. judge_dots t dot p) split
+  ∙ sprite_dots_add spr_visible_step (2 * k) 2 dot p
+  ∙ ap (judge_dots 2 d) ih
+  ∙ one
+  ∙ (λ i. record p {
+      oam_addr = q_base i;
+      spr = record p.spr {
+        eval_end = true;
+        oam_read_latch = shown;
+        eval_from = (at_k ∙ k_prev) i;
+        eval_copies = false;
+        fetch_row = (r_match i).0;
+        fetch_tile = (r_match i).1;
+      };
+    })
+
+pub idle_some_spec :
+  (dot k : ℕ) (p : Ppu) →
+  67 ≤ dot → dot % 2 ≡ 1 → 1 ≤ k → dot + 2 * k ≤ 255 →
+  p.mask_delay ≡ 0 → p.out_wait ≡ 0 → p.spr.addr_held ≡ 0 →
+  p.sprite_overflow_pending ≡ false → p.spr.eval_copy_step ≡ 0 →
+  (p.spr.eval_end || spr_ends_eval p) ≡ true →
+  judge_dots (2 * k) dot p ≡ idled_some dot k p
+idle_some_spec _ zero _ _ _ hk _ _ _ _ _ _ _ = absurd (omega (hk))
+idle_some_spec dot (suc m) p h67 hodd _ h255 hm ho hh hq hc hdone =
+  idle-some-ind m dot p h67 hodd h255 hm ho hh hq hc hdone
