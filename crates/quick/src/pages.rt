@@ -11,6 +11,7 @@ use cart::board::mmc3x::{Mmc3x, Mmc3xKind};
 use cart::board::mmc5::{self, Mmc5};
 use cart::board::multi::{Multi, MultiKind};
 use cart::board::ntbank::{Ntbank, NtbankKind};
+use cart::board::ntbank_flash::flash_bank_clean;
 use cart::board::paged::{Paged, PagedKind};
 use cart::board::{bank_offset, last_bank, second_last_bank, wrapped};
 use cart::{Board, Cart};
@@ -69,7 +70,7 @@ fn rom_paged(board: &Board) -> bool
         | Board::Fme7(_) | Board::Mmc1Multi(_) | Board::Txsrom(_) | Board::Mmc3x(_) => true,
         Board::Multi(b) => multi_sided(b),
         Board::Paged(b) => paged_whole(b),
-        Board::Ntbank(b) => ntbank_sided(b),
+        Board::Ntbank(b) => ntbank_paged(b),
         Board::Mmc5(b) => b.split_mode & 0x80 == 0,
         _ => false,
     }
@@ -102,20 +103,25 @@ fn paged_whole(b: &Paged) -> bool
     }
 }
 
-/// The Namco 163, the VRC6, the VRC7 and the Sunsoft 4. Some others of this family have a chip that the program
-/// can rewrite.
+/// The Namco 163, the VRC6, the VRC7, the Sunsoft 4, UNROM 512 (30) and GTROM (111).
+/// UNROM 512 and GTROM enter only while a rewritable flash chip is neither busy nor in
+/// software-ID mode.
 /// https://www.nesdev.org/wiki/VRC6
 /// https://www.nesdev.org/wiki/VRC7
 /// https://www.nesdev.org/wiki/INES_Mapper_068
 /// https://www.nesdev.org/wiki/INES_Mapper_019
-fn ntbank_sided(b: &Ntbank) -> bool
-    ensures sem { result ≡ specs.ntbank_sided b.now.kind }
+/// https://www.nesdev.org/wiki/UNROM_512
+/// https://www.nesdev.org/wiki/GTROM
+fn ntbank_paged(b: &Ntbank) -> bool
+    ensures sem { result ≡ specs.ntbank_paged_ok b.now }
 {
-    match b.kind {
+    let kind_ok = match b.kind {
         NtbankKind::N163 | NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a
-        | NtbankKind::Vrc7b | NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual => true,
+        | NtbankKind::Vrc7b | NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual
+        | NtbankKind::Unrom512 | NtbankKind::Gtrom => true,
         _ => false,
-    }
+    };
+    kind_ok && !(b.rewritable() && (b.is_busy() || b.byte(2) != 0))
 }
 
 /// For how many cycles an MMC1 still ignores writes.
@@ -246,13 +252,14 @@ fn mmc3x_mute(b: &Mmc3x) -> bool
     }
 }
 
-/// The Namco 163's RAM and its counter answer there.
+/// The Namco 163's RAM and counter, and GTROM's $5000-$5FFF read latch, answer below $6000.
 /// https://www.nesdev.org/wiki/INES_Mapper_019
+/// https://www.nesdev.org/wiki/GTROM
 fn ntbank_mute(b: &Ntbank) -> bool
     ensures sem { result ≡ specs.ntbank_mute b.now.kind }
 {
     match b.kind {
-        NtbankKind::N163 => false,
+        NtbankKind::N163 | NtbankKind::Gtrom => false,
         _ => true,
     }
 }
@@ -298,7 +305,7 @@ fn rom_page(cart: &Cart, addr: u16) -> u32
         Board::Vrc24(b) => bank_offset(len, 0x2000, b.prg_bank(len, addr), addr),
         Board::Fcg(b) => bank_offset(len, 0x4000, b.prg_page(len, ((addr as usize) >> 14) & 0x01), addr),
         Board::Fme7(b) => bank_offset(len, 0x2000, b.prg_bank(len, addr), addr),
-        Board::Ntbank(b) => ntbank_rom(b, len, addr),
+        Board::Ntbank(b) => ntbank_rom(b, &cart.vram, len, addr),
         Board::Mmc5(b) => mmc5_rom(b, len, addr),
         Board::Mmc1Multi(b) => bank_offset(len, 0x4000, b.prg_page(((addr as usize) >> 14) & 0x01), addr),
         Board::Txsrom(b) => bank_offset(len, 0x2000, mmc3_bank(&b.mmc3, len, addr), addr),
@@ -335,15 +342,28 @@ fn multi_rom(b: &Multi, len: usize, addr: u16) -> usize
 }
 
 /// On a dual Sunsoft 4 the second cartridge answers only while its licence runs.
+/// On a rewritable UNROM 512 / GTROM only an unmodified, idle, non-ID 8 KiB bank maps straight to `rom.prg`.
 /// https://www.nesdev.org/wiki/INES_Mapper_068
-fn ntbank_rom(b: &Ntbank, len: usize, addr: u16) -> usize
+/// https://www.nesdev.org/wiki/UNROM_512
+/// https://www.nesdev.org/wiki/GTROM
+fn ntbank_rom(b: &Ntbank, vram: &[u8], len: usize, addr: u16) -> usize
     requires some { (0 < len) × (len < 4294967295) }
     ensures inside { result < 4294967296 }
-    ensures sem { result ≡ specs.ntbank_place b.now len addr }
+    ensures sem { result ≡ specs.ntbank_place b.now len vram.now addr }
 {
     let slot = ((addr as usize) >> 13) & 0x03;
-    if ntbank_answers(b, slot) {
-        bank_offset(len, 0x2000, b.prg_page(len, slot), addr)
+    if !ntbank_answers(b, slot) {
+        return NONE as usize;
+    }
+    let page = b.prg_page(len, slot);
+    let here = !b.rewritable()
+        || (!b.is_busy()
+            && b.byte(2) == 0
+            && len % 8192 == 0
+            && len <= 524288
+            && flash_bank_clean(vram, bank_offset(len, 0x2000, page, (addr / 8192) * 8192)));
+    if here {
+        bank_offset(len, 0x2000, page, addr)
     } else {
         NONE as usize
     }

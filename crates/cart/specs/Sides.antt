@@ -43,16 +43,16 @@ from Rattle.cart.specs.Cart use
     cart_cpu_clock, cart_cpu_read_ack, cart_irq, cart_ppu_addr, cart_ppu_read_state,
     cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_chr, cart_ppu_write_ciram,
     cart_snoop_vram
-from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate_none, iterate_one
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate_fixed, iterate_none, iterate_one
 from Rattle.cart.specs.Many use cart_clocks_none, cart_clocks_step
 from Rattle.cart.specs.ManyCounters use mmc1_clocks_eq, mmc3_clocks, mmc3_clocks_is
 from Rattle.cart.specs.ManyAccess use byte_mmc5, cart_split_fits, data_port
 from Rattle.cart.specs.ManyInner use inner_none
 from Rattle.cart.specs.ManyLate use cart_sounded_none
 from Rattle.cart.specs.ManyMmc5 use mmc5_clocks_is, mmc5_own_clock
-from Rattle.cart.specs.ManyNtbank use ntbank_clocks, ntbank_clocks_is
+from Rattle.cart.specs.ManyNtbank use ntbank_clocks, ntbank_clocks_is, ntbank_vram_clocks, ntbank_vram_clocks_is
 from Rattle.cart.specs.ManyOwn use
-    board_apart, board_apart_is, board_bare, counters_clock, paged_apart, paged_known_after, rest_apart
+    board_apart, board_apart_is, board_bare, counters_clock, paged_apart, paged_known_after, rest_apart, rest_ntbank
 from Rattle.cart.specs.ManyPaged use paged_clocks, paged_known
 from Rattle.cart.specs.ManyParts use
     board_sounded, cart_apart, cart_apart_append, cart_beside, cart_clocks_parts, cart_in_parts,
@@ -61,7 +61,9 @@ from Rattle.cart.specs.ManyRambo use
     kept_rambo, paged_rambo, rambo_clocks, rambo_clocks_is, rambo_clocks_none, rambo_rest, rest_clock_rambo
 from Rattle.cart.specs.Mmc5 use mmc5_ppu_write_chr, mmc5_ppu_write_nt_vram
 from Rattle.cart.specs.Multi use multi_cpu_read_ack
-from Rattle.cart.specs.Ntbank use ntbank_cpu_clock, ntbank_cpu_read_ack, ntbank_cpu_read_vram
+from Rattle.cart.specs.Ntbank use
+    ntbank_at_flash, ntbank_cpu_clock, ntbank_cpu_clock_vram, ntbank_cpu_read_ack, ntbank_cpu_read_vram,
+    ntbank_is_busy, ntbank_rewritable
 from Rattle.cart.specs.SidesMmc5 use
     mmc5_rests, mmc5_unheard, names_past, snoops, step_past, step_unheard, tick_past, tick_unheard, unread,
     unsnooped
@@ -72,7 +74,8 @@ from Rattle.cart.types use
     board-ntbank-Ntbank as Ntbank, board-ntbank-NtbankKind as NtbankKind,
     board-paged-Paged as Paged, board-paged-PagedKind as PagedKind, board-txsrom-Txsrom as Txsrom
 from RattleGenerated.Prelude use
-    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌||◌
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌||◌
+from native.Bits use bit_and-div-two-pow
 from native.List use length-set, set
 from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
@@ -115,6 +118,25 @@ ntbank_sided kind =
         | _ ↦ false
     ]
 
+-- Plus UNROM 512 (mapper 30) and GTROM (mapper 111) for block execution.
+-- https://www.nesdev.org/wiki/UNROM_512
+-- https://www.nesdev.org/wiki/GTROM
+abbrev pub ntbank_paged : NtbankKind → Bool
+ntbank_paged kind =
+    elim kind [
+        NtbankKind.Unrom512 ↦ true
+        | NtbankKind.Gtrom ↦ true
+        | other ↦ ntbank_sided other
+    ]
+
+pub ntbank_sided_paged : (kind : NtbankKind) → ntbank_sided kind ≡ true → ntbank_paged kind ≡ true
+ntbank_sided_paged kind s =
+    elim kind as (λ (k : NtbankKind). ntbank_sided k ≡ true → ntbank_paged k ≡ true) [
+        NtbankKind.Unrom512 ↦ λ _. refl
+        | NtbankKind.Gtrom ↦ λ _. refl
+        | _ ↦ λ h. h
+    ] s
+
 -- Of the multicart boards, every kind except mapper 234, whose CPU reads latch registers.
 -- https://www.nesdev.org/wiki/INES_Mapper_234
 abbrev pub multi_sided : MultiKind → Bool
@@ -148,7 +170,7 @@ two_sided board =
         | Board.Vrc24 _ ↦ true
         | Board.Fcg _ ↦ true
         | Board.Fme7 _ ↦ true
-        | Board.Ntbank b ↦ ntbank_sided b.kind
+        | Board.Ntbank b ↦ ntbank_paged b.kind
         | Board.Mmc5 b ↦ eqb (bit_and b.split_mode 128) 0
         | Board.Mmc1Multi _ ↦ true
         | Board.Txsrom _ ↦ true
@@ -238,20 +260,41 @@ pub paged_unwatching : (b : Paged) (n : ℕ) → paged_rambo b ≡ false
 paged_unwatching b n plain = if_false (rambo_clocks n b) b plain
 
 -- Whether a read at `a` leaves all that is on the board as it is. The Namco 163 has a port to its RAM that
--- can move on with each read.
+-- can move on with each read; rewritable UNROM 512 and GTROM toggle DQ6 while busy; GTROM also latches
+-- open bus on reads of $5000-$5FFF and $7000-$7FFF.
 -- https://www.nesdev.org/wiki/Namco_163_audio
-abbrev pub ntbank_stays : NtbankKind → ℕ → Bool
-ntbank_stays kind a = elim kind [ NtbankKind.N163 ↦ leb 24576 a && ltb a 65536 | _ ↦ true ]
+-- https://www.nesdev.org/wiki/UNROM_512
+-- https://www.nesdev.org/wiki/GTROM
+abbrev pub ntbank_stays : Ntbank → ℕ → Bool
+ntbank_stays b a =
+    elim b.kind [
+        NtbankKind.N163 ↦ leb 24576 a && ltb a 65536
+        | NtbankKind.Unrom512 ↦ not (ntbank_at_flash b a && ntbank_is_busy b)
+        | NtbankKind.Gtrom ↦ leb 32768 a && ltb a 65536 && not (ntbank_at_flash b a && ntbank_is_busy b)
+        | _ ↦ true
+    ]
+
+-- Whether a rewritable flash chip is currently busy programming or erasing.
+abbrev pub flashing : Board → Bool
+flashing board = elim board [ Board.Ntbank b ↦ ntbank_rewritable b && ntbank_is_busy b | _ ↦ false ]
+
+-- Whether the board is not GTROM (whose $7000-$7FFF reads latch open bus).
+abbrev pub not_gtrom : Board → Bool
+not_gtrom board = elim board [ Board.Ntbank b ↦ elim b.kind [ NtbankKind.Gtrom ↦ false | _ ↦ true ] | _ ↦ true ]
 
 -- Whether an MMC5 sends the bytes that the program reads to its converter.
 -- https://www.nesdev.org/wiki/MMC5_audio
 abbrev pub converting : Cart → ℕ
 converting c = elim c.board [ Board.Mmc5 _ ↦ bit_and (mmc5_vram_byte c.vram 1050) 1 | _ ↦ 0 ]
 
+-- The flash XOR map in `vram` on rewritable UNROM 512 and GTROM boards.
+abbrev pub flash_vram : Cart → List ℕ
+flash_vram c = elim c.board [ Board.Ntbank b ↦ cond (ntbank_rewritable b) c.vram [] | _ ↦ [] ]
+
 abbrev pub read_rests : Cart → ℕ → Bool
 read_rests c a =
     elim c.board [
-        Board.Ntbank b ↦ ntbank_stays b.kind a
+        Board.Ntbank b ↦ ntbank_stays b a
         | Board.Mmc5 _ ↦ mmc5_rests (bit_and (mmc5_vram_byte c.vram 1050) 1) a
         | _ ↦ true
     ]
@@ -262,35 +305,77 @@ read_rests c a =
 abbrev pub rom_top : Board → ℕ
 rom_top b = elim b [ Board.Mmc5 _ ↦ 65530 | _ ↦ 65536 ]
 
-pub high_stays : (c : Cart) (a : ℕ) → converting c ≡ 0 → 24576 ≤ a → a < rom_top c.board → read_rests c a ≡ true
-high_stays c a deaf low high =
-    elim c.board as (λ (k : Board). converting (record c { board = k }) ≡ 0 → a < rom_top k
-        → read_rests (record c { board = k }) a ≡ true) [
-        Board.Ntbank u ↦ λ _ under.
+pub rom_stays : (c : Cart) (a : ℕ) → converting c ≡ 0 → flashing c.board ≡ false
+    → 32768 ≤ a → a < rom_top c.board → read_rests c a ≡ true
+rom_stays c a deaf idle low high =
+    elim c.board as (λ (k : Board). converting (record c { board = k }) ≡ 0 → flashing k ≡ false
+        → a < rom_top k → read_rests (record c { board = k }) a ≡ true) [
+        Board.Ntbank u ↦ λ _ quiet under.
             let both : (leb 24576 a && ltb a 65536) ≡ true = grind (low, under) in
-            elim u.kind as (λ (k : NtbankKind). ntbank_stays k a ≡ true) [
-                NtbankKind.N163 ↦ both
-                | _ ↦ refl
-            ]
-        | Board.Mmc5 _ ↦ λ off under.
+            let hi : (leb 32768 a && ltb a 65536) ≡ true = grind (low, under) in
+            elim u.kind as (λ (k : NtbankKind). let v = record u { kind = k } in
+                (ntbank_rewritable v && ntbank_is_busy v) ≡ false → ntbank_stays v a ≡ true) [
+                NtbankKind.N163 ↦ λ _. both
+                | NtbankKind.Unrom512 ↦ λ q. grind only (q, low)
+                | NtbankKind.Gtrom ↦ λ q. grind only (q, hi, low)
+                | _ ↦ λ _. refl
+            ] quiet
+        | Board.Mmc5 _ ↦ λ off _ under.
             let both : (leb 24576 a && ltb a 65530) ≡ true = grind (low, under) in
             (λ i. eqb (off i) 0 && leb 24576 a && ltb a 65530) ∙ both
-        | _ ↦ λ _ _. refl
-    ] deaf high
+        | _ ↦ λ _ _ _. refl
+    ] deaf idle high
 
-ntbank_unmoved : (b : Ntbank) (vram : List ℕ) (a v : ℕ) → ntbank_sided b.kind ≡ true
-    → ntbank_stays b.kind a ≡ true
+pub work_stays : (c : Cart) (a : ℕ) → converting c ≡ 0 → not_gtrom c.board ≡ true
+    → 24576 ≤ a → a < 32768 → read_rests c a ≡ true
+work_stays c a deaf ok low high =
+    elim c.board as (λ (k : Board). converting (record c { board = k }) ≡ 0 → not_gtrom k ≡ true
+        → read_rests (record c { board = k }) a ≡ true) [
+        Board.Ntbank u ↦ λ _ ng.
+            let both : (leb 24576 a && ltb a 65536) ≡ true = grind (low, high) in
+            let under : leb 32768 a ≡ false = grind (high) in
+            elim u.kind as (λ (k : NtbankKind). let v = record u { kind = k } in
+                elim k [ NtbankKind.Gtrom ↦ false | _ ↦ true ] ≡ true → ntbank_stays v a ≡ true) [
+                NtbankKind.N163 ↦ λ _. both
+                | NtbankKind.Unrom512 ↦ λ _. grind only (under)
+                | NtbankKind.Gtrom ↦ λ bad. absurd (cc only (bad))
+                | _ ↦ λ _. refl
+            ] ng
+        | Board.Mmc5 _ ↦ λ off _.
+            let both : (leb 24576 a && ltb a 65530) ≡ true = grind (low, high) in
+            (λ i. eqb (off i) 0 && leb 24576 a && ltb a 65530) ∙ both
+        | _ ↦ λ _ _. refl
+    ] deaf ok
+
+gtrom_above_latch : (a : ℕ) → 32768 ≤ a → a < 65536 → eqb (bit_and a 53248) 20480 ≡ false
+gtrom_above_latch a low high =
+    let q : a / 32768 ≡ 1 = omega (low, high) in
+    let top : bit_and a 53248 / 32768 ≡ 1 =
+        bit_and-div-two-pow 15 a 53248 ∙ ap (λ (x : ℕ). bit_and x 1) q in
+    let big : 32768 ≤ bit_and a 53248 = omega (top) in
+    grind (big)
+
+ntbank_unmoved : (b : Ntbank) (vram : List ℕ) (a v : ℕ) → ntbank_paged b.kind ≡ true
+    → ntbank_stays b a ≡ true
     → (ntbank_cpu_read_ack b a v ≡ b) × (ntbank_cpu_read_vram b vram a ≡ vram)
 ntbank_unmoved b vram a v s stays =
-    elim b.kind as (λ (k : NtbankKind). ntbank_sided k ≡ true → ntbank_stays k a ≡ true
-        → (ntbank_cpu_read_ack (record b { kind = k }) a v ≡ record b { kind = k })
-            × (ntbank_cpu_read_vram (record b { kind = k }) vram a ≡ vram)) [
+    elim b.kind as (λ (k : NtbankKind). let u = record b { kind = k } in
+        ntbank_paged k ≡ true → ntbank_stays u a ≡ true
+        → (ntbank_cpu_read_ack u a v ≡ u) × (ntbank_cpu_read_vram u vram a ≡ vram)) [
         NtbankKind.N163 ↦ λ _ h.
             let low : 24576 ≤ a = grind (h) in
             let high : a < 65536 = grind (h) in
             (refl, if_false _ _ (data_port a low high))
-        | NtbankKind.Unrom512 ↦ λ bad _. absurd (cc only (bad))
-        | NtbankKind.Gtrom ↦ λ bad _. absurd (cc only (bad))
+        | NtbankKind.Unrom512 ↦ λ _ h.
+            let u : Ntbank = record b { kind = NtbankKind.Unrom512 } in
+            let idle : (ntbank_at_flash u a && ntbank_is_busy u) ≡ false = grind only (h) in
+            (refl, if_false _ _ idle)
+        | NtbankKind.Gtrom ↦ λ _ h.
+            let u : Ntbank = record b { kind = NtbankKind.Gtrom } in
+            let low : 32768 ≤ a = grind (h) in
+            let high : a < 65536 = grind (h) in
+            let idle : (ntbank_at_flash u a && ntbank_is_busy u) ≡ false = grind only (h) in
+            (if_false _ _ (gtrom_above_latch a low high), if_false _ _ idle)
         | _ ↦ λ _ _. (refl, refl)
     ] s stays
 
@@ -381,12 +466,13 @@ Kept c z =
     × (z.prg_ram ≡ c.prg_ram)
     × (chr_seen z ≡ chr_seen c)
     × (converting z ≡ converting c)
+    × (flash_vram z ≡ flash_vram c)
 
 pub kept_none : (c : Cart) → Kept c c
-kept_none c = (refl, refl, refl, refl, refl)
+kept_none c = (refl, refl, refl, refl, refl, refl)
 
 pub kept_on : (c k z : Cart) → Kept c k → Kept k z → Kept c z
-kept_on c k z h g = (g.0 ∙ h.0, g.1 ∙ h.1, g.2 ∙ h.2, g.3 ∙ h.3, g.4 ∙ h.4)
+kept_on c k z h g = (g.0 ∙ h.0, g.1 ∙ h.1, g.2 ∙ h.2, g.3 ∙ h.3, g.4 ∙ h.4, g.5 ∙ h.5)
 
 pub kept_two_sided : (c z : Cart) → Kept c z → two_sided c.board ≡ true → two_sided z.board ≡ true
 kept_two_sided c z h t =
@@ -460,6 +546,14 @@ converts_worked x work c =
         | _ ↦ refl
     ]
 
+flash_worked : (x : ℕ) (work : List ℕ) (c : Cart) → flash_vram (worked x work c) ≡ flash_vram c
+flash_worked x work c =
+    elim c.board as (λ (k : Board).
+        flash_vram (worked x work (record c { board = k })) ≡ flash_vram (record c { board = k })) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
 pub kept_worked : (x : ℕ) (work : List ℕ) (c z : Cart) → Kept c z → Kept (worked x work c) (worked x work z)
 kept_worked x work c z h =
     ( cooled_unheard x z.board ∙ ap (cooling x) h.0 ∙ sym (cooled_unheard x c.board)
@@ -467,6 +561,7 @@ kept_worked x work c z h =
     , refl
     , chr_worked x work z ∙ h.3 ∙ sym (chr_worked x work c)
     , converts_worked x work z ∙ h.4 ∙ sym (converts_worked x work c)
+    , flash_worked x work z ∙ h.5 ∙ sym (flash_worked x work c)
     )
 
 -- The interrupt line doesn't go by it.
@@ -958,6 +1053,11 @@ kept_addr c a t =
           Board.Mmc1 _ ↦ refl
           | _ ↦ refl
       ]
+    , elim c.board as (λ (k : Board).
+          flash_vram (cart_ppu_addr (record c { board = k }) a) ≡ flash_vram (record c { board = k })) [
+          Board.Mmc1 _ ↦ refl
+          | _ ↦ refl
+      ]
     )
 
 -- What waits in the byte with the converter's mode, once for its bit.
@@ -997,6 +1097,11 @@ kept_read_state c a t =
               (step_past b a c.vram 1050 omega)
           | _ ↦ refl
       ]
+    , elim c.board as (λ (k : Board).
+          flash_vram (cart_ppu_read_state (record c { board = k }) a) ≡ flash_vram (record c { board = k })) [
+          Board.Mmc1 _ ↦ refl
+          | _ ↦ refl
+      ]
     )
 
 pub kept_beside : (c : Cart) → two_sided c.board ≡ true → Kept c (cart_beside 1 c)
@@ -1025,6 +1130,11 @@ kept_beside c t =
           Board.Mmc1 _ ↦ refl
           | Board.Mmc5 b ↦ mode_kept (cart_beside 1 (record c { board = Board.Mmc5 b })).vram c.vram
               (tick_past b c.vram 1050 omega)
+          | _ ↦ refl
+      ]
+    , elim c.board as (λ (k : Board).
+          flash_vram (cart_beside 1 (record c { board = k })) ≡ flash_vram (record c { board = k })) [
+          Board.Mmc1 _ ↦ refl
           | _ ↦ refl
       ]
     )
@@ -1078,6 +1188,27 @@ heard_fetches c a =
         | _ ↦ refl
     ]
 
+taken_by_ : (p q : Bool) (P : Cart → Type 0) (x y z : Cart)
+    → (p ≡ true → P x) → (p ≡ false → q ≡ true → P y) → (p ≡ false → q ≡ false → P z)
+    → P (cond p x (cond q y z))
+taken_by_ true _ _ _ _ _ hx _ _ = hx refl
+taken_by_ false true _ _ _ _ _ hy _ = hy refl refl
+taken_by_ false false _ _ _ _ _ _ hz = hz refl refl
+
+unflashing : (c : Cart) → maps_tables c.board ≡ false → flash_vram c ≡ []
+unflashing c plain =
+    elim c.board as (λ (k : Board). maps_tables k ≡ false → flash_vram (record c { board = k }) ≡ []) [
+        Board.Ntbank _ ↦ λ bad. absurd (cc only (bad))
+        | _ ↦ λ _. refl
+    ] plain
+
+heard_maps : (c : Cart) (a : ℕ) → maps_tables (heard c a) ≡ maps_tables c.board
+heard_maps c a =
+    elim c.board as (λ (k : Board). maps_tables (heard (record c { board = k }) a) ≡ maps_tables k) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
 others_kept : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → fetches c.board ≡ false
     → Kept c (cart_ppu_write_cart c a v)
 others_kept c a v t plain =
@@ -1086,11 +1217,16 @@ others_kept c a v t plain =
     let deaf : (z : Cart) → z.board ≡ b → converting z ≡ converting c = λ z same.
         unconverting z (ap fetches same ∙ heard_fetches c a ∙ plain) ∙ sym (unconverting c plain) in
     let there : Kept c (taken b c a v) =
-        taken_by (to_patterns b a) (own_tables c) (Kept c)
+        taken_by_ (to_patterns b a) (own_tables c) (Kept c)
             (with_pattern b c a v) (with_table b c a v) (record c { board = b })
-            (h.0, refl, refl, pattern_seen b c a v ∙ h.3, deaf (with_pattern b c a v) refl)
-            (h.0, refl, refl, h.3, deaf (with_table b c a v) refl)
-            (h.0, refl, refl, h.3, deaf (record c { board = b }) refl) in
+            (λ _. (h.0, refl, refl, pattern_seen b c a v ∙ h.3, deaf (with_pattern b c a v) refl, h.5))
+            (λ off _.
+                let plain_m : maps_tables b ≡ false = grind only (off) in
+                let fv : flash_vram (with_table b c a v) ≡ flash_vram c =
+                    unflashing (with_table b c a v) plain_m
+                    ∙ sym (unflashing c (sym (heard_maps c a) ∙ plain_m)) in
+                (h.0, refl, refl, h.3, deaf (with_table b c a v) refl, fv))
+            (λ _ _. (h.0, refl, refl, h.3, deaf (record c { board = b }) refl, h.5)) in
     subst (Kept c) (sym (write_is c a v t plain)) there
 
 pub kept_write_cart : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → Kept c (cart_ppu_write_cart c a v)
@@ -1104,6 +1240,7 @@ kept_write_cart c a v t =
             , refl
             , refl
             , mode_kept (mmc5_stores m a v c).vram c.vram (mmc5_written_past m a v 1050 c omega)
+            , refl
             ))
         (others_kept c a v t)
 
@@ -1235,6 +1372,35 @@ apart_converts n c =
         Board.Mmc1 _ ↦ refl
         | Board.Mmc5 b ↦ mode_kept (cart_own n (record c { board = Board.Mmc5 b })).vram c.vram
             (byte_mmc5 n c.vram 1050 refl)
+        | _ ↦ refl
+    ]
+
+ntbank_flash_vram_clocks : (n : ℕ) (b : Ntbank) (v : List ℕ)
+    → cond (ntbank_rewritable (ntbank_clocks n b)) (ntbank_vram_clocks b n v) []
+        ≡ cond (ntbank_rewritable b) v []
+ntbank_flash_vram_clocks n b v =
+    let rw_eq : ntbank_rewritable (ntbank_clocks n b) ≡ ntbank_rewritable b =
+        ap ntbank_rewritable (rest_ntbank n b) in
+    let step : (u : Ntbank) → ntbank_cpu_clock_vram u v ≡ v → ntbank_vram_clocks u n v ≡ v = λ u fix.
+        ntbank_vram_clocks_is u n v ∙ iterate_fixed (ntbank_cpu_clock_vram u) v fix n in
+    ap (λ (t : Bool). cond t (ntbank_vram_clocks b n v) []) rw_eq
+    ∙ elim b.kind as (λ (k : NtbankKind). let u = record b { kind = k } in
+        cond (ntbank_rewritable u) (ntbank_vram_clocks u n v) [] ≡ cond (ntbank_rewritable u) v []) [
+        NtbankKind.Unrom512 ↦
+            let u : Ntbank = record b { kind = NtbankKind.Unrom512 } in
+            ap (λ (w : List ℕ). cond (ntbank_rewritable u) w []) (step u refl)
+        | NtbankKind.Gtrom ↦
+            let u : Ntbank = record b { kind = NtbankKind.Gtrom } in
+            ap (λ (w : List ℕ). cond (ntbank_rewritable u) w []) (step u refl)
+        | _ ↦ refl
+    ]
+
+apart_flash : (n : ℕ) (c : Cart) → flash_vram (cart_own n c) ≡ flash_vram c
+apart_flash n c =
+    elim c.board as (λ (k : Board).
+        flash_vram (cart_own n (record c { board = k })) ≡ flash_vram (record c { board = k })) [
+        Board.Ntbank b ↦ ntbank_flash_vram_clocks n b c.vram
+        | Board.Mmc1 _ ↦ refl
         | _ ↦ refl
     ]
 
@@ -1392,10 +1558,19 @@ after_first stirs work c t few =
 -- Where the program finds its memory
 -- ============================================================================
 
--- Whether the second cartridge of a dual Sunsoft 4 currently answers: its licence timer is running.
+-- Whether a dual Sunsoft 4's licence timer is running, or a rewritable UNROM 512 / GTROM flash chip
+-- is currently busy programming or erasing (both use `irq_scaler` via `ntbank_clock_licence`).
 -- https://www.nesdev.org/wiki/INES_Mapper_068
+-- https://www.nesdev.org/wiki/UNROM_512
+-- https://www.nesdev.org/wiki/GTROM
 abbrev pub ntbank_licensed : Ntbank → Bool
-ntbank_licensed b = elim b.kind [ NtbankKind.Sunsoft4Dual ↦ ltb 0 b.irq_scaler | _ ↦ false ]
+ntbank_licensed b =
+    elim b.kind [
+        NtbankKind.Sunsoft4Dual ↦ ltb 0 b.irq_scaler
+        | NtbankKind.Unrom512 ↦ ltb 0 b.irq_scaler
+        | NtbankKind.Gtrom ↦ ltb 0 b.irq_scaler
+        | _ ↦ false
+    ]
 
 abbrev pub licensed : Board → Bool
 licensed board = elim board [ Board.Ntbank b ↦ ntbank_licensed b | _ ↦ false ]
@@ -1483,12 +1658,13 @@ Like c k =
     × (chr_seen k ≡ chr_seen c)
     × (converting k ≡ converting c)
     × (licensed k.board ≡ licensed c.board)
+    × (flash_vram k ≡ flash_vram c)
 
 pub like_on : (c k z : Cart) → Like c k → Like k z → Like c z
-like_on c k z h g = (g.0 ∙ h.0, g.1 ∙ h.1, g.2 ∙ h.2, g.3 ∙ h.3, g.4 ∙ h.4, g.5 ∙ h.5)
+like_on c k z h g = (g.0 ∙ h.0, g.1 ∙ h.1, g.2 ∙ h.2, g.3 ∙ h.3, g.4 ∙ h.4, g.5 ∙ h.5, g.6 ∙ h.6)
 
 pub like_back : (c k : Cart) → Like c k → Like k c
-like_back c k h = (sym h.0, sym h.1, sym h.2, sym h.3, sym h.4, sym h.5)
+like_back c k h = (sym h.0, sym h.1, sym h.2, sym h.3, sym h.4, sym h.5, sym h.6)
 
 pub kept_like : (c z : Cart) → Kept c z → Like c z
 kept_like c z h =
@@ -1498,6 +1674,7 @@ kept_like c z h =
     , h.3
     , h.4
     , sym (licensed_unheard z.board) ∙ ap licensed h.0 ∙ licensed_unheard c.board
+    , h.5
     )
 
 pub worked_like : (x : ℕ) (work : List ℕ) (c : Cart) → length work ≡ length c.prg_ram → Like c (worked x work c)
@@ -1508,6 +1685,7 @@ worked_like x work c same =
     , chr_worked x work c
     , converts_worked x work c
     , licensed_worked x c.board
+    , flash_worked x work c
     )
 
 pub after_like : (n : ℕ) (stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true
@@ -1529,6 +1707,7 @@ after_like n stirs work c t same lic =
     , ap chr_seen is ∙ chr_worked x work d ∙ apart_seen n c
     , ap converting is ∙ converts_worked x work d ∙ apart_converts n c
     , ap (λ (z : Cart). licensed z.board) is ∙ licensed_worked x d.board ∙ lic
+    , ap flash_vram is ∙ flash_worked x work d ∙ apart_flash n c
     )
 
 -- So it is after the clocks alone.
@@ -1542,6 +1721,7 @@ apart_like n c t lic =
     , apart_seen n c
     , apart_converts n c
     , lic
+    , apart_flash n c
     )
 
 pub after_two_sided : (n : ℕ) (stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true

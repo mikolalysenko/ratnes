@@ -60,6 +60,9 @@ References:
 - https://www.nesdev.org/wiki/INES_Mapper_250
 - https://www.nesdev.org/wiki/INES_Mapper_254
 - https://www.nesdev.org/wiki/NES_2.0_Mapper_262
+- https://www.nesdev.org/wiki/UNROM_512
+- https://www.nesdev.org/wiki/NES_2.0_Mapper_595
+- https://www.nesdev.org/wiki/GTROM
 """
 import os
 import random
@@ -1293,6 +1296,497 @@ MMC3X_CASES = [
 ]
 
 
+# ---- Group D: UNROM 512 (30, 595) and GTROM (111) ----
+
+FLASH_RAM = 0x0300  # Flash command / busy-poll routine copied to console RAM
+NTBANK_NC_OFF = 0x15FF
+NTBANK_NC_ADDR = 0xE000 + NTBANK_NC_OFF     # $F5FF
+NTBANK_FLASH_OFF = 0x1600
+NTBANK_FLASH_ADDR = 0xE000 + NTBANK_FLASH_OFF  # $F600
+NTBANK_RUNNER_OFF = 0x1800
+NTBANK_RUNNER_ADDR = 0xE000 + NTBANK_RUNNER_OFF  # $F800
+
+
+def _assemble_ntbank_flash_ram(kind):
+    """Assemble a small console-RAM routine at $0300 to run flash commands safely while ROM is busy/ID.
+
+    Expects selector in A:
+      0 = Software ID enter, read $8000/$8001, exit ID
+      1 = Byte program $50 at bank 3 $8123, poll 10x through busy->idle, sample $8123 & $A123
+      2 = 4 KiB sector erase at bank 3 $8000, poll DQ6 until idle, sample $8123 & $A123
+    Mixes all reads into $10 and returns with bank 0 selected.
+    """
+    code = bytearray()
+    base = FLASH_RAM
+
+    def pc():
+        return base + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_branch_back(op, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel <= 127
+        emit(op, rel & 0xFF)
+
+    # Helpers for selecting PRG bank in A:
+    # - unrom512: STA $C000
+    # - m595:     JSR shift5 (5 serial writes to $C000, LSB first)
+    # - gtrom:    STA $5000
+    shift_fixups = []
+
+    def emit_bank(bank):
+        emit(0xA9, bank)
+        if kind == "unrom512":
+            emit(0x8D, 0x00, 0xC0)
+        elif kind == "gtrom":
+            emit(0x8D, 0x00, 0x50)
+        else:  # m595
+            shift_fixups.append(pc() + 1)
+            emit(0x20, 0x00, 0x00)
+
+    def emit_unlock():
+        if kind == "gtrom":
+            emit_bank(0)
+            emit(0xA9, 0xAA, 0x8D, 0x55, 0xD5)  # $D555 = $AA (chip $5555)
+            emit(0xA9, 0x55, 0x8D, 0xAA, 0xAA)  # $AAAA = $55 (chip $2AAA)
+        else:
+            emit_bank(1)
+            emit(0xA9, 0xAA, 0x8D, 0x55, 0x95)  # bank 1 $9555 = $AA (chip $5555)
+            emit_bank(0)
+            emit(0xA9, 0x55, 0x8D, 0xAA, 0xAA)  # bank 0 $AAAA = $55 (chip $2AAA)
+            emit_bank(1)
+
+    cmd_addr = 0xD555 if kind == "gtrom" else 0x9555
+
+    # Dispatch on A (0, 1, 2):
+    emit(0xC9, 0x00)
+    b_not0 = pc()
+    emit(0xD0, 0x00)
+    # ---- Case 0: Software ID ----
+    emit_unlock()
+    emit(0xA9, 0x90, 0x8D, cmd_addr & 0xFF, cmd_addr >> 8)
+    emit(0xAD, 0x00, 0x80, 0x45, 0x10)          # LDA $8000 (maker $BF); EOR $10
+    emit(0x4D, 0x01, 0x80, 0x85, 0x10)          # EOR $8001 (device); STA $10
+    emit(0xA9, 0xF0, 0x8D, 0x00, 0x80)          # exit Software ID
+    emit_bank(0)
+    emit(0x60)                                  # RTS
+
+    # ---- Case 1: Byte program + short busy poll ----
+    case1 = pc()
+    code[b_not0 + 1 - base] = (case1 - (b_not0 + 2)) & 0xFF
+    emit(0xC9, 0x01)
+    b_not1 = pc()
+    emit(0xD0, 0x00)
+    emit_unlock()
+    emit(0xA9, 0xA0, 0x8D, cmd_addr & 0xFF, cmd_addr >> 8)
+    emit_bank(3)
+    emit(0xA9, 0x50, 0x8D, 0x23, 0x81)          # program $8123 &= $50 (busy 25 cycles)
+    emit(0xA2, 0x0A)                            # LDX #10
+    p1_loop = pc()
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10, 0x85, 0x10)
+    emit(0xCA)
+    emit_branch_back(0xD0, p1_loop)
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)          # read modified 8 KiB bank
+    emit(0x4D, 0x23, 0xA1, 0x85, 0x10)          # read unmodified neighbouring 8 KiB bank
+    emit_bank(0)
+    emit(0x60)
+
+    # ---- Case 2: Sector erase + full DQ6 busy poll (~32,216 cycles) ----
+    case2 = pc()
+    code[b_not1 + 1 - base] = (case2 - (b_not1 + 2)) & 0xFF
+    emit_unlock()
+    emit(0xA9, 0x80, 0x8D, cmd_addr & 0xFF, cmd_addr >> 8)
+    emit_unlock()
+    emit_bank(3)
+    emit(0xA9, 0x30, 0x8D, 0x00, 0x80)          # erase 4 KiB sector at $8000 (busy 32,216 cycles)
+    p2_loop = pc()
+    emit(0xAD, 0x23, 0x81, 0x85, 0x14)          # read 1 -> $14
+    emit(0xAD, 0x23, 0x81)                      # read 2 -> A (DQ6 toggles while busy)
+    emit(0xC5, 0x14)                            # CMP $14
+    emit_branch_back(0xD0, p2_loop)             # BNE p2_loop
+    emit(0x45, 0x10, 0x4D, 0x23, 0xA1, 0x85, 0x10)
+    emit_bank(0)
+    emit(0x60)
+
+    if kind == "m595":
+        shift5 = pc()
+        for fix in shift_fixups:
+            code[fix - base] = shift5 & 0xFF
+            code[fix + 1 - base] = shift5 >> 8
+        emit(0xA2, 0x05)                        # LDX #5
+        s_loop = pc()
+        emit(0x8D, 0x00, 0xC0, 0x4A, 0xCA)      # STA $C000; LSR A; DEX
+        emit_branch_back(0xD0, s_loop)
+        emit(0x60)
+
+    assert len(code) <= 0x100, f"flash ram routine too large: {len(code)}"
+    return bytes(code)
+
+
+def _assemble_ntbank_runner(kind, writes, *, n_chr_banks=4, n_nt_banks=1,
+                            flash_ram=b"", probe_ram=False, probe_gtrom_read=False,
+                            probe_3000=False, probe_bank3=False):
+    """Assemble the shared runner at $FD00 for UNROM 512 (30, 595) and GTROM (111).
+
+    Initializes distinct tiles in every CHR RAM bank and every nametable bank, then runs a frame
+    loop that performs VBlank & mid-picture bank/mirroring writes, crosses all three 8 KiB borders,
+    and optionally invokes the RAM flash routine on frames 2, 3, and 4.
+    """
+    code = bytearray()
+
+    def pc():
+        return NTBANK_RUNNER_ADDR + len(code)
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def emit_sta(addr, val):
+        emit(0xA9, val & 0xFF, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def emit_branch_back(op, target):
+        rel = target - (pc() + 2)
+        assert -128 <= rel <= 127
+        emit(op, rel & 0xFF)
+
+    # Reset sequence.
+    emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)          # SEI; CLD; LDX #$FF; TXS
+    emit_sta(0x2000, 0x00)
+    emit_sta(0x2001, 0x00)
+    for _ in range(2):
+        w = pc()
+        emit(0x2C, 0x02, 0x20)
+        emit_branch_back(0x10, w)
+
+    # Clear zero page $00-$1F.
+    emit(0xA9, 0x00, 0xA2, 0x1F)
+    z = pc()
+    emit(0x95, 0x00, 0xCA)
+    emit_branch_back(0x10, z)
+
+    # Copy RAM flash routine from $F600 to $0300 if requested.
+    if flash_ram:
+        emit(0xA2, 0x00)
+        cp = pc()
+        emit(0xBD, NTBANK_FLASH_ADDR & 0xFF, NTBANK_FLASH_ADDR >> 8,
+             0x9D, FLASH_RAM & 0xFF, FLASH_RAM >> 8)
+        emit(0xE8, 0xE0, len(flash_ram) & 0xFF)
+        emit_branch_back(0xD0, cp)
+
+    # Fill 256 bytes at $0000 and 256 bytes at $1000 in each 8 KiB CHR RAM bank with bank-unique patterns.
+    for cb in range(n_chr_banks):
+        if kind == "gtrom":
+            emit_sta(0x5000, (cb & 1) << 4)
+        elif kind == "unrom512":
+            emit_sta(NTBANK_NC_ADDR, (cb & 3) << 5)
+        for hi, salt in ((0x00, 0x21 + cb * 19), (0x10, 0x57 + cb * 29)):
+            emit_sta(0x2006, hi)
+            emit_sta(0x2006, 0x00)
+            emit(0xA2, 0x00)
+            fl = pc()
+            emit(0x8A, 0x49, salt & 0xFF, 0x8D, 0x07, 0x20, 0xE8)
+            emit_branch_back(0xD0, fl)
+
+    # Fill 4 nametables ($2000/$2400/$2800/$2C00, 256 bytes + attributes each) in each NT bank.
+    for nb in range(n_nt_banks):
+        if kind == "gtrom":
+            emit_sta(0x5000, (nb & 1) << 5)
+        for nt_i, nt_hi in enumerate((0x20, 0x24, 0x28, 0x2C)):
+            emit_sta(0x2006, nt_hi)
+            emit_sta(0x2006, 0x00)
+            emit(0xA2, 0x00)
+            nl = pc()
+            emit(0x8A, 0x29, 0x0F, 0x18, 0x69, (nt_i * 4 + nb * 2) & 0x0F)
+            emit(0x8D, 0x07, 0x20, 0xE8)
+            emit_branch_back(0xD0, nl)
+            # Attributes at $23C0/$27C0/$2BC0/$2FC0 (64 bytes).
+            emit_sta(0x2006, nt_hi + 3)
+            emit_sta(0x2006, 0xC0)
+            emit(0xA9, ((nt_i * 0x55) ^ (nb * 0x33) ^ 0x1B) & 0xFF, 0xA2, 0x40)
+            al = pc()
+            emit(0x8D, 0x07, 0x20, 0xCA)
+            emit_branch_back(0xD0, al)
+
+    if kind == "gtrom":
+        emit_sta(0x5000, 0x00)
+    elif kind == "unrom512":
+        emit_sta(NTBANK_NC_ADDR, 0x00)
+
+    # Write $3020 in $3000-$3EFF nametable range if probing 4-screen / GTROM distinct $3000 slots.
+    if probe_3000:
+        emit_sta(0x2006, 0x30)
+        emit_sta(0x2006, 0x20)
+        emit_sta(0x2007, 0xA7)
+
+    # Palettes at $3F00-$3F1F.
+    emit_sta(0x2006, 0x3F)
+    emit_sta(0x2006, 0x00)
+    emit(0xA2, 0x00)
+    pl = pc()
+    emit(0x8A, 0x0A, 0x18, 0x69, 0x01, 0x29, 0x3F, 0x8D, 0x07, 0x20, 0xE8, 0xE0, 0x20)
+    emit_branch_back(0xD0, pl)
+
+    # OAM: 8 sprites via $2003/$2004.
+    emit_sta(0x2003, 0x00)
+    for i in range(8):
+        for b in (24 + i * 20, i & 0x0F, i & 0x03, 16 + i * 24):
+            emit_sta(0x2004, b)
+
+    emit(0x2C, 0x02, 0x20)
+    emit_sta(0x2005, 0x00)
+    emit_sta(0x2005, 0x00)
+    emit_sta(0x2000, 0x80)                      # NMI on
+    emit_sta(0x2001, 0x1E)                      # BG + sprites on
+
+    # ---- Main frame loop ----
+    main_loop = pc()
+    emit(0xA5, 0x12)
+    wait_nmi = pc()
+    emit(0xC5, 0x12)
+    emit_branch_back(0xF0, wait_nmi)
+    emit(0xE6, 0x13)                            # INC frame counter $13
+
+    # Optional flash tests on frames 2 (ID), 3 (byte program), 4 (sector erase).
+    if flash_ram:
+        emit(0xA5, 0x13)
+        emit(0xC9, 0x02)
+        b_s1 = pc()
+        emit(0x90, 0x00)                        # BCC skip_flash (frame < 2)
+        emit(0xC9, 0x05)
+        b_s2 = pc()
+        emit(0xB0, 0x00)                        # BCS skip_flash (frame >= 5)
+        emit(0x38, 0xE9, 0x02)                  # SEC; SBC #2 -> 0, 1, or 2
+        emit(0x48)                              # PHA
+        emit_sta(0x2000, 0x00)                  # disable NMI while flash chip is busy/ID
+        emit(0x68)                              # PLA
+        emit(0x20, FLASH_RAM & 0xFF, FLASH_RAM >> 8)
+        emit(0x2C, 0x02, 0x20)
+        emit_sta(0x2000, 0x80)                  # re-enable NMI
+        skip_flash = pc()
+        code[b_s1 + 1 - NTBANK_RUNNER_ADDR] = (skip_flash - (b_s1 + 2)) & 0xFF
+        code[b_s2 + 1 - NTBANK_RUNNER_ADDR] = (skip_flash - (b_s2 + 2)) & 0xFF
+
+    # VBlank: apply one table write.
+    jsr_apply = []
+    jsr_apply.append(pc())
+    emit(0x20, 0x00, 0x00)
+
+    # Probe $3020 via PPUDATA read if requested.
+    if probe_3000:
+        emit_sta(0x2006, 0x30)
+        emit_sta(0x2006, 0x20)
+        emit(0xAD, 0x07, 0x20)                  # dummy buffered read
+        emit(0xAD, 0x07, 0x20, 0x45, 0x10, 0x85, 0x10)
+        emit_sta(0x2006, 0x00)
+        emit_sta(0x2006, 0x00)
+
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+
+    # Delay ~4,500 cycles into visible picture.
+    emit(0xA2, 0x09)
+    d_out = pc()
+    emit(0xA0, 0x60)
+    d_in = pc()
+    emit(0x88)
+    emit_branch_back(0xD0, d_in)
+    emit(0xCA)
+    emit_branch_back(0xD0, d_out)
+
+    # Mid-picture bank / CHR / mirroring write!
+    jsr_apply.append(pc())
+    emit(0x20, 0x00, 0x00)
+
+    # Cross all three 8 KiB borders ($9FFE->$A000, $BFFE->$C000, $DFFE->$E000).
+    emit(0x20, 0xFE, 0x9F)
+    emit(0x20, 0xFE, 0xBF)
+    emit(0x20, 0xFE, 0xDF)
+
+    # Sample bytes from all four 8 KiB windows.
+    emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+    emit(0x4D, 0x23, 0xA1)
+    emit(0x4D, 0x23, 0xC1)
+    emit(0x4D, 0x23, 0xE1, 0x85, 0x10)
+
+    # On flash tests, also sample bank 3 ($8123 = modified/erased NONE slot, $A123 = unmodified fast slot)
+    # directly from ROM execution.
+    if probe_bank3:
+        if kind == "gtrom":
+            emit_sta(0x5000, 0x03)
+            emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+            emit(0x4D, 0x23, 0xA1, 0x85, 0x10)
+            emit_sta(0x5000, 0x00)
+        elif kind == "unrom512":
+            emit_sta(0xC000, 0x03)
+            emit(0xAD, 0x23, 0x81, 0x45, 0x10)
+            emit(0x4D, 0x23, 0xA1, 0x85, 0x10)
+            emit_sta(0xC000, 0x00)
+
+    # Mapper 595 PRG RAM write + read at $6123 and $7123.
+    if probe_ram:
+        emit(0xA5, 0x10, 0x8D, 0x23, 0x61, 0x49, 0x5A, 0x8D, 0x23, 0x71)
+        emit(0xAD, 0x23, 0x61, 0x4D, 0x23, 0x71, 0x45, 0x10, 0x85, 0x10)
+
+    # GTROM open-bus latch read at $5000 and $7000 (latches $50 and $70 -> PRG bank 0 + CHR/NT bits).
+    if probe_gtrom_read:
+        emit(0xAD, 0x00, 0x50, 0x45, 0x10)
+        emit(0x4D, 0x00, 0x70, 0x85, 0x10)
+
+    emit(0xA5, 0x10, 0x8D, 0x05, 0x20)
+    emit(0x4C, main_loop & 0xFF, main_loop >> 8)
+
+    # ---- Subroutine: apply_write ----
+    apply_addr = pc()
+    for pos in jsr_apply:
+        code[pos - NTBANK_RUNNER_ADDR + 1] = apply_addr & 0xFF
+        code[pos - NTBANK_RUNNER_ADDR + 2] = apply_addr >> 8
+
+    emit(0xA6, 0x11)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8, 0x85, 0x00)
+    emit(0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8, 0x85, 0x01)
+    emit(0xE8)
+    emit(0xBD, TABLE_ADDR & 0xFF, TABLE_ADDR >> 8)
+    emit(0xA0, 0x00, 0x91, 0x00)
+    emit(0xE8, 0xE0, len(writes) * 3)
+    emit(0xD0, 0x02, 0xA2, 0x00)
+    emit(0x86, 0x11, 0x60)
+
+    # ---- NMI handler ----
+    nmi_addr = pc()
+    emit(0xE6, 0x12, 0x40)
+
+    assert len(code) <= TABLE_OFF - NTBANK_RUNNER_OFF, f"ntbank runner too large: {len(code)}"
+
+    table = bytearray()
+    for addr, val in writes:
+        table.extend((addr & 0xFF, (addr >> 8) & 0xFF, val & 0xFF))
+    assert len(table) <= 0xFA - (TABLE_OFF & 0xFF)
+    return bytes(code), bytes(table), nmi_addr
+
+
+def build_ntbank_rom(
+    *,
+    kind,
+    mapper,
+    writes,
+    submapper=0,
+    mirroring=0,
+    four_screen=False,
+    battery=False,
+    prg_kib=128,
+    prg_ram_shift=0,
+    chr_ram_shift=9,
+    n_chr_banks=4,
+    n_nt_banks=1,
+    flash_test=False,
+    probe_ram=False,
+    probe_gtrom_read=False,
+    probe_3000=False,
+    probe_bank3=False,
+    seed=1,
+):
+    """Build a synthetic UNROM 512 (30/595) or GTROM (111) ROM image."""
+    rng = random.Random(seed ^ (mapper * 1009) ^ (submapper * 97) ^ (mirroring * 31) ^ (int(four_screen) * 7))
+    flash_ram = _assemble_ntbank_flash_ram(kind) if flash_test else b""
+    code, table, nmi_addr = _assemble_ntbank_runner(
+        kind,
+        writes,
+        n_chr_banks=n_chr_banks,
+        n_nt_banks=n_nt_banks,
+        flash_ram=flash_ram,
+        probe_ram=probe_ram,
+        probe_gtrom_read=probe_gtrom_read,
+        probe_3000=probe_3000,
+        probe_bank3=probe_bank3,
+    )
+    n_prg8 = prg_kib // 8
+    prg = bytearray()
+    for b in range(n_prg8):
+        bank = bytearray(rng.getrandbits(8) for _ in range(8192))
+        stub = _build_bank_stub(b)
+        bank[0:len(stub)] = stub
+        bank[NTBANK_NC_OFF] = 0xFF
+        if flash_ram:
+            bank[NTBANK_FLASH_OFF:NTBANK_FLASH_OFF + len(flash_ram)] = flash_ram
+        bank[NTBANK_RUNNER_OFF:NTBANK_RUNNER_OFF + len(code)] = code
+        bank[TABLE_OFF:TABLE_OFF + len(table)] = table
+        bank[0x1FFA] = nmi_addr & 0xFF
+        bank[0x1FFB] = (nmi_addr >> 8) & 0xFF
+        bank[0x1FFC] = NTBANK_RUNNER_ADDR & 0xFF
+        bank[0x1FFD] = (NTBANK_RUNNER_ADDR >> 8) & 0xFF
+        bank[0x1FFE] = 0xEA
+        bank[0x1FFF] = 0xEA
+        prg.extend(bank)
+    return nes2(
+        bytes(prg),
+        b"",
+        mapper=mapper,
+        submapper=submapper,
+        mirroring=mirroring,
+        four_screen=four_screen,
+        battery=battery,
+        prg_ram_shift=prg_ram_shift,
+        chr_ram_shift=chr_ram_shift,
+    )
+
+
+_U512_NC = NTBANK_NC_ADDR
+NTBANK_CASES = [
+    # UNROM 512 non-rewritable submapper 0 (bus conflicts): vertical, horizontal, 1-screen, 4-screen CHR RAM.
+    ("U512_Vert", dict(
+        kind="unrom512", mapper=30, submapper=0, mirroring=1, four_screen=False, battery=False,
+        writes=[(_U512_NC, 0x01), (_U512_NC, 0x22), (_U512_NC, 0x44), (_U512_NC, 0x65),
+                (_U512_NC, 0x00), (_U512_NC, 0x26)],
+    )),
+    ("U512_Horiz", dict(
+        kind="unrom512", mapper=30, submapper=0, mirroring=0, four_screen=False, battery=False,
+        writes=[(_U512_NC, 0x21), (_U512_NC, 0x42), (_U512_NC, 0x64), (_U512_NC, 0x05)],
+    )),
+    ("U512_1Screen", dict(
+        kind="unrom512", mapper=30, submapper=0, mirroring=0, four_screen=True, battery=False,
+        writes=[(_U512_NC, 0x01), (_U512_NC, 0xA2), (_U512_NC, 0x44), (_U512_NC, 0xE5),
+                (_U512_NC, 0x80), (_U512_NC, 0x26)],
+    )),
+    ("U512_4Screen", dict(
+        kind="unrom512", mapper=30, submapper=1, mirroring=1, four_screen=True, battery=False,
+        n_chr_banks=3, probe_3000=True,
+        writes=[(0xC000, 0x01), (0xC000, 0x22), (0xC000, 0x44), (0xC000, 0x05)],
+    )),
+    # UNROM 512 submapper 2 (bus conflicts, 1-screen) and submapper 3 (dynamic H/V mirroring via bit 7).
+    ("U512_Sub2", dict(
+        kind="unrom512", mapper=30, submapper=2, mirroring=0, four_screen=True, battery=False,
+        writes=[(_U512_NC, 0x81), (_U512_NC, 0x22), (_U512_NC, 0xC4), (_U512_NC, 0x45)],
+    )),
+    ("U512_Sub3", dict(
+        kind="unrom512", mapper=30, submapper=3, mirroring=0, four_screen=False, battery=False,
+        writes=[(0xC000, 0x01), (0xC000, 0xA2), (0xC000, 0x44), (0xC000, 0xE5)],
+    )),
+    # UNROM 512 rewritable (battery=True): normal banking + Software ID + byte program + sector erase + busy poll.
+    ("U512_Flash", dict(
+        kind="unrom512", mapper=30, submapper=0, mirroring=0, four_screen=True, battery=True,
+        flash_test=True, probe_bank3=True,
+        writes=[(0xC000, 0x01), (0xC000, 0xA2), (0xC000, 0x44), (0xC000, 0xE5),
+                (0xC000, 0x20), (0xC000, 0xC6)],
+    )),
+    # Mapper 595: UNROM 512 with serial shift latch, 4-screen CHR RAM, PRG RAM, and rewritable flash.
+    ("M595_SerialFlash", dict(
+        kind="m595", mapper=595, submapper=0, mirroring=1, four_screen=True, battery=True,
+        prg_ram_shift=7, chr_ram_shift=8, n_chr_banks=1,
+        flash_test=True, probe_ram=True, probe_3000=True,
+        writes=[(0xC000, 0x01), (0xC000, 0x00), (0xC000, 0x01), (0xC000, 0x00), (0xC000, 0x00)],
+    )),
+    # GTROM (111): 32 KiB PRG + 2x8 KiB CHR + 2x8 KiB NT + $5000/$7000 latch writes & open-bus reads + flash.
+    ("GTROM_Flash", dict(
+        kind="gtrom", mapper=111, submapper=0, mirroring=0, four_screen=False, battery=True,
+        chr_ram_shift=9, n_chr_banks=2, n_nt_banks=2,
+        flash_test=True, probe_gtrom_read=True, probe_3000=True, probe_bank3=True,
+        writes=[(0x5000, 0x01), (0x7000, 0x12), (0x5000, 0x20), (0x7000, 0x31),
+                (0x5000, 0x10), (0x7000, 0x22)],
+    )),
+]
+
+
 class MoreBoardsTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -1356,6 +1850,20 @@ class MoreBoardsTests(unittest.TestCase):
             with self.subTest(kind=name, region="pal"):
                 rom = build_mmc3x_rom(**kwargs)
                 self.check_both(rom, name + "_pal", frames=8, region="pal")
+
+    def test_group_d_ntbank(self):
+        """UNROM 512 (30, 595) and GTROM (111): banking, 4-screen, flash ID/program/erase, GTROM open-bus latch."""
+        for name, kwargs in NTBANK_CASES:
+            frames = 10 if kwargs.get("flash_test") else 8
+            with self.subTest(kind=name):
+                rom = build_ntbank_rom(**kwargs)
+                self.check_both(rom, name, frames=frames)
+        for name in ("U512_4Screen", "U512_Sub3", "U512_Flash", "M595_SerialFlash", "GTROM_Flash"):
+            kwargs = dict(NTBANK_CASES)[name]
+            frames = 10 if kwargs.get("flash_test") else 8
+            with self.subTest(kind=name, region="pal"):
+                rom = build_ntbank_rom(**kwargs)
+                self.check_both(rom, name + "_pal", frames=frames, region="pal")
 
 
 if __name__ == "__main__":
