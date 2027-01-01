@@ -663,3 +663,94 @@ fn show_first(ppu: &mut Ppu)
     ppu.spr.fetch_row = sprites::row_of(ppu.scanline, first, ppu.ctrl_out, false);
     ppu.spr.fetch_tile = first;
 }
+
+/// How many dots from `dot` on, before `end`, the clear or the evaluation takes in one step: pairs of an odd
+/// and an even dot, in which no sprite is found. Does them; 0 if the next dot has to come by itself.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn pass_over(ppu: &mut Ppu, dot: u16, end: u16) -> u16 {
+    if dot & 1 == 0 || end < dot + 2 || ppu.spr.eval_copy_step != 0 || ppu.sprite_overflow_pending {
+        return 0;
+    }
+    if dot <= 63 {
+        return clear_some(ppu, dot, if end < 65 { end } else { 65 });
+    }
+    if dot == 65 || dot >= 253 {
+        return 0;
+    }
+    let pairs = ((if end < 255 { end } else { 255 }) - dot) / 2;
+    if ppu.spr.eval_end || sprites::ends_eval(ppu) {
+        return idle(ppu, dot, pairs);
+    }
+    if ppu.spr.oam2_overflow || ppu.oam_addr & 3 != 0 {
+        return 0;
+    }
+    let first = ppu.oam_addr as usize / 4;
+    let most = first + pairs as usize;
+    let at = next_inside(ppu, first, if most < 64 { most } else { 64 });
+    if at == first {
+        return 0;
+    }
+    let k = (at - first) as u16;
+    let j = last_row(dot, k);
+    if j < k {
+        let y = ppu.oam[(first + j as usize) * 4];
+        ppu.spr.fetch_row = sprites::row_of(ppu.scanline, y, ppu.ctrl_out, false);
+        ppu.spr.fetch_tile = y;
+    }
+    let y = ppu.oam[(at - 1) * 4];
+    ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 31) as usize] = y;
+    ppu.spr.oam_read_latch = y;
+    ppu.spr.eval_from = ((at - 1) * 4) as u8;
+    ppu.spr.eval_copies = false;
+    ppu.oam_addr = (at * 4) as u8;
+    2 * k
+}
+
+/// Of `k` pairs of dots from the odd dot `dot` on, the last that ends in the second dot of eight; `k` if none does.
+fn last_row(dot: u16, k: u16) -> u16 {
+    // Pair `j` ends in dot `dot + 2 * j + 1`.
+    let back = ((dot + 2 * k - 1).wrapping_sub(2) & 7) / 2;
+    if back < k { k - 1 - back } else { k }
+}
+
+fn clear_some(ppu: &mut Ppu, dot: u16, end: u16) -> u16 {
+    let k = (end - dot) / 2;
+    let from = ppu.spr.oam2_addr as u16;
+    if ppu.spr.oam2_overflow || from + k > 32 {
+        return 0;
+    }
+    let mut i = from as usize;
+    while i < (from + k) as usize {
+        ppu.spr.secondary_oam[i] = 0xFF;
+        i += 1;
+    }
+    let over = from + k == 32;
+    ppu.spr.oam2_addr = if over || dot + 2 * k == 65 { 0 } else { (from + k) as u8 };
+    ppu.spr.oam2_overflow = over && dot + 2 * k != 65;
+    ppu.spr.oam_read_latch = 0xFF;
+    ppu.spr.eval_end = false;
+    if last_row(dot, k) < k {
+        ppu.spr.fetch_row = sprites::row_of(ppu.scanline, 0xFF, ppu.ctrl_out, false);
+        ppu.spr.fetch_tile = 0xFF;
+    }
+    2 * k
+}
+
+/// Pairs of dots after all sprites have been seen.
+fn idle(ppu: &mut Ppu, dot: u16, k: u16) -> u16 {
+    let from = ppu.oam_addr;
+    let base = from & 0xFC;
+    let shown = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 31) as usize];
+    let j = last_row(dot, k);
+    if j < k {
+        let at = if j == 0 { from } else { base.wrapping_add((4 * j) as u8) };
+        ppu.spr.fetch_row = sprites::row_of(ppu.scanline, sprites::primary_byte(ppu, at), ppu.ctrl_out, false);
+        ppu.spr.fetch_tile = shown;
+    }
+    ppu.spr.eval_end = true;
+    ppu.spr.oam_read_latch = shown;
+    ppu.spr.eval_from = if k == 1 { from } else { base.wrapping_add((4 * (k - 1)) as u8) };
+    ppu.spr.eval_copies = false;
+    ppu.oam_addr = base.wrapping_add((4 * k) as u8);
+    2 * k
+}
