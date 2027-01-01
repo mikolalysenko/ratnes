@@ -1,0 +1,1258 @@
+-- What the state key leaves out of the PPU changes nothing later on.
+--
+-- The key (`encode_key`, `StateCodec.antt`) leaves out six fields: the counts of the frames and of the
+-- vertical blanks, and the four values that only a power-on looks at. `keyed` sets them to fixed values,
+-- so two PPUs are equal but for these fields when they are equal once `keyed` (`keyed_of_key`).
+-- Each part of a dot, each access to a register and the reset do the same to a PPU and to that PPU
+-- `keyed`. A dot counts two of the fields up, so for it that holds once its result is `keyed` as well
+-- (`tick_keyed`). What goes to the screen, to the cartridge and to the CPU is the same in any case.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_registers
+-- - https://www.nesdev.org/wiki/PPU_rendering
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.cart.specs.Cart use
+    cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_ciram
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use
+    access_lands, at_addr, bg_ale_body, bg_ale_conflict, bg_ale_contended, bg_ale_plain, bg_bus_ale,
+    bg_bus_read, bg_fetch_addr, bg_fetch_body, bg_fetch_step, bg_idle_ale, bg_keep_instead,
+    bg_land_on_step, bg_last_dot_body, bg_load_shifters, bg_names_ale, bg_names_ale_body,
+    bg_names_read, bg_open_bus, bg_open_bus_body, bg_raises_ale, bg_read_body, bg_read_under_access,
+    bg_read_under_body, bg_shift, bg_starts_early, bg_step_access, bg_stepped_v,
+    bg_store_in_last_dot, bg_store_low_address, bg_tile_palette, bg_unused_body,
+    bg_unused_nt_fetch, bus_only, nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_out
+from Rattle.ppu.specs.Latch use
+    decay_steps, refresh_age_steps, reg_follow, reg_refresh_latch, reg_tick_decay
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_choose, pixel_colored, pixel_held, pixel_only,
+    pixel_own_address, pixel_show, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    conflict_vertical, dot_only, line_only, ppu_begin_dot, ppu_clear_flags, ppu_count_waits,
+    ppu_end_dot, ppu_finish, ppu_line_body, ppu_open_bus, ppu_picture_body, ppu_pre_render_body,
+    ppu_prefetch_body, ppu_reload_body, ppu_reload_v, ppu_reset, ppu_restart,
+    ppu_sprite_fetch_body, ppu_sprite_latch_body, ppu_take_pins, ppu_tick, ppu_tick_blank,
+    ppu_tick_line, ppu_tick_mask, ppu_tick_picture, ppu_tick_pre_render, ppu_tick_prefetch,
+    ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible, ppu_tick_visible_d0,
+    ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Registers use
+    access_wait, data_only, loses_second, mask_wait, reg_begin_access, reg_begin_body,
+    reg_copy_again, reg_finish_access, reg_finish_body, reg_holds_addr, reg_is_buffer, reg_locked,
+    reg_misses_set, reg_oam_addr_body, reg_port_at, reg_port_body, reg_port_byte, reg_read,
+    reg_read_after, reg_read_data, reg_read_data_body, reg_read_oam_data, reg_read_status,
+    reg_reload_again, reg_seen, reg_spoil_rows, reg_store_late, reg_take_back, reg_turn_again,
+    reg_write_addr, reg_write_after, reg_write_ctrl, reg_write_data, reg_write_data_body,
+    reg_write_mask, reg_write_oam_addr, reg_write_oam_data, reg_write_scroll, reg_write_with_bus,
+    with_column, with_line, with_names
+from Rattle.ppu.specs.Sprites use
+    fetch_only, reverse_bits, spr_addr_at_rise, spr_apply_counting_reset, spr_clear_body,
+    spr_clear_step, spr_close_eval, spr_copy_row, spr_copy_step, spr_ctrl_ahead, spr_eval_body,
+    spr_eval_last, spr_eval_step, spr_evaluates, spr_fetch_body, spr_fetch_oam, spr_fetch_oam_body,
+    spr_fetch_pattern, spr_fetch_step, spr_first_dot, spr_in_range, spr_inc_oam2_addr,
+    spr_latch_row, spr_only, spr_pattern_addr, spr_pattern_body, spr_pre_render_body,
+    spr_pre_render_step, spr_primary_byte, spr_restart_secondary, spr_secondary_byte,
+    spr_settled_addr, spr_shift_one, spr_shift_steps, spr_show_secondary, spr_shows_primary,
+    spr_step_addr, spr_switch_body, spr_switch_step, spr_turn_rows, spr_uses_primary,
+    spr_visible_step
+from Rattle.ppu.specs.StateCodec use KeyEq
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical, finish_frame_ppu,
+    increment_x_v, increment_y_v, ppu_is_rendering, region_timing, skip_last_dot
+from Rattle.ppu.types use
+    Ppu, Video, registers-Moment as Moment, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use
+    Bool, Option, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.List use get_or, set
+from std.List use []
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- The fields that the key has ----
+
+-- `ppu` with fixed values in the fields that its key leaves out.
+abbrev pub keyed : Ppu → Ppu
+keyed ppu = record ppu {
+  frame = 0;
+  vblanks = 0;
+  power_on_oam = [];
+  power_on_palette = [];
+  power_on_vblank = false;
+  power_on_sprite_overflow = false;
+}
+
+pub keyed_of_key : (a b : Ppu) → KeyEq a b → keyed a ≡ keyed b
+keyed_of_key a b h = ap keyed (sym h)
+
+pub key_of_keyed : (a b : Ppu) → keyed a ≡ keyed b → KeyEq a b
+key_of_keyed a b h =
+  let back : Ppu → Ppu = λ q. record q {
+    frame = a.frame;
+    vblanks = a.vblanks;
+    power_on_oam = a.power_on_oam;
+    power_on_palette = a.power_on_palette;
+    power_on_vblank = a.power_on_vblank;
+    power_on_sprite_overflow = a.power_on_sprite_overflow;
+  } in
+  ap back (sym h)
+
+abbrev pub keyed_pair : (Ppu × Cart) → (Ppu × Cart)
+keyed_pair r = (keyed r.0, r.1)
+
+abbrev pub keyed_byte : (Ppu × Cart × ℕ) → (Ppu × Cart × ℕ)
+keyed_byte r = (keyed r.0, r.1, r.2)
+
+abbrev pub keyed_video : (Ppu × Cart × Video) → (Ppu × Cart × Video)
+keyed_video r = (keyed r.0, r.1, r.2)
+
+-- Two choices look the same through `f` if both of their values do.
+pub same_choice :
+  {A B : Type 0} (b : Bool) (f : A → B) (x y u v : A) →
+  f x ≡ f u → f y ≡ f v → f (cond b x y) ≡ f (cond b u v)
+same_choice true _ _ _ _ _ here _ = here
+same_choice false _ _ _ _ _ _ there = there
+
+-- ---- The latch ----
+
+ages-keyed :
+  (n i mask : ℕ) (p : Ppu) →
+  refresh_age_steps n i mask (keyed p) ≡ keyed (refresh_age_steps n i mask p)
+ages-keyed zero _ _ _ = refl
+ages-keyed (suc n) i mask p =
+  let taken = not (eqb (bit_and (mask / 2 ^ i) 1) 0) in
+  let young : Ppu → Ppu = λ q. record q { latch_age = set q.latch_age i 0 } in
+  let e : cond taken (young (keyed p)) (keyed p) ≡ keyed (cond taken (young p) p) =
+    cond_out taken (young p) p keyed (young (keyed p)) (keyed p) refl refl in
+  ap (λ q. refresh_age_steps n (i + 1) mask q) e ∙ ages-keyed n (i + 1) mask (cond taken (young p) p)
+
+pub refresh_keyed :
+  (p : Ppu) (value mask : ℕ) →
+  reg_refresh_latch (keyed p) value mask ≡ keyed (reg_refresh_latch p value mask)
+refresh_keyed p value mask =
+  ages-keyed 8 0 mask
+    (record p { io_latch = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and value mask) })
+
+decay-steps-keyed :
+  (n i : ℕ) (p : Ppu) → decay_steps n i (keyed p) ≡ keyed (decay_steps n i p)
+decay-steps-keyed zero _ _ = refl
+decay-steps-keyed (suc n) i p =
+  let set_bit = not (eqb (bit_and (p.io_latch / 2 ^ i) 1) 0) in
+  let age0 = get_or p.latch_age i 0 in
+  let age1 = cond (ltb age0 18446744073709551615) (age0 + 1) 18446744073709551615 in
+  let low = bit_and p.io_latch (255 - bit_and (2 ^ i) 255) in
+  let gone : Ppu → Ppu = λ q. record q { io_latch = low; latch_age = set p.latch_age i 0 } in
+  let older : Ppu → Ppu = λ q. record q { latch_age = set p.latch_age i age1 } in
+  let step : Ppu → Ppu = λ q. cond set_bit (cond (leb p.latch_decay_dots age1) (gone q) (older q)) q in
+  let e : step (keyed p) ≡ keyed (step p) =
+    cond_out set_bit (cond (leb p.latch_decay_dots age1) (gone p) (older p)) p keyed
+      (cond (leb p.latch_decay_dots age1) (gone (keyed p)) (older (keyed p))) (keyed p)
+      (cond_out (leb p.latch_decay_dots age1) (gone p) (older p) keyed (gone (keyed p)) (older (keyed p))
+        refl refl)
+      refl in
+  ap (λ q. decay_steps n (i + 1) q) e ∙ decay-steps-keyed n (i + 1) (step p)
+
+decay-keyed : (p : Ppu) → reg_tick_decay (keyed p) ≡ keyed (reg_tick_decay p)
+decay-keyed p =
+  cond_out (eqb p.io_latch 0 || eqb p.latch_decay_dots 0) p (decay_steps 8 0 p) keyed
+    (keyed p) (decay_steps 8 0 (keyed p)) refl (decay-steps-keyed 8 0 p)
+
+follow-keyed : (p : Ppu) → reg_follow (keyed p) ≡ keyed (reg_follow p)
+follow-keyed p =
+  let what = p.latch_follows in
+  let p1 = record p { latch_follows = 0 } in
+  let hit = cond p.sprite0_hit (cond (eqb what 3) (bit_and p.io_latch 64) 64) 0 in
+  let over = cond p.sprite_overflow 32 0 in
+  cond_out (eqb what 1) _ _ keyed _ _
+    (refresh_keyed p1 p.spr.oam_read_latch 255)
+    (cond_out (eqb what 4) _ _ keyed _ _
+      (refresh_keyed p1 p.read_buffer 255)
+      (refresh_keyed p1 (bit_or hit over) 96))
+
+-- ---- The buses ----
+
+-- The end of a write to `$2007` in a dot that renders.
+store-low-keyed :
+  (p : Ppu) (at : ℕ) (c : Cart) →
+  bg_store_low_address (keyed p) at c ≡ keyed_pair (bg_store_low_address p at c)
+store-low-keyed p at c =
+  let byte = bit_and at 255 in
+  let p1 = record (bg_step_access p) { bus_data = byte } in
+  let put : Ppu → (Ppu × Cart) = λ held.
+    (record (bg_step_access (keyed p)) {
+       ciram = cart_ppu_write_ciram c at byte p.ciram;
+       v = increment_y_v (increment_x_v p.v);
+       bus_data = byte;
+       io_latch = held.io_latch;
+       latch_age = held.latch_age;
+     }, cart_ppu_write_cart c at byte) in
+  ap put (refresh_keyed p1 byte 255)
+
+conflict-keyed :
+  (p : Ppu) (a : ℕ) (c : Cart) → bg_ale_conflict (keyed p) a c ≡ keyed_pair (bg_ale_conflict p a c)
+conflict-keyed _ _ _ = refl
+
+contended-keyed :
+  (p : Ppu) (a : ℕ) (c : Cart) → bg_ale_contended (keyed p) a c ≡ keyed_pair (bg_ale_contended p a c)
+contended-keyed p a c =
+  let at = bit_or (bit_and a 16128) (bit_and a p.io_latch) in
+  ap (λ (r : Ppu × Cart). (record r.0 { io_latch = p.io_latch }, r.1))
+    (store-low-keyed (record p { addr_latch = bit_and at 255 }) at (cart_ppu_addr c at))
+
+plain-ale-keyed :
+  (p : Ppu) (a : ℕ) (c : Cart) → bg_ale_plain (keyed p) a c ≡ keyed_pair (bg_ale_plain p a c)
+plain-ale-keyed p a c =
+  cond_out (eqb p.ppudata_read_pending 7) _ _ keyed_pair _ _
+    (store-low-keyed (record p { addr_latch = bit_and a 255 }) a (cart_ppu_addr c a))
+    (cond_out (eqb p.ppudata_read_pending 8) _ _ keyed_pair _ _ refl refl)
+
+ale-keyed :
+  (p : Ppu) (addr : ℕ) (c : Cart) → bg_bus_ale (keyed p) addr c ≡ keyed_pair (bg_bus_ale p addr c)
+unfolding bg_ale_body
+ale-keyed p addr c =
+  let a = bit_and addr 16383 in
+  let p1 = record p { bg = record p.bg { addr_high = (a / 256) % 256 } } in
+  let e : bg_ale_body (keyed p) addr c ≡ keyed_pair (bg_ale_body p addr c) =
+    cond_out (eqb p.ppudata_read_pending 1) _ _ keyed_pair _ _
+      (conflict-keyed p1 a c)
+      (cond_out (eqb p.ppudata_read_pending 7 && ltb 6 p.bg.next_access) _ _ keyed_pair _ _
+        (contended-keyed p1 a c)
+        (plain-ale-keyed p1 a c)) in
+  ap (λ (r : Ppu × Cart). (bus_only (keyed p) r.0, r.1)) e
+
+names-ale-keyed :
+  (p : Ppu) (c : Cart) → bg_names_ale (keyed p) c ≡ keyed_pair (bg_names_ale p c)
+unfolding bg_names_ale_body
+names-ale-keyed p c =
+  let a = nt_addr p.v in
+  let at = bit_or (bit_and a 16128) p.io_latch in
+  let p1 = record p { bg = record p.bg { addr_high = (a / 256) % 256 }; addr_latch = p.io_latch } in
+  let e : bg_names_ale_body (keyed p) c ≡ keyed_pair (bg_names_ale_body p c) =
+    cond_out (not (eqb p.ppudata_read_pending 7)) _ _ keyed_pair _ _
+      (ale-keyed p a c)
+      (store-low-keyed p1 at (cart_ppu_addr c at)) in
+  ap (λ (r : Ppu × Cart). (bus_only (keyed p) r.0, r.1)) e
+
+read-under-keyed :
+  (p : Ppu) (addr : ℕ) (wrote : Bool) (c : Cart) →
+  bg_read_under_access (keyed p) addr wrote c ≡ keyed_byte (bg_read_under_access p addr wrote c)
+unfolding bg_read_under_body
+read-under-keyed _ _ _ _ = refl
+
+read-keyed :
+  (p : Ppu) (addr : ℕ) (c : Cart) → bg_bus_read (keyed p) addr c ≡ keyed_byte (bg_bus_read p addr c)
+unfolding bg_read_body
+read-keyed p addr c =
+  let at = bit_or (bit_and addr 16128) p.addr_latch in
+  let writes = eqb p.ppudata_read_pending 7 in
+  let read : (Ppu × Cart) → (Ppu × Cart × ℕ) = λ w.
+    let wrote = eqb w.0.ppudata_read_pending 8 in
+    cond (eqb w.0.mask_delay 1 && not w.0.mask_next_active)
+      (w.0, w.1, bit_and (cond (w.0.bg.early && ltb addr 8192) w.0.v addr) 255)
+      (cond (wrote || bg_raises_ale w.0)
+        (bg_read_under_access w.0 addr wrote w.1)
+        (w.0, cart_ppu_read_state w.1 (bit_and at 16383), cart_ppu_read_val w.1 at w.0.ciram)) in
+  let mark : Ppu → ℕ → Ppu = λ q byte.
+    record q { bg = record q.bg { addr_high = (at / 256) % 256 }; bus_data = byte } in
+  let step : ℕ → Ppu → Ppu = λ byte q.
+    cond writes q
+      (bg_step_access
+        (cond (eqb q.ppudata_read_pending 1)
+          (record q { read_buffer = byte; v = increment_y_v (increment_x_v q.v) })
+          q)) in
+  let keep : (Ppu × Cart × ℕ) → (Ppu × Cart × ℕ) = λ r.
+    (bus_only (keyed p) (step r.2 (mark r.0 r.2)), r.1, r.2) in
+  let w : (Ppu × Cart) = cond writes (bg_store_low_address p at c) (p, c) in
+  let w1 : (Ppu × Cart) = cond writes (bg_store_low_address (keyed p) at c) (keyed p, c) in
+  let e1 : w1 ≡ keyed_pair w =
+    cond_out writes (bg_store_low_address p at c) (p, c) keyed_pair
+      (bg_store_low_address (keyed p) at c) (keyed p, c) (store-low-keyed p at c) refl in
+  let e2 : read (keyed_pair w) ≡ keyed_byte (read w) =
+    cond_out (eqb w.0.mask_delay 1 && not w.0.mask_next_active) _ _ keyed_byte _ _ refl
+      (cond_out (eqb w.0.ppudata_read_pending 8 || bg_raises_ale w.0) _ _ keyed_byte _ _
+        (read-under-keyed w.0 addr (eqb w.0.ppudata_read_pending 8) w.1)
+        refl) in
+  let r = read w in
+  let q = mark r.0 r.2 in
+  let e3 : step r.2 (keyed q) ≡ keyed (step r.2 q) =
+    cond_out writes _ _ keyed _ _ refl
+      (ap bg_step_access (cond_out (eqb q.ppudata_read_pending 1) _ _ keyed _ _ refl refl)) in
+  ap (λ (x : Ppu × Cart). keep (read x)) e1
+  ∙ ap keep e2
+  ∙ (λ i. (bus_only (keyed p) (e3 i), r.1, r.2))
+
+names-read-keyed :
+  (p : Ppu) (c : Cart) → bg_names_read (keyed p) c ≡ keyed_byte (bg_names_read p c)
+names-read-keyed p c =
+  ap (λ (r : Ppu × Cart × ℕ). (record r.0 { io_latch = p.io_latch }, r.1, r.2)) (read-keyed p (nt_addr p.v) c)
+
+idle-ale-keyed :
+  (p : Ppu) (c : Cart) → bg_idle_ale (keyed p) c ≡ keyed_pair (bg_idle_ale p c)
+idle-ale-keyed p c =
+  let a = pt_addr p in
+  let follows = eqb p.ppudata_read_pending 2 in
+  ap (λ (r : Ppu × Cart).
+      (record r.0 { bus_data = cond follows (cart_ppu_read_val r.1 a r.0.ciram) r.0.bus_data },
+       cond follows (cart_ppu_read_state r.1 (bit_and a 16383)) r.1))
+    (ale-keyed p a c)
+
+-- ---- The background's fetches ----
+
+-- The end of a tile's fetches, with `r` from the last read and `column` as `v` before it.
+abbrev tile-end : Bool → ℕ → ℕ → (Ppu × Cart × ℕ) → (Ppu × Cart)
+tile-end steps column dot r =
+  let p1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+  let p2 = cond (eqb p1.v_copy_delay 1)
+    (bg_land_on_step p1 dot)
+    (record p1 { v = cond steps (bg_stepped_v p1 dot) p1.v }) in
+  (bg_load_shifters p2 (bg_tile_palette p2 column), r.1)
+
+tile-end-keyed :
+  (steps : Bool) (column dot : ℕ) (r : Ppu × Cart × ℕ) →
+  tile-end steps column dot (keyed_byte r) ≡ keyed_pair (tile-end steps column dot r)
+tile-end-keyed steps column dot r =
+  let p1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+  let moved : Ppu → Ppu = λ q. record q { v = cond steps (bg_stepped_v q dot) q.v } in
+  let land : Ppu → Ppu = λ q. cond (eqb q.v_copy_delay 1) (bg_land_on_step q dot) (moved q) in
+  let e : land (keyed p1) ≡ keyed (land p1) =
+    cond_out (eqb p1.v_copy_delay 1) (bg_land_on_step p1 dot) (moved p1) keyed
+      (bg_land_on_step (keyed p1) dot) (moved (keyed p1)) refl refl in
+  ap (λ (q : Ppu). (bg_load_shifters q (bg_tile_palette q column), r.1)) e
+
+fetch-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) → bg_fetch_step (keyed p) dot c ≡ keyed_pair (bg_fetch_step p dot c)
+unfolding bg_fetch_body
+fetch-keyed p dot c =
+  let step = bit_and dot 7 in
+  let low = pt_addr p in
+  let high = bit_and ((pt_addr p + 8) % 65536) 16383 in
+  let steps = not (access_lands p) in
+  let e : bg_fetch_body (keyed p) dot c ≡ keyed_pair (bg_fetch_body p dot c) =
+    cond_out (eqb step 1) _ _ keyed_pair _ _
+      (names-ale-keyed p c)
+    (cond_out (eqb step 2) _ _ keyed_pair _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1)) (names-read-keyed p c))
+    (cond_out (eqb step 3) _ _ keyed_pair _ _
+      (ale-keyed p (at_addr p.v) c)
+    (cond_out (eqb step 4) _ _ keyed_pair _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_at = r.2 } }, r.1)) (read-keyed p (at_addr p.v) c))
+    (cond_out (eqb step 5) _ _ keyed_pair _ _
+      (ale-keyed p low c)
+    (cond_out (eqb step 6) _ _ keyed_pair _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_lo = r.2 } }, r.1)) (read-keyed p low c))
+    (cond_out (eqb step 7) _ _ keyed_pair _ _
+      (ale-keyed p high c)
+      (ap (tile-end steps p.v dot) (read-keyed p high c)
+        ∙ tile-end-keyed steps p.v dot (bg_bus_read p high c)))))))) in
+  ap (λ (r : Ppu × Cart). (bus_only (keyed p) r.0, r.1)) e
+
+unused-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) →
+  bg_unused_nt_fetch (keyed p) dot c ≡ keyed_pair (bg_unused_nt_fetch p dot c)
+unfolding bg_unused_body
+unused-keyed p dot c =
+  let keep : (Ppu × Cart × ℕ) → (Ppu × Cart) =
+    λ r. (record r.0 { bg = record r.0.bg { latch_nt = cond (eqb dot 338) r.2 r.0.bg.latch_nt } }, r.1) in
+  let e : bg_unused_body (keyed p) dot c ≡ keyed_pair (bg_unused_body p dot c) =
+    cond_out (eqb (bit_and dot 1) 1) _ _ keyed_pair _ _ (names-ale-keyed p c) (ap keep (names-read-keyed p c)) in
+  ap (λ (r : Ppu × Cart). (bus_only (keyed p) r.0, r.1)) e
+
+open-bus-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) → ppu_open_bus (keyed p) dot c ≡ keyed_pair (ppu_open_bus p dot c)
+unfolding bg_open_bus_body
+open-bus-keyed p dot c =
+  let out : (Ppu × Cart) → (Ppu × Cart) = λ r. (bus_only (keyed p) r.0, r.1) in
+  let body : bg_open_bus_body (keyed p) dot c ≡ keyed_pair (bg_open_bus_body p dot c) =
+    cond_out (eqb (bit_and dot 1) 1) _ _ keyed_pair _ _ (ale-keyed p (bg_fetch_addr p dot) c) refl in
+  let inner : bg_open_bus (keyed p) dot c ≡ keyed_pair (bg_open_bus p dot c) = ap out body in
+  ap out
+    (cond_out (bg_starts_early p) (bg_open_bus p dot c) (p, c) keyed_pair
+      (bg_open_bus (keyed p) dot c) (keyed p, c) inner refl)
+
+-- ---- The pixels ----
+
+shift-one-keyed :
+  (p : Ppu) (i : ℕ) (on : Bool) → spr_shift_one (keyed p) i on ≡ keyed (spr_shift_one p i on)
+shift-one-keyed p i on =
+  cond_out (not (get_or p.spr.active i false)) _ _ keyed _ _ refl
+    (cond_out on _ _ keyed _ _ refl refl)
+
+shift-keyed :
+  (n i : ℕ) (p : Ppu) (on : Bool) → spr_shift_steps n i (keyed p) on ≡ keyed (spr_shift_steps n i p on)
+shift-keyed zero _ _ _ = refl
+shift-keyed (suc n) i p on =
+  ap (λ q. spr_shift_steps n (i + 1) q on) (shift-one-keyed p i on)
+  ∙ shift-keyed n (i + 1) (spr_shift_one p i on) on
+
+advance-keyed :
+  (p : Ppu) (dot : ℕ) → pixel_advance (keyed p) dot ≡ keyed (pixel_advance p dot)
+advance-keyed p dot =
+  let put : (Ppu × ℕ) → Ppu = λ r. record r.0 { pixel = record r.0.pixel { out = set r.0.pixel.out 1 r.1 } } in
+  let q = pixel_colored p in
+  let q1 = pixel_colored (keyed p) in
+  ap put
+    (cond_out (leb 2 dot && leb dot 257) (pixel_choose q (dot - 2)) (q, 0)
+      (λ (r : Ppu × ℕ). (keyed r.0, r.1)) (pixel_choose q1 (dot - 2)) (q1, 0) refl refl)
+
+pixel-keyed :
+  (p : Ppu) (y dot : ℕ) (vid : Video) →
+  pixel_step (keyed p) y dot vid ≡ (let r = pixel_step p y dot vid in (keyed r.0, r.1))
+unfolding pixel_step_body
+pixel-keyed p y dot vid =
+  let go : Ppu → Ppu = λ q. cond (leb dot 256) (pixel_capture q) q in
+  let q = pixel_advance p dot in
+  let e : go (pixel_advance (keyed p) dot) ≡ keyed (go q) =
+    ap go (advance-keyed p dot)
+    ∙ cond_out (leb dot 256) (pixel_capture q) q keyed (pixel_capture (keyed q)) (keyed q)
+        (shift-keyed 8 0 (pixel_held q) q.rendering_active) refl in
+  let shown = cond (leb 5 dot) (pixel_show p y (dot - 5) vid) vid in
+  λ i. (pixel_only (keyed p) (e i), shown)
+
+-- ---- The sprites' evaluation ----
+
+clear-keyed :
+  (p : Ppu) (dot : ℕ) → spr_clear_step (keyed p) dot ≡ keyed (spr_clear_step p dot)
+unfolding spr_clear_body
+clear-keyed p dot =
+  let show : Ppu → Ppu = λ q. record q { spr = record q.spr { oam_read_latch = 255 } } in
+  let wipe : Ppu → Ppu = λ q. spr_inc_oam2_addr (record q { spr = record q.spr {
+    secondary_oam = set q.spr.secondary_oam (bit_and q.spr.oam2_addr 31) 255;
+    oam_read_latch = 255;
+  } }) in
+  let fin : Ppu → Ppu = λ q.
+    let p2 = record q { spr = record q.spr { eval_copy_step = 0; eval_end = false } } in
+    cond (eqb dot 64) (spr_restart_secondary p2) p2 in
+  let odd = eqb (bit_and dot 1) 1 in
+  let q = cond odd (show p) (wipe p) in
+  let e : fin (cond odd (show (keyed p)) (wipe (keyed p))) ≡ keyed (fin q) =
+    ap fin (cond_out odd (show p) (wipe p) keyed (show (keyed p)) (wipe (keyed p)) refl refl)
+    ∙ cond_out (eqb dot 64) _ _ keyed _ _ refl refl in
+  ap (λ (x : Ppu). record (keyed p) { spr = x.spr }) e
+
+eval-keyed :
+  (p : Ppu) (dot : ℕ) → spr_eval_step (keyed p) dot ≡ keyed (spr_eval_step p dot)
+unfolding spr_eval_body
+eval-keyed p dot =
+  let judged = p.spr.oam_read_latch in
+  let at = bit_and p.spr.oam2_addr 31 in
+  let shows = p.spr.oam2_overflow || p.spr.eval_end in
+  let hit = eqb p.spr.eval_copy_step 0 && not p.spr.eval_end
+    && spr_in_range p.scanline judged (spr_ctrl_ahead p) in
+  let copies = hit || not (eqb p.spr.eval_copy_step 0) in
+  let put : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    oam_read_latch = cond shows (get_or q.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows q.spr.secondary_oam (set q.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb dot 66) hit q.spr.sprite0_in_next;
+  } } in
+  let step : Ppu → Ppu = λ q. spr_step_addr (record q { spr = record q.spr { eval_copies = copies } }) copies in
+  let fin : Ppu → Ppu = λ q. cond (eqb dot 256) (spr_restart_secondary (spr_close_eval (step q) true)) (step q) in
+  let q1 = put (keyed p) in
+  let q = put p in
+  let mid : cond copies (spr_copy_step q1) q1 ≡ keyed (cond copies (spr_copy_step q) q) =
+    cond_out copies (spr_copy_step q) q keyed (spr_copy_step q1) q1 refl refl in
+  ap (spr_only (keyed p))
+    (cond_out (eqb (bit_and dot 1) 1) _ _ keyed _ _ refl
+      (ap fin mid ∙ cond_out (eqb dot 256) _ _ keyed _ _ refl refl))
+
+eval-last-keyed :
+  (p : Ppu) (dot : ℕ) (early : Bool) → spr_eval_last (keyed p) dot early ≡ keyed (spr_eval_last p dot early)
+eval-last-keyed p dot early =
+  let even = eqb (bit_and dot 1) 0 in
+  let fin : Ppu → Ppu = λ q. record (cond even (spr_close_eval q true) q) {
+    oam_addr = cond even
+      ((p.oam_addr + 1) % 256)
+      (cond (early && ltb 65 dot)
+        (bit_or (bit_and p.oam_addr 252) (bit_and ((p.spr.eval_from + 1) % 256) 3))
+        q.oam_addr);
+  } in
+  let q = spr_eval_step p dot in
+  let e : cond even (spr_close_eval (keyed q) true) (keyed q) ≡ keyed (cond even (spr_close_eval q true) q) =
+    cond_out even (spr_close_eval q true) q keyed (spr_close_eval (keyed q) true) (keyed q) refl refl in
+  ap fin (eval-keyed p dot) ∙ (λ i. record (e i) { oam_addr = (fin q).oam_addr })
+
+visible-step-keyed :
+  (p : Ppu) (dot : ℕ) → spr_visible_step (keyed p) dot ≡ keyed (spr_visible_step p dot)
+visible-step-keyed p dot =
+  ap (spr_only (keyed p))
+    (cond_out (leb dot 64) _ _ keyed _ _ (clear-keyed p dot)
+      (cond_out (eqb p.mask_delay 1 && not p.mask_next_active) _ _ keyed _ _
+        (eval-last-keyed p dot p.bg.early)
+        (eval-keyed p dot)))
+
+pre-render-step-keyed :
+  (p : Ppu) (dot : ℕ) → spr_pre_render_step (keyed p) dot ≡ keyed (spr_pre_render_step p dot)
+unfolding spr_pre_render_body
+pre-render-step-keyed p dot =
+  let counts = ltb dot 64 && eqb (bit_and dot 1) 0 in
+  let two : Ppu → Ppu = λ q.
+    cond (leb dot 64) (record q { spr = record q.spr { eval_copy_step = 0; eval_end = false } }) q in
+  let three : Ppu → Ppu = λ q.
+    let p3 = record q { spr = record q.spr { oam_read_latch = cond (leb dot 64) 255 (spr_secondary_byte q) } } in
+    cond (eqb dot 64 || eqb dot 256) (spr_restart_secondary p3) p3 in
+  let q1 = cond counts (spr_inc_oam2_addr p) p in
+  let e1 : cond counts (spr_inc_oam2_addr (keyed p)) (keyed p) ≡ keyed q1 =
+    cond_out counts (spr_inc_oam2_addr p) p keyed (spr_inc_oam2_addr (keyed p)) (keyed p) refl refl in
+  let e2 : two (keyed q1) ≡ keyed (two q1) = cond_out (leb dot 64) _ _ keyed _ _ refl refl in
+  let e3 : three (keyed (two q1)) ≡ keyed (three (two q1)) =
+    cond_out (eqb dot 64 || eqb dot 256) _ _ keyed _ _ refl refl in
+  ap (λ (x : Ppu). record (keyed p) { spr = x.spr }) (ap (λ x. three (two x)) e1 ∙ ap three e2 ∙ e3)
+
+-- ---- The sprites' fetches ----
+
+fetch-oam-keyed :
+  (p : Ppu) (dot : ℕ) → spr_fetch_oam (keyed p) dot ≡ keyed (spr_fetch_oam p dot)
+unfolding spr_fetch_oam_body
+fetch-oam-keyed p dot =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let byte = spr_secondary_byte p in
+  let show : Ppu → Ppu = λ q. record q { spr = record q.spr { oam_read_latch = byte } } in
+  let fin : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    fetch_attr = cond (eqb step 2) (bit_and byte 227) q.spr.fetch_attr;
+    attr = cond (eqb step 2) (set q.spr.attr slot (bit_and byte 227)) q.spr.attr;
+    x = cond (not (eqb step 2) && eqb step 3) (set q.spr.x slot byte) q.spr.x;
+  } } in
+  ap (λ x. spr_only (keyed p) (fin x))
+    (cond_out (not (eqb p.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0) (spr_copy_step (show p)) _
+      keyed (spr_copy_step (show (keyed p))) _ refl
+      (cond_out (ltb step 3 || eqb step 7) (spr_inc_oam2_addr (show p)) (show p)
+        keyed (spr_inc_oam2_addr (show (keyed p))) (show (keyed p)) refl refl))
+
+pattern-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) →
+  spr_fetch_pattern (keyed p) dot c ≡ keyed_pair (spr_fetch_pattern p dot c)
+unfolding spr_pattern_body
+pattern-keyed p dot c =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let low = spr_pattern_addr p in
+  let addr = cond (ltb step 6) low (low + 8) in
+  let keep : (Ppu × Cart × ℕ) → (Ppu × Cart) = λ r.
+    let bits = cond (leb 16 r.0.spr.fetch_row)
+      0
+      (cond (not (eqb (bit_and r.0.spr.fetch_attr 64) 0)) (reverse_bits r.2) r.2) in
+    (record r.0 { spr = record r.0.spr {
+       pat_lo = cond (eqb step 5) (set r.0.spr.pat_lo slot bits) r.0.spr.pat_lo;
+       pat_hi = cond (eqb step 5) r.0.spr.pat_hi (set r.0.spr.pat_hi slot bits);
+     } }, r.1) in
+  ap (λ (r : Ppu × Cart). (fetch_only (keyed p) r.0, r.1))
+    (cond_out (eqb (bit_and step 1) 0) _ _ keyed_pair _ _
+      (ale-keyed p addr c)
+      (ap keep (read-keyed p addr c)))
+
+sprite-fetch-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) →
+  spr_fetch_step (keyed p) dot c ≡ keyed_pair (spr_fetch_step p dot c)
+unfolding spr_fetch_body
+sprite-fetch-keyed p dot c =
+  let step = bit_and (dot - 1) 7 in
+  let mark : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    is_zero = cond (eqb dot 257) (set q.spr.is_zero 0 q.spr.sprite0_in_next) q.spr.is_zero;
+  } } in
+  let turn : Bool → (Ppu × Cart) → (Ppu × Cart) = λ meets n.
+    (record n.0 {
+       t = cond meets (bit_or (bit_and n.0.t 31712) (bit_and (bit_and n.0.v n.0.t) 1055)) n.0.t;
+     }, n.1) in
+  let body : Ppu → (Ppu × Cart) = λ q.
+    let n = bg_names_ale q c in
+    cond (eqb step 0)
+      (turn (eqb dot 257 && access_lands q) n)
+      (cond (eqb step 2)
+        n
+        (cond (eqb step 1)
+          (let r = bg_names_read q c in (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+          (cond (eqb step 3)
+            (let r = bg_names_read q c in (r.0, r.1))
+            (spr_fetch_pattern q dot c)))) in
+  let q = mark (spr_fetch_oam p dot) in
+  let to : mark (spr_fetch_oam (keyed p) dot) ≡ keyed q = ap mark (fetch-oam-keyed p dot) in
+  let same : body (keyed q) ≡ keyed_pair (body q) =
+    cond_out (eqb step 0) _ _ keyed_pair _ _
+      (ap (turn (eqb dot 257 && access_lands q)) (names-ale-keyed q c))
+    (cond_out (eqb step 2) _ _ keyed_pair _ _ (names-ale-keyed q c)
+    (cond_out (eqb step 1) _ _ keyed_pair _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1)) (names-read-keyed q c))
+    (cond_out (eqb step 3) _ _ keyed_pair _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (r.0, r.1)) (names-read-keyed q c))
+      (pattern-keyed q dot c)))) in
+  let out : (Ppu × Cart) → (Ppu × Cart) = λ r. (fetch_only (keyed p) r.0, r.1) in
+  ap out (ap body to ∙ same)
+
+-- ---- Rendering goes on or off ----
+
+turn-rows-keyed :
+  (p : Ppu) (addr : ℕ) (ends : Bool) → spr_turn_rows (keyed p) addr ends ≡ keyed (spr_turn_rows p addr ends)
+turn-rows-keyed p addr ends =
+  cond_out p.oam_prerender_copy _ _ keyed _ _
+    (cond_out ends _ _ keyed _ _ refl refl)
+    refl
+
+first-dot-keyed :
+  (p : Ppu) (dot : ℕ) → spr_first_dot (keyed p) dot ≡ keyed (spr_first_dot p dot)
+first-dot-keyed p dot =
+  ap (spr_only (keyed p))
+    (cond_out (leb 256 dot && ltb dot 320) _ _ keyed _ _ (fetch-oam-keyed p dot) refl)
+
+switch-keyed :
+  (p : Ppu) (dot addr ptr : ℕ) →
+  spr_switch_step (keyed p) dot addr ptr ≡ keyed (spr_switch_step p dot addr ptr)
+unfolding spr_switch_body
+switch-keyed p dot addr ptr =
+  let switching = eqb p.mask_delay 1 && cond p.mask_next_active (not p.rendering_active) p.rendering_active in
+  let turned = cond p.spr.row_turns (spr_copy_row p (p.oam_addr / 8) p.spr.oam2_addr) p in
+  let turned-same : cond p.spr.row_turns (spr_copy_row (keyed p) (p.oam_addr / 8) p.spr.oam2_addr) (keyed p) ≡ keyed turned =
+    cond_out p.spr.row_turns _ _ keyed _ _ refl refl in
+  ap (spr_only (keyed p))
+    (cond_out (switching && p.rendering_active) _ _ keyed _ _
+      (cond_out (p.spr.row_turns && not (spr_uses_primary p dot)) _ _ keyed _ _ refl refl)
+    (cond_out switching _ _ keyed _ _
+      (ap (λ x. spr_first_dot x dot) turned-same ∙ first-dot-keyed turned dot)
+      (cond_out (not p.rendering_active && not (eqb p.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0) _ _
+        keyed _ _ refl refl)))
+
+sprite-latch-keyed :
+  (p : Ppu) (dot shown : ℕ) (copying : Bool) (addr ptr : ℕ) →
+  ppu_tick_sprite_latch (keyed p) dot shown copying addr ptr
+    ≡ keyed (ppu_tick_sprite_latch p dot shown copying addr ptr)
+unfolding ppu_sprite_latch_body
+sprite-latch-keyed p dot shown copying addr ptr =
+  let takes = p.rendering_active && eqb (bit_and dot 7) 2 in
+  let settle : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    counting_reset_pending = cond (eqb p.mask_delay 1) p.mask_next_active p.rendering_active;
+  } } in
+  let two : Ppu → Ppu = λ q.
+    cond (eqb dot 339) (settle q)
+      (cond (eqb dot 340 && q.spr.counting_reset_pending) (spr_apply_counting_reset q) q) in
+  let switches = not p.rendering_active || eqb p.mask_delay 1 in
+  let three : Ppu → Ppu = λ q. cond switches (spr_switch_step q dot addr ptr) q in
+  let q1 = cond takes (spr_latch_row p shown copying) p in
+  let e1 : cond takes (spr_latch_row (keyed p) shown copying) (keyed p) ≡ keyed q1 =
+    cond_out takes (spr_latch_row p shown copying) p keyed
+      (spr_latch_row (keyed p) shown copying) (keyed p) refl refl in
+  let e2 : two (keyed q1) ≡ keyed (two q1) =
+    cond_out (eqb dot 339) _ _ keyed _ _ refl
+      (cond_out (eqb dot 340 && q1.spr.counting_reset_pending) _ _ keyed _ _ refl refl) in
+  let e3 : three (keyed (two q1)) ≡ keyed (three (two q1)) =
+    cond_out switches _ _ keyed _ _ (switch-keyed (two q1) dot addr ptr) refl in
+  ap (spr_only (keyed p)) (ap (λ x. three (two x)) e1 ∙ ap three e2 ∙ e3)
+
+reload-keyed :
+  (p : Ppu) (dot : ℕ) (pre access : Bool) →
+  ppu_reload_v (keyed p) dot pre access ≡ keyed (ppu_reload_v p dot pre access)
+unfolding ppu_reload_body
+reload-keyed p dot pre access =
+  let copies = eqb dot 257 && p.bg.was_on in
+  let switches = p.bg.early && eqb p.mask_delay 1 in
+  let on = cond switches p.mask_next_active p.rendering_active in
+  let fin : Ppu → Ppu = λ q.
+    cond (pre && leb 280 dot && leb dot 304 && on) (cond access (conflict_vertical q) (copy_vertical q)) q in
+  let q = cond copies (copy_horizontal p) p in
+  let e1 : cond copies (copy_horizontal (keyed p)) (keyed p) ≡ keyed q =
+    cond_out copies (copy_horizontal p) p keyed (copy_horizontal (keyed p)) (keyed p) refl refl in
+  let e2 : fin (keyed q) ≡ keyed (fin q) =
+    cond_out (pre && leb 280 dot && leb dot 304 && on) _ _ keyed _ _
+      (cond_out access _ _ keyed _ _ refl refl)
+      refl in
+  ap (λ (x : Ppu). record (keyed p) { v = x.v; t = x.t }) (ap fin e1 ∙ e2)
+
+-- ---- The dots of a line ----
+
+line-start-keyed :
+  (p : Ppu) (c : Cart) → ppu_tick_visible_d0 (keyed p) c ≡ keyed_pair (ppu_tick_visible_d0 p c)
+unfolding ppu_visible_d0_body
+line-start-keyed p c =
+  let show : (Ppu × Cart) → (Ppu × Cart) = λ r. (spr_show_secondary r.0, r.1) in
+  ap (λ (r : Ppu × Cart). (fetch_only (keyed p) r.0, r.1))
+    (cond_out (not p.rendering_active) _ _ keyed_pair _ _ refl
+      (ap show
+        (cond_out (eqb p.scanline 0 && p.spr.counting_reset_pending) _ _ keyed_pair _ _
+          (unused-keyed p 340 c)
+          (idle-ale-keyed p c))))
+
+-- The rest of a dot of the picture after its pixel.
+abbrev picture-rest : Bool → ℕ → Cart → (Ppu × Video) → (Ppu × Cart × Video)
+picture-rest on dot c em =
+  let p1 = cond (eqb dot 1 && em.0.spr.counting_reset_pending) (spr_apply_counting_reset em.0) em.0 in
+  let f = bg_fetch_step (bg_shift p1) dot c in
+  cond on (spr_visible_step f.0 dot, f.1, em.1) (p1, c, em.1)
+
+picture-rest-keyed :
+  (on : Bool) (dot : ℕ) (c : Cart) (q : Ppu) (vid : Video) →
+  picture-rest on dot c (keyed q, vid) ≡ keyed_video (picture-rest on dot c (q, vid))
+picture-rest-keyed on dot c q vid =
+  let resets = eqb dot 1 && q.spr.counting_reset_pending in
+  let start : Ppu → Ppu = λ x. cond resets (spr_apply_counting_reset x) x in
+  let go : Ppu → (Ppu × Cart × Video) = λ x.
+    let f = bg_fetch_step (bg_shift x) dot c in
+    cond on (spr_visible_step f.0 dot, f.1, vid) (x, c, vid) in
+  let to : start (keyed q) ≡ keyed (start q) = cond_out resets _ _ keyed _ _ refl refl in
+  let a = start q in
+  let f = bg_fetch_step (bg_shift a) dot c in
+  let step : go (keyed a) ≡ keyed_video (go a) =
+    cond_out on _ _ keyed_video _ _
+      (ap (λ (r : Ppu × Cart). (spr_visible_step r.0 dot, r.1, vid)) (fetch-keyed (bg_shift a) dot c)
+        ∙ (λ i. (visible-step-keyed f.0 dot i, f.1, vid)))
+      refl in
+  ap go to ∙ step
+
+picture-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) →
+  ppu_tick_picture (keyed p) dot c vid ≡ keyed_video (ppu_tick_picture p dot c vid)
+unfolding ppu_picture_body
+picture-keyed p dot c vid =
+  let rest = picture-rest p.rendering_active dot c in
+  let em = pixel_step p p.scanline dot vid in
+  ap (λ (r : Ppu × Cart × Video). (line_only (keyed p) r.0, r.1, r.2))
+    (ap rest (pixel-keyed p p.scanline dot vid) ∙ picture-rest-keyed p.rendering_active dot c em.0 em.1)
+
+fetch-dot-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) →
+  ppu_tick_sprite_fetch (keyed p) dot c ≡ keyed_pair (ppu_tick_sprite_fetch p dot c)
+unfolding ppu_sprite_fetch_body
+fetch-dot-keyed p dot c =
+  ap (λ (r : Ppu × Cart). (fetch_only (keyed p) r.0, r.1))
+    (cond_out p.rendering_active _ _ keyed_pair _ _
+      (sprite-fetch-keyed (record p { oam_addr = 0 }) dot c)
+      refl)
+
+prefetch-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) → ppu_tick_prefetch (keyed p) dot c ≡ keyed_pair (ppu_tick_prefetch p dot c)
+unfolding ppu_prefetch_body
+prefetch-keyed p dot c =
+  let show : (Ppu × Cart) → (Ppu × Cart) =
+    λ r. (record r.0 { spr = record r.0.spr { oam_read_latch = spr_secondary_byte r.0 } }, r.1) in
+  ap (λ (r : Ppu × Cart). (fetch_only (keyed p) r.0, r.1))
+    (cond_out p.rendering_active _ _ keyed_pair _ _
+      (ap show
+        (cond_out (leb dot 336) _ _ keyed_pair _ _
+          (fetch-keyed (bg_shift p) dot c)
+          (unused-keyed p dot c)))
+      refl)
+
+visible-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) →
+  ppu_tick_visible (keyed p) dot c vid ≡ keyed_video (ppu_tick_visible p dot c vid)
+unfolding ppu_visible_body
+visible-keyed p dot c vid =
+  let with-vid : (Ppu × Cart) → (Ppu × Cart × Video) = λ r. (r.0, r.1, vid) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ f.
+    let r = ppu_tick_sprite_fetch f.0 dot c in (r.0, r.1, f.1) in
+  let pixels : Ppu → (Ppu × Video) = λ q. cond (leb dot 260) (pixel_step q p.scanline dot vid) (q, vid) in
+  let f = pixels p in
+  let to : pixels (keyed p) ≡ (keyed f.0, f.1) =
+    cond_out (leb dot 260) _ _ (λ (r : Ppu × Video). (keyed r.0, r.1)) _ _
+      (pixel-keyed p p.scanline dot vid) refl in
+  ap (λ (r : Ppu × Cart × Video). (line_only (keyed p) r.0, r.1, r.2))
+    (cond_out (eqb dot 0) _ _ keyed_video _ _
+      (ap with-vid (line-start-keyed p c))
+    (cond_out (leb dot 256) _ _ keyed_video _ _
+      (picture-keyed p dot c vid)
+    (cond_out (leb dot 320) _ _ keyed_video _ _
+      (ap fetch to ∙ (λ i. let r = fetch-dot-keyed f.0 dot c i in (r.0, r.1, f.1)))
+      (ap with-vid (prefetch-keyed p dot c)))))
+
+pre-render-keyed :
+  (p : Ppu) (dot : ℕ) (c : Cart) →
+  ppu_tick_pre_render (keyed p) dot c ≡ keyed_pair (ppu_tick_pre_render p dot c)
+unfolding ppu_pre_render_body
+pre-render-keyed p dot c =
+  let q = ppu_clear_flags p dot in
+  let start : Ppu → (Ppu × Cart) = λ x. (bg_step_access (spr_show_secondary x), c) in
+  let f = bg_fetch_step (bg_shift q) dot c in
+  ap (λ (r : Ppu × Cart). (fetch_only (keyed q) r.0, r.1))
+    (cond_out (not p.rendering_active) _ _ keyed_pair _ _ refl
+    (cond_out (eqb dot 0) _ _ keyed_pair _ _
+      (ap start (turn-rows-keyed q q.oam_addr false))
+    (cond_out (leb dot 256) _ _ keyed_pair _ _
+      (ap (λ (r : Ppu × Cart). (spr_pre_render_step r.0 dot, r.1)) (fetch-keyed (bg_shift q) dot c)
+        ∙ (λ i. (pre-render-step-keyed f.0 dot i, f.1)))
+    (cond_out (leb dot 320) _ _ keyed_pair _ _
+      (fetch-dot-keyed q dot c)
+      (prefetch-keyed q dot c)))))
+
+-- A line between the picture and the pre-render line, where `vblanks` counts.
+blank-keyed :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) →
+  keyed_pair (ppu_tick_blank (keyed p) line dot t c) ≡ keyed_pair (ppu_tick_blank p line dot t c)
+blank-keyed p line dot t c =
+  let ends = eqb line t.post_render_line && ltb dot 2 && p.rendering_active in
+  let starts = eqb line t.vblank_start_line && eqb dot 1 in
+  let refreshes = not starts && t.forced_oam_refresh && leb 265 line && leb line 310
+    && leb 1 dot && eqb (bit_and dot 1) 0 in
+  let put : Ppu → Cart → (Ppu × Cart) = λ x c1.
+    (record (fetch_only (keyed p) x) {
+       vblank = cond (starts && not p.suppress_vbl) true p.vblank;
+       suppress_vbl = cond starts false p.suppress_vbl;
+       oam_addr = cond refreshes ((p.oam_addr + 1) % 256) p.oam_addr;
+     },
+     cond ends (cond (eqb dot 0) c1 (cart_ppu_addr c (bit_and p.v 16383))) c) in
+  let turn : (Ppu × Cart) → Ppu → Ppu = λ r q.
+    cond (ends && eqb dot 0) (spr_turn_rows r.0 r.0.oam_addr true) q in
+  let r = bg_idle_ale p c in
+  let e : turn (keyed_pair r) (keyed p) ≡ keyed (turn r p) =
+    cond_out (ends && eqb dot 0) _ _ keyed _ _ (turn-rows-keyed r.0 r.0.oam_addr true) refl in
+  ap (λ (x : Ppu × Cart). put (turn x (keyed p)) x.1) (idle-ale-keyed p c)
+  ∙ ap (λ q. put q r.1) e
+
+-- ---- An access to `$2007` outside rendering ----
+
+finish-keyed :
+  (p : Ppu) (c : Cart) → reg_finish_access (keyed p) c ≡ keyed_pair (reg_finish_access p c)
+unfolding reg_finish_body
+finish-keyed p c =
+  let e : reg_finish_body (keyed p) c ≡ keyed_pair (reg_finish_body p c) =
+    cond_out (eqb p.ppudata_read_pending 1) _ _ keyed_pair _ _ refl
+      (cond_out (eqb p.ppudata_read_pending 7) _ _ keyed_pair _ _ refl refl) in
+  ap (λ (r : Ppu × Cart). (data_only (keyed p) r.0, r.1)) e
+
+late-keyed :
+  (late : Bool) (p : Ppu) (c : Cart) → ppu_finish late (keyed p) c ≡ keyed_pair (ppu_finish late p c)
+late-keyed late p c =
+  cond_out late (reg_finish_access p c) (p, c) keyed_pair
+    (reg_finish_access (keyed p) c) (keyed p, c) (finish-keyed p c) refl
+
+-- ---- The whole dot ----
+
+line-keyed :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  keyed_video (ppu_tick_line (keyed p) line dot t c vid) ≡ keyed_video (ppu_tick_line p line dot t c vid)
+unfolding ppu_line_body
+line-keyed p line dot t c vid =
+  let copying = not (eqb p.spr.eval_copy_step 0) in
+  let access = access_lands p in
+  let late = ltb 0 p.ppudata_read_pending && not (ppu_is_rendering p) in
+  let latch : Ppu → Ppu = λ q. ppu_tick_sprite_latch q dot p.spr.oam_read_latch copying p.oam_addr p.spr.oam2_addr in
+  let bus : (Ppu × Cart) → (Ppu × Cart) = λ f. ppu_open_bus f.0 dot f.1 in
+  let after : Bool → (Ppu × Cart) → (Ppu × Cart) = λ pre r.
+    bus (ppu_finish late (latch (ppu_reload_v r.0 dot pre access)) r.1) in
+  let after-same : (pre : Bool) (r : Ppu × Cart) → after pre (keyed_pair r) ≡ keyed_pair (after pre r) =
+    λ pre r.
+      let q = ppu_reload_v r.0 dot pre access in
+      let f = ppu_finish late (latch q) r.1 in
+      ap (λ x. bus (ppu_finish late (latch x) r.1)) (reload-keyed r.0 dot pre access)
+      ∙ ap (λ x. bus (ppu_finish late x r.1))
+          (sprite-latch-keyed q dot p.spr.oam_read_latch copying p.oam_addr p.spr.oam2_addr)
+      ∙ ap bus (late-keyed late (latch q) r.1)
+      ∙ open-bus-keyed f.0 dot f.1 in
+  let out : (Ppu × Cart × Video) → (Ppu × Cart × Video) =
+    λ r. (keyed (dot_only (keyed p) r.0), r.1, r.2) in
+  let see : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r.
+    let o = after false (r.0, r.1) in (o.0, o.1, r.2) in
+  let warm : (Ppu × Cart) → (Ppu × Cart × Video) = λ r. let o = after true r in (o.0, o.1, vid) in
+  let rest : (Ppu × Cart) → (Ppu × Cart × Video) = λ r. let f = ppu_finish late r.0 r.1 in (f.0, f.1, vid) in
+  let vis = ppu_tick_visible p dot c vid in
+  let vis1 = ppu_tick_visible (keyed p) dot c vid in
+  let pre = ppu_tick_pre_render p dot c in
+  let pre1 = ppu_tick_pre_render (keyed p) dot c in
+  let blank = ppu_tick_blank p line dot t c in
+  let blank1 = ppu_tick_blank (keyed p) line dot t c in
+  let e-vis : out (see vis1) ≡ out (see vis) =
+    ap (λ r. out (see r)) (visible-keyed p dot c vid)
+    ∙ ap (λ (o : Ppu × Cart). out (o.0, o.1, vis.2)) (after-same false (vis.0, vis.1)) in
+  let e-pre : out (warm pre1) ≡ out (warm pre) =
+    ap (λ r. out (warm r)) (pre-render-keyed p dot c)
+    ∙ ap (λ (o : Ppu × Cart). out (o.0, o.1, vid)) (after-same true pre) in
+  let same-rest : (r : Ppu × Cart) → out (rest (keyed_pair r)) ≡ out (rest r) =
+    λ r. ap (λ (f : Ppu × Cart). out (f.0, f.1, vid)) (late-keyed late r.0 r.1) in
+  let e-blank : out (rest blank1) ≡ out (rest blank) =
+    sym (same-rest blank1) ∙ ap (λ r. out (rest r)) (blank-keyed p line dot t c) ∙ same-rest blank in
+  same_choice (ltb line t.visible_lines) out
+    (see vis1) (cond (eqb line t.pre_render_line) (warm pre1) (rest blank1))
+    (see vis) (cond (eqb line t.pre_render_line) (warm pre) (rest blank))
+    e-vis
+    (same_choice (eqb line t.pre_render_line) out (warm pre1) (rest blank1) (warm pre) (rest blank)
+      e-pre e-blank)
+
+end-keyed :
+  (p : Ppu) (addr : ℕ) (c : Cart) → ppu_end_dot (keyed p) addr c ≡ keyed_pair (ppu_end_dot p addr c)
+end-keyed p addr c =
+  let follows = ltb 0 p.latch_follows in
+  let e : cond follows (reg_follow (keyed p)) (keyed p) ≡ keyed (cond follows (reg_follow p) p) =
+    cond_out follows (reg_follow p) p keyed (reg_follow (keyed p)) (keyed p) (follow-keyed p) refl in
+  let r = ppu_end_dot (keyed p) addr c in
+  λ i. (record r.0 { io_latch = (e i).io_latch; latch_age = (e i).latch_age }, r.1)
+
+beam-keyed :
+  (q : Ppu) (t : RegionTiming) → keyed (advance_dot_ppu (keyed q) t) ≡ keyed (advance_dot_ppu q t)
+beam-keyed q t =
+  let nd = (q.dot + 1) % 65536 in
+  let nl = (q.scanline + 1) % 65536 in
+  let next : Ppu → Ppu = λ x. record x { dot = 0; scanline = nl } in
+  let on : Ppu → Ppu = λ x. record x { dot = nd } in
+  let wrap : Ppu → Ppu = λ x. cond (leb t.lines_per_frame nl) (finish_frame_ppu x) (next x) in
+  let rest : Ppu → Ppu = λ x. cond (leb t.dots_per_line nd) (wrap x) (on x) in
+  same_choice (skip_last_dot t q) keyed (finish_frame_ppu (keyed q)) (rest (keyed q)) (finish_frame_ppu q) (rest q)
+    refl
+    (same_choice (leb t.dots_per_line nd) keyed (wrap (keyed q)) (on (keyed q)) (wrap q) (on q)
+      (same_choice (leb t.lines_per_frame nl) keyed
+        (finish_frame_ppu (keyed q)) (next (keyed q)) (finish_frame_ppu q) (next q) refl refl)
+      refl)
+
+-- What comes after the line's part of a dot: `own` is the address of the pixel's colour, and `addr`
+-- OAMADDR, both as the dot found them.
+abbrev dot-end : RegionTiming → (own addr : ℕ) → (Ppu × Cart × Video) → (Ppu × Cart × Video)
+dot-end t own addr r =
+  let e = ppu_end_dot r.0 addr r.1 in
+  let p = record e.0 { pixel = record e.0.pixel { own = own } } in
+  let m = ppu_tick_mask p e.1 in
+  (advance_dot_ppu m.0 t, m.1, advance_dot_video m.0 t r.2)
+
+dot-end-keyed :
+  (t : RegionTiming) (own addr : ℕ) (r : Ppu × Cart × Video) →
+  keyed_video (dot-end t own addr (keyed_video r)) ≡ keyed_video (dot-end t own addr r)
+dot-end-keyed t own addr r =
+  let fin : (Ppu × Cart) → (Ppu × Cart × Video) = λ e.
+    let m = ppu_tick_mask (record e.0 { pixel = record e.0.pixel { own = own } }) e.1 in
+    (keyed (advance_dot_ppu m.0 t), m.1, advance_dot_video m.0 t r.2) in
+  let e = ppu_end_dot r.0 addr r.1 in
+  let m = ppu_tick_mask (record e.0 { pixel = record e.0.pixel { own = own } }) e.1 in
+  ap fin (end-keyed r.0 addr r.1)
+  ∙ (λ i. (beam-keyed m.0 t i, m.1, advance_dot_video m.0 t r.2))
+
+begin-keyed : (p : Ppu) → ppu_begin_dot (keyed p) ≡ keyed (ppu_begin_dot p)
+begin-keyed p = ap ppu_count_waits (decay-keyed p)
+
+-- A dot of a PPU and of that PPU `keyed`.
+pub tick_keyed :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  keyed_video (ppu_tick p c vid) ≡ keyed_video (ppu_tick (keyed p) c vid)
+tick_keyed p c vid =
+  let t = region_timing p.region in
+  let own = pixel_own_address p in
+  let fin : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. keyed_video (dot-end t own p.oam_addr r) in
+  let line : Ppu → (Ppu × Cart × Video) = λ q. ppu_tick_line q p.scanline p.dot t c vid in
+  let q = ppu_begin_dot p in
+  let through : (r : Ppu × Cart × Video) → fin (keyed_video r) ≡ fin r =
+    λ r. dot-end-keyed t own p.oam_addr r in
+  sym (through (line q))
+  ∙ ap fin (sym (line-keyed q p.scanline p.dot t c vid))
+  ∙ through (line (keyed q))
+  ∙ ap (λ x. fin (line x)) (sym (begin-keyed p))
+
+-- Two PPUs that are equal once `keyed` do the same in a dot.
+pub same_tick :
+  (a b : Ppu) (c : Cart) (vid : Video) → keyed a ≡ keyed b →
+  keyed_video (ppu_tick a c vid) ≡ keyed_video (ppu_tick b c vid)
+same_tick a b c vid h =
+  tick_keyed a c vid ∙ ap (λ q. keyed_video (ppu_tick q c vid)) h ∙ sym (tick_keyed b c vid)
+
+-- ---- The reset ----
+
+pub reset_keyed : (p : Ppu) → ppu_reset (keyed p) ≡ keyed (ppu_reset p)
+reset_keyed p = cond_out p.reset_wired (ppu_restart p) p keyed (ppu_restart (keyed p)) (keyed p) refl refl
+
+-- ---- The registers ----
+
+-- The byte of a second read of `$2007`.
+pub take_pins_keyed :
+  (p : Ppu) (settled : Bool) →
+  ppu_take_pins (keyed p) settled ≡ (let r = ppu_take_pins p settled in (keyed r.0, r.1))
+take_pins_keyed p settled =
+  let byte = (ppu_take_pins p settled).1 in
+  λ i. (refresh_keyed p p.read_buffer 255 i, byte)
+
+status-keyed :
+  (p : Ppu) (m : Moment) →
+  reg_read_status (keyed p) m ≡ (let r = reg_read_status p m in (keyed r.0, r.1))
+status-keyed p m =
+  let t = region_timing p.region in
+  let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
+  let at1 = window && reg_misses_set p m in
+  let at23 = window && (eqb p.dot 2 || eqb p.dot 3) in
+  let one : Ppu → Ppu = λ q.
+    cond at1
+      (record q { suppress_vbl = true; suppress_nmi = true })
+      (cond at23 (record q { suppress_nmi = true }) q) in
+  let status : Ppu → ℕ = λ q.
+    let s0 = bit_and q.io_latch 31 in
+    let s1 = cond q.vblank (bit_or s0 128) s0 in
+    let s2 = cond q.sprite0_hit (bit_or s1 64) s1 in
+    cond q.sprite_overflow (bit_or s2 32) s2 in
+  let two : Ppu → (Ppu × ℕ) = λ q.
+    (reg_refresh_latch (record q { vblank = false; w = false }) (status q) 224, status q) in
+  let q = one p in
+  let e : one (keyed p) ≡ keyed q =
+    cond_out at1 _ _ keyed _ _ refl (cond_out at23 _ _ keyed _ _ refl refl) in
+  ap two e
+  ∙ (λ i. (refresh_keyed (record q { vblank = false; w = false }) (status q) 224 i, status q))
+
+oam-data-keyed :
+  (p : Ppu) (m : Moment) →
+  reg_read_oam_data (keyed p) m ≡ (let r = reg_read_oam_data p m in (keyed r.0, r.1))
+oam-data-keyed p m =
+  let t = region_timing p.region in
+  let drives = (ltb p.scanline t.visible_lines || eqb p.scanline t.pre_render_line) && p.rendering_active in
+  let val = cond drives p.spr.oam_read_latch (spr_primary_byte p p.oam_addr) in
+  let follows = cond drives (cond m.follows 1 0) p.latch_follows in
+  λ i. (refresh_keyed (record p { latch_follows = follows }) val 255 i, val)
+
+keep-instead-keyed :
+  (p : Ppu) (dot byte : ℕ) → bg_keep_instead (keyed p) dot byte ≡ keyed (bg_keep_instead p dot byte)
+keep-instead-keyed p dot byte =
+  let step = bit_and dot 7 in
+  cond_out (eqb step 2) _ _ keyed _ _ refl
+    (cond_out (eqb dot 0 || ltb 336 dot || (ltb 256 dot && leb dot 320)) _ _ keyed _ _ refl
+      (cond_out (eqb step 4) _ _ keyed _ _ refl
+        (cond_out (eqb step 6) _ _ keyed _ _ refl refl)))
+
+last-dot-keyed :
+  (p : Ppu) (c : Cart) → bg_store_in_last_dot (keyed p) c ≡ keyed_pair (bg_store_in_last_dot p c)
+unfolding bg_last_dot_body
+last-dot-keyed p c =
+  let at = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let p1 = record p { ciram = cart_ppu_write_ciram c at p.addr_latch p.ciram } in
+  let c1 = cart_ppu_write_cart c at p.addr_latch in
+  let byte = cart_ppu_read_val c1 at p1.ciram in
+  let e : bg_last_dot_body (keyed p) c ≡ keyed_pair (bg_last_dot_body p c) =
+    cond_out (eqb (bit_and p.dot 1) 1) _ _ keyed_pair _ _
+      (λ i. (keep-instead-keyed (record p1 { bus_data = byte }) (p.dot - 1) byte i,
+             cart_ppu_read_state c1 (bit_and at 16383)))
+      refl in
+  ap (λ (r : Ppu × Cart). (bus_only (keyed p) r.0, r.1)) e
+
+begin-access-keyed :
+  (p : Ppu) (wait : ℕ) (m : Moment) (c : Cart) →
+  reg_begin_access (keyed p) wait m c ≡ keyed_pair (reg_begin_access p wait m c)
+unfolding reg_begin_body
+begin-access-keyed p wait m c =
+  let first = p.ppudata_read_pending in
+  let same = cond (ltb 6 first) (ltb 6 wait) (not (ltb 6 wait)) in
+  let sooner = record p { ppudata_read_pending = first - 1 } in
+  let early = eqb first 8 && ppu_is_rendering p in
+  let queue : (Ppu × Cart) → (Ppu × Cart) =
+    λ r. (record r.0 { bg = record r.0.bg { next_access = wait } }, r.1) in
+  let stored : cond early (bg_store_in_last_dot (keyed sooner) c) (keyed sooner, c)
+      ≡ keyed_pair (cond early (bg_store_in_last_dot sooner c) (sooner, c)) =
+    cond_out early (bg_store_in_last_dot sooner c) (sooner, c) keyed_pair
+      (bg_store_in_last_dot (keyed sooner) c) (keyed sooner, c) (last-dot-keyed sooner c) refl in
+  let e : reg_begin_body (keyed p) wait m c ≡ keyed_pair (reg_begin_body p wait m c) =
+    cond_out (eqb first 0) _ _ keyed_pair _ _ refl
+    (cond_out (same && loses_second m) _ _ keyed_pair _ _ refl
+    (cond_out (same && not (access_lands p)) _ _ keyed_pair _ _ (ap queue stored) refl)) in
+  ap (λ (r : Ppu × Cart).
+      (record (keyed p) {
+         ciram = r.0.ciram;
+         bus_data = r.0.bus_data;
+         ppudata_read_pending = r.0.ppudata_read_pending;
+         bg = r.0.bg;
+       }, r.1))
+    e
+
+read-data-keyed :
+  (p : Ppu) (m : Moment) (c : Cart) → reg_read_data (keyed p) m c ≡ keyed_byte (reg_read_data p m c)
+unfolding reg_read_data_body reg_port_body reg_port_byte
+read-data-keyed p m c =
+  let shown = reg_port_at p m.missed in
+  let taken = reg_port_at p (m.missed + 1) in
+  let kept = reg_port_at p (cond (ltb m.missed m.starts) m.starts m.missed + 1) in
+  let buffer = reg_is_buffer shown || reg_is_buffer taken in
+  let high = bit_and (cond buffer p.read_buffer p.io_latch) 192 in
+  let value = reg_port_byte p kept high in
+  let mask = cond (buffer || reg_is_buffer kept) 255 63 in
+  let fin : Ppu → (Ppu × Cart) → (Ppu × Cart × ℕ) = λ q r.
+    let follows = eqb m.missed 0 && ltb 0 m.starts && eqb r.0.ppudata_read_pending 1
+      && reg_is_buffer kept in
+    (record (data_only (keyed p) q) { latch_follows = cond follows 4 p.latch_follows },
+     r.1, reg_port_byte p taken high) in
+  let r = reg_begin_access p (access_wait m) m c in
+  ap (λ (x : Ppu × Cart). fin (reg_refresh_latch x.0 value mask) x) (begin-access-keyed p (access_wait m) m c)
+  ∙ ap (λ q. fin q (keyed_pair r)) (refresh_keyed r.0 value mask)
+
+-- A read of a register.
+pub read_keyed :
+  (p : Ppu) (reg : ℕ) (m : Moment) (c : Cart) →
+  reg_read (keyed p) reg m c ≡ keyed_byte (reg_read p reg m c)
+read_keyed p reg m c =
+  let r = bit_and reg 7 in
+  let put : (Ppu × ℕ) → (Ppu × Cart × ℕ) = λ x. (x.0, c, x.1) in
+  cond_out (eqb r 2) _ _ keyed_byte _ _ (ap put (status-keyed p m))
+  (cond_out (eqb r 4 && p.memories_readable) _ _ keyed_byte _ _ (ap put (oam-data-keyed p m))
+  (cond_out (eqb r 7) _ _ keyed_byte _ _ (read-data-keyed p m c) refl))
+
+again-keyed : (p : Ppu) → reg_reload_again (keyed p) ≡ keyed (reg_reload_again p)
+again-keyed p =
+  let t = region_timing p.region in
+  let pre = eqb p.scanline t.pre_render_line in
+  let on = p.bg.was_on && (ltb p.scanline t.visible_lines || pre) in
+  cond_out (on && eqb p.dot 258) (copy_horizontal p) _ keyed (copy_horizontal (keyed p)) _ refl
+    (cond_out (on && eqb p.dot 305 && pre) (copy_vertical p) p keyed (copy_vertical (keyed p)) (keyed p)
+      refl refl)
+
+write-ctrl-keyed :
+  (p : Ppu) (byte before : ℕ) (m : Moment) →
+  reg_write_ctrl (keyed p) byte before m ≡ keyed (reg_write_ctrl p byte before m)
+write-ctrl-keyed p byte before m =
+  let names = with_names p.t (reg_seen byte before m p.slow_rise) in
+  let put : Ppu → Ppu = λ q. record (keyed p) {
+    ctrl = byte;
+    suppress_nmi = p.suppress_nmi || p.warming_up;
+    out_wait = mask_wait m;
+    bg = record p.bg { early = ltb m.middles m.starts };
+    t = with_names names byte;
+    v = q.v;
+  } in
+  cond_out (reg_locked p m) _ _ keyed _ _ refl (ap put (again-keyed (record p { t = names })))
+
+write-mask-keyed :
+  (p : Ppu) (byte before : ℕ) (m : Moment) →
+  reg_write_mask (keyed p) byte before m ≡ keyed (reg_write_mask p byte before m)
+write-mask-keyed p byte before m = cond_out (reg_locked p m) _ _ keyed _ _ refl refl
+
+write-scroll-keyed :
+  (p : Ppu) (byte before : ℕ) (m : Moment) →
+  reg_write_scroll (keyed p) byte before m ≡ keyed (reg_write_scroll p byte before m)
+write-scroll-keyed p byte before m =
+  let first = reg_seen byte before m p.slow_rise in
+  let t1 = cond p.w (with_line p.t first) (with_column p.t first) in
+  let put : Ppu → Ppu = λ q. record (keyed p) {
+    t = cond p.w (with_line t1 byte) (with_column t1 byte);
+    v = q.v;
+    fine_x = cond p.w p.fine_x (bit_and byte 7);
+    pixel = record p.pixel { fine_x = cond p.w p.pixel.fine_x (bit_and first 7) };
+    w = not p.w;
+  } in
+  cond_out (reg_locked p m) _ _ keyed _ _ refl (ap put (again-keyed (record p { t = t1 })))
+
+write-addr-keyed :
+  (p : Ppu) (byte before : ℕ) (m : Moment) →
+  reg_write_addr (keyed p) byte before m ≡ keyed (reg_write_addr p byte before m)
+write-addr-keyed p byte before m =
+  let first = reg_seen byte before m p.slow_rise in
+  let high = bit_or (bit_and p.t 255) ((bit_and first 63 * 256) % 65536) in
+  let low = bit_or (bit_and p.t 65280) first in
+  let one : Ppu → Ppu = λ q.
+    let again = reg_copy_again q m in
+    record (keyed p) {
+      t = bit_or (bit_and again.t 255) ((bit_and byte 63 * 256) % 65536);
+      v = again.v;
+      w = true;
+    } in
+  let two : Ppu → Ppu = λ q. record (keyed p) {
+    t = bit_or (bit_and low 65280) byte;
+    v = q.v;
+    w = false;
+    v_copy_delay = m.copies + 1;
+  } in
+  cond_out (reg_locked p m) _ _ keyed _ _ refl
+    (cond_out (not p.w) _ _ keyed _ _
+      (ap one (again-keyed (record p { t = high })))
+      (ap two (again-keyed (record p { t = low }))))
+
+spoil-keyed :
+  (p : Ppu) (byte before : ℕ) (m : Moment) →
+  reg_spoil_rows (keyed p) byte before m ≡ keyed (reg_spoil_rows p byte before m)
+spoil-keyed p byte before m =
+  let one : Ppu → Ppu = λ q.
+    cond m.open_at_rise (spr_copy_row q (spr_addr_at_rise q / 8) (before / 8)) q in
+  let two : Ppu → Ppu = λ q. cond m.open_at_value (spr_copy_row q (before / 8) (byte / 8)) q in
+  let put : Ppu → Ppu = λ q. record (keyed p) {
+    oam = q.oam;
+    spr = record p.spr { secondary_oam = q.spr.secondary_oam };
+  } in
+  let q = one p in
+  let e1 : one (keyed p) ≡ keyed q = cond_out m.open_at_rise _ _ keyed _ _ refl refl in
+  let e2 : two (keyed q) ≡ keyed (two q) = cond_out m.open_at_value _ _ keyed _ _ refl refl in
+  ap (λ x. put (two x)) e1 ∙ ap put e2
+
+turn-again-keyed :
+  (p : Ppu) (addr : ℕ) → reg_turn_again (keyed p) addr ≡ keyed (reg_turn_again p addr)
+turn-again-keyed p addr =
+  let t = region_timing p.region in
+  let ends = eqb p.scanline t.post_render_line in
+  cond_out (ends || eqb p.scanline t.pre_render_line) (spr_turn_rows p addr ends) p keyed
+    (spr_turn_rows (keyed p) addr ends) (keyed p) (turn-rows-keyed p addr ends) refl
+
+write-oam-addr-keyed :
+  (p : Ppu) (byte before : ℕ) (m : Moment) →
+  reg_write_oam_addr (keyed p) byte before m ≡ keyed (reg_write_oam_addr p byte before m)
+unfolding reg_oam_addr_body
+write-oam-addr-keyed p byte before m =
+  let last = p.dot - 1 in
+  let old = spr_addr_at_rise p in
+  let turns = eqb p.dot 1 && p.rendering_active && not m.open_at_rise in
+  let first = cond m.open_at_value before byte in
+  let one : Ppu → Ppu = λ q. cond turns (reg_turn_again q first) q in
+  let two : Ppu → Ppu = λ q.
+    cond (q.spr.addr_copies && spr_shows_primary q) (reg_spoil_rows q byte before m) q in
+  let shown = cond (m.open_at_rise && not m.open_at_value) before byte in
+  let odd = eqb (bit_and last 1) 1 in
+  let fin : Ppu → Ppu = λ q.
+    let evaluates = spr_evaluates q last in
+    let p2 = record q { spr = record q.spr {
+      oam_read_latch = cond (evaluates && odd) (spr_primary_byte q shown) q.spr.oam_read_latch;
+    } } in
+    record (keyed p) {
+      oam = q.oam;
+      oam_addr = byte;
+      spr = record p2.spr {
+        eval_from = cond (evaluates && odd) (spr_settled_addr p2 old (m.open_at_rise || eqb last 65))
+          (cond evaluates shown q.spr.eval_from);
+        addr_held = reg_holds_addr m (evaluates && odd);
+      };
+    } in
+  let q = one p in
+  let e1 : one (keyed p) ≡ keyed q =
+    cond_out turns (reg_turn_again p first) p keyed (reg_turn_again (keyed p) first) (keyed p)
+      (turn-again-keyed p first) refl in
+  let e2 : two (keyed q) ≡ keyed (two q) =
+    cond_out (q.spr.addr_copies && spr_shows_primary q) (reg_spoil_rows q byte before m) q keyed
+      (reg_spoil_rows (keyed q) byte before m) (keyed q) (spoil-keyed q byte before m) refl in
+  ap (λ x. fin (two x)) e1 ∙ ap fin e2
+
+write-oam-data-keyed :
+  (p : Ppu) (byte : ℕ) (m : Moment) →
+  reg_write_oam_data (keyed p) byte m ≡ keyed (reg_write_oam_data p byte m)
+write-oam-data-keyed _ _ _ = refl
+
+write-data-keyed :
+  (p : Ppu) (byte : ℕ) (m : Moment) (c : Cart) →
+  reg_write_data (keyed p) byte m c ≡ keyed_pair (reg_write_data p byte m c)
+unfolding reg_write_data_body
+write-data-keyed p byte m c =
+  let addr = bit_and p.v 16383 in
+  let low = p.addr_latch in
+  let at = bit_or (bit_and addr 16128) low in
+  let wait = 6 + access_wait m in
+  let p1 = record p { ciram = cart_ppu_write_ciram c at low p.ciram; addr_latch = byte } in
+  let e : reg_write_data_body (keyed p) byte m c ≡ keyed_pair (reg_write_data_body p byte m c) =
+    cond_out (leb 7 p.ppudata_read_pending && ltb addr 16128 && not (ppu_is_rendering p)) _ _ keyed_pair _ _
+      (begin-access-keyed p1 wait m (cart_ppu_write_cart c at low))
+      (begin-access-keyed p wait m c) in
+  ap (λ (r : Ppu × Cart). (data_only (keyed p) r.0, r.1)) e
+
+-- A write to a register.
+pub write_keyed :
+  (p : Ppu) (reg byte before : ℕ) (m : Moment) (c : Cart) →
+  reg_write_with_bus (keyed p) reg byte before m c ≡ keyed_pair (reg_write_with_bus p reg byte before m c)
+write_keyed p reg byte before m c =
+  let r = bit_and reg 7 in
+  let with-cart : Ppu → (Ppu × Cart) = λ q. (q, c) in
+  let body : Ppu → (Ppu × Cart) = λ q.
+    cond (eqb r 0) (reg_write_ctrl q byte before m, c)
+    (cond (eqb r 1) (reg_write_mask q byte before m, c)
+    (cond (eqb r 3) (reg_write_oam_addr q byte before m, c)
+    (cond (eqb r 4) (reg_write_oam_data q byte m, c)
+    (cond (eqb r 5) (reg_write_scroll q byte before m, c)
+    (cond (eqb r 6) (reg_write_addr q byte before m, c)
+    (cond (eqb r 7) (reg_write_data q byte m c) (q, c))))))) in
+  let same : (q : Ppu) → body (keyed q) ≡ keyed_pair (body q) = λ q.
+    cond_out (eqb r 0) _ _ keyed_pair _ _ (ap with-cart (write-ctrl-keyed q byte before m))
+    (cond_out (eqb r 1) _ _ keyed_pair _ _ (ap with-cart (write-mask-keyed q byte before m))
+    (cond_out (eqb r 3) _ _ keyed_pair _ _ (ap with-cart (write-oam-addr-keyed q byte before m))
+    (cond_out (eqb r 4) _ _ keyed_pair _ _ (ap with-cart (write-oam-data-keyed q byte m))
+    (cond_out (eqb r 5) _ _ keyed_pair _ _ (ap with-cart (write-scroll-keyed q byte before m))
+    (cond_out (eqb r 6) _ _ keyed_pair _ _ (ap with-cart (write-addr-keyed q byte before m))
+    (cond_out (eqb r 7) _ _ keyed_pair _ _ (write-data-keyed q byte m c) refl)))))) in
+  ap body (refresh_keyed p byte 255) ∙ same (reg_refresh_latch p byte 255)
+
+-- The same accesses in the cycle after one that stored a byte in OAM.
+pub read_after_keyed :
+  (stored : Option ℕ) (p : Ppu) (reg : ℕ) (m : Moment) (c : Cart) →
+  reg_read_after stored (keyed p) reg m c ≡ keyed_byte (reg_read_after stored p reg m c)
+read_after_keyed stored p reg m c =
+  ap (λ (r : Ppu × Cart × ℕ). (reg_store_late stored r.0.io_latch r.0, r.1, r.2))
+    (read_keyed (reg_take_back stored p) reg m c)
+
+pub write_after_keyed :
+  (stored : Option ℕ) (p : Ppu) (reg byte before : ℕ) (m : Moment) (c : Cart) →
+  reg_write_after stored (keyed p) reg byte before m c ≡ keyed_pair (reg_write_after stored p reg byte before m c)
+write_after_keyed stored p reg byte before m c =
+  write_keyed (reg_store_late stored byte (reg_take_back stored p)) reg byte before m c

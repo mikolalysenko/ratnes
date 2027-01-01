@@ -1,0 +1,981 @@
+-- Equal state keys give equal futures.
+--
+-- The state key (`encode_key`, `StateCodec.antt`) leaves out what the console only counts or reports:
+-- its counters, `ports.polled` and six fields of the PPU. `keyed_nes` sets all of them to fixed values,
+-- so two consoles are equal but for these fields when they are equal once `keyed_nes`
+-- (`keyed_of_same`). No part of a cycle reads any of them: each does the same to a console and to that
+-- console `keyed_nes`. No part reads the outputs either. So two such consoles, given the same input
+-- and the same levels on the lines, make two such consoles again, and do the same to an output. That
+-- holds after any number of cycles (`equal_futures`), and their keys stay equal (`same_future`).
+--
+-- The PPU's part is `crates/ppu/specs/Keyed.antt`. A cycle is `nes_cycle_lines_fn`, a written function
+-- of the console, the output, the input and the lines; the CPU in it is `cpu_cycle`
+-- (`crates/cpu/specs/Whole.antt`). The clauses `whole` of `Nes::cycle_lines` and `Nes::cycle` say that
+-- the program computes it, and the clause `sem` of `Nes::hold_reset` says the same of `hold_reset_spec`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.apu.specs use
+    apu_clock, apu_dmc_request, apu_dmc_supply, apu_irq, apu_levels, apu_read_status, apu_reset
+from Rattle.apu.specs.Dmc use dmc_is_active
+from Rattle.cart.specs.Cart use cart_cpu_clock, cart_irq, cart_reset, cart_snoop_vram
+from Rattle.cart.types use Cart
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.cpu.specs.Whole use cpu_cycle
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.nes.specs.Clock use cpu_div, is_dendy, is_pal, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_for_spec, lines_moment
+from Rattle.nes.specs.Dma use
+    dma_end_late, dma_finish_dmc_read, dma_finish_oam_read, dma_loads_early,
+    dma_note_dmc_output_empty, dma_note_store, dma_record_bus, dma_replaced, dma_reset,
+    dma_start_dmc_abort, dma_start_dmc_reload, dma_step
+from Rattle.nes.specs.Lines use
+    drive_lines, nes_cycle_lines_body, nes_cycle_rest, perform_bus_access_lines_spec, pulled,
+    read_cpu_lines, read_dma_bus_lines, settle_read_lines, wired_register
+from Rattle.nes.specs.MemoryMap use
+    ApuReg, ApuStatus, BusTarget, CartSpace, JoyPort, OamDma, OpenBus, PpuReg, Ram, core_of,
+    decode_cpu_read, decode_cpu_write, decode_external, ppu_moment, read_4015_nes, read_4015_val,
+    read_cart_ext_nes, read_cart_nes, read_cart_val, read_joy_nes, read_joy_val, read_ram_nes,
+    read_ram_val, stored_by, with_counters, write_4015_nes, write_4016_nes, write_apu_nes,
+    write_cart_nes, write_oam_dma_nes, write_open_bus_nes, write_ram_nes
+from Rattle.nes.specs.NesCycle use
+    held_ppu_spec, hold_reset_spec, irq_seen, opt_is_none, opt_is_some, pins_settled,
+    read_cpu_spec, read_external_spec, run_ppu_loop_spec, run_ppu_spec, sample_ppu, take_pins,
+    takes_again, update_dmc_after_apu_spec, write_spec
+from Rattle.nes.specs.Ports use ports_end, ports_finish_bus, ports_read_port
+from Rattle.nes.specs.StateCodec use NesKeyEq, encode_key, encode_nes
+from Rattle.nes.types use
+    Counters, Input, Nes, Output, Wires, clock-Timing as Timing, dma-BusOwner as BusOwner,
+    ports-Ports as Ports
+from Rattle.ppu.specs.Facts use ppu_tick_indep_video
+from Rattle.ppu.specs.Keyed use
+    key_of_keyed, keyed, keyed_of_key, keyed_video, read_after_keyed, reset_keyed, same_choice,
+    take_pins_keyed, tick_keyed, write_after_keyed, write_keyed
+from Rattle.ppu.specs.Ppu use
+    ppu_blank_line, ppu_nmi, ppu_reset, ppu_tick, ppu_vblank_ends_next
+from Rattle.ppu.specs.Registers use reg_read_after, reg_replaced, reg_write_after
+from Rattle.ppu.specs.Timing use ppu_is_rendering
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true,
+    ◌&&◌, ◌≡◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- What the key has of a console ----
+
+abbrev pub no_counts : Counters
+no_counts = record { master = 0; cycles = 0; frames = 0; vblanks = 0 }
+
+-- `n` with fixed values in the fields that its key leaves out.
+abbrev pub keyed_nes : Nes → Nes
+keyed_nes n = record n {
+  counters = no_counts;
+  ppu = keyed n.ppu;
+  ports = record n.ports { polled = false };
+}
+
+pub keyed_of_same : (a b : Nes) → NesKeyEq a b → keyed_nes a ≡ keyed_nes b
+keyed_of_same a b same =
+  let ppu : keyed a.ppu ≡ keyed b.ppu = keyed_of_key a.ppu b.ppu same.3 in
+  λ i. record {
+    region = same.0 i;
+    clock = same.1 i;
+    counters = no_counts;
+    cpu = same.2 i;
+    ppu = ppu i;
+    apu = same.4 i;
+    cart = same.5 i;
+    ram = same.6 i;
+    bus = same.7 i;
+    internal_bus = same.8 i;
+    ports = record (same.9 i) { polled = false };
+    dma = same.10 i;
+    reset_held = same.11 i;
+  }
+
+pub same_of_keyed : (a b : Nes) → keyed_nes a ≡ keyed_nes b → NesKeyEq a b
+same_of_keyed a b e =
+  ( ap (λ (n : Nes). n.region) e
+  , ap (λ (n : Nes). n.clock) e
+  , ap (λ (n : Nes). n.cpu) e
+  , key_of_keyed a.ppu b.ppu (ap (λ (n : Nes). n.ppu) e)
+  , ap (λ (n : Nes). n.apu) e
+  , ap (λ (n : Nes). n.cart) e
+  , ap (λ (n : Nes). n.ram) e
+  , ap (λ (n : Nes). n.bus) e
+  , ap (λ (n : Nes). n.internal_bus) e
+  , ap (λ (n : Nes). record n.ports { polled = a.ports.polled }) e
+  , ap (λ (n : Nes). n.dma) e
+  , ap (λ (n : Nes). n.reset_held) e )
+
+pub key_of_keyed_nes : (n : Nes) → encode_key (keyed_nes n) ≡ encode_key n
+unfolding encode_nes
+key_of_keyed_nes _ = refl
+
+-- The same for a console with what a part of the cycle returns beside it.
+
+abbrev pub seen_out : (Nes × Output) → (Nes × Output)
+seen_out r = (keyed_nes r.0, r.1)
+
+abbrev pub seen_byte : (Nes × ℕ) → (Nes × ℕ)
+seen_byte r = (keyed_nes r.0, r.1)
+
+abbrev seen_read : (Nes × ℕ × ℕ) → (Nes × ℕ × ℕ)
+seen_read r = (keyed_nes r.0, r.1, r.2)
+
+abbrev seen_dma : (Nes × ℕ × ℕ × ℕ) → (Nes × ℕ × ℕ × ℕ)
+seen_dma r = (keyed_nes r.0, r.1, r.2, r.3)
+
+abbrev seen_body : (Nes × Output × ℕ × Lines × ℕ × ℕ) → (Nes × Output × ℕ × Lines)
+seen_body r = (keyed_nes r.0, r.1, r.2, r.3)
+
+-- What does the same to a value and to its `view` does the same to two values of one `view`.
+pub alike :
+  {A B : Type 0} (view : B → B) (f : B → A) → ((x : B) → f (view x) ≡ f x) →
+  (x y : B) → view x ≡ view y → f x ≡ f y
+alike _ f same x y e = sym (same x) ∙ ap f e ∙ same y
+
+-- ---- The PPU's dots ----
+
+abbrev seen_dots : (Ppu × Cart × Video × ℕ) → (Ppu × Cart × Video × ℕ)
+seen_dots r = (keyed r.0, r.1, r.2, r.3)
+
+-- The dots after one that left `x` and `y`.
+dots-from :
+  (fuel wait step until : ℕ)
+  → ((p : Ppu) (c : Cart) (v : Video) →
+      seen_dots (run_ppu_loop_spec (keyed p) c v wait step until fuel)
+      ≡ seen_dots (run_ppu_loop_spec p c v wait step until fuel))
+  → (x y : Ppu × Cart × Video) → keyed_video x ≡ keyed_video y
+  → seen_dots (run_ppu_loop_spec x.0 x.1 x.2 wait step until fuel)
+    ≡ seen_dots (run_ppu_loop_spec y.0 y.1 y.2 wait step until fuel)
+dots-from fuel wait step until same x y e =
+  sym (same x.0 x.1 x.2)
+  ∙ ap (λ (z : Ppu × Cart × Video). seen_dots (run_ppu_loop_spec z.0 z.1 z.2 wait step until fuel)) e
+  ∙ same y.0 y.1 y.2
+
+dots-keyed :
+  (fuel : ℕ) (p : Ppu) (c : Cart) (v : Video) (wait step until : ℕ)
+  → seen_dots (run_ppu_loop_spec (keyed p) c v wait step until fuel)
+    ≡ seen_dots (run_ppu_loop_spec p c v wait step until fuel)
+dots-keyed zero _ _ _ _ _ _ = refl
+dots-keyed (suc n) p c v wait step until =
+  let after : (Ppu × Cart × Video) → (Ppu × Cart × Video × ℕ) =
+    λ z. run_ppu_loop_spec z.0 z.1 z.2 (wait + step) step until n in
+  let x = ppu_tick (keyed p) c v in
+  let y = ppu_tick p c v in
+  same_choice (leb wait until) seen_dots (after x) (keyed p, c, v, wait) (after y) (p, c, v, wait)
+    (dots-from n (wait + step) step until (λ q d w. dots-keyed n q d w (wait + step) step until) x y
+      (sym (tick_keyed p c v)))
+    refl
+
+run-keyed :
+  (n : Nes) (until : ℕ) (out : Output)
+  → seen_out (run_ppu_spec (keyed_nes n) until out) ≡ seen_out (run_ppu_spec n until out)
+run-keyed n until out =
+  ap {B = Nes × Output} (λ (r : Ppu × Cart × Video × ℕ).
+      ( record (keyed_nes n) { ppu = keyed r.0; cart = r.1; clock = record n.clock { ppu_wait = r.3 } }
+      , record out { video = r.2 } ))
+    (dots-keyed 5 n.ppu n.cart out.video n.clock.ppu_wait (ppu_div n.region) until)
+
+pub same-run :
+  (until : ℕ) (a b : Nes) (o u : Output) → keyed_nes a ≡ keyed_nes b → o ≡ u
+  → seen_out (run_ppu_spec a until o) ≡ seen_out (run_ppu_spec b until u)
+same-run until a b o u e out =
+  alike keyed_nes (λ (n : Nes). seen_out (run_ppu_spec n until o)) (λ n. run-keyed n until o) a b e
+  ∙ ap (λ (x : Output). seen_out (run_ppu_spec b until x)) out
+
+pub same-sample :
+  (t : Timing) (status : Bool) (at : ℕ) (a b : Nes) (o u : Output)
+  → keyed_nes a ≡ keyed_nes b → o ≡ u
+  → seen_out (sample_ppu t status at a o) ≡ seen_out (sample_ppu t status at b u)
+same-sample t status at a b o u e out =
+  alike keyed_nes (λ (n : Nes). seen_out (sample_ppu t status at n o))
+    (λ n. run-keyed n (lines_moment t status (ppu_vblank_ends_next n.ppu) at) o) a b e
+  ∙ ap (λ (x : Output). seen_out (sample_ppu t status at b x)) out
+
+-- ---- The bus access ----
+
+-- What an access does to the console, by what answers at its address: a read of the external bus
+-- (`read_external_spec`), the CPU's read (`read_cpu_spec`) and its write (`write_spec`).
+
+abbrev pub external-by : BusTarget → Nes → (addr : ℕ) → (Nes × ℕ)
+external-by t m addr = elim t as (λ _. Nes × ℕ) [
+  Ram _ ↦ (m, read_ram_val m addr)
+  | PpuReg reg ↦
+    let x = reg_read_after (dma_replaced m.dma) m.ppu reg (ppu_moment m.region m.clock) m.cart in
+    (record m { ppu = x.0; cart = x.1 }, x.2)
+  | OpenBus ↦ (m, m.bus)
+  | CartSpace a ↦ (read_cart_ext_nes m a, read_cart_val m a)
+  | _ ↦ (m, m.bus)
+]
+
+abbrev pub read-by : BusTarget → Nes → (addr : ℕ) → (pads : List ℕ) → (Nes × ℕ × ℕ)
+read-by t m addr pads = elim t as (λ _. Nes × ℕ × ℕ) [
+  Ram _ ↦ (read_ram_nes m addr, read_ram_val m addr, 0)
+  | PpuReg reg ↦
+    let x = reg_read_after (dma_replaced m.dma) m.ppu reg (ppu_moment m.region m.clock) m.cart in
+    (record m { ppu = x.0; cart = x.1; bus = x.2 }, x.2, 0)
+  | ApuStatus ↦ (read_4015_nes m, read_4015_val m, 0)
+  | JoyPort port ↦ (read_joy_nes m port pads, read_joy_val m port pads, cond (eqb port 0) 1 2)
+  | CartSpace a ↦ (read_cart_nes m a, read_cart_val m a, 0)
+  | _ ↦ (m, m.bus, 0)
+]
+
+abbrev pub write-by : BusTarget → Nes → (addr byte : ℕ) → Nes
+write-by t m addr byte = elim t as (λ _. Nes) [
+  Ram _ ↦ write_ram_nes m addr byte
+  | PpuReg reg ↦
+    let at = ppu_moment m.region m.clock in
+    let x = reg_write_after (dma_replaced m.dma) m.ppu reg byte m.bus at m.cart in
+    record m {
+      bus = byte;
+      internal_bus = byte;
+      ppu = x.0;
+      cart = record x.1 { vram = cart_snoop_vram x.1 addr byte };
+    }
+  | OamDma ↦ write_oam_dma_nes m byte
+  | JoyPort _ ↦ write_4016_nes m byte
+  | ApuStatus ↦ write_4015_nes m byte
+  | ApuReg a ↦ write_apu_nes m a byte
+  | CartSpace a ↦ write_cart_nes m a byte
+  | OpenBus ↦ write_open_bus_nes m addr byte
+]
+
+read-external-keyed :
+  (n : Nes) (addr : ℕ)
+  → seen_byte (read_external_spec (keyed_nes n) addr) ≡ seen_byte (read_external_spec n addr)
+read-external-keyed n addr =
+  elim (decode_external addr) as (λ t.
+    seen_byte (external-by t (keyed_nes n) addr) ≡ seen_byte (external-by t n addr)) [
+    Ram _ ↦ refl
+    | PpuReg reg ↦
+      ap {B = Nes × ℕ} (λ (x : Ppu × Cart × ℕ).
+          (record (keyed_nes n) { ppu = keyed x.0; cart = x.1 }, x.2))
+        (read_after_keyed (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart)
+    | OamDma ↦ refl | JoyPort _ ↦ refl | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl
+    | CartSpace _ ↦ refl
+  ]
+
+read-cpu-keyed :
+  (n : Nes) (addr : ℕ) (input : Input)
+  → seen_read (read_cpu_spec (keyed_nes n) addr input) ≡ seen_read (read_cpu_spec n addr input)
+read-cpu-keyed n addr input =
+  elim (decode_cpu_read addr) as (λ t.
+    seen_read (read-by t (keyed_nes n) addr input.pads) ≡ seen_read (read-by t n addr input.pads)) [
+    Ram _ ↦ refl
+    | PpuReg reg ↦
+      ap {B = Nes × ℕ × ℕ} (λ (x : Ppu × Cart × ℕ).
+          (record (keyed_nes n) { ppu = keyed x.0; cart = x.1; bus = x.2 }, x.2, 0))
+        (read_after_keyed (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart)
+    | OamDma ↦ refl | JoyPort _ ↦ refl | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl
+    | CartSpace _ ↦ refl
+  ]
+
+write-keyed :
+  (n : Nes) (addr byte : ℕ) (input : Input)
+  → keyed_nes (write_spec (keyed_nes n) addr byte input) ≡ keyed_nes (write_spec n addr byte input)
+write-keyed n addr byte _ =
+  elim (decode_cpu_write addr) as (λ t.
+    keyed_nes (write-by t (keyed_nes n) addr byte) ≡ keyed_nes (write-by t n addr byte)) [
+    Ram _ ↦ refl
+    | PpuReg reg ↦
+      ap (λ (x : Ppu × Cart). record (keyed_nes n) {
+          bus = byte;
+          internal_bus = byte;
+          ppu = keyed x.0;
+          cart = record x.1 { vram = cart_snoop_vram x.1 addr byte };
+        })
+        (write_after_keyed (dma_replaced n.dma) n.ppu reg byte n.bus (ppu_moment n.region n.clock) n.cart)
+    | OamDma ↦ refl | JoyPort _ ↦ refl | ApuStatus ↦ refl | ApuReg _ ↦ refl | CartSpace _ ↦ refl
+    | OpenBus ↦ refl
+  ]
+
+read-lines-keyed :
+  (n : Nes) (addr : ℕ) (input : Input) (lines : Wires)
+  → seen_read (read_cpu_lines (keyed_nes n) addr input lines)
+    ≡ seen_read (read_cpu_lines n addr input lines)
+read-lines-keyed n addr input lines =
+  ap {B = Nes × ℕ × ℕ} (λ (r : Nes × ℕ × ℕ).
+      let d = drive_lines r.0 r.1 r.2 lines in (keyed_nes d.0, d.1, r.2))
+    (read-cpu-keyed n addr input)
+
+-- `read_dma_bus_spec` from what the read on the external bus left and returned. `status` and `port` say
+-- whether the APU's status or a port is on the bus as well.
+abbrev pub dma-read :
+    (status port is_dmc : Bool) → (dma_addr : ℕ) → (pads : List ℕ) → (Nes × ℕ) → (Nes × ℕ × ℕ × ℕ)
+dma-read status port is_dmc dma_addr pads re =
+  let n1 = re.0 in
+  let ext = re.1 in
+  let reg = bit_and dma_addr 31 in
+  cond status
+    (let ra = apu_read_status n1.apu in
+     let val = bit_or ra.1 (bit_and n1.bus 32) in
+     cond is_dmc
+       (record n1 { apu = apu_dmc_supply ra.0 val (dma_loads_early n1.dma); bus = ext }, ext, 0, 16405)
+       (record n1 { apu = ra.0; bus = val }, val, 0, 16405))
+    (cond port
+      (let p = reg - 22 in
+       let rp = ports_read_port n1.ports p pads in
+       let val = bit_or (bit_and ext 224) rp.1 in
+       let next_apu = cond is_dmc (apu_dmc_supply n1.apu val (dma_loads_early n1.dma)) n1.apu in
+       let ibus = cond is_dmc val n1.internal_bus in
+       (record n1 { ports = rp.0; apu = next_apu; bus = val; internal_bus = ibus }, val,
+        cond (eqb p 0) 1 2, bit_or 16384 reg))
+      (let next_apu = cond is_dmc (apu_dmc_supply n1.apu ext (dma_loads_early n1.dma)) n1.apu in
+       let ibus = cond is_dmc ext n1.internal_bus in
+       (record n1 { apu = next_apu; bus = ext; internal_bus = ibus }, ext, 0, dma_addr)))
+
+dma-read-keyed :
+  (status port is_dmc : Bool) (a : ℕ) (pads : List ℕ) (re : Nes × ℕ)
+  → seen_dma (dma-read status port is_dmc a pads (seen_byte re))
+    ≡ seen_dma (dma-read status port is_dmc a pads re)
+dma-read-keyed true _ true _ _ _ = refl
+dma-read-keyed true _ false _ _ _ = refl
+dma-read-keyed false true _ _ _ _ = refl
+dma-read-keyed false false _ _ _ _ = refl
+
+dma-lines-keyed :
+  (n : Nes) (a addr : ℕ) (input : Input) (is_dmc : Bool) (lines : Wires)
+  → seen_dma (read_dma_bus_lines (keyed_nes n) a addr input is_dmc lines)
+    ≡ seen_dma (read_dma_bus_lines n a addr input is_dmc lines)
+dma-lines-keyed n a addr input is_dmc lines =
+  let apu_active = not (is_pal n.region) && leb 16384 addr && leb addr 16415 in
+  let reg = bit_and a 31 in
+  let status = apu_active && eqb reg 21 in
+  let port = apu_active && (eqb reg 22 || eqb reg 23) in
+  ap {B = Nes × ℕ × ℕ × ℕ} (λ (r : Nes × ℕ × ℕ × ℕ).
+      let d = drive_lines r.0 r.1 r.2 lines in (keyed_nes d.0, d.1, r.2, r.3))
+    (alike seen_byte (λ (re : Nes × ℕ). seen_dma (dma-read status port is_dmc a input.pads re))
+      (dma-read-keyed status port is_dmc a input.pads)
+      (read_external_spec (keyed_nes n) a) (read_external_spec n a) (read-external-keyed n a))
+
+access-keyed :
+  (n : Nes) (owner : BusOwner) (addr byte : ℕ) (write : Bool) (input : Input) (lines : Wires)
+  → seen_byte (perform_bus_access_lines_spec (keyed_nes n) owner addr byte write input lines)
+    ≡ seen_byte (perform_bus_access_lines_spec n owner addr byte write input lines)
+access-keyed n BusOwner.Cpu addr byte true input lines =
+  let to = wired_register addr lines.ppu in
+  ap {B = Nes × ℕ} (λ (m : Nes).
+      ( keyed_nes (record m {
+          dma = dma_note_store (dma_record_bus m.dma addr true)
+            (stored_by n.ppu (ppu_moment n.region n.clock) to);
+          ports = ports_finish_bus m.ports 0 input.pads;
+        })
+      , byte ))
+    (write-keyed n to byte input)
+access-keyed n BusOwner.Cpu addr _ false input lines =
+  ap {B = Nes × ℕ} (λ (r : Nes × ℕ × ℕ).
+      ( keyed_nes (record r.0 {
+          internal_bus = r.1;
+          dma = dma_record_bus r.0.dma addr false;
+          ports = ports_finish_bus r.0.ports r.2 input.pads;
+        })
+      , r.1 ))
+    (read-lines-keyed n addr input lines)
+access-keyed n BusOwner.HaltRepeat addr _ _ input lines =
+  let skip : Nes → (Nes × ℕ × ℕ) = λ m. (record m { dma = dma_record_bus m.dma addr false }, 0, m.bus) in
+  let read : (Nes × ℕ × ℕ) → (Nes × ℕ × ℕ) =
+    λ r. (record r.0 { dma = dma_record_bus r.0.dma addr false }, r.2, r.1) in
+  let close : (Nes × ℕ × ℕ) → (Nes × ℕ) =
+    λ r. (keyed_nes (record r.0 { ports = ports_finish_bus r.0.ports r.1 input.pads }), r.2) in
+  same_choice (is_pal n.region && leb 8192 addr && ltb addr 16416) close
+    (skip (keyed_nes n)) (read (read_cpu_lines (keyed_nes n) addr input lines))
+    (skip n) (read (read_cpu_lines n addr input lines))
+    refl (ap (λ (r : Nes × ℕ × ℕ). close (read r)) (read-lines-keyed n addr input lines))
+access-keyed n (BusOwner.OamRead a) addr _ _ input lines =
+  ap {B = Nes × ℕ} (λ (r : Nes × ℕ × ℕ × ℕ).
+      ( keyed_nes (record r.0 {
+          dma = dma_finish_oam_read (dma_record_bus r.0.dma r.3 false) r.1;
+          ports = ports_finish_bus r.0.ports r.2 input.pads;
+        })
+      , r.1 ))
+    (dma-lines-keyed n a addr input false lines)
+access-keyed n (BusOwner.OamWrite b) _ _ _ input _ =
+  let at = ppu_moment n.region n.clock in
+  ap {B = Nes × ℕ} (λ (x : Ppu × Cart).
+      ( record (keyed_nes n) {
+          bus = b;
+          ppu = keyed x.0;
+          cart = record x.1 { vram = cart_snoop_vram x.1 8196 b };
+          dma = dma_note_store (dma_record_bus n.dma 8196 true) (reg_replaced n.ppu at);
+          ports = record (ports_finish_bus n.ports 0 input.pads) { polled = false };
+        }
+      , b ))
+    (write_keyed n.ppu 4 b n.bus at n.cart)
+access-keyed n (BusOwner.DmcRead a) addr _ _ input lines =
+  ap {B = Nes × ℕ} (λ (r : Nes × ℕ × ℕ × ℕ).
+      ( keyed_nes (record r.0 {
+          dma = dma_end_late (is_dendy r.0.region) (dma_record_bus (dma_finish_dmc_read r.0.dma) r.3 false);
+          ports = ports_finish_bus r.0.ports r.2 input.pads;
+        })
+      , r.1 ))
+    (dma-lines-keyed n a addr input true lines)
+
+pub same-access :
+  (owner : BusOwner) (addr byte : ℕ) (write : Bool) (input : Input) (lines : Wires) (a b : Nes)
+  → keyed_nes a ≡ keyed_nes b
+  → seen_byte (perform_bus_access_lines_spec a owner addr byte write input lines)
+    ≡ seen_byte (perform_bus_access_lines_spec b owner addr byte write input lines)
+same-access owner addr byte write input lines a b e =
+  alike keyed_nes
+    (λ (n : Nes). seen_byte (perform_bus_access_lines_spec n owner addr byte write input lines))
+    (λ n. access-keyed n owner addr byte write input lines) a b e
+
+-- ---- The byte as the CPU takes it ----
+
+take-keyed :
+  (n : Nes) (owner : BusOwner) → seen_byte (take_pins (keyed_nes n) owner) ≡ seen_byte (take_pins n owner)
+take-keyed n owner =
+  ap {B = Nes × ℕ} (λ (p : Ppu × ℕ).
+      let ibus : ℕ = elim owner [ BusOwner.Cpu ↦ p.1 | _ ↦ n.internal_bus ] in
+      (record (keyed_nes n) { bus = p.1; internal_bus = ibus; ppu = keyed p.0 }, p.1))
+    (take_pins_keyed n.ppu (pins_settled n))
+
+settle-keyed :
+  (ppu : ℕ) (n : Nes) (owner : BusOwner) (byte : ℕ) (status again : Bool)
+  → seen_byte (settle_read_lines ppu (keyed_nes n) owner byte status again)
+    ≡ seen_byte (settle_read_lines ppu n owner byte status again)
+settle-keyed _ _ _ _ true _ = refl
+settle-keyed _ n owner _ false true = take-keyed n owner
+settle-keyed _ _ _ _ false false = refl
+
+pub same-settle :
+  (ppu : ℕ) (owner : BusOwner) (status : Bool) (a b : Nes) (v w : ℕ) (g h : Bool)
+  → keyed_nes a ≡ keyed_nes b → v ≡ w → g ≡ h
+  → seen_byte (settle_read_lines ppu a owner v status g) ≡ seen_byte (settle_read_lines ppu b owner w status h)
+same-settle ppu owner status a b v w g h e byte again =
+  alike keyed_nes (λ (n : Nes). seen_byte (settle_read_lines ppu n owner v status g))
+    (λ n. settle-keyed ppu n owner v status g) a b e
+  ∙ ap (λ (x : ℕ). seen_byte (settle_read_lines ppu b owner x status g)) byte
+  ∙ ap (λ (x : Bool). seen_byte (settle_read_lines ppu b owner w status x)) again
+
+same-again :
+  (t : Timing) (owner : BusOwner) (write : Bool) (addr : ℕ) (a b : Nes)
+  → keyed_nes a ≡ keyed_nes b → takes_again t owner write addr a ≡ takes_again t owner write addr b
+same-again t owner write addr a b e = ap (λ (n : Nes). takes_again t owner write addr n) e
+
+-- ---- The end of the cycle ----
+
+ports-end-keyed :
+  (p : Ports) (gated odd : Bool) (pads : List ℕ)
+  → record (ports_end (record p { polled = false }) gated odd pads) { polled = false }
+    ≡ record (ports_end p gated odd pads) { polled = false }
+ports-end-keyed _ true true _ = refl
+ports-end-keyed _ true false _ = refl
+ports-end-keyed _ false true _ = refl
+ports-end-keyed _ false false _ = refl
+
+-- The clock, the counters, the pads and the APU after the last dots of a cycle.
+abbrev pub clocked : Timing → Input → (lines : Wires) → Nes → Nes
+clocked t input lines n = record n {
+  clock = record n.clock { ppu_wait = n.clock.ppu_wait - t.cpu_div };
+  counters = record n.counters {
+    master = (n.counters.master + t.cpu_div) % 2 ^ 64;
+    cycles = (n.counters.cycles + 1) % 2 ^ 64;
+  };
+  ports = ports_end n.ports lines.gated n.apu.odd_cycle input.pads;
+  apu = apu_clock n.apu;
+}
+
+clocked-keyed :
+  (t : Timing) (input : Input) (lines : Wires) (n : Nes)
+  → keyed_nes (clocked t input lines (keyed_nes n)) ≡ keyed_nes (clocked t input lines n)
+clocked-keyed t input lines n =
+  ap (λ (p : Ports). record (keyed_nes (clocked t input lines n)) { ports = p })
+    (ports-end-keyed n.ports lines.gated n.apu.odd_cycle input.pads)
+
+-- `update_dmc_after_apu_spec` with the answers to its questions as arguments.
+abbrev pub update-by : (before now : Option ℕ) → (late off last empty again : Bool) → Nes → Nes
+update-by before now late off last empty again n =
+  elim before [
+    None ↦ elim now [
+      Some dmc_addr ↦ cond late (record n { dma = dma_start_dmc_reload n.dma dmc_addr }) n
+      | None ↦
+        cond off
+          (cond last
+            (record n { dma = dma_start_dmc_abort n.dma })
+            (record n { dma = dma_start_dmc_reload n.dma n.apu.dmc.current_address }))
+          (cond empty
+            (record n {
+              dma = dma_note_dmc_output_empty n.dma n.apu.odd_cycle (dmc_is_active n.apu.dmc);
+            })
+            n)
+    ]
+    | Some _ ↦
+      cond again
+        (elim now [
+          Some dmc_addr ↦ record n { dma = dma_start_dmc_reload n.dma dmc_addr }
+          | None ↦ n
+        ])
+        n
+  ]
+
+update-by-keyed :
+  (before now : Option ℕ) (late off last empty again : Bool) (n : Nes)
+  → keyed_nes (update-by before now late off last empty again (keyed_nes n))
+    ≡ keyed_nes (update-by before now late off last empty again n)
+update-by-keyed None (Some _) true _ _ _ _ _ = refl
+update-by-keyed None (Some _) false _ _ _ _ _ = refl
+update-by-keyed None None _ true true _ _ _ = refl
+update-by-keyed None None _ true false _ _ _ = refl
+update-by-keyed None None _ false _ true _ _ = refl
+update-by-keyed None None _ false _ false _ _ = refl
+update-by-keyed (Some _) (Some _) _ _ _ _ true _ = refl
+update-by-keyed (Some _) (Some _) _ _ _ _ false _ = refl
+update-by-keyed (Some _) None _ _ _ _ true _ = refl
+update-by-keyed (Some _) None _ _ _ _ false _ = refl
+
+update-keyed :
+  (n : Nes) (before : Option ℕ) (full : Bool) (bits : ℕ)
+  → keyed_nes (update_dmc_after_apu_spec (keyed_nes n) before full bits)
+    ≡ keyed_nes (update_dmc_after_apu_spec n before full bits)
+update-keyed n before full bits =
+  let empty = full && opt_is_none n.apu.dmc.sample_buffer in
+  let reloaded = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+  update-by-keyed before (apu_dmc_request n.apu)
+    (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+    (empty && not (eqb n.dma.dmc_disable_delay 0))
+    (eqb n.dma.dmc_disable_delay 1)
+    empty
+    (reloaded && not n.dma.unexpected_dmc_reload)
+    n
+
+-- The same with the DMA unit's part.
+abbrev pub worked : Timing → Input → (lines : Wires) → Nes → Nes
+worked t input lines n =
+  update_dmc_after_apu_spec (clocked t input lines n)
+    (apu_dmc_request n.apu) (opt_is_some n.apu.dmc.sample_buffer) n.apu.dmc.bits_remaining
+
+worked-keyed :
+  (t : Timing) (input : Input) (lines : Wires) (n : Nes)
+  → keyed_nes (worked t input lines (keyed_nes n)) ≡ keyed_nes (worked t input lines n)
+worked-keyed t input lines n =
+  let before = apu_dmc_request n.apu in
+  let full = opt_is_some n.apu.dmc.sample_buffer in
+  let bits = n.apu.dmc.bits_remaining in
+  alike keyed_nes (λ (m : Nes). keyed_nes (update_dmc_after_apu_spec m before full bits))
+    (λ m. update-keyed m before full bits)
+    (clocked t input lines (keyed_nes n)) (clocked t input lines n) (clocked-keyed t input lines n)
+
+-- The cartridge's side of M2, and the edge of the reset line.
+abbrev pub ended : Input → Nes → Nes
+ended input n =
+  let c = cart_cpu_clock n.cart in
+  let do_reset = input.reset && not n.reset_held in
+  record n {
+    cart = cond do_reset (cart_reset c n.ppu.reset_wired) c;
+    ppu = cond do_reset (ppu_reset n.ppu) n.ppu;
+    apu = cond do_reset (apu_reset n.apu) n.apu;
+    dma = cond do_reset (dma_reset n.dma) n.dma;
+    reset_held = input.reset;
+  }
+
+ended-keyed :
+  (input : Input) (n : Nes) → keyed_nes (ended input (keyed_nes n)) ≡ keyed_nes (ended input n)
+ended-keyed input n =
+  ap (λ (p : Ppu). record (keyed_nes (ended input n)) { ppu = p })
+    (same_choice (input.reset && not n.reset_held) keyed
+      (ppu_reset (keyed n.ppu)) (keyed n.ppu) (ppu_reset n.ppu) n.ppu
+      (ap keyed (reset_keyed n.ppu)) refl)
+
+-- `nes_cycle_rest` from the byte that the CPU takes on: `r4` is the console then and the byte, and `r5`
+-- the console after the last dots and the picture. `before` is the APU's interrupt at the start.
+abbrev finish :
+    Timing → BusOwner → (before : Bool) → Input → (lines : Wires) → (r4 : Nes × ℕ) → (r5 : Nes × Output)
+    → (Nes × Output × ℕ × Lines)
+finish t owner before input lines r4 r5 =
+  let n7 = worked t input lines r5.0 in
+  let rdy : Bool = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ] in
+  let to_cpu : Lines = record {
+    irq = pulled lines.irq (irq_seen owner before r5.0.apu || cart_irq r4.0.cart);
+    nmi = ppu_nmi r4.0.ppu;
+    rdy = rdy;
+    reset = input.reset;
+  } in
+  ( keyed_nes (ended input n7)
+  , record r5.1 { audio = cond r5.1.want_audio (r5.1.audio ++ (apu_levels n7.apu ∷ [])) r5.1.audio }
+  , r4.1
+  , to_cpu )
+
+same-finish :
+  (t : Timing) (owner : BusOwner) (before : Bool) (input : Input) (lines : Wires)
+  (r s : Nes × ℕ) (q u : Nes × Output)
+  → seen_byte r ≡ seen_byte s → seen_out q ≡ seen_out u
+  → finish t owner before input lines r q ≡ finish t owner before input lines s u
+same-finish t owner before input lines r s q u taken dots =
+  let work : keyed_nes (worked t input lines q.0) ≡ keyed_nes (worked t input lines u.0) =
+    alike keyed_nes (λ (n : Nes). keyed_nes (worked t input lines n)) (worked-keyed t input lines)
+      q.0 u.0 (ap (λ (x : Nes × Output). x.0) dots) in
+  let last : keyed_nes (ended input (worked t input lines q.0))
+      ≡ keyed_nes (ended input (worked t input lines u.0)) =
+    alike keyed_nes (λ (n : Nes). keyed_nes (ended input n)) (ended-keyed input)
+      (worked t input lines q.0) (worked t input lines u.0) work in
+  let rdy : Bool = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ] in
+  λ i.
+    ( last i
+    , record (dots i).1 {
+        audio = cond (dots i).1.want_audio ((dots i).1.audio ++ (apu_levels (work i).apu ∷ []))
+          (dots i).1.audio;
+      }
+    , (taken i).1
+    , record {
+        irq = pulled lines.irq (irq_seen owner before (dots i).0.apu || cart_irq (taken i).0.cart);
+        nmi = ppu_nmi (taken i).0.ppu;
+        rdy = rdy;
+        reset = input.reset;
+      } )
+
+same-rest :
+  (old : Nes) (pins1 : Pins) (input : Input) (lines : Wires) (o u : Output) (r s : Nes × ℕ)
+  → o ≡ u → seen_byte r ≡ seen_byte s
+  → seen_body (nes_cycle_rest (keyed_nes old) pins1 input lines o r)
+    ≡ seen_body (nes_cycle_rest old pins1 input lines u s)
+same-rest old pins1 input lines o u r s out e =
+  let t = timing_spec old.region in
+  let owner = (dma_step old.dma pins1.write old.apu.odd_cycle).1 in
+  let status = is_ppu_status_read_for_spec old.region owner pins1.write pins1.addr in
+  let at = access_at t owner pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
+  let e0 : keyed_nes r.0 ≡ keyed_nes s.0 = ap (λ (x : Nes × ℕ). x.0) e in
+  let r3 = sample_ppu t status at r.0 o in
+  let s3 = sample_ppu t status at s.0 u in
+  let dots : seen_out r3 ≡ seen_out s3 = same-sample t status at r.0 s.0 o u e0 out in
+  let g = takes_again t owner pins1.write pins1.addr r.0 in
+  let h = takes_again t owner pins1.write pins1.addr s.0 in
+  let r4 : Nes × ℕ = settle_read_lines lines.ppu r3.0 owner r.1 status g in
+  let s4 : Nes × ℕ = settle_read_lines lines.ppu s3.0 owner s.1 status h in
+  let taken : seen_byte r4 ≡ seen_byte s4 =
+    same-settle lines.ppu owner status r3.0 s3.0 r.1 s.1 g h
+      (ap (λ (x : Nes × Output). x.0) dots) (ap (λ (x : Nes × ℕ). x.1) e)
+      (same-again t owner pins1.write pins1.addr r.0 s.0 e0) in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let s5 = run_ppu_spec s4.0 t.cpu_div s3.1 in
+  let last : seen_out r5 ≡ seen_out s5 =
+    same-run t.cpu_div r4.0 s4.0 r3.1 s3.1
+      (ap (λ (x : Nes × ℕ). x.0) taken) (ap (λ (x : Nes × Output). x.1) dots) in
+  same-finish t owner (apu_irq old.apu) input lines r4 s4 r5 s5 taken last
+
+-- ---- A whole cycle ----
+
+body-keyed :
+  (n : Nes) (pins1 : Pins) (write : Bool) (input : Input) (lines : Wires) (out : Output)
+  → seen_body (nes_cycle_lines_body (keyed_nes n) pins1 write input lines out)
+    ≡ seen_body (nes_cycle_lines_body n pins1 write input lines out)
+body-keyed n pins1 write input lines out =
+  let t = timing_spec n.region in
+  let d = dma_step n.dma pins1.write n.apu.odd_cycle in
+  let at = access_at t d.1 pins1.write pins1.addr (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu) in
+  let r = run_ppu_spec (record (keyed_nes n) { dma = d.0 }) at out in
+  let s = run_ppu_spec (record n { dma = d.0 }) at out in
+  let e : seen_out r ≡ seen_out s = run-keyed (record n { dma = d.0 }) at out in
+  same-rest n pins1 input lines r.1 s.1
+    (perform_bus_access_lines_spec r.0 d.1 pins1.addr pins1.«data» write input lines)
+    (perform_bus_access_lines_spec s.0 d.1 pins1.addr pins1.«data» write input lines)
+    (ap (λ (x : Nes × Output). x.1) e)
+    (same-access d.1 pins1.addr pins1.«data» write input lines r.0 s.0
+      (ap (λ (x : Nes × Output). x.0) e))
+
+-- One cycle of the console in which the CPU puts `pins` on its pins.
+abbrev pub cycle_with : Pins → Nes → Output → Input → (lines : Wires) → (Nes × Output)
+cycle_with pins old out input lines =
+  let b = nes_cycle_lines_body old pins pins.write input lines out in
+  ( record b.0 {
+      cpu = cpu_cycle b.0.cpu b.2 b.3;
+      counters = record {
+        master = (old.counters.master + cpu_div old.region) % 2 ^ 64;
+        cycles = (old.counters.cycles + 1) % 2 ^ 64;
+        frames = (old.counters.frames + b.4) % 2 ^ 64;
+        vblanks = (old.counters.vblanks + b.5) % 2 ^ 64;
+      };
+    }
+  , b.1 )
+
+-- One cycle of the console with `lines` on its lines: the console and the outputs after it.
+unfoldable pub nes_cycle_lines_fn : Nes → Output → Input → (lines : Wires) → (Nes × Output)
+nes_cycle_lines_fn old out input lines = cycle_with (cpu_pins_fn old.cpu) old out input lines
+
+-- The account of the cycle in `nes_cycle_lines_post`, with the CPU after it as `cpu_cycle`, says just
+-- that.
+pub cycle_of_parts :
+  (old new : Nes) (out out_new : Output) (input : Input) (lines : Wires) (pins : Pins) (cpu : Cpu)
+  → pins ≡ cpu_pins_fn old.cpu
+  → (let b = nes_cycle_lines_body old pins pins.write input lines out in
+     (core_of new ≡ core_of (record b.0 { cpu = cpu }))
+     × (out_new ≡ b.1)
+     × (new.counters.master ≡ (old.counters.master + cpu_div old.region) % 2 ^ 64)
+     × (new.counters.cycles ≡ (old.counters.cycles + 1) % 2 ^ 64)
+     × (new.counters.frames ≡ (old.counters.frames + b.4) % 2 ^ 64)
+     × (new.counters.vblanks ≡ (old.counters.vblanks + b.5) % 2 ^ 64)
+     × (cpu ≡ cpu_cycle b.0.cpu b.2 b.3))
+  → (new, out_new) ≡ nes_cycle_lines_fn old out input lines
+unfolding nes_cycle_lines_fn
+cycle_of_parts old new out out_new input lines pins cpu same h =
+  let b = nes_cycle_lines_body old pins pins.write input lines out in
+  let core : core_of new ≡ core_of (record b.0 { cpu = cpu_cycle b.0.cpu b.2 b.3 }) =
+    h.0 ∙ ap (λ (c : Cpu). core_of (record b.0 { cpu = c })) h.6 in
+  let here : (new, out_new) ≡ cycle_with pins old out input lines =
+    λ i.
+      ( with_counters (core i)
+          (record { master = h.2 i; cycles = h.3 i; frames = h.4 i; vblanks = h.5 i })
+      , h.1 i ) in
+  here ∙ ap (λ (p : Pins). cycle_with p old out input lines) same
+
+cycle-keyed :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → seen_out (nes_cycle_lines_fn (keyed_nes n) out input lines)
+    ≡ seen_out (nes_cycle_lines_fn n out input lines)
+unfolding nes_cycle_lines_fn
+cycle-keyed n out input lines =
+  let pins = cpu_pins_fn n.cpu in
+  ap {B = Nes × Output} (λ (b : Nes × Output × ℕ × Lines).
+      (record b.0 { cpu = cpu_cycle b.0.cpu b.2 b.3 }, b.1))
+    (body-keyed n pins pins.write input lines out)
+
+-- A cycle with the reset line held.
+
+held-keyed :
+  (n : Nes) (out : Output) → seen_out (held_ppu_spec (keyed_nes n) out) ≡ seen_out (held_ppu_spec n out)
+held-keyed n out =
+  let t = timing_spec n.region in
+  ap {B = Nes × Output} (λ (r : Nes × Output).
+      (record r.0 { clock = record r.0.clock { ppu_wait = r.0.clock.ppu_wait - t.cpu_div } }, r.1))
+    (run-keyed n t.cpu_div out)
+
+hold-keyed :
+  (n : Nes) (out : Output)
+  → seen_out (hold_reset_spec (keyed_nes n) out) ≡ seen_out (hold_reset_spec n out)
+hold-keyed n out =
+  ap {B = Nes × Output} (λ (r : Nes × Output).
+      ( r.0
+      , record r.1 {
+          audio = cond r.1.want_audio (r.1.audio ++ (apu_levels r.0.apu ∷ [])) r.1.audio;
+        } ))
+    (same_choice n.ppu.reset_wired seen_out
+      (keyed_nes n, out) (held_ppu_spec (keyed_nes n) out) (n, out) (held_ppu_spec n out)
+      refl (held-keyed n out))
+
+-- ---- The outputs are never read ----
+
+abbrev without_video : (Ppu × Cart × Video × ℕ) → (Ppu × Cart × ℕ)
+without_video r = (r.0, r.1, r.3)
+
+dots-unread :
+  (fuel : ℕ) (p : Ppu) (c : Cart) (v w : Video) (wait step until : ℕ)
+  → without_video (run_ppu_loop_spec p c v wait step until fuel)
+    ≡ without_video (run_ppu_loop_spec p c w wait step until fuel)
+dots-unread zero _ _ _ _ _ _ _ = refl
+dots-unread (suc n) p c v w wait step until =
+  let after : (Ppu × Cart × Video) → (Ppu × Cart × Video × ℕ) =
+    λ z. run_ppu_loop_spec z.0 z.1 z.2 (wait + step) step until n in
+  let x = ppu_tick p c v in
+  let y = ppu_tick p c w in
+  let same = ppu_tick_indep_video p c v w in
+  let on : without_video (after (x.0, x.1, y.2)) ≡ without_video (after y) =
+    λ i. without_video (after (same.0 i, same.1 i, y.2)) in
+  same_choice (leb wait until) without_video (after x) (p, c, v, wait) (after y) (p, c, w, wait)
+    (dots-unread n x.0 x.1 x.2 y.2 (wait + step) step until ∙ on)
+    refl
+
+run-unread :
+  (n : Nes) (until : ℕ) (o u : Output) → (run_ppu_spec n until o).0 ≡ (run_ppu_spec n until u).0
+run-unread n until o u =
+  ap {B = Nes} (λ (r : Ppu × Cart × ℕ). record n {
+      ppu = r.0;
+      cart = r.1;
+      clock = record n.clock { ppu_wait = r.2 };
+      counters = record n.counters {
+        frames = (n.counters.frames + (r.0.frame + 2 ^ 64 - n.ppu.frame) % 2 ^ 64) % 2 ^ 64;
+        vblanks = (n.counters.vblanks + (r.0.vblanks + 2 ^ 64 - n.ppu.vblanks) % 2 ^ 64) % 2 ^ 64;
+      };
+    })
+    (dots-unread 5 n.ppu n.cart o.video u.video n.clock.ppu_wait (ppu_div n.region) until)
+
+-- What a cycle gives beside the outputs.
+abbrev pub without_out : (Nes × Output × ℕ × Lines × ℕ × ℕ) → (Nes × ℕ × Lines × ℕ × ℕ)
+without_out b = (b.0, b.2, b.3, b.4, b.5)
+
+-- That, for a cycle of `old`, from `r4` and the console after the last dots on (see `finish`).
+abbrev finish-unread :
+    (old : Nes) → Timing → BusOwner → Input → (lines : Wires) → (r4 : Nes × ℕ) → (n5 : Nes)
+    → (Nes × ℕ × Lines × ℕ × ℕ)
+finish-unread old t owner input lines r4 n5 =
+  let n8 = ended input (worked t input lines n5) in
+  let rdy : Bool = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ] in
+  let to_cpu : Lines = record {
+    irq = pulled lines.irq (irq_seen owner (apu_irq old.apu) n5.apu || cart_irq r4.0.cart);
+    nmi = ppu_nmi r4.0.ppu;
+    rdy = rdy;
+    reset = input.reset;
+  } in
+  ( n8
+  , r4.1
+  , to_cpu
+  , (n8.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64
+  , (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 )
+
+rest-unread :
+  (old : Nes) (pins1 : Pins) (input : Input) (lines : Wires) (o u : Output) (r : Nes × ℕ)
+  → without_out (nes_cycle_rest old pins1 input lines o r)
+    ≡ without_out (nes_cycle_rest old pins1 input lines u r)
+rest-unread old pins1 input lines o u r =
+  let t = timing_spec old.region in
+  let owner = (dma_step old.dma pins1.write old.apu.odd_cycle).1 in
+  let status = is_ppu_status_read_for_spec old.region owner pins1.write pins1.addr in
+  let at = access_at t owner pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
+  let r3 = sample_ppu t status at r.0 o in
+  let s3 = sample_ppu t status at r.0 u in
+  let e3 : r3.0 ≡ s3.0 =
+    run-unread r.0 (lines_moment t status (ppu_vblank_ends_next r.0.ppu) at) o u in
+  let g = takes_again t owner pins1.write pins1.addr r.0 in
+  let take : Nes → (Nes × ℕ) = λ n. settle_read_lines lines.ppu n owner r.1 status g in
+  let r5 = run_ppu_spec (take r3.0).0 t.cpu_div r3.1 in
+  let s5 = run_ppu_spec (take s3.0).0 t.cpu_div s3.1 in
+  let e5 : r5.0 ≡ s5.0 =
+    run-unread (take r3.0).0 t.cpu_div r3.1 s3.1
+    ∙ ap (λ (n : Nes). (run_ppu_spec (take n).0 t.cpu_div s3.1).0) e3 in
+  λ i. finish-unread old t owner input lines (take (e3 i)) (e5 i)
+
+pub body-unread :
+  (n : Nes) (pins1 : Pins) (write : Bool) (input : Input) (lines : Wires) (o u : Output)
+  → without_out (nes_cycle_lines_body n pins1 write input lines o)
+    ≡ without_out (nes_cycle_lines_body n pins1 write input lines u)
+body-unread n pins1 write input lines o u =
+  let t = timing_spec n.region in
+  let d = dma_step n.dma pins1.write n.apu.odd_cycle in
+  let at = access_at t d.1 pins1.write pins1.addr (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu) in
+  let begun = record n { dma = d.0 } in
+  let r = run_ppu_spec begun at o in
+  let s = run_ppu_spec begun at u in
+  let access : Nes → (Nes × ℕ) =
+    λ m. perform_bus_access_lines_spec m d.1 pins1.addr pins1.«data» write input lines in
+  rest-unread n pins1 input lines r.1 s.1 (access r.0)
+  ∙ ap {B = Nes × ℕ × Lines × ℕ × ℕ}
+      (λ (m : Nes). without_out (nes_cycle_rest n pins1 input lines s.1 (access m)))
+      (run-unread begun at o u)
+
+cycle-unread :
+  (n : Nes) (input : Input) (lines : Wires) (o u : Output)
+  → (nes_cycle_lines_fn n o input lines).0 ≡ (nes_cycle_lines_fn n u input lines).0
+unfolding nes_cycle_lines_fn
+cycle-unread n input lines o u =
+  let pins = cpu_pins_fn n.cpu in
+  ap {B = Nes} (λ (b : Nes × ℕ × Lines × ℕ × ℕ). record b.0 {
+      cpu = cpu_cycle b.0.cpu b.1 b.2;
+      counters = record {
+        master = (n.counters.master + cpu_div n.region) % 2 ^ 64;
+        cycles = (n.counters.cycles + 1) % 2 ^ 64;
+        frames = (n.counters.frames + b.3) % 2 ^ 64;
+        vblanks = (n.counters.vblanks + b.4) % 2 ^ 64;
+      };
+    })
+    (body-unread n pins pins.write input lines o u)
+
+hold-unread :
+  (n : Nes) (o u : Output) → (hold_reset_spec n o).0 ≡ (hold_reset_spec n u).0
+hold-unread n o u =
+  let t = timing_spec n.region in
+  let held : (held_ppu_spec n o).0 ≡ (held_ppu_spec n u).0 =
+    ap {B = Nes} (λ (m : Nes).
+        record m { clock = record m.clock { ppu_wait = m.clock.ppu_wait - t.cpu_div } })
+      (run-unread n t.cpu_div o u) in
+  ap {B = Nes} (λ (m : Nes). record m {
+      counters = record m.counters {
+        master = (m.counters.master + t.cpu_div) % 2 ^ 64;
+        cycles = (m.counters.cycles + 1) % 2 ^ 64;
+      };
+    })
+    (same_choice n.ppu.reset_wired (λ (z : Nes × Output). z.0)
+      (n, o) (held_ppu_spec n o) (n, u) (held_ppu_spec n u) refl held)
+
+-- ---- Any number of cycles ----
+
+-- What a host does with the console for one cycle of the CPU: it runs the cycle with an input and with
+-- levels on the lines (`Nes::cycle_lines`; `Nes::cycle` has `no_lines`), or it holds the reset line
+-- (`Nes::hold_reset`).
+pub data HostCycle : Type 0 where
+  RunCycle : Input → (lines : Wires) → HostCycle
+  HoldReset : HostCycle
+
+-- The console and the outputs after one of them, as the contracts of these functions state it.
+abbrev pub after_cycle : HostCycle → Nes → Output → (Nes × Output)
+after_cycle (RunCycle input lines) n out = nes_cycle_lines_fn n out input lines
+after_cycle HoldReset n out = hold_reset_spec n out
+
+-- The same after all of a list, the first one first.
+abbrev pub after_cycles : List HostCycle → Nes → Output → (Nes × Output)
+after_cycles [] n out = (n, out)
+after_cycles (c ∷ rest) n out = let r = after_cycle c n out in after_cycles rest r.0 r.1
+
+one-keyed :
+  (c : HostCycle) (n : Nes) (out : Output)
+  → seen_out (after_cycle c (keyed_nes n) out) ≡ seen_out (after_cycle c n out)
+one-keyed (RunCycle input lines) n out = cycle-keyed n out input lines
+one-keyed HoldReset n out = hold-keyed n out
+
+pub same-cycle :
+  (c : HostCycle) (x y : Nes × Output) → seen_out x ≡ seen_out y
+  → seen_out (after_cycle c x.0 x.1) ≡ seen_out (after_cycle c y.0 y.1)
+same-cycle c x y e =
+  alike seen_out (λ (z : Nes × Output). seen_out (after_cycle c z.0 z.1)) (λ z. one-keyed c z.0 z.1) x y e
+
+one-unread :
+  (c : HostCycle) (n : Nes) (o u : Output) → (after_cycle c n o).0 ≡ (after_cycle c n u).0
+one-unread (RunCycle input lines) n o u = cycle-unread n input lines o u
+one-unread HoldReset n o u = hold-unread n o u
+
+-- The consoles alone, whatever is in the outputs.
+pub same-console :
+  (c : HostCycle) (a b : Nes) (o u : Output) → keyed_nes a ≡ keyed_nes b
+  → keyed_nes (after_cycle c a o).0 ≡ keyed_nes (after_cycle c b u).0
+same-console c a b o u e =
+  let same : seen_out (a, o) ≡ seen_out (b, o) = λ i. (e i, o) in
+  ap (λ (z : Nes × Output). z.0) (same-cycle c (a, o) (b, o) same) ∙ ap keyed_nes (one-unread c b o u)
+
+same-consoles :
+  (cycles : List HostCycle) (a b : Nes) (o u : Output) → keyed_nes a ≡ keyed_nes b
+  → keyed_nes (after_cycles cycles a o).0 ≡ keyed_nes (after_cycles cycles b u).0
+same-consoles [] _ _ _ _ e = e
+same-consoles (c ∷ rest) a b o u e =
+  let x = after_cycle c a o in
+  let y = after_cycle c b u in
+  same-consoles rest x.0 y.0 x.1 y.1 (same-console c a b o u e)
+
+same-cycles :
+  (cycles : List HostCycle) (x y : Nes × Output) → seen_out x ≡ seen_out y
+  → seen_out (after_cycles cycles x.0 x.1) ≡ seen_out (after_cycles cycles y.0 y.1)
+same-cycles [] _ _ e = e
+same-cycles (c ∷ rest) x y e =
+  same-cycles rest (after_cycle c x.0 x.1) (after_cycle c y.0 y.1) (same-cycle c x y e)
+
+-- Two consoles that differ in nothing but what the key leaves out, and the same cycles for both:
+-- afterwards they still differ in nothing else, whatever is in their outputs, and outputs that were
+-- equal are equal. So the two do the same to an output: take `o` for both.
+pub equal_futures :
+  (a b : Nes) → NesKeyEq a b → (cycles : List HostCycle) (o u : Output)
+  → let x = after_cycles cycles a o in
+    let y = after_cycles cycles b u in
+    NesKeyEq x.0 y.0 × (o ≡ u → x.1 ≡ y.1)
+equal_futures a b same cycles o u =
+  let x = after_cycles cycles a o in
+  let y = after_cycles cycles b u in
+  let e : keyed_nes a ≡ keyed_nes b = keyed_of_same a b same in
+  ( same_of_keyed x.0 y.0 (same-consoles cycles a b o u e)
+  , λ out.
+      let both : seen_out (a, o) ≡ seen_out (b, u) = λ i. (e i, out i) in
+      ap (λ (z : Nes × Output). z.1) (same-cycles cycles (a, o) (b, u) both) )
+
+-- Whatever a host does with them from now on, `a` and `b` have equal keys after each cycle, and have
+-- given the same picture and the same sound. (Each beginning of a list of cycles is such a list too.)
+abbrev pub SameFuture : Nes → Nes → Type 0
+SameFuture a b =
+  (cycles : List HostCycle) (o u : Output)
+  → let x = after_cycles cycles a o in
+    let y = after_cycles cycles b u in
+    (encode_key x.0 ≡ encode_key y.0) × (o ≡ u → x.1 ≡ y.1)
+
+pub same_future : (a b : Nes) → NesKeyEq a b → SameFuture a b
+same_future a b same cycles o u =
+  let x = after_cycles cycles a o in
+  let y = after_cycles cycles b u in
+  let e = equal_futures a b same cycles o u in
+  (alike keyed_nes encode_key key_of_keyed_nes x.0 y.0 (keyed_of_same x.0 y.0 e.0), e.1)
