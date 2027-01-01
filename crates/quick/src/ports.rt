@@ -1,39 +1,64 @@
-//! A write to one of the picture chip's registers that changes nothing about how long the processor is left alone.
+//! An access to one of the picture chip's registers, on a board that doesn't mind.
 //!
-//! The picture chip catches up to the write and no further: the rest of the cycle's dots come with those of the
+//! The picture chip catches up to the access and no further: the rest of the cycle's dots come with those of the
 //! next ones. The sound chip needn't catch up at all.
 #![dialect(Rust)]
 
 use nes::{Input, Nes, Output};
 use nes::dma::BusOwner;
-use crate::{Quick, Wiring, flush_picture, lag, quiet};
+use cart::{Board, Cart};
+use crate::{Quick, Wiring, flush_picture, lag, look_from, quiet};
 
-/// The next cycle, if it is such a write. False if it isn't, and then nothing has happened.
+/// The next cycle, if it is an access to one of the picture chip's registers. False if it isn't, and then nothing
+/// has happened.
 /// https://www.nesdev.org/wiki/PPU_registers
-pub fn written(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, out: &mut Output) -> bool
+pub fn touched(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, out: &mut Output) -> bool
 {
     if quick.left == 0 {
         return false;
     }
     let pins = nes.cpu.pins();
-    if !pins.write || pins.addr < 0x2000 || pins.addr >= 0x4000 || pins.addr & 7 < 3 {
-        return false;
-    }
-    if quiet::board_cycles(&nes.cart) != quiet::FOREVER {
+    if pins.addr < 0x2000 || pins.addr >= 0x4000 || !deaf(&nes.cart) {
         return false;
     }
     flush_picture(nes, quick.owed, quick.polled, out);
     let timing = nes::clock::timing(nes.region);
     let blank = nes.ppu.blank_line();
     let renders = nes.ppu.renders();
-    let at = nes::access_at(timing, BusOwner::Cpu, true, pins.addr, blank, renders);
+    let at = nes::access_at(timing, BusOwner::Cpu, pins.write, pins.addr, blank, renders);
     lag::partway(nes, at, out);
     let odd = nes.apu.odd_cycle != (quick.behind % 2 == 1);
-    nes::apart::silent_lines(nes, pins, input, wiring.at(nes), odd, quick.map.irq);
+    let lines = wiring.at(nes);
+    let reg = pins.addr & 7;
+    if pins.write && reg > 2 {
+        nes::apart::silent_lines(nes, pins, input, lines, odd, quick.map.irq);
+        quick.left -= 1;
+    } else {
+        let status = !pins.write && reg == 2;
+        let data = nes::apart::asked(nes, pins, input, lines);
+        let again = nes.takes_again(timing, BusOwner::Cpu, pins.write, pins.addr);
+        let sample = nes::lines_moment(timing, status, nes.ppu.vblank_ends_next(), at);
+        lag::partway(nes, sample, out);
+        let taken = nes.settle_read(BusOwner::Cpu, data, lines.ppu, status, again);
+        let nmi = nes.ppu.nmi();
+        nes::apart::answered(nes, taken, input, lines, odd, quick.map.irq, nmi);
+        quick.left = if reg > 2 { quick.left - 1 } else { 0 };
+    }
     quick.polled = 0;
     quick.owed = 1;
     quick.behind += 1;
-    quick.left -= 1;
     quick.map.status_until = 0;
+    if quick.left == 0 {
+        look_from(nes, quick, input, wiring.lines.irq, wiring.lines.ppu);
+    }
     true
+}
+
+/// Whether the board's interrupt line has nothing to do with the picture chip's bus as things are.
+fn deaf(cart: &Cart) -> bool
+{
+    match &cart.board {
+        Board::Vrc24(_) | Board::Fme7(_) | Board::Fcg(_) | Board::Ntbank(_) | Board::Vrc5(_) => true,
+        _ => quiet::board_cycles(cart) == quiet::FOREVER,
+    }
 }
