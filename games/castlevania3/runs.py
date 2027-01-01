@@ -7,7 +7,7 @@ from tools.kit import checks
 from tools.kit.lift import require
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CREDITS = os.path.join(HERE, os.pardir, os.pardir, "runs", "castlevania3-15889.rnm")
+CREDITS = os.path.join(HERE, os.pardir, os.pardir, "runs", "castlevania3-13758.rnm")
 SPLITS = ("--split", "start=press-any:T", "--split", "credits=ram:eq:0018:0D", "--split", "last=ram:eq:0019:0B")
 
 
@@ -22,7 +22,7 @@ def splits(out):
 def credits(im):
     """The frames of the first Start, of the credits and of their last screen, which has to stay for 600 frames."""
     with checks.files(im) as (_, rom):
-        out = checks.ratnes("run", rom, "--movie", CREDITS, "--frames", "20800", "--peek", "0018,0019", *SPLITS)
+        out = checks.ratnes("run", rom, "--movie", CREDITS, "--frames", "18700", "--peek", "0018,0019", *SPLITS)
     require(re.search(r"\b0018=0D\b", out) and re.search(r"\b0019=0B\b", out), "the last screen didn't stay: " + out[-200:])
     return splits(out)
 
@@ -41,7 +41,7 @@ def phases(im):
             movie = os.path.join(folder, "phase.rnm")
             with open(movie, "w") as f:
                 f.write(changed)
-            at = splits(checks.ratnes("run", rom, "--movie", movie, "--frames", "15950", *SPLITS[:4]))
+            at = splits(checks.ratnes("run", rom, "--movie", movie, "--frames", "13800", *SPLITS[:4]))
             if "credits" in at:
                 ends.append("%d/%d/%d" % (dots, get, alignment))
                 frames.add(at["credits"])
