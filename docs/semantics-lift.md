@@ -2587,6 +2587,30 @@ correct. These theorems supply a rule for joining histories. An
 application still has to prove coverage of every cut state and the
 successor obligations of every table row.
 
+### One frame of exact continuation
+
+[`Closing.Excludes`](../crates/nes/specs/Closing.antt) rules out a
+RAM predicate at the first change of the wrapped vblank count. Each
+cycle receives a fresh pair of arbitrary bytes, with reset released.
+[`FirstExport.certificate`](../crates/exact/proofs/FirstExport.antt)
+obtains this fact from a successful [checkpoint check](semantics-search.md#checking-a-single-closing-frame)
+for a console with valid ports.
+
+[`R1Next.lower`](../crates/lift/proofs/R1Next.antt) turns it into a
+two-frame continuation once either pad has held Start. The predicate
+excluded by the checker must hold whenever the target holds. The first
+subsequent frame already costs one, and any success after that costs
+at least one more. `R1Next.raise` consumes these checks at **every**
+cut of cost `d` to extend a `d+1` lower bound to `d+2`. An individual
+successful check gives the local continuation alone.
+
+For the two single-byte equality tests supplied in increasing address
+order, use `FirstExport.two-bytes` and `R1Next.pair-bound` with the
+same four naturals (address, value, address, value). The earlier
+certificate uses masks of 255. A raw byte equal to the target satisfies
+that mask test. The implication only needs the two target values to
+fit in bytes.
+
 ## 8. Ruling out a RAM value on a family of MMC1 consoles
 
 [`lift::explore`](../crates/lift/src/explore.rt) answers a small question

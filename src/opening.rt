@@ -17,6 +17,9 @@ struct Options {
     dot_offset: Option<String>,
     goals: Vec<Cond>,
     cycles: u64,
+    after: Option<String>,
+    silent: Option<u64>,
+    shifts: bool,
 }
 
 fn set(o: &mut Options, name: &str, value: &str) -> bool {
@@ -28,6 +31,13 @@ fn set(o: &mut Options, name: &str, value: &str) -> bool {
     } else if name == "--cycles" {
         match crate::number(value, 10) {
             Some(n) => o.cycles = n,
+            None => return false,
+        }
+    } else if name == "--after-pairs" {
+        o.after = Some(value.to_string());
+    } else if name == "--silent" {
+        match crate::number(value, 10) {
+            Some(n) => o.silent = Some(n),
             None => return false,
         }
     } else if name == "--region" {
@@ -45,12 +55,14 @@ fn set(o: &mut Options, name: &str, value: &str) -> bool {
 fn parse(args: &[String]) -> Option<Options> {
     let mut o = Options {
         rom: String::new(), region: None, get_first: None, dot_offset: None,
-        goals: Vec::new(), cycles: DEFAULT_CYCLES,
+        goals: Vec::new(), cycles: DEFAULT_CYCLES, after: None, silent: None, shifts: false,
     };
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg.starts_with("--") {
+        if arg == "--initial-shifts" {
+            o.shifts = true;
+        } else if arg.starts_with("--") {
             i += 1;
             if i >= args.len() || !set(&mut o, arg, &args[i]) {
                 return None;
@@ -62,7 +74,10 @@ fn parse(args: &[String]) -> Option<Options> {
         }
         i += 1;
     }
-    if o.rom.is_empty() || o.goals.is_empty() {
+    if o.shifts && (!o.goals.is_empty() || o.after.is_some()) {
+        return None;
+    }
+    if o.rom.is_empty() || (!o.shifts && o.goals.is_empty()) || o.after.is_some() != o.silent.is_some() {
         return None;
     }
     Some(o)
@@ -86,6 +101,86 @@ fn report(calm: Calm, p: nes::PowerOn) {
          nor before {} frames have ended. Zero-filled RAM, no reset, get first {}, dot offset {}.\n",
         calm.frames, if p.get_first { 1 } else { 0 }, p.dot_offset
     ));
+}
+
+fn checkpoint(image: &[u8], region: cart::Region, p: nes::PowerOn,
+    o: &Options, path: &str, hint: usize) -> ExitCode
+{
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            crate::say("ratnes: cannot read controller pairs\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    if raw.len() % 2 != 0 {
+        crate::say("ratnes: expected two bytes per frame\n");
+        return ExitCode::FAILURE;
+    }
+    let mut pairs = Vec::new();
+    for i in 0..raw.len() / 2 {
+        pairs.push([raw[2 * i], raw[2 * i + 1]]);
+    }
+    match exact::image::after(image, region, p, &pairs, &o.goals, hint, o.cycles as usize) {
+        Ok(r) => {
+            if !r.excluded {
+                crate::say("ratnes: checkpoint inconclusive\n");
+                return ExitCode::from(3);
+            }
+            crate::print(&format!(
+                "excluded frame={} cycles_mod64={} silent={} tail={} get_first={} dot_offset={}\n",
+                pairs.len(), r.cycles, hint, o.cycles, p.get_first, p.dot_offset
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(_) => {
+            crate::say("ratnes: image or power settings rejected\n");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn shifts(image: &[u8], region: cart::Region, p: nes::PowerOn, limit: u64) -> ExitCode {
+    match exact::image::shifts(image, region, p, limit as usize) {
+        Ok(true) => {
+            crate::print(&format!(
+                "independent pairs=65536 limit={} get_first={} dot_offset={}\n",
+                limit, p.get_first, p.dot_offset
+            ));
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            crate::say("ratnes: initial shift register check inconclusive\n");
+            ExitCode::from(3)
+        }
+        Err(_) => {
+            crate::say("ratnes: image or power settings rejected\n");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn examine(image: &[u8], region: cart::Region, p: nes::PowerOn, o: &Options) -> ExitCode {
+    if o.shifts {
+        return shifts(image, region, p, o.cycles);
+    }
+    if let Some(path) = o.after.as_deref() {
+        return checkpoint(image, region, p, o, path, o.silent.unwrap_or(0) as usize);
+    }
+    match exact::image::opening(image, region, p, &o.goals, o.cycles as usize) {
+        Ok(calm) => {
+            report(calm, p);
+            ExitCode::SUCCESS
+        }
+        Err(Reject::Board) => {
+            crate::say("ratnes: this cartridge board is not supported yet\n");
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            crate::say("ratnes: opening: image or power settings rejected; no verdict\n");
+            ExitCode::from(3)
+        }
+    }
 }
 
 /// Entry point for `ratnes opening ...`.
@@ -145,18 +240,5 @@ pub fn command(args: &[String]) -> ExitCode {
         p.dot_offset = d;
     }
     let spelled = crate::image::spelled_out(&image);
-    match exact::image::opening(spelled.as_deref().unwrap_or(&image), region, p, &o.goals, o.cycles as usize) {
-        Ok(calm) => {
-            report(calm, p);
-            ExitCode::SUCCESS
-        }
-        Err(Reject::Board) => {
-            crate::say("ratnes: this cartridge board is not supported yet\n");
-            ExitCode::FAILURE
-        }
-        Err(_) => {
-            crate::say("ratnes: opening: image or power settings rejected; no verdict\n");
-            ExitCode::from(3)
-        }
-    }
+    examine(spelled.as_deref().unwrap_or(&image), region, p, &o)
 }
