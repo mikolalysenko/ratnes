@@ -1,0 +1,372 @@
+-- Mapper 355 samples CPU pins and may assert IRQ on each processor clock.
+-- Only the PPU work is deferred. PPU writes may still change either memory.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Cart use
+    cart_cpu_clock, cart_irq, cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val,
+    cart_ppu_write_cart, cart_ppu_write_ciram
+from Rattle.cart.specs.Iterate use either, iterate_one
+from Rattle.cart.specs.ManyParts use cart_beside, pic_clocks
+from Rattle.cart.specs.Pic use pic_cpu_clock
+from Rattle.cart.specs.Sides use own_clock
+from Rattle.cart.types use Board, Cart, Mirroring, board-pic-Pic as Pic
+from Rattle.nes.specs.Apart use Lets
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.NesCycle use run_ppu_spec
+from Rattle.nes.specs.Picture use Apart, Aside, Lined, Runs, dots, dots-apart, parts, picture
+from Rattle.nes.types use Nes, Output
+from RattleGenerated.Prelude use Bool, List, bit_and, false, leb, length, ltb, refl, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.cart.specs.Pic use pic_see
+from Rattle.cpu.types use Pins
+from Rattle.nes.specs.Apart use
+    DoesLines, access, access_lines, access_lines_eq_read, access_lines_eq_write, done, off_chip
+from Rattle.nes.specs.Picture use rest_as
+from Rattle.nes.types use Input, Wires
+from RattleGenerated.Prelude use cond, eqb, not, ◌&&◌, ◌||◌
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_clock, apu_levels
+from Rattle.apu.types use Levels
+from Rattle.nes.specs.Apart use
+    QuietlyLines, SoundingLines, apart_behind_lines, beside_lines, ended_lines, lines_of_ext
+from Rattle.nes.specs.Beam use Far, calm_by, picture_drops, picture_far
+from Rattle.nes.specs.Lines use nes_cycle_lines_post, nes_cycle_wired_step
+from Rattle.nes.specs.NesCycle use CpuClockOf, CpuPinsOf, RunFramePrefix, reset_edge, rf_base, rf_snoc
+from Rattle.nes.specs.Picture use DmaIdle, Steady, louder, picture_rest
+from Rattle.ppu.specs.Ppu use ppu_nmi
+from Rattle.quick.specs.Behind use edge_dots, to_blank, wire_at, wire_picture
+from Rattle.quick.types use Wiring
+from RattleGenerated.Prelude use ◌∷◌, []
+
+abbrev pub mounted : Cart → Pic → List ℕ → List ℕ → Cart
+mounted c b r v = record c { board = Board.Pic b; chr_ram = r; vram = v }
+
+abbrev pub OnPic : Cart → Pic → Cart → Type 0
+OnPic c b k = (r : List ℕ) × (v : List ℕ) × (k ≡ mounted c b r v)
+
+abbrev pub HasPic : Cart → Pic → ℕ → Cart → Type 0
+HasPic c b _ k = OnPic c b k
+
+abbrev pub Pick : Cart → Pic → Pic → (Cart → Cart) → Type 0
+Pick c b d f = (r v : List ℕ) → f (mounted c b r v) ≡ mounted c d r v
+
+-- The contents produced by a write are independent of the state of the PIC.
+writes :
+  (c : Cart) (b d : Pic) (r v : List ℕ) (a z : ℕ) →
+  let put = λ (p : Pic). cart_ppu_write_cart (mounted c p r v) a z in
+  (u : List ℕ) × (w : List ℕ) × (put b ≡ mounted c b u w) × (put d ≡ mounted c d u w)
+writes c b d r v a z =
+  let low = ltb (bit_and a 16383) 8192 in
+  let four = elim c.rom.header.mirroring as (λ _. Bool) [
+      Mirroring.FourScreen ↦ leb 4096 (length v) | _ ↦ false ] in
+  let x = cart_ppu_write_cart (mounted c b r v) a z in
+  let p : (x ≡ mounted c b x.chr_ram x.vram)
+          × (cart_ppu_write_cart (mounted c d r v) a z ≡ mounted c d x.chr_ram x.vram) =
+    elim (either low) [
+      inl h ↦ rw h (refl, refl)
+      | inr h ↦ elim (either four) [
+          inl t ↦ rw (h, t) (refl, refl)
+          | inr t ↦ rw (h, t) (refl, refl)
+        ]
+    ] in
+  (x.chr_ram, x.vram, p.0, p.1)
+
+pic-apart : (c : Cart) (b d : Pic) (f : Cart → Cart) → Pick c b d f → Apart (OnPic c b) f
+pic-apart c b d f pick =
+  let R = λ (x y : Cart). OnPic c b x × (y ≡ f x) in
+  let rows : (x y : Cart) → R x y →
+      (r : List ℕ) × (v : List ℕ) × (x ≡ mounted c b r v) × (y ≡ mounted c d r v) =
+    λ x y h. (h.0.0, h.0.1, h.0.2, h.1 ∙ ap f h.0.2 ∙ pick h.0.0 h.0.1) in
+  let into : (x y : Cart) (r v : List ℕ) → x ≡ mounted c b r v → y ≡ mounted c d r v → R x y =
+    λ x y r v l m. ((r, v, l), m ∙ sym (pick r v) ∙ sym (ap f l)) in
+  ( (λ x y a h.
+      let p = rows x y h in
+      into (cart_ppu_addr x a) (cart_ppu_addr y a) p.0 p.1
+        (ap (λ (k : Cart). cart_ppu_addr k a) p.2) (ap (λ (k : Cart). cart_ppu_addr k a) p.3))
+  , (λ x y a h.
+      let p = rows x y h in
+      into (cart_ppu_read_state x a) (cart_ppu_read_state y a) p.0 p.1
+        (ap (λ (k : Cart). cart_ppu_read_state k a) p.2) (ap (λ (k : Cart). cart_ppu_read_state k a) p.3))
+  , (λ x y a z h.
+      let p = rows x y h in
+      let w = writes c b d p.0 p.1 a z in
+      into (cart_ppu_write_cart x a z) (cart_ppu_write_cart y a z) w.0 w.1
+        (ap (λ (k : Cart). cart_ppu_write_cart k a z) p.2 ∙ w.2)
+        (ap (λ (k : Cart). cart_ppu_write_cart k a z) p.3 ∙ w.3))
+  , (λ x y a v h.
+      let p = rows x y h in
+      let read = λ (k : Cart). cart_ppu_read_val k a v in
+      ap read p.2 ∙ sym (ap read p.3))
+  , (λ x y a z v h.
+      let p = rows x y h in
+      let put = λ (k : Cart). cart_ppu_write_ciram k a z v in
+      ap put p.2 ∙ sym (ap put p.3))
+  )
+
+pic-beside : (c : Cart) (b : Pic) (k : Cart) → OnPic c b k → cart_beside 1 k ≡ k
+pic-beside c b k h = ap (cart_beside 1) h.2 ∙ sym h.2
+
+pic-aside : (c : Cart) (b d : Pic) (f : Cart → Cart) → Pick c b d f → Aside (HasPic c b) f
+pic-aside c b d f pick =
+  ( (λ _. pic-apart c b d f pick)
+  , λ _ k h.
+      let x = ap f h.2 ∙ pick h.0 h.1 in
+      ap (cart_beside 1) x ∙ sym x ∙ sym (ap f (pic-beside c b k h))
+  )
+
+pub pic_lets : (c : Cart) (b d : Pic) (f : Cart → Cart) → Pick c b d f → Lets (HasPic c b) (HasPic c d) f
+pic_lets c b d f pick =
+  ( pic-aside c b d f pick
+  , (λ _ k h. (h.0, h.1, ap (cart_beside 1) h.2))
+  , (λ _ k h. (h.0, h.1, ap f h.2 ∙ pick h.0 h.1))
+  , pic-aside c d (pic_clocks c.rom.misc 1 d) own_clock (λ _ _. refl)
+  )
+
+pub pic_irq_same : (c : Cart) (b : Pic) (k : Cart) → OnPic c b k →
+  cart_irq k ≡ cart_irq (mounted c b c.chr_ram c.vram)
+pic_irq_same c b k h = ap cart_irq h.2
+
+pub pic_parts : (c : Cart) (b : Pic) (k : Cart) → OnPic c b k →
+  cart_cpu_clock k ≡ cart_beside 1 (own_clock k)
+pic_parts c b k h =
+  ap cart_cpu_clock h.2
+  ∙ sym (ap (λ (d : Pic). mounted c d h.0 h.1) (iterate_one (λ (x : Pic). pic_cpu_clock x c.rom.misc) b))
+  ∙ sym (ap (λ (u : Cart). cart_beside 1 (own_clock u)) h.2)
+
+keeps :
+  (c : Cart) (b : Pic) (k : ℕ) (n : Nes) (out : Output) →
+  OnPic c b n.cart → OnPic c b (picture k (n, out)).0.cart
+unfolding picture
+keeps c b zero n out h = h
+keeps c b (suc k) n out h =
+  let y = picture k (n, out) in
+  let p = pic-apart c b b (λ d. d) (λ _ _. refl) in
+  let d = (timing_spec y.0.region).cpu_div in
+  let t = (dots-apart (OnPic c b) (λ m. m) p 5 (ppu_div y.0.region) d (parts y.0 y.1)
+            (keeps c b k n out h)).1 in
+  (t.0, t.1, ap (cart_beside 1) t.2)
+
+pub pic_lined :
+  (c : Cart) (b : Pic) (k : ℕ) (n : Nes) (out : Output) → OnPic c b n.cart →
+  let y = picture k (n, out) in Lined y.0 y.1 (cart_irq n.cart)
+pic_lined c b k n out h until _ =
+  let y = picture k (n, out) in
+  let p = pic-apart c b b (λ d. d) (λ _ _. refl) in
+  let t = (dots-apart (OnPic c b) (λ m. m) p 5 (ppu_div y.0.region) until (parts y.0 y.1)
+            (keeps c b k n out h)).1 in
+  pic_irq_same c b (run_ppu_spec y.0 until y.1).0.cart t ∙ sym (pic_irq_same c b n.cart h)
+
+-- Let a CPU instruction run across ordinary RAM and cartridge reads.
+-- A store to the board, I/O, DMA or reset is a barrier.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+abbrev pub pic_pins : Pins → Bool
+pic_pins p = ltb p.addr 8192 || (not p.write && leb 16416 p.addr)
+
+abbrev sampled : Pic → Pins → Pic
+sampled b p = cond (ltb p.addr 8192) b (pic_see b p.addr)
+
+abbrev install : Pic → Cart → Cart
+install b c = record c { board = Board.Pic b }
+
+access-plain : (n : Nes) (p : Pins) (input : Input) (w : Wires) → pic_pins p ≡ true →
+  access_lines n p input w ≡ access n p input
+access-plain n p input w ok =
+  let a = p.addr in
+  elim (either p.write) [
+    inl hput ↦
+      let low : ltb a 8192 ≡ true = grind (hput, ok) in
+      let off : off_chip a ≡ true = grind (low) in
+      rw hput (access_lines_eq_write n a p.«data» input w off)
+    | inr hget ↦
+      let n6 : eqb a 16406 ≡ false = grind (ok) in
+      let n7 : eqb a 16407 ≡ false = grind (ok) in
+      rw hget (access_lines_eq_read n a p.«data» input w n6 n7)
+  ]
+
+-- The read data and the CPU-visible changes are independent of all PPU
+-- activity, even if a previous write to graphics memory is still in flight.
+access-on :
+  (n : Nes) (b : Pic) (p : Pins) (input : Input) (x : Nes) (r v : List ℕ) → pic_pins p ≡ true →
+  let t = record n { cart = install b n.cart } in
+  let y = rest_as t (record x { cart = mounted n.cart b r v }) in
+  let z = access t p input in
+  access y p input ≡ (done y z.0 (install (sampled b p)), z.1)
+access-on n b p input x r v ok =
+  let a = p.addr in
+  let n5 : eqb a 16405 ≡ false = grind (ok) in
+  let n6 : eqb a 16406 ≡ false = grind (ok) in
+  let n7 : eqb a 16407 ≡ false = grind (ok) in
+  elim (either (ltb a 8192)) [
+    inl low ↦ elim (either p.write) [
+        inl hput ↦ rw (hput, n5, n6, low) refl
+        | inr hget ↦ rw (hget, n5, n6, n7, low) refl
+      ]
+    | inr high ↦
+        let hget : p.write ≡ false = grind (ok, high) in
+        let past : ltb a 16384 ≡ false = grind (ok, high) in
+        let bus : ltb a 16416 ≡ false = grind (ok, high) in
+        rw (hget, n5, n6, n7, high, past, bus) refl
+  ]
+
+pub pic_access :
+  (n : Nes) (b : Pic) (p : Pins) (input : Input) (w : Wires) →
+  n.cart.board ≡ Board.Pic b → pic_pins p ≡ true →
+  let z = access_lines n p input w in
+  DoesLines (OnPic n.cart b) n p input w z.0 z.1 (install (sampled b p))
+pic_access n b p input w board ok x h =
+  let P = λ (t y : Nes).
+    let z = access t p input in
+    access (rest_as t y) p input ≡ (done (rest_as t y) z.0 (install (sampled b p)), z.1) in
+  let bare : P n x =
+    subst (λ (u : Nes × Nes). P u.0 u.1)
+      (λ i. (record n { cart = record n.cart { board = sym board i } }, record x { cart = sym h.2 i }))
+      (access-on n b p input x h.0 h.1 ok) in
+  access-plain (rest_as n x) p input w ok ∙ bare
+  ∙ ap (λ (z : Nes × ℕ). (done (rest_as n x) z.0 (install (sampled b p)), z.1))
+      (sym (access-plain n p input w ok))
+
+abbrev pub PicBoard : Cart → Type 0
+PicBoard c = (b : Pic) × (c.board ≡ Board.Pic b)
+
+abbrev pub PicReady : Nes → Nes → Type 0
+PicReady n x =
+  (x.region ≡ n.region) × (x.clock ≡ n.clock) × (x.ppu ≡ n.ppu)
+  × (x.counters.vblanks ≡ n.counters.vblanks) × (x.reset_held ≡ false) × PicBoard x.cart
+
+-- One access while the picture chip is behind. Its memory effects
+-- commute with both setting the pins and clocking the PIC.
+pic-quiet :
+  (n : Nes) (b : Pic) (p : Pins) (input : Input) (lines : Wires) →
+  n.cart.board ≡ Board.Pic b → pic_pins p ≡ true →
+  input.reset ≡ false → DmaIdle n.dma →
+  let r = access_lines n p input lines in
+  let d = sampled b p in
+  QuietlyLines (HasPic n.cart b) (HasPic n.cart d) n r.0 p r.1 (install d)
+    (cart_irq n.cart) (cart_irq r.0.cart) input lines
+pic-quiet n b p input lines board ok reset idle =
+  let d = sampled b p in
+  let f = install d in
+  let r = access_lines n p input lines in
+  let here : OnPic n.cart b n.cart =
+    (n.cart.chr_ram, n.cart.vram, (λ i. record n.cart { board = board i })) in
+  let all = pic_access n b p input lines board ok in
+  let eq : r.0 ≡ done n r.0 f = ap (λ (x : Nes × ℕ). x.0) (all n here) in
+  let how : Pick n.cart b d f = λ _ _. refl in
+  let at : OnPic n.cart d r.0.cart =
+    (n.cart.chr_ram, n.cart.vram, ap (λ (x : Nes). x.cart) eq) in
+  ( reset, idle, grind (ok), all
+  , pic_lets n.cart b d f how
+  , (λ k h _.
+      pic_irq_same n.cart d (f k) (h.0, h.1, ap f h.2) ∙ sym (pic_irq_same n.cart d r.0.cart at))
+  , pic_parts n.cart d
+  )
+
+pic-step :
+  (n n1 : Nes) (out : Output) (p : Pins) (input : Input) (w : Wiring) (k : ℕ) →
+  PicBoard n.cart → pic_pins p ≡ true → input.reset ≡ false →
+  n.reset_held ≡ false → DmaIdle n.dma → CpuPinsOf n.cpu p → out.want_audio ≡ false →
+  (let y = picture k (n, out) in Steady y.0 y.1 (ppu_nmi n.ppu)) →
+  SoundingLines n n1 p input (wire_at w n) →
+  let y = picture k (n, out) in
+  let u = picture (suc k) (n1, out) in
+  PicReady n n1 × nes_cycle_wired_step (wire_at w) y.0 y.1 input u.0 u.1
+pic-step n n1 out p input w k (b, board) ok reset held idle pins silent steady (next, hcpu, step) =
+  let l = wire_at w n in
+  let r = access_lines n p input l in
+  let d = sampled b p in
+  let f = install d in
+  let here : OnPic n.cart b n.cart =
+    (n.cart.chr_ram, n.cart.vram, (λ i. record n.cart { board = board i })) in
+  let q = pic-quiet n b p input l board ok reset idle in
+  let eq : r.0 ≡ done n r.0 f = ap (λ (x : Nes × ℕ). x.0) (q.3 n here) in
+  let driven : CpuClockOf n.cpu r.1 (lines_of_ext l.irq r.0 (ppu_nmi n.ppu) (cart_irq r.0.cart)) next =
+    subst (λ (x : Nes). CpuClockOf x.cpu r.1 (lines_of_ext l.irq r.0 (ppu_nmi n.ppu) (cart_irq r.0.cart)) next)
+      eq hcpu in
+  let a = beside_lines n r.0 f next input l in
+  let same : n1 ≡ a =
+    step ∙ ap (λ (x : Nes). ended_lines x next input l) eq ∙ (λ i. record a { reset_held = held i }) in
+  let ready : PicReady n n1 = subst (PicReady n) (sym same)
+    (refl, refl, refl, refl, refl, (pic_clocks n.cart.rom.misc 1 d, refl)) in
+  let post = apart_behind_lines (HasPic n.cart b) (HasPic n.cart d) k n r.0 out input l p r.1
+    f (ppu_nmi n.ppu) (cart_irq n.cart) (cart_irq r.0.cart) next here q steady (pic_lined n.cart b k n out here)
+    pins driven in
+  let y = picture k (n, out) in
+  let u = picture (suc k) (a, out) in
+  let no_sound : u.1.want_audio ≡ false = (picture_rest (suc k) a out).1 ∙ silent in
+  let audio : louder (apu_levels (apu_clock r.0.apu) ∷ []) u.1 ≡ u.1 = rw no_sound refl in
+  let cycle : nes_cycle_wired_step (wire_at w) y.0 y.1 input u.0 u.1 =
+    subst (λ (t : Wires × Output). nes_cycle_lines_post y.0 u.0 y.1 t.1 input t.0)
+      (λ i. (sym (wire_picture w k n out) i, audio i)) post in
+  (ready, subst (λ (x : Nes). let z = picture (suc k) (x, out) in
+                   nes_cycle_wired_step (wire_at w) y.0 y.1 input z.0 z.1)
+            (sym same) cycle)
+
+abbrev pub PicTrace :
+  Wiring → Input → Nes → Output → ℕ → Nes → Type 0
+PicTrace w input n0 out k n =
+  let y = picture k (n, out) in
+  PicReady n0 n × RunFramePrefix (nes_cycle_wired_step (wire_at w)) n0.counters.vblanks input k n0 out y.0 y.1
+
+abbrev pub PicPrefix :
+  Wiring → Input → Nes → Output → Nes → Output → Type 0
+PicPrefix w input n0 out n1 out1 =
+  (k : ℕ) × RunFramePrefix (nes_cycle_wired_step (wire_at w)) n0.counters.vblanks input k n0 out n1 out1
+  × (n1.counters.vblanks ≡ n0.counters.vblanks)
+  × (to_blank n1 input ≤ to_blank n0 input)
+
+pub pic_none :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) →
+  PicPrefix w input n0 out n0 out
+pic_none _ _ _ _ = (0, rf_base, refl, omega)
+
+pub pic_begin :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) →
+  PicBoard n0.cart → n0.reset_held ≡ false → PicTrace w input n0 out 0 n0
+unfolding picture
+pic_begin _ _ _ _ board held = ((refl, refl, refl, refl, held, board), rf_base)
+
+pub pic_more :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) (k limit : ℕ)
+  (n n1 : Nes) (p : Pins) →
+  n0.counters.vblanks < 2 ^ 64 →
+  Far (limit * (timing_spec n0.region).cpu_div) n0 →
+  input.reset ≡ false → out.want_audio ≡ false →
+  PicTrace w input n0 out k n → k < limit →
+  pic_pins p ≡ true → DmaIdle n.dma → CpuPinsOf n.cpu p →
+  SoundingLines n n1 p input (wire_at w n) →
+  PicTrace w input n0 out (suc k) n1
+pic_more w input n0 out k limit n n1 p hv far reset silent (h, trace) hk ok idle pins step =
+  let y = picture k (n, out) in
+  let calm = calm_by limit n0 hv far in
+  let steady : Steady y.0 y.1 (ppu_nmi n.ppu) =
+    subst (Steady y.0 y.1) (sym (ap ppu_nmi h.2)) (calm n out k hk h.2 h.1 h.0 h.3).0 in
+  let move = pic-step n n1 out p input w k h.5 ok reset h.4 idle pins silent steady step in
+  let e = move.0 in
+  let next : PicReady n0 n1 = (e.0 ∙ h.0, e.1 ∙ h.1, e.2 ∙ h.2, e.3 ∙ h.3, e.4, e.5) in
+  (next, rf_snoc trace move.1 (calm n1 out k hk next.2 next.1 next.0 next.3).1)
+
+pub pic_end :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) (k limit : ℕ)
+  (n n1 : Nes) (out1 : Output) →
+  n0.counters.vblanks < 2 ^ 64 → n0.reset_held ≡ false →
+  Far (limit * (timing_spec n0.region).cpu_div) n0 →
+  PicTrace w input n0 out k n → k ≤ limit →
+  (n1, out1) ≡ picture k (n, out) →
+  PicPrefix w input n0 out n1 out1
+pic_end w input n0 out k limit n n1 out1 hv held far (h, trace) hk done =
+  let y = picture k (n, out) in
+  let follows : Far (limit * (timing_spec n.region).cpu_div) n =
+    subst (λ (x : Nes). Far (limit * (timing_spec x.region).cpu_div) x)
+      (λ i. record n { region = sym h.0 i; clock = sym h.1 i; ppu = sym h.2 i }) far in
+  let small : n.counters.vblanks < 2 ^ 64 = omega (h.3, hv) in
+  let same : y.0.counters.vblanks ≡ n0.counters.vblanks = (picture_far limit k n out hk small follows).2 ∙ h.3 in
+  let drops = picture_drops limit k n out hk small follows in
+  let he : edge_dots (reset_edge y.0 input) ≡ edge_dots (reset_edge n input) =
+    ap (λ (x : Nes). edge_dots (reset_edge x input)) (picture_rest k n out).0 in
+  let before : to_blank n input ≡ to_blank n0 input =
+    λ i. to_blank (record n { region = h.0 i; clock = h.1 i; ppu = h.2 i; reset_held = (h.4 ∙ sym held) i }) input in
+  subst (λ (x : Nes × Output). PicPrefix w input n0 out x.0 x.1) (sym done)
+    (k, trace, same, omega (he, drops, before))

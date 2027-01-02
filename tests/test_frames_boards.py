@@ -777,6 +777,22 @@ class Boards(Compared):
                 with self.subTest(mapper=mapper, sub=sub, prg=prg, switch=switch, region=region):
                     self.both(rom, "--region", region, headless=True)
 
+    def test_ppu_pic_lines(self):
+        """Accumulate live bus addresses and pulse /IRQ while the picture chip can run behind."""
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+        from test_board_pic import PORTA, PORTB, op, rom_of
+
+        program = rom_of([], [
+            op("MOVLW", 0x0E), op("TRIS", PORTA), op("BSF", PORTA, 0),
+            op("MOVF", PORTB, 0), op("XORWF", 12, 1), op("MOVF", PORTA, 0), op("ADDWF", 13, 1),
+            op("INCFSZ", 14, 1), op("GOTO", 0x103), op("BCF", PORTA, 0), op("GOTO", 0x102),
+        ])
+        rom = bytearray(board_rom(355, 0, 32, 0, anywhere(), ram=0))
+        rom[14] = 1  # one miscellaneous ROM
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region=region):
+                self.both(rom + program, "--region", region, headless=True)
+
     def test_ppu_slot_lines(self):
         """Span whole scanlines, then read the board between runs with changing scroll and banks."""
         # The fast path lends the IRQ counter to the scanline code. A long DEX/BNE without

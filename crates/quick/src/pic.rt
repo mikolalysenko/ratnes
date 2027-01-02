@@ -1,0 +1,64 @@
+//! Mapper 355 runs the PIC and the CPU together, deferring only the PPU.
+//! https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use cpu::Pins;
+use nes::{Input, Nes, Output};
+use crate::{lag, quiet, Wiring};
+
+fn present(cart: &Cart) -> bool
+    ensures sem { result ≡ true → specs.PicBoard cart.now }
+{
+    match &cart.board {
+        Board::Pic(_) => true,
+        _ => false,
+    }
+}
+
+// Ordinary RAM accesses and program reads. Stores to the board and all
+// I/O accesses are left to the full cycle in run_slow_wired.
+// https://www.nesdev.org/wiki/CPU_memory_map
+fn supported(pins: Pins) -> bool
+    ensures sem { result ≡ specs.pic_pins pins }
+{
+    pins.addr < 0x2000 || (!pins.write && pins.addr >= 0x4020)
+}
+
+fn run(nes: &mut Nes, input: Input, wiring: &Wiring, out: &Output, limit: u32) -> u32
+    requires board { specs.PicBoard nes.old.cart }
+    requires playing { (input.reset ≡ false) × (nes.old.reset_held ≡ false) }
+    requires silent { out.now.want_audio ≡ false }
+    requires far { specs.Far (limit * (specs.timing_spec nes.old.region).cpu_div) nes.old }
+    ensures within { result ≤ limit }
+    ensures sem { specs.PicTrace wiring.now input nes.old out.now result nes.new }
+{
+    let mut k = 0u32;
+    while k < limit {
+        if !quiet::dma_idle(&nes.dma) {
+            return k;
+        }
+        let pins = nes.cpu.pins();
+        if !supported(pins) {
+            return k;
+        }
+        let lines = wiring.at(nes);
+        nes::apart::sounding_lines(nes, pins, input, lines);
+        k += 1;
+    }
+    k
+}
+
+/// Stop before the first cycle that may depend on the picture chip.
+pub(crate) fn before_access(nes: &mut Nes, input: Input, wiring: &Wiring, out: &mut Output)
+    ensures sem { specs.PicPrefix wiring.now input nes.old out.old nes.new out.new }
+{
+    if !present(&nes.cart) || input.reset || nes.reset_held || out.want_audio {
+        return;
+    }
+    let limit = quiet::beam_cycles(nes);
+    if limit != 0 {
+        let done = run(nes, input, wiring, out, limit);
+        lag::picture(nes, done, out);
+    }
+}
