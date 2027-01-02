@@ -194,6 +194,27 @@ in CIRAM. A console test with known clock alignment and memory speed
 would help distinguish the physical behaviour from bus delay and
 boot timing assumptions in either model.
 
+### Consecutive writes during the first two background tiles
+
+Prime the read buffer from CHR with `00`, `07`, `1F`, `3F` or `FF`.
+Run [`transfer`](../tests/test_ppu_attribute_bus.py) with `INC $2007`,
+`v = $23FD`, and cycles 1705 through 1720. Compare the accumulator
+and the next four reads of `$2007` after turning rendering off. Each
+cycle and buffer has four 2A03/2C02 positions. The first five bytes
+in Mesen 2.1.1 were the same with the two sprite options on or off,
+using NTSC and zero RAM. In 55 of 80 programs those bytes differed
+from all four simulated positions at the selected cycle. In 25 they
+differed at all 16 cycles for the same starting buffer. Those five
+cycles were 1712, 1713, 1715, 1716 and 1720 for every buffer.
+
+For example, at cycle 1708 the switch simulation in position 0 gave
+`BF 33 00 65 00` with buffer `00` and `BF 33 CA 00 00` with buffer
+`07`. Mesen reported `BF 33 2C 79 65` for both. This specific row
+can also arise on the switches at an earlier cycle. The tests check
+the separate [scroll feedback](semantics-ppu.md) hypothesis with
+`--attribute-feedback on`. The comparison does not determine
+the response of a real console.
+
 ### 2. `p02_vbl_clear` — `$2002` read around pre-render clear (`261, 1`)
 
 Docs: <https://www.nesdev.org/wiki/PPU_frame_timing>

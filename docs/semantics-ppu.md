@@ -1477,8 +1477,14 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
 
 1. **`$2001`.** Rendering is on or off from the first dot that begins after the fall
    (`mask_wait`). When it goes off early, a step of `v` that is due in *h* still happens, but
-   carries as it does with rendering off (`background::stops_early`). The copy of dot 257 is
-   decided one dot ahead, and those of dots 280 to 304 in the middle of each dot (`reload_v`).
+   carries as it does with rendering off (`background::stops_early`). At a tile boundary
+   before dot 256 only horizontal counters load that sum. For example, with a stride
+   of 32 and `v = $23E0`, adding 32 gives `$2400`. Bit 10 and bits 0 through 4
+   load, so `v` becomes `$27E0` even though X has stayed zero. With stride 1,
+   `$23FF` becomes `$27E0` and `$23DF` becomes `$23C0`. The [carry probes](../tests/test_ppu_stop_carry.py)
+   compare the two strides and all four alignments with the 2C02G netlist.
+   The copy of dot 257 is decided one dot ahead, and those of dots 280 to 304
+   in the middle of each dot (`reload_v`).
 2. **`$2006`, second write.** `v` takes `t` in the first dot that begins after the fall, with
    rendering on or off (`v_copy_delay`). In position 1 it is the dot after that one, which begins
    too soon after the fall (`clock::COPY_DELAY`,
@@ -1511,6 +1517,14 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    both the low address and the data. At the same `v`, writing `$BF` can leave
    `$85` at `$2185` and `$BF` at `$21BF`.
 
+   For an indexed read of `$20FF,X` with X equal to eight the second
+   address can arrive between dots 0 and 1. That shortens the first
+   pulse and opens the latch even though the first read looked a dot
+   too late at dot 0. Sample the old address before the nametable fetch
+   at dot 1, after the last opportunity for the CPU to shorten the wait.
+   Consecutive writes can also shorten a pulse. If the first ends on
+   this boundary it still uses the CPU address and increment.
+
    [Pre-render probes](../tests/test_ppu_crossing.py) cover both increments,
    reads, writes, and a DMA from page `$2B` that reads mirrors of all eight
    registers. The reference is the NTSC two-chip simulation with the memory
@@ -1530,6 +1544,25 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    ends too late for the CPU. A write comes when a read does, 5 master clocks into the cycle and not 7, so
    that the end of the one before falls into the right dot (`access_at`).
    With rendering off and `v` in the palette's range the CPU gets the colour, and not the pins.
+
+   With rendering on, the first write of `INC $2007` may finish while
+   the CPU drives the second byte and the PPU drives an attribute
+   address. In the [Visual 2C02](https://www.nesdev.org/wiki/Visual_2C02)
+   netlist, nodes 1275 and 1162 connect the data drivers to coarse
+   X and Y bits 2 through 4. In the low-wins switch model each zero
+   on D0..2 clears the corresponding X bit and each zero on D3..5
+   clears the corresponding Y bit before the scroll increment.
+   At line 2 dot 59 in program `rr 12`, position 3, `v` goes from
+   `$2049` to `$3042`. Retaining the charge gives `$304A`.
+
+   The older switch recordings in `clock_edges.txt` retain the charge.
+   The coupled simulation with the revised latch delays differs in six
+   of 804 cases, all in `rr 6` and `rr 12`. Both sets of answers are
+   [tested](../tests/test_ppu_attribute_bus.py). Use
+   `--attribute-feedback on` in `run` or `pipe` for the low-wins model.
+   The default remains off. The setting survives reset and is included
+   in the state and search key. A movie cannot encode it. Which voltage
+   wins on a console, PAL behaviour and sprite fetches are unmeasured.
 
    Two writes with rendering off, as `INC $2007` makes them, store three bytes (`write_data`). /WR goes low
    for the first while ALE is still high, so the memory takes the low half of the address, which is on
@@ -1799,7 +1832,8 @@ What is known about the values that differ, and what is not modelled:
   `crates/ppu/src/background.rt`), and what is left of the last kind in the table.
 - **A race on the carry of coarse X.** When rendering goes on or off just as coarse X overflows, the
   carry and its complement are both high for a moment, and the nametable or coarse Y bit may flip.
-  These were all the differences of the kinds "`$2001` and `$2007` reads" and "`$2001`, further
+  The linear carry above accounts for early stops at a horizontal step. The physical
+  race at other transitions remains unmeasured. These were all the differences of the kinds "`$2001` and `$2007` reads" and "`$2001`, further
   apart, and OAM" when they were looked at one by one, before the delay was in the simulation.
 - **Rendering switched on in dots 5 to 8 of a tile, early:** the chip's address multiplexer pulls
   some bits of `v` low.
