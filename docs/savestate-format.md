@@ -126,6 +126,7 @@ Fields that *are* kept in `key` because future execution can still observe them:
 - `Ppu::slow_rise` (read by writes to `$2000`, `$2001`, `$2005` and `$2006`)
 - `Ppu::memories_readable` (read by reads of `$2004` and `$2007`), `Ppu::skips_dot` (read at the end of the pre-render line)
 - `Ppu::oam_prerender_copy` (read on pre-render dot 0 when rendering starts with `oam_addr >= 8`)
+- `BgState::attribute_feedback` (read during consecutive writes to `$2007`)
 - `SpriteState::addr_copies` (read by writes to `$2003`) and `fast_carry` (read by the write pulse of `$2004`)
 - `Clock::ppu_wait` (relative master-clock countdown to the next PPU dot)
 - `Mmc1::write_cooldown` (relative 2-cycle countdown replacing the old absolute cycle counter)
@@ -174,7 +175,7 @@ Owner: `crates/ppu/src/state.rt`.
 7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`, `reset_wired`: `bool`, `memories_readable`: `bool`, `skips_dot`: `bool`, `restart_dot`: `u8`, `slow_rise`: `bool`
 8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_WAIT_MAX`), `v_copy_delay` (`<= V_COPIED`), `copy_lets` (`u16 <= 0x7FFF`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_PENDING_MAX`), `latch_follows` (`<= FOLLOWS_BUFFER`), `ctrl_out`, `mask_out`, `out_wait` (`<= OUT_WAIT_MAX`), `late_wait` (`<= LATE_WAIT_MAX`), `nmi_on` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `warming_up` (all `bool`)
-10. Background (`BgState`): `latch_nt`, `latch_at`, `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`), `early` (`bool`), `was_on` (`bool`), `next_access` (`<= 12`), `addr_high` (`<= 63`)
+10. Background (`BgState`): `latch_nt`, `latch_at`, `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`), `early` (`bool`), one `u8` with `was_on` in bit 0 and `attribute_feedback` in bit 7 (all other bits zero, existing 0 and 1 keep feedback off), `next_access` (`<= 12`), `addr_high` (`<= 63`)
 11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_end` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `eval_from`, `eval_copies` (`bool`), `addr_held` (`u8`: in bits 0 and 1 what a write to `$2003` holds, `0` to `2`, and `3` counts as `0`; in bit 2 that the pulse of a write to `$2004` comes in this dot, and in bits 3 to 5 in one of the next three), one `u8` with `addr_copies` in bit 0 and `fast_carry` in bit 7 (other bits must be zero, existing 0 and 1 keep the latch delay), `fetch_tile`, `fetch_attr`, `fetch_row` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`), `row_turns` (`bool`)
 12. Pixels on their way to the screen (`PixelState`): `tile_lo`, `tile_hi`, `attr_lo`, `attr_hi`, `sprite`, `fine_x` (`<= 7`), `mask`, `out` (`[u8; 2]`, each `<= 31`), `color` (`<= 63`), `own` (`<= 63`: `v` as an address in the palette when the last dot began, with bit 5 set, or 0)
 

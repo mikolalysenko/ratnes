@@ -67,7 +67,8 @@ class AttributeBus(unittest.TestCase):
     def test_second_byte_reaches_scroll_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             for opcode, values, answers in PROBES:
-                for data, want in zip(bytes.fromhex(values), answers.split(), strict=True):
+                self.assertEqual(len(bytes.fromhex(values)), len(answers.split()))
+                for data, want in zip(bytes.fromhex(values), answers.split()):
                     code = transfer(opcode, data)
                     for pos, first in enumerate(("bf33", "bf52")):
                         with self.subTest(op=hex(opcode), data=hex(data), position=pos):
@@ -118,7 +119,8 @@ class AttributeBus(unittest.TestCase):
                 self.assertEqual(again.read_bytes(), states[-1])
             for versions in (states, keys):
                 self.assertEqual(versions[0], versions[1])
-                self.assertEqual([a ^ b for a, b in zip(*versions[1:], strict=True) if a != b], [128])
+                self.assertEqual(len(versions[1]), len(versions[2]))
+                self.assertEqual([a ^ b for a, b in zip(*versions[1:]) if a != b], [128])
             for verb in ("run", "pipe"):
                 bad = ratnes(verb, rom, "--attribute-feedback", "maybe")
                 self.assertNotEqual(bad.returncode, 0)
