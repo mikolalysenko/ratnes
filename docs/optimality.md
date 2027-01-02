@@ -815,6 +815,28 @@ Both the requirements and the minimal selections can grow exponentially.
 These projections guide scheduling. Each chosen replacement still needs
 its incoming masks, prices, proof body and final assembly checked.
 
+### Recovering the time spent waiting for an interrupt
+
+A one-row gate loop can have a cheaper exit price inherited from a different
+path. [idle.py](../tools/liftcheck/idle.py) checks for an enabled row with no
+pending interrupt, no delay before the next tick and a jump to its own PC.
+If its exit at that PC has an interrupt pending, the tick check has a full
+frame to spend. Raise that exit to at least the row price plus one frame.
+
+For a compact single-sided RLTJ v6 or v7 book, run
+
+```sh
+python3 -B tools/liftcheck/idle.py "$BOOK" candidate.rltj \
+  --expect "$SHA256" --rom "$ROM" --pc 0x8057
+```
+
+The tool verifies the original book digest and the self-jump in the supplied
+iNES or NES 2.0 NROM program. It reports the number of exits changed and the
+largest increase, in price units. It keeps every later price delta relative
+to its new predecessor. Recompute the gate prices and check the complete
+result with `liftcheck`. The generator cannot establish which paths fire an
+interrupt or which changes affect the lower bound.
+
 ### How far can the current gate prices rise?
 
 [`gateprices.py`](../tools/liftcheck/gateprices.py) finds the largest simultaneous
