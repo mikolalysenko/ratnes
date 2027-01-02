@@ -407,6 +407,32 @@ class Mmc5FirstLine(unittest.TestCase):
         need = frames // 2 if min_pictures is None else min_pictures
         self.assertGreater(len(pictures), need)
 
+    def test_scanline_counter_ahead_of_the_picture(self):
+        # With coarse X=29 and Y=31 the third tile's name and attribute are
+        # both at $23FF. The extra match advances the board ahead of the PPU.
+        # Keep IRQ disabled so a single CPU block can span the rest of the
+        # picture. Read $5204 during NMI and keep the result in RAM.
+        # https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+        nmi = ([0xAD, 0x04, 0x52, 0x85, 0x16, 0x2C, 0x02, 0x20]
+               + store(232, 0x2005)
+               + [0xA5, 0x14, 0x09, 0xF8, 0x8D, 0x05, 0x20])
+        with open(self.path("first.nes"), "wb") as f:
+            f.write(build_mmc5_rom(nmi, [], [], target_init=239, irq_en_init=0))
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region=region):
+                results = []
+                for mode in (["--coverage", self.path("slow.txt"), "--hash-every", 1],
+                             ["--hash-every", 1], []):
+                    path = self.path(f"scanline{len(results)}.state")
+                    run = ratnes("run", self.path("first.nes"), "--frames", 25,
+                                 "--region", region, "--time", "--save-state", path, *mode)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    with open(path, "rb") as f:
+                        results.append((f.read(), run.stdout.splitlines()))
+                self.assertEqual(results[0], results[1])
+                state, output = results[0]
+                self.assertEqual((state, [s for s in output if b"sha256=" not in s]), results[2])
+
     def test_targets_8x8_and_8x16_ntsc(self):
         for target in TARGETS:
             for label, ctrl in (("8x8", 0x80), ("8x16", 0xA0)):
