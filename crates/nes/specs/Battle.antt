@@ -1,0 +1,114 @@
+-- https://www.nesdev.org/wiki/Battle_Box
+-- https://www.kontest.ru/datasheet/toshiba/tc89101p.pdf (pp. 3-7)
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌
+from Rattle.nes.types use
+    battle-Battle as Battle, battle-Chip as Chip, battle-Timing as Timing, battle-Transfer as Transfer
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, ltb, not, true, ◌&&◌, ◌*◌, ◌/◌, ◌^◌
+from native.List use get_or, replicate, set
+from std.Path use refl, ◌≡◌
+
+abbrev pub battle_start : Transfer
+battle_start = record { header = 0; payload = 0; count = 0; shown = 0; blocked = false }
+
+abbrev pub battle_word : List ℕ → ℕ → ℕ
+battle_word words index = get_or words index 0
+
+abbrev pub battle_power_on : List ℕ → List ℕ → Timing → ℕ → Battle
+battle_power_on a b timing pins = record {
+  a = record { words = a; enabled = false; busy = 0 };
+  b = record { words = b; enabled = false; busy = 0 };
+  timing = timing;
+  packet = battle_start;
+  second = not (eqb (bit_and pins 1) 0);
+  input = not (eqb (bit_and pins 2) 0);
+  selected = false
+}
+
+-- Bits arrive in increasing order of significance in each field.
+abbrev pub battle_sample : Transfer → Bool → Bool → Transfer
+battle_sample x input busy =
+  let bit = cond input 1 0 * 2 ^ (bit_and x.count 15) % 65536 in
+  let first = ltb x.count 16 in
+  record x {
+    header = cond first (bit_or x.header bit) x.header;
+    payload = cond first x.payload (bit_or x.payload bit);
+    blocked = cond (eqb x.count 15) busy x.blocked;
+    count = (x.count + 1) % 256
+  }
+
+abbrev pub battle_accept : Chip → Transfer → Timing → Chip
+battle_accept c x t =
+  let command = x.header / 256 in
+  let control =
+    cond (eqb command 9) (record c { enabled = true })
+    (cond (eqb command 11) (record c { enabled = false })
+    (cond (eqb command 12 && c.enabled) (record c { words = replicate 128 t.blank; busy = t.erase }) c)) in
+  let writes = eqb x.count 32 && eqb (bit_and x.header 65408) 1536 && c.enabled in
+  let program = record c { words = set c.words (bit_and x.header 127) x.payload; busy = t.program } in
+  cond x.blocked c (cond (eqb x.count 16) control (cond writes program c))
+
+abbrev pub battle_low : Chip → Transfer → Bool
+battle_low c x =
+  let reads = ltb x.shown 32 && eqb (bit_and x.header 65408) 256 && not x.blocked in
+  let value = battle_word c.words (bit_and x.header 127) in
+  let low = eqb (bit_and (value / 2 ^ (bit_and x.shown 15)) 1) 0 in
+  cond (ltb x.shown 16) false
+    (cond (eqb (x.header / 256) 13) (not (eqb c.busy 0)) (cond reads low false))
+
+abbrev pub battle_line : Battle → ℕ
+battle_line b =
+  let low = cond b.second (battle_low b.b b.packet) (battle_low b.a b.packet) in
+  bit_or (cond b.input 16 0) (cond low 8 0)
+
+abbrev pub battle_rise : Battle → Battle
+battle_rise b =
+  let delay = cond b.second b.b.busy b.a.busy in
+  let x = battle_sample b.packet b.input (not (eqb delay 0)) in
+  let left = record b { packet = x; a = battle_accept b.a x b.timing } in
+  let right = record b { packet = x; b = battle_accept b.b x b.timing } in
+  cond (ltb b.packet.count 32) (cond b.second right left) b
+
+abbrev pub battle_clock : Battle → (before after reads : ℕ) → Bool → Battle
+battle_clock b before after reads gated =
+  let selected = not (eqb (bit_and reads 2) 0) in
+  let ended = cond gated selected (b.selected && not selected) in
+  let was_low = eqb (bit_and before 1) 0 in
+  let low = eqb (bit_and after 1) 0 in
+  let tick = record b {
+    a = record b.a { busy = cond (ltb 0 b.a.busy) (b.a.busy - 1) b.a.busy };
+    b = record b.b { busy = cond (ltb 0 b.b.busy) (b.b.busy - 1) b.b.busy };
+    selected = selected
+  } in
+  let flip = record tick { input = not b.input } in
+  let swap = record flip { second = not b.second; packet = battle_start } in
+  let q = cond ended (cond (not was_low) swap flip) tick in
+  cond (was_low && not low) (battle_rise q)
+    (cond (not was_low && low) (record q { packet = record q.packet { shown = q.packet.count } }) q)
+
+-- A packet presented while busy cannot change the chip, even if
+-- the program interval runs out before the last data bit arrives.
+pub battle_busy_protects : (c : Chip) (x : Transfer) (t : Timing) →
+  battle_accept c (record x { blocked = true }) t ≡ c
+battle_busy_protects c x t = refl
+
+-- Any word, and any state of the two chips. The last clock of
+-- PROGRAM on A leaves all of B untouched.
+pub battle_isolation : (b : Battle) (word : ℕ) →
+  let x = record battle_start { header = 1536; count = 31; payload = word } in
+  (battle_rise (record b { packet = x; second = false })).b ≡ b.b
+battle_isolation b word = refl
+
+-- Write disable protects the selected chip against an entire erase,
+-- including a spurious transition to busy.
+pub battle_erase_locked : (c : Chip) (t : Timing) →
+  let locked = record c { enabled = false } in
+  let erase = record battle_start { header = 3072; count = 16 } in
+  battle_accept locked erase t ≡ locked
+battle_erase_locked c t = refl
+
+pub battle_erase_enabled : (c : Chip) (t : Timing) →
+  let unlocked = record c { enabled = true } in
+  let erase = record battle_start { header = 3072; count = 16 } in
+  battle_accept unlocked erase t ≡ record unlocked { words = replicate 128 t.blank; busy = t.erase }
+battle_erase_enabled c t = refl

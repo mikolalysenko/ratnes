@@ -1,0 +1,144 @@
+//! File representation of the two TC89102s. Chip A, then B, low
+//! address first, little endian, in the order the EEPROM sees the
+//! bits. Leave title-specific scrambling and checksums to the game.
+//! https://www.nesdev.org/wiki/Battle_Box
+#![dialect(Rust)]
+
+use crate::run::Options;
+use nes::battle::{Battle, Timing};
+
+pub struct Settings {
+    pub file: Option<String>,
+    pub pins: Option<u8>,
+    pub blank: Option<u8>,
+    pub cycles: Option<String>,
+}
+
+impl Settings {
+    pub fn new() -> Settings {
+        Settings { file: None, pins: None, blank: None, cycles: None }
+    }
+
+    pub fn set(&mut self, name: &str, val: &str) -> Option<()> {
+        match name {
+            "--battle-box" => self.file = Some(val.to_string()),
+            "--battle-start" => {
+                let pins = crate::number(val, 10)?;
+                if pins > 3 { return None; }
+                self.pins = Some(pins as u8);
+            }
+            "--battle-blank" => {
+                let blank = crate::number(val, 10)?;
+                if blank > 1 { return None; }
+                self.blank = Some(blank as u8);
+            }
+            "--battle-time" => self.cycles = Some(val.to_string()),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// UNPINNED programming and erase times. Both have a specified
+    /// maximum of 20 ms. Round that interval up to a CPU cycle.
+    /// https://www.kontest.ru/datasheet/toshiba/tc89101p.pdf#page=9
+    fn timing(&self, region: cart::Region) -> Option<Timing> {
+        let t = nes::clock::timing(region);
+        let hz = 50 * t.cpu_div * t.hz_den;
+        let mut program = (t.hz_num + hz - 1) / hz;
+        let mut erase = program;
+        if let Some(ref times) = self.cycles {
+            let mut parts = times.split('/');
+            program = crate::number(parts.next()?, 10)?;
+            erase = match parts.next() {
+                Some(val) => crate::number(val, 10)?,
+                None => program,
+            };
+            if parts.next().is_some() || program > 4294967295 || erase > 4294967295 { return None; }
+        }
+        let blank = if self.blank == Some(0) { 0 } else { 65535 };
+        Some(Timing { program: program as u32, erase: erase as u32, blank })
+    }
+}
+
+pub fn valid(o: &Options) -> bool {
+    let path = match o.battle.file {
+        Some(ref path) => path,
+        None => {
+            if o.battle.pins.is_none() && o.battle.cycles.is_none() && o.battle.blank.is_none() {
+                return true;
+            }
+            crate::say("ratnes: Battle Box settings require --battle-box\n");
+            return false;
+        }
+    };
+    if o.blargg || o.save_state.is_some() || o.save_key.is_some() || o.record.is_some() {
+        crate::say("ratnes: --battle-box cannot be used with --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
+    if path.is_empty() || *path == o.rom || Some(path) == o.movie.as_ref() || Some(path) == o.fds_bios.as_ref()
+        || Some(path) == o.save_ram.as_ref() || Some(path) == o.save_disk.as_ref()
+        || Some(path) == o.png.as_ref() || Some(path) == o.wav.as_ref() || Some(path) == o.coverage.as_ref()
+    {
+        crate::say("ratnes: give the Battle Box its own path\n");
+        return false;
+    }
+    true
+}
+
+fn chip(bytes: &[u8], offset: usize) -> [u16; 128] {
+    let mut words = [0u16; 128];
+    for i in 0..128usize {
+        let at = offset + 2 * i;
+        words[i] = bytes[at] as u16 | ((bytes[at + 1] as u16) << 8);
+    }
+    words
+}
+
+pub fn load(path: &str, settings: &Settings, region: cart::Region) -> Option<Battle> {
+    let timing = match settings.timing(region) {
+        Some(t) => t,
+        None => {
+            crate::say("ratnes: --battle-time expects PROGRAM[/ERASE] in CPU cycles\n");
+            return None;
+        }
+    };
+    let bytes = match std::fs::exists(path) {
+        Ok(false) => vec![timing.blank as u8; 512],
+        Ok(true) => match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                crate::say("ratnes: cannot read the Battle Box\n");
+                return None;
+            }
+        }
+        Err(_) => {
+            crate::say("ratnes: cannot access the Battle Box\n");
+            return None;
+        }
+    };
+    if bytes.len() != 512 {
+        crate::say("ratnes: expected 512 bytes for a Battle Box\n");
+        return None;
+    }
+    Some(Battle::power_on(chip(&bytes, 0), chip(&bytes, 256), timing, settings.pins.unwrap_or(0)))
+}
+
+fn append(bytes: &mut Vec<u8>, words: &[u16; 128]) {
+    for i in 0..128usize {
+        bytes.push(words[i] as u8);
+        bytes.push((words[i] >> 8) as u8);
+    }
+}
+
+pub fn save(o: &Options, storage: &Option<Battle>) -> bool {
+    if let (Some(ref path), Some(ref battle)) = (&o.battle.file, storage) {
+        let mut bytes = Vec::new();
+        append(&mut bytes, &battle.a.words);
+        append(&mut bytes, &battle.b.words);
+        if std::fs::write(path, &bytes).is_err() {
+            crate::say("ratnes: cannot write the Battle Box\n");
+            return false;
+        }
+    }
+    true
+}

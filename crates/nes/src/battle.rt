@@ -1,0 +1,193 @@
+//! IGS Battle Box. Two independent Toshiba TC89102s in 128 x 16 mode.
+//! https://www.nesdev.org/wiki/Battle_Box
+//! https://forums.nesdev.org/viewtopic.php?t=22685
+//! Timing diagrams and instruction set, pages 3 to 7.
+//! https://www.kontest.ru/datasheet/toshiba/tc89101p.pdf
+#![dialect(Rust)]
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Chip {
+    pub words: [u16; 128],
+    pub enabled: bool,
+    pub busy: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Timing {
+    pub program: u32,
+    pub erase: u32,
+    pub blank: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Transfer {
+    pub header: u16,
+    pub payload: u16,
+    /// Number of rising edges and the count at the last falling edge.
+    pub count: u8,
+    pub shown: u8,
+    pub blocked: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Battle {
+    pub a: Chip,
+    pub b: Chip,
+    pub timing: Timing,
+    pub packet: Transfer,
+    /// The two Q outputs of the 4027.
+    pub second: bool,
+    pub input: bool,
+    pub selected: bool,
+}
+
+fn start() -> Transfer
+    ensures sem { result ≡ specs.battle_start }
+{
+    Transfer { header: 0, payload: 0, count: 0, shown: 0, blocked: false }
+}
+
+fn word(words: &[u16; 128], index: usize) -> u16
+    requires { index < 128 }
+    ensures sem { result ≡ specs.battle_word words.now index }
+{
+    words[index]
+}
+
+/// DI is sampled on rising edges. A0..6, zero, C0..7, then D0..15.
+/// Only a busy monitor can be issued while the selected chip is busy.
+/// https://www.kontest.ru/datasheet/toshiba/tc89101p.pdf#page=3
+fn sample(x: &mut Transfer, input: bool, busy: bool)
+    ensures sem { x.new ≡ specs.battle_sample x.old input busy }
+{
+    let bit = (if input { 1u16 } else { 0 }) << (x.count & 15);
+    if x.count < 16 {
+        x.header |= bit;
+    } else {
+        x.payload |= bit;
+    }
+    if x.count == 15 {
+        x.blocked = busy;
+    }
+    x.count = x.count.wrapping_add(1);
+}
+
+impl Chip {
+    /// E/W enable and disable persist across changes of chip select.
+    /// Program and erase start on the last rising edge. Their result
+    /// cannot be read until the busy interval ends.
+    /// https://www.kontest.ru/datasheet/toshiba/tc89101p.pdf#page=5
+    fn accept(&mut self, x: Transfer, timing: Timing)
+        ensures sem { self.new ≡ specs.battle_accept self.old x timing }
+    {
+        if x.blocked {
+            return;
+        }
+        if x.count == 16 {
+            match x.header >> 8 {
+                9 => self.enabled = true,
+                11 => self.enabled = false,
+                12 => {
+                    if self.enabled {
+                        self.words = [timing.blank; 128];
+                        self.busy = timing.erase;
+                    }
+                }
+                _ => {}
+            }
+        } else if x.count == 32 && x.header & 0xFF80 == 0x0600 && self.enabled {
+            self.words[(x.header & 127) as usize] = x.payload;
+            self.busy = timing.program;
+        }
+    }
+
+    /// Inversion in the console makes a low DO read as D3 set.
+    /// Busy monitor follows RDY/BUSY until deselection. A read has
+    /// exactly 16 bits, starting at the falling edge of clock 16.
+    /// https://www.kontest.ru/datasheet/toshiba/tc89101p.pdf#page=4
+    fn low(&self, x: Transfer) -> bool
+        ensures sem { result ≡ specs.battle_low self.now x }
+    {
+        if x.shown < 16 {
+            return false;
+        }
+        if x.header >> 8 == 13 {
+            return self.busy != 0;
+        }
+        if x.shown < 32 && x.header & 0xFF80 == 0x0100 && !x.blocked {
+            let value = word(&self.words, (x.header & 127) as usize);
+            return (value >> (x.shown & 15)) & 1 == 0;
+        }
+        false
+    }
+}
+
+impl Battle {
+    /// UNPINNED initial Q levels. The EEPROM protects writes at low Vcc.
+    /// https://forums.nesdev.org/viewtopic.php?t=22685
+    pub fn power_on(a: [u16; 128], b: [u16; 128], timing: Timing, pins: u8) -> Battle
+        ensures sem { result ≡ specs.battle_power_on a b timing pins }
+    {
+        Battle {
+            a: Chip { words: a, enabled: false, busy: 0 },
+            b: Chip { words: b, enabled: false, busy: 0 },
+            timing,
+            packet: start(),
+            second: pins & 1 != 0,
+            input: pins & 2 != 0,
+            selected: false,
+        }
+    }
+
+    /// D4 shows DI before the read ends. The 4027 supplies its
+    /// complement and the console inverts that again.
+    /// https://www.nesdev.org/wiki/Battle_Box#Input
+    pub fn line(&self) -> u16
+        ensures sem { result ≡ specs.battle_line self.now }
+    {
+        let low = if self.second { self.b.low(self.packet) } else { self.a.low(self.packet) };
+        (if self.input { 16 } else { 0 }) | (if low { 8 } else { 0 })
+    }
+
+    fn rise(&mut self)
+        ensures sem { self.new ≡ specs.battle_rise self.old }
+    {
+        if self.packet.count < 32 {
+            let wait = if self.second { self.b.busy } else { self.a.busy };
+            sample(&mut self.packet, self.input, wait != 0);
+            if self.second {
+                self.b.accept(self.packet, self.timing);
+            } else {
+                self.a.accept(self.packet, self.timing);
+            }
+        }
+    }
+
+    /// Rising /OE2 toggles DI and, if OUT0 is high, swaps /CS.
+    /// When changing /CS the new chip sees CLK high. It must see
+    /// a low level before it can sample A0. Clocks past the end
+    /// of a packet are ignored until /CS is released.
+    /// https://www.nesdev.org/wiki/Battle_Box#Hardware_interface
+    /// https://www.nesdev.org/wiki/DMA#Register_conflicts
+    pub fn clock(&mut self, before: u8, after: u8, reads: u8, gated: bool)
+        ensures sem { self.new ≡ specs.battle_clock self.old before after reads gated }
+    {
+        if self.a.busy > 0 { self.a.busy -= 1; }
+        if self.b.busy > 0 { self.b.busy -= 1; }
+        let selected = reads & 2 != 0;
+        let ended = if gated { selected } else { self.selected && !selected };
+        self.selected = selected;
+        if ended {
+            self.input = !self.input;
+            if before & 1 != 0 {
+                self.second = !self.second;
+                self.packet = start();
+            }
+        }
+        if before & 1 == 0 && after & 1 != 0 {
+            self.rise();
+        } else if before & 1 != 0 && after & 1 == 0 {
+            self.packet.shown = self.packet.count;
+        }
+    }
+}

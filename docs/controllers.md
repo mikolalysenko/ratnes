@@ -254,6 +254,52 @@ prepares the cards and text. [CPU probes](../tests/test_barcode.py)
 sample complete packets on both sides of bit boundaries, every EAN-13
 parity row, and light during acknowledgements by each EEPROM.
 
+## IGS Battle Box
+
+```sh
+ratnes run game.nes --console famicom --battle-box teams.sav --frames 600
+```
+
+The [Battle Box](https://www.nesdev.org/wiki/Battle_Box) occupies the
+expansion port. The file holds 512 bytes. Each chip occupies 256 bytes
+in increasing word address order, low byte first. The first half is
+chip A. The bytes are the bits at the EEPROM, before the console
+inverts the output. The games handle formatting, checksums and the
+[reordering used in directory entries](https://gist.github.com/TakuikaNinja/9dfb280275690c33801a80376b8456f8).
+Use a separate path. A missing file starts erased. A file of any
+other length is rejected. Save states, keys and recordings do not
+include this device and cannot be requested in the same run.
+
+The [schematic](https://forums.nesdev.org/viewtopic.php?t=22685)
+connects OUT0 to both clocks. Read $4017 D4 for the current DI bit.
+When the read pulse ends DI inverts. With OUT0 high the same edge
+swaps the selected chip, ending its instruction. To send a bit with
+OUT0 low, read until D4 differs from that bit, then raise OUT0.
+The [TC89102 data sheet](https://www.kontest.ru/datasheet/toshiba/tc89101p.pdf)
+shows the address before the command, each field low bit first.
+The falling edge of clock 16 puts the first read bit on DO, inverted
+at $4017 D3. Each chip has its own E/W enable and busy interval.
+The busy monitor follows that interval even with the clock stopped.
+
+Three settings cover UNPINNED values.
+
+- `--battle-start 0..3` sets the two initial flip-flop outputs.
+  Bit 0 selects B when set. Bit 1 sets DI. Both default to zero.
+- `--battle-blank 0|1` sets the contents of an erased bit and the
+  initial fill of a new file. The default is one.
+- `--battle-time PROGRAM[/ERASE]` sets the respective busy times in
+  CPU cycles. One number sets both. Each defaults to the specified
+  20 ms upper bound, rounded up for the region.
+
+[6502 tests](../tests/test_battle_box.py) cover both chips, deselection
+partway through a write, protection, polling, read order and reload.
+The [model](../crates/nes/src/battle.rt) and [specification](../crates/nes/specs/Battle.antt)
+assume stable power, a released DO reading zero at the CPU, and no
+additional commands after the end of a packet until deselection.
+Finishing a run during a write saves the completed operation. Power
+loss, warm-up, pin delays, wear and invalid instructions have no
+physical measurements here.
+
 ## What is checked
 
 The [device code](../crates/nes/src/devices.rt) has a [digital specification](../crates/nes/specs/Devices.antt).
