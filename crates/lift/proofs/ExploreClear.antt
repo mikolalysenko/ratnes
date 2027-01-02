@@ -67,7 +67,7 @@ from Rattle.ppu.specs.Registers use
     reg_status_byte, reg_store_late, reg_take_back, reg_unstored, reg_write_addr, reg_write_after,
     reg_write_ctrl, reg_write_data_body, reg_write_mask, reg_write_scroll, reg_write_with_bus
 from Rattle.ppu.specs.Sprites use
-    spr_apply_counting_reset, spr_fetch_body, spr_fetch_oam, spr_fetch_pattern, spr_fetch_step,
+    spr_turn_rows, spr_pre_render_step, spr_apply_counting_reset, spr_fetch_body, spr_fetch_oam, spr_fetch_pattern, spr_fetch_step,
     spr_pattern_addr, spr_pattern_body, spr_primary_byte, spr_secondary_byte, spr_show_secondary,
     spr_visible_step
 from Rattle.ppu.specs.Timing use ppu_cpu_owns_bus, advance_dot_ppu, ppu_is_rendering, region_timing, skip_last_dot
@@ -657,6 +657,14 @@ pre-render-bus-safe unk p dot c hs =
     (cond_holds (SafeCart unk) (ppu_pre_render_writes p dot) _ _
       (safe-cart-ppu-write unk c at (p.v % 256) hs) hs)
 
+-- Combine the component proofs before instantiating them with the large
+-- fetch and bus functions. No rewrite needs to enter a fetch operation.
+both-clear : {a b : Bool} → a ≡ true → b ≡ true → a && b ≡ true
+both-clear x y = rw (x, y) refl
+
+four-clear : {a b c d : Bool} → a ≡ true → b ≡ true → c ≡ true → d ≡ true → a && b && c && d ≡ true
+four-clear w x y z = rw (w, x, y, z) refl
+
 tick-pre-render-safe :
   (unk : ℕ → Bool) (p : Ppu) (dot : ℕ) (c : Cart) → SafeCart unk c
   → SafeCart unk (ppu_tick_pre_render p dot c).1
@@ -665,14 +673,18 @@ tick-pre-render-safe unk p dot c hs =
   let p0 = ppu_clear_flags p dot in
   let b = ppu_pre_render_bus p0 dot c in
   let bus = pre-render-bus-safe unk p0 dot c hs in
-  elim_bool (not p0.rendering_active) (λ hr. rw hr hs) (λ hr. rw hr
-    (elim_bool (eqb dot 0) (λ h0. rw h0 bus) (λ h0. rw h0
-      (elim_bool (leb dot 256)
-        (λ h256. rw h256 (bg-fetch-step-safe unk (bg_shift b.0) dot b.1 bus))
-        (λ h256. rw h256
-          (elim_bool (leb dot 320)
-            (λ h320. rw h320 (tick-sprite-fetch-safe unk p0 dot c hs))
-            (λ h320. rw h320 (tick-prefetch-safe unk p0 dot c hs))))))))
+  let step = bg_fetch_step (bg_shift b.0) dot b.1 in
+  let first : Ppu × Cart = (spr_show_secondary (spr_turn_rows b.0 b.0.oam_addr false), b.1) in
+  let bg : Ppu × Cart = (spr_pre_render_step step.0 dot, step.1) in
+  let late = cond (leb dot 320) (ppu_tick_sprite_fetch p0 dot c) (ppu_tick_prefetch p0 dot c) in
+  let active = cond (leb dot 256) bg late in
+  let safe = λ (r : Ppu × Cart). SafeCart unk r.1 in
+  cond_holds safe (not p0.rendering_active) (p0, c) (cond (eqb dot 0) first active) hs
+    (cond_holds safe (eqb dot 0) first active bus
+      (cond_holds safe (leb dot 256) bg late
+        (bg-fetch-step-safe unk (bg_shift b.0) dot b.1 bus)
+        (cond_holds safe (leb dot 320) (ppu_tick_sprite_fetch p0 dot c) (ppu_tick_prefetch p0 dot c)
+          (tick-sprite-fetch-safe unk p0 dot c hs) (tick-prefetch-safe unk p0 dot c hs))))
 
 tick-blank-safe :
   (unk : ℕ → Bool) (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) → SafeCart unk c
@@ -749,24 +761,17 @@ clear-dot-of-safe unk p c hs =
   let safe-pre = pre-render-bus-safe unk q dot c hs in
   let read-ok : cond (ppu_pre_render_reads q dot) (clear_addr unk c (ppu_pre_render_addr q)) true ≡ true =
     cond_holds (λ x. x ≡ true) (ppu_pre_render_reads q dot) _ _ (hs.1 (ppu_pre_render_addr q)) refl in
+  let ok = λ (x : Bool). x ≡ true in
   let hv_pre : clear_pre_render unk q dot c ≡ true =
-    elim_bool (not q.rendering_active) (λ hr. rw hr refl) (λ hr. rw (hr, read-ok)
-      (elim_bool (eqb dot 0)
-        (λ h0. rw h0 refl) (λ h0. rw h0
-        (elim_bool (leb dot 256)
-          (λ h256. rw h256 (clear-fetch-step-safe unk pre.0 dot pre.1 safe-pre))
-          (λ h256. rw h256
-            (elim_bool (leb dot 320)
-              (λ h320. rw h320
-                (elim_bool q.rendering_active
-                  (λ ha. rw ha (clear-sprite-fetch-safe unk q dot c hs)) (λ ha. rw ha refl)))
-              (λ h320. rw h320
-                (elim_bool q.rendering_active
-                  (λ ha. rw ha
-                    (elim_bool (leb dot 336)
-                      (λ h336. rw h336 (clear-fetch-step-safe unk q dot c hs))
-                      (λ h336. rw h336 (clear-unused-safe unk q dot c hs))))
-                  (λ ha. rw ha refl))))))))) in
+    cond_holds ok (not q.rendering_active) true _ refl
+      (both-clear read-ok (cond_holds ok (eqb dot 0) true _ refl
+        (cond_holds ok (leb dot 256) _ _
+          (clear-fetch-step-safe unk pre.0 dot pre.1 safe-pre)
+          (cond_holds ok (leb dot 320) _ _
+            (cond_holds ok q.rendering_active _ true (clear-sprite-fetch-safe unk q dot c hs) refl)
+            (cond_holds ok q.rendering_active _ true
+              (cond_holds ok (leb dot 336) _ _
+                (clear-fetch-step-safe unk q dot c hs) (clear-unused-safe unk q dot c hs)) refl))))) in
   let hv_blk : clear_blank unk q line dot t c ≡ true =
     elim_bool (eqb line t.post_render_line && eqb dot 0 && q.rendering_active)
       (λ he. rw he (clear-idle-ale-safe unk q c hs))
@@ -1120,7 +1125,7 @@ clear_cycle_of_safe_cart unk n hs hcw =
     subst (SafeCart unk) (sym (settle-keeps-cart-0 n3 r2.1 status again)) r3.1 in
   let r5 = clear-ppu-loop-of-safe unk 5 r4.0.ppu r4.0.cart empty_video
     r4.0.clock.ppu_wait (ppu_div r4.0.region) t.cpu_div hs4 in
-  rw (r1.0, c2, r3.0, r5.0) refl
+  four-clear r1.0 c2 r3.0 r5.0
 
 -- ---- Instantiating `SafeCart` for `all_known`, `four_screen`, and `single_screen_safe` ----
 
@@ -1774,7 +1779,7 @@ clear_cycle_of_rendering_off unk n (hra, hmd, hpd, hno7, hno1) =
   let hr4 = settle-keeps-rendering-off n3 r2.1 status again r3.1 in
   let r5 = loop-rendering-off unk 5 r4.0.ppu r4.0.cart empty_video
     r4.0.clock.ppu_wait (ppu_div r4.0.region) t.cpu_div hr4 in
-  rw (r1.0, c2, r3.0, r5.0) refl
+  four-clear r1.0 c2 r3.0 r5.0
 
 -- ---- Fast path 5: VBlank (`VBlankSafe`) ----
 
@@ -2034,7 +2039,7 @@ clear_cycle_of_vblank unk n (h241, hdot, hpd, hlim, hno7) =
   let hv4 = settle-keeps-vblank 5 n3 r2.1 status again r3.1 in
   let r5 = loop-vblank unk 5 0 r4.0.ppu r4.0.cart empty_video
     r4.0.clock.ppu_wait (ppu_div r4.0.region) t.cpu_div hv4 in
-  rw (r1.0, c2, r3.0, r5.0) refl
+  four-clear r1.0 c2 r3.0 r5.0
 
 -- ---- `WorkWriteAlways` preservation through `cart_at_access` ----
 
