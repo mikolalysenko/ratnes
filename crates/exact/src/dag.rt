@@ -15,6 +15,23 @@ struct Node {
     left: usize,
 }
 
+// Each search starts with one immutable cartridge. Keep every mutable
+// byte in the queue but restore the three constant buffers from the root.
+fn compact(mut node: Node) -> Node
+    ensures short { result ≡ specs.dag.compact node }
+{
+    node.nes.cart.rom.prg = Vec::new();
+    node.nes.cart.rom.chr = Vec::new();
+    node.nes.cart.rom.trainer = Vec::new();
+    node
+}
+
+fn restore(entry: &Node, root: &Nes) -> Node
+    ensures full { result ≡ specs.dag.restore entry.now root.now }
+{
+    Node { nes: crate::copies::attach(&entry.nes, root), left: entry.left }
+}
+
 fn copy(nes: &Nes, left: usize) -> Node
     ensures known { (result.nes ≡ nes.now) × (result.left ≡ left) }
 {
@@ -32,7 +49,40 @@ fn kind(nes: &Nes, out: &mut Output) -> Sample
     crate::silent::trial(nes, out)
 }
 
+// A short lookahead is optional. If the shift registers are discarded
+// before either /OE is active, all 65,536 latch values have the same
+// future. The lookahead length affects only whether we try the split.
+fn discarded(nes: &Nes, out: &mut Output) -> bool
+    ensures skip { result ≡ true → specs.dag.Washed nes.now }
+{
+    if !crate::image::valid_ports(nes) {
+        return false;
+    }
+    let mut state = crate::silent::snapshot(nes);
+    state.cycle(Input { pads: [0, 0], reset: false }, out);
+    if state.ports.oe != 0 {
+        return false;
+    }
+    crate::image::awake(&mut state, out, 64)
+}
+
+fn plan(nes: &Nes, out: &mut Output) -> Sample
+    ensures chosen { specs.dag.Plan nes.now result }
+{
+    let mode = kind(nes, out);
+    match mode {
+        Sample::Latch => {
+            if discarded(nes, out) {
+                return Sample::Silent;
+            }
+            mode
+        }
+        _ => mode,
+    }
+}
+
 fn step(node: &mut Node, out: &mut Output, goals: &[Cond], pair: [u8; 2]) -> bool
+    ensures image { node.new.nes.cart.rom ≡ node.old.nes.cart.rom }
     ensures witnessed {
         result ≡ true → specs.dag.Stepped node.old goals.now pair node.new
     }
@@ -50,6 +100,7 @@ fn step(node: &mut Node, out: &mut Output, goals: &[Cond], pair: [u8; 2]) -> boo
 }
 
 fn advance(node: &mut Node, out: &mut Output, goals: &[Cond], stride: usize) -> bool
+    ensures image { node.new.nes.cart.rom ≡ node.old.nes.cart.rom }
     ensures pending {
         result ≡ true → specs.dag.Pending node.old goals.now node.new
     }
@@ -84,10 +135,11 @@ fn insert(
     let mut key = Vec::new();
     child.nes.key(&mut key);
     let tag = (hash::murmur3::hash128(&key).0 as usize) % 4096;
+    let stored = compact(child);
     let i = hints[tag];
     if i < dest.len() {
         let old = &dest[i];
-        if old.left == child.left && crate::compare::equal(&old.nes, &child.nes) {
+        if old.left == stored.left && crate::compare::equal(&old.nes, &stored.nes) {
             return true;
         }
     }
@@ -95,7 +147,7 @@ fn insert(
         return false;
     }
     hints[tag] = dest.len();
-    dest.push(child);
+    dest.push(stored);
     true
 }
 
@@ -139,17 +191,18 @@ fn cover(
 }
 
 fn layer(
-    src: &[Node], out: &mut Output, goals: &[Cond],
+    root: &Nes, src: &[Node], out: &mut Output, goals: &[Cond],
     dest: &mut Vec<Node>, hints: &mut [usize; 4096], cap: usize, stride: usize,
 ) -> bool
     ensures checked {
-        result ≡ true → specs.dag.Carried src.now goals.now dest.new
+        result ≡ true → specs.dag.Carried root.now src.now goals.now dest.new
     }
 {
     let mut i = 0usize;
     while i < src.len() {
-        let mode = kind(&src[i].nes, out);
-        if !cover(&src[i], out, goals, mode, dest, hints, cap, stride) {
+        let node = restore(&src[i], root);
+        let mode = plan(&node.nes, out);
+        if !cover(&node, out, goals, mode, dest, hints, cap, stride) {
             return false;
         }
         i += 1;
@@ -179,7 +232,7 @@ pub fn exclude(
             return true;
         }
         let mut dest = Vec::new();
-        if !layer(&current, out, goals, &mut dest, &mut hints, cap, stride) {
+        if !layer(start, &current, out, goals, &mut dest, &mut hints, cap, stride) {
             return false;
         }
         current = dest;

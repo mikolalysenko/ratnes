@@ -10,6 +10,21 @@ import test_search
 from test_host import make_rom, spin, wait_vbl
 
 
+STORAGE_CHECK = r"""
+// Private test entry in the temporary module. Check the actual queue
+// representation and every restored field on the same synthetic image.
+pub fn compact_round_trip(nes: &Nes) -> bool {
+    let stored = compact(copy(nes, 73));
+    let rom = &stored.nes.cart.rom;
+    if !rom.prg.is_empty() || !rom.chr.is_empty() || !rom.trainer.is_empty() {
+        return false;
+    }
+    let full = restore(&stored, nes);
+    full.left == 73 && crate::compare::equal(&full.nes, nes)
+}
+"""
+
+
 DRIVER = r"""
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
@@ -28,11 +43,14 @@ fn main() -> ExitCode {
     let mut dead = machine(&args.next().unwrap());
     let live = machine(&args.next().unwrap());
     let delayed = machine(&args.next().unwrap());
+    let wasted = machine(&args.next().unwrap());
+    let observed = machine(&args.next().unwrap());
     let mut out = Output::new();
     let both = [Cond { op: CmpOp::Eq, addrs: vec![17], value: 1 }];
     let impossible = [Cond { op: CmpOp::Eq, addrs: vec![17], value: 2 }];
     let next = [Cond { op: CmpOp::Eq, addrs: vec![18], value: 1 }];
 
+    if !exact::dag::compact_round_trip(&dead) { return ExitCode::from(16); }
     dead.counters.vblanks = !0u64;
     dead.ppu.vblanks = !0u64;
     if !exclude(&dead, &mut out, &[], 0, 0, 0, 0) { return ExitCode::from(2); }
@@ -52,6 +70,11 @@ fn main() -> ExitCode {
     if !exclude(&delayed, &mut out, &next, 1, 64, 1, 1024) { return ExitCode::from(11); }
     if exclude(&delayed, &mut out, &next, 2, 64, 1, 1024) { return ExitCode::from(12); }
     if !exclude(&delayed, &mut out, &impossible, 2, 64, 1, 1024) { return ExitCode::from(13); }
+    // The low strobe lasts longer than one edge. Distinct shift
+    // registers cannot merge until that strobe returns high.
+    if !exclude(&wasted, &mut out, &impossible, 1, 12000, 1, 2) { return ExitCode::from(14); }
+    // Reading either port before the next rise forbids this shortcut.
+    if exclude(&observed, &mut out, &impossible, 1, 12000, 1, 2) { return ExitCode::from(15); }
     println!("exact DAG passed");
     ExitCode::SUCCESS
 }
@@ -68,7 +91,12 @@ def sources():
     wait_vbl(delayed)
     delayed.extend(bytes.fromhex("a9 01 85 12"))
     spin(delayed)
-    return [make_rom(x) for x in (discarded, saved, delayed)]
+    low = bytes.fromhex("a9 00 8d 16 40")
+    wasted = bytearray(high + low + high + low + high)
+    spin(wasted)
+    observed = bytearray(high + low + bytes.fromhex("ad 17 40 29 01 85 11") + high)
+    spin(observed)
+    return [make_rom(discarded, prg_banks=2, chr_data=bytes(8192))] + [make_rom(x) for x in (saved, delayed, wasted, observed)]
 
 
 def driver(exe, libs, tmp):
@@ -80,6 +108,8 @@ def driver(exe, libs, tmp):
         (crates / name).symlink_to(actual / name, target_is_directory=True)
     exact = crates / "exact" / "src"
     shutil.copytree(actual / "exact" / "src", exact)
+    dag = exact / "dag.rt"
+    dag.write_text(dag.read_text() + STORAGE_CHECK)
     root = exact / "lib.rt"
     source = root.read_text()
     assert source.count("\nmod dag;\n") == 1

@@ -6,7 +6,7 @@ from Rattle.exact.crate.proofs.Choices use adequate
 from Rattle.exact.crate.proofs.FirstCheck use unread
 from Rattle.exact.crate.proofs.WholeCycle use pair
 from Rattle.exact.specs.Dag use
-    Carried, Column, Columns, Edge, Excluded, Frontier, Good, Guard, Hit, Pending,
+    Aligned, compact, restore, Carried, Column, Columns, Edge, Excluded, Frontier, Good, Guard, Hit, Pending,
     Ready, Rows, Safe, Scheduled, Stepped, debit
 from Rattle.exact.specs.FirstGuard use Pick, Quiet, Sight, move, watch
 from Rattle.exact.specs.Inputs use buttons, choice, width
@@ -19,6 +19,15 @@ from RattleGenerated.Prelude use List, [], Some, inl, inr, length, true, ◌∷�
 from native.List use get_elem?
 from std.List use ◌++◌
 from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- A falling OUT0 is normally the expensive case. A check for no
+-- physical reads through the next high strobe can remove that split.
+from Rattle.exact.crate.proofs.ColdPorts use Cold
+from Rattle.exact.crate.proofs.ColdTrace use Tracks, advance, shared
+from Rattle.exact.crate.proofs.WholeCycle use cold, next
+from Rattle.exact.specs.Dag use Plan, Washed
+from Rattle.exact.specs.Sampling use PortsValid
+from Rattle.exact.specs.Sparse use pair as unpack
 
 abbrev Any : State → List Cond → ℕ → List Pads → Pads → Type 0
 Any s gs h xs x = Hit (λ _ p. Valid p) s gs h xs x
@@ -90,56 +99,132 @@ pub silent : (a b z : Node) (gs : List Cond) →
 silent a b z gs before kind one ok =
     before (safe b gs Sample.Silent kind (λ _ _. one ok))
 
--- A repeated node needs exactly the same amount of work.
-pub repeated : (qs : List Node) (i : ℕ) (a b : Node) →
-    get_elem? qs i ≡ Some b → b.left ≡ a.left → b.nes ≡ a.nes → Scheduled qs qs a
-repeated qs i a b at left same gs ready =
-    let known = subst (λ n. Safe n gs b.left) same (ready i b at) in
-    (ready, subst (Safe a.nes gs) left known)
+-- The caller supplies precisely the immutable image removed at the
+-- previous layer. No assumption on the producer's key is needed.
+pub rebuild : (a : Node) (root : Nes) → Aligned a root → restore a root ≡ a
+rebuild a root same =
+    ap (λ rom. record a { nes = record a.nes { cart = record a.nes.cart { rom = rom } } }) (sym same)
 
-pub fresh : (qs : List Node) (a : Node) → Scheduled qs (qs ++ [ a ]) a
-fresh qs a gs ready =
-    (λ i b at. ready i b (append qs b a i at), ready (length qs) a (last qs a))
+pub short : (a : Node) (root : Nes) → Aligned a root → restore (compact a) root ≡ a
+short a root same = rebuild a root same
+
+pub repeated : (qs : List Node) (i : ℕ) (a : Node) →
+    get_elem? qs i ≡ Some (compact a) → Scheduled qs qs a
+repeated qs i a at root gs same ready =
+    (ready, subst (λ z. Good z gs) (short a root same) (ready i (compact a) at))
+
+pub fresh : (qs : List Node) (a : Node) → Scheduled qs (qs ++ [ compact a ]) a
+fresh qs a root gs same ready =
+    let entry = compact a in
+    (λ i b at. ready i b (append qs b entry i at),
+        subst (λ z. Good z gs) (short a root same) (ready (length qs) entry (last qs entry)))
 
 pub column : (a b z : Node) (gs : List Cond) (ps : List ℕ) (qs rs : List Node) →
-    Stepped a gs ps b → Pending b gs z → Scheduled qs rs z → Column a gs ps qs rs
-column a b z gs ps qs rs first next keep ready =
-    let r = keep gs ready in
+    Stepped a gs ps b → Pending b gs z → Aligned z a.nes → Scheduled qs rs z → Column a gs ps qs rs
+column a b z gs ps qs rs first next image keep root aligned ready =
+    let r = keep root gs (image ∙ aligned) ready in
     (r.0, first (next r.1))
 
 pub add : (a : Node) (gs : List Cond) (m : Sample) (i : ℕ) (qs rs ts : List Node) →
     Columns a gs m i qs rs → Column a gs (buttons m true i) rs ts →
     Columns a gs m (suc i) qs ts
-add a gs m i qs rs ts prior child ready =
-    let here = child ready in
-    let before = prior here.0 in
+add a gs m i qs rs ts prior child root aligned ready =
+    let here = child root aligned ready in
+    let before = prior root aligned here.0 in
     (before.0, λ j below.
         let cases : (j < i) ⊎ (j ≡ i) = omega only below in
         elim cases [ inl small ↦ before.1 j small | inr last ↦ rw last here.1 ])
 
-pub row : (src : List Node) (gs : List Cond) (i : ℕ) (qs rs : List Node) (a : Node) (m : Sample) →
-    Rows src gs i qs → get_elem? src i ≡ Some a → Sight a.nes m →
-    Columns a gs m (width m true) qs rs → Rows src gs (suc i) rs
-row src gs i qs rs a m prior at kind all ready j below b found =
-    let r = all ready in
+legal : (m : Sample) (j : ℕ) → j < width m true → Valid (choice m true j)
+legal Sample.Silent j _ = (omega, omega)
+legal Sample.FirstA j _ = (omega, omega)
+legal Sample.SecondA j _ = (omega, omega)
+legal Sample.Latch j small = (omega, omega only small)
+
+selected : (s : State) (x : Pads) → Pick s x → Valid x
+selected s x (j, bound, same) = subst Valid (sym (ap unpack same)) (legal (watch s) j bound)
+
+-- Advance along a real trace with identical subsequent inputs. The
+-- inputs need not agree with the released-input probe used by Wakes.
+copy-hit : (s t : State) (gs : List Cond) (h : ℕ) (xs : List Pads) (v : Pads) →
+    Tracks s t → Hit Pick s gs h xs v → Any t gs h xs v
+copy-hit s t gs h [] x eq (paid, pick, stop, goal) =
+    let ok = selected s x pick in
+    let r = advance s t x eq ok in
+    let same = shared (next s x) (next t x) r in
+    let after = ap (λ z. z.0.counters.vblanks) same in
+    let before = ap (λ z. z.0.counters.vblanks) (shared s t eq) in
+    (paid, ok, λ quiet. stop (after ∙ quiet ∙ sym before), subst (λ z. Goal z.0.ram gs) same goal)
+copy-hit s t gs h (x ∷ xs) v eq (paid, pick, win) =
+    let ok = selected s x pick in
+    let a = next s x in
+    let b = next t x in
+    let r = advance s t x eq ok in
+    let before = shared s t eq in
+    let after = shared a b r in
+    let rem : debit s.0 a.0 h ≡ debit t.0 b.0 h =
+        λ i. debit (before i).0 (after i).0 h in
+    let tail = copy-hit a b gs (debit s.0 a.0 h) xs v r win in
+    (paid, ok, subst (λ k. Any b gs k xs v) rem tail)
+
+release : (s : State) (x : Pads) → PortsValid s.0.ports → Pick s x →
+    (next s (0, 0)).0.ports.oe ≡ 0 → Cold (next s x) (next s (0, 0))
+release s x valid pick off =
+    cold s s x (0, 0) (refl, (refl, refl, refl, refl), valid, valid)
+        (selected s x pick) (omega, omega) off
+
+forced : (a : Node) (gs : List Cond) → Washed a.nes →
+    Edge a gs (pins (0, 0)) → Good a gs
+forced a gs washed branch o [] x (_, pick, stop, goal) =
+    let s : State = (a.nes, o) in
+    let eq = release s x washed.0 pick (washed.1 o).1.0 in
+    let close = ap (λ z. z.0.counters.vblanks) eq.0 in
+    (branch o).0 (λ same. stop (close ∙ same)) (subst (λ z. Goal z.0.ram gs) eq.0 goal)
+forced a gs washed branch o (x ∷ xs) v (_, pick, win) =
+    let s : State = (a.nes, o) in
+    let b = next s x in
+    let z = next s (0, 0) in
+    let r = washed.1 o in
+    let eq = release s x washed.0 pick r.1.0 in
+    let tracks : Tracks b z = inr (r.0, eq, r.1.1) in
+    let low = debit a.nes b.0 a.left in
+    let keep = debit a.nes z.0 a.left in
+    let same : low ≡ keep = ap (λ u. debit a.nes u.0 a.left) eq.0 in
+    let tail = copy-hit b z gs low xs v tracks win in
+    complete z.0 gs keep (branch o).1 eq.3 z.1 xs v (subst (λ h. Any z gs h xs v) same tail)
+
+decide : (a : Node) (gs : List Cond) (m : Sample) → Plan a.nes m → All a gs m → Good a gs
+decide a gs m (inl normal) all = safe a gs m normal all
+decide a gs m (inr (same, washed)) all =
+    let first = subst (All a gs) same all in
+    forced a gs washed (first 0 omega)
+
+pub row : (root : Nes) (src : List Node) (gs : List Cond) (i : ℕ)
+    (qs rs : List Node) (a n : Node) (m : Sample) →
+    Rows root src gs i qs → get_elem? src i ≡ Some a → n ≡ restore a root →
+    Plan n.nes m → Columns n gs m (width m true) qs rs → Rows root src gs (suc i) rs
+row root src gs i qs rs a n m prior at restored kind all ready j below b found =
+    let aligned : Aligned n root = ap (λ q. q.nes.cart.rom) restored in
+    let r = all root aligned ready in
     let cases : (j < i) ⊎ (j ≡ i) = omega only below in
     elim cases [
         inl small ↦ prior r.0 j small b found
       | inr last ↦
         let same : a ≡ b = grind only (at, last, found) in
-        subst (λ x. Good x gs) same (safe a gs m kind r.1) ]
+        let joined = restored ∙ ap (λ entry. restore entry root) same in
+        subst (λ x. Good x gs) joined (decide n gs m kind r.1) ]
 
 size : (xs : List Node) (i : ℕ) (x : Node) → get_elem? xs i ≡ Some x → i < length xs
 size [] _ _ same = absurd (grind only same)
 size (_ ∷ _) zero _ _ = omega
 size (_ ∷ xs) (suc i) x same = omega only (size xs i x same)
 
-pub carry : (src : List Node) (gs : List Cond) (dest : List Node) →
-    Rows src gs (length src) dest → Carried src gs dest
-carry src gs dest rows ready i a at = rows ready i (size src i a at) a at
+pub carry : (root : Nes) (src : List Node) (gs : List Cond) (dest : List Node) →
+    Rows root src gs (length src) dest → Carried root src gs dest
+carry root src gs dest rows ready i a at = rows ready i (size src i a at) a at
 
 pub finish : (n : Nes) (gs : List Cond) (h : ℕ) (src : List Node) →
     Frontier n gs h src → length src ≡ 0 → Excluded n gs h
 finish n gs h src prior empty =
-    let ready : Ready gs src = λ i a at. absurd (omega only (empty, size src i a at)) in
+    let ready : Ready n gs src = λ i a at. absurd (omega only (empty, size src i a at)) in
     complete n gs h (prior ready)

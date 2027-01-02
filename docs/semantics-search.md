@@ -639,6 +639,19 @@ last frame there are no matching constraints. These theorems cover
 the specified inputs. A global lower bound still needs coverage of
 the other prefixes.
 
+[`ColdMatch.observed`](../crates/exact/proofs/ColdMatch.antt) combines
+the shift-register and checkpoint checks for the same image, region
+and power settings. The resulting prefix and continuation bound hold
+for **all 65,536 initial register pairs** and every tape agreeing on
+the observed buttons. The clock still starts at the first press on
+either pad, including an earlier pulse the program missed.
+
+For example, a prefix of 3,427 frames with Start latched in frame 40 gives
+`3427 − 40 + 2 = 3389` as the earliest possible bill in this family
+when the next closing sample is excluded. Controllers can vary on
+every cycle after the prefix. An earlier difference on an observed
+button can take the console outside this family.
+
 ### Merging paths between controller observations
 
 The internal checker in [`dag.rt`](../crates/exact/src/dag.rt) starts
@@ -648,6 +661,16 @@ takes a physical CPU cycle. It then follows released buttons through
 the next stretch of silent cycles, stopping at the next observation
 or a work limit. The caller can set that limit to zero for cycle steps.
 
+The search also checks for a discarded latch. A released-input
+lookahead must see both /OE lines inactive on the latch cycle and
+through the next high strobe. The lookahead stops after 64 further
+cycles for cost reasons. Its failure leaves the full split intact.
+[ColdTrace](../crates/exact/proofs/ColdTrace.antt) relates all possible
+pairs of serial registers through those cycles. Every RAM test is
+preserved even when a vblank precedes the high strobe. A successful
+check lets one released pair cover all 65,536 values at that latch.
+Controller reads by DMA and repeated reads on a halt count too.
+
 A frame closes on a change of the vblank counter, including a wrap.
 The checker tests RAM at **every** close before dropping a finished
 entry. Within the next layer, a hash supplies a possible duplicate.
@@ -655,6 +678,12 @@ Reuse requires structural equality of both consoles, including the
 cartridge and counters, and the same remaining count. A stale hint
 can consume capacity. It cannot justify dropping a different state.
 The two working layers replace the complete history.
+
+Both layers share the immutable ROM via the root. Entries omit the
+PRG, CHR and trainer buffers. Each expansion restores the exact image
+from the same root. Cartridge RAM and mapper state remain per entry.
+On a trainer-free image with 32 KiB PRG and 8 KiB CHR this reduces
+the retained payload by 40 KiB per slot, or 2.5 GiB per 65,536 slots.
 
 A positive answer excludes the RAM goal through the requested number
 of closes for every sequence of standard controller pairs. It assumes
