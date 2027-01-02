@@ -1,0 +1,145 @@
+//! Frame events give displacements, never absolute positions or speeds.
+//! Buttons stay held until replaced. Each displacement is applied once.
+#![dialect(Rust)]
+
+use nes::mice::{Kind, Mouse};
+
+struct Motion {
+    frame: u64,
+    x: u8,
+    y: u8,
+    buttons: u8,
+}
+
+pub struct Pointer {
+    pub socket: u8,
+    mouse: Mouse,
+    script: Vec<Motion>,
+    next: usize,
+    buttons: u8,
+}
+
+fn track(text: &str) -> Option<u8> {
+    let mut parts = text.split('/');
+    let side = match parts.next()? {
+        "L" => 128,
+        "R" => 0,
+        _ => return None,
+    };
+    let speed = match parts.next()? {
+        "LO" => 64,
+        "HI" => 0,
+        _ => return None,
+    };
+    let id = match parts.next()? {
+        "1" => 16,
+        "2" => 32,
+        _ => return None,
+    };
+    if parts.next().is_some() { return None; }
+    Some(side | speed | id)
+}
+
+fn hardware(text: &str, gated: bool) -> Option<Mouse> {
+    let (name, opt) = match text.find('@') {
+        Some(at) => (&text[..at], Some(&text[at + 1..])),
+        None => (text, None),
+    };
+    let (kind, second, expansion) = match name {
+        "snes-mouse1" => (Kind::Snes, false, false),
+        "snes-mouse2" => (Kind::Snes, true, false),
+        "fc-mouse1" => (Kind::Snes, false, true),
+        "fc-mouse2" => (Kind::Snes, true, true),
+        "hori-track" => (Kind::Track, false, true),
+        "subor-mouse1" => (Kind::Subor, false, false),
+        "subor-mouse2" => (Kind::Subor, true, false),
+        "macro-mouse" => (Kind::Macro, true, false),
+        "mega-mouse" => (Kind::Mega, true, false),
+        _ => return None,
+    };
+    let mode = match kind {
+        Kind::Track => track(opt.unwrap_or("L/HI/1"))?,
+        Kind::Subor | Kind::Snes => {
+            let n = crate::number(opt.unwrap_or("0"), 10)?;
+            if n > 2 || kind == Kind::Subor && n > 1 { return None; }
+            n as u8
+        }
+        _ => {
+            if opt.is_some() { return None; }
+            0
+        }
+    };
+    Some(Mouse::power_on(kind, second, expansion, gated, mode))
+}
+
+fn axis(text: &str) -> Option<u8> {
+    let negative = text.starts_with("-");
+    let count = crate::number(if negative { &text[1..] } else { text }, 10)?;
+    if count > 127 { return None; }
+    Some(if negative && count != 0 { 128 | count as u8 } else { count as u8 })
+}
+
+fn event(kind: Kind, text: &str) -> Option<Motion> {
+    let (frame, action) = match text.find('=') {
+        Some(at) => (crate::number(&text[..at], 10)?, &text[at + 1..]),
+        None => (0, text),
+    };
+    if action == "none" {
+        return Some(Motion { frame, x: 0, y: 0, buttons: 0 });
+    }
+    let mut parts = action.split('+');
+    let axes = parts.next()?;
+    let at = axes.find('/')?;
+    let x = axis(&axes[..at])?;
+    let y = axis(&axes[at + 1..])?;
+    let mut buttons = 0;
+    for name in parts {
+        let button = if kind == Kind::Track {
+            crate::devices::key(nes::devices::Kind::Pachinko, name)? as u8
+        } else {
+            match name {
+                "L" => 1,
+                "R" => 2,
+                _ => return None,
+            }
+        };
+        if buttons & button != 0 { return None; }
+        buttons |= button;
+    }
+    Some(Motion { frame, x, y, buttons })
+}
+
+pub fn parse(text: &str, gated: bool) -> Option<Pointer> {
+    let (name, input) = match text.find(':') {
+        Some(i) => (&text[..i], &text[i + 1..]),
+        None => (text, "none"),
+    };
+    let mouse = hardware(name, gated)?;
+    let socket = if mouse.expansion { 4 } else if mouse.second { 2 } else { 1 };
+    let mut script: Vec<Motion> = Vec::new();
+    for part in input.split(',') {
+        let motion = event(mouse.kind, part)?;
+        if let Some(last) = script.last() {
+            if motion.frame <= last.frame { return None; }
+        }
+        script.push(motion);
+    }
+    Some(Pointer { socket, mouse, script, next: 0, buttons: 0 })
+}
+
+impl Pointer {
+    pub fn drive(&mut self, frame: u64, pins: u8, ports: &mut [u16; 2]) {
+        while self.next < self.script.len() && self.script[self.next].frame <= frame {
+            let change = &self.script[self.next];
+            self.buttons = change.buttons;
+            self.mouse.motion(change.x, change.y);
+            self.next += 1;
+        }
+        let i = if self.mouse.second { 1 } else { 0 };
+        ports[i] |= self.mouse.line(self.buttons, pins);
+    }
+
+    pub fn clock(&mut self, before: u8, after: u8, reads: u8) {
+        self.mouse.clock(self.buttons, before, after, reads);
+    }
+}

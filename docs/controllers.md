@@ -116,6 +116,38 @@ The tests include a full wrap within a selected bank. UNPINNED are power-up
 data in new SRAM, a simultaneous reset and clock, and data changing at the
 clock edge. Neither hot switching nor contact bounce is modelled.
 
+## Mice and trackball
+
+```sh
+ratnes run game.nes --frames 90 --device snes-mouse2:-5/10+L,7=3/0+L,12=none
+ratnes run game.nes --frames 90 --device hori-track@R/LO/2:3/-2+A+START
+```
+
+Each event gives signed horizontal and vertical displacements from −127 to
+127. Positive values mean right and down. Movement happens once and
+accumulates until the game strobes the device. Append `+L` and `+R` for
+the mouse buttons. Buttons stay held until the next event, which replaces
+the whole set. Use `none` to release them without adding motion.
+
+| Device | Socket | Report |
+| --- | --- | --- |
+| [`snes-mouse1`, `snes-mouse2`](https://www.nesdev.org/wiki/Super_NES_Mouse) | 1 or 2 | Four bytes. Initial sensitivity is low. Add `@0`, `@1` or `@2` to select low, medium or high. High-strobe reads change sensitivity. Motion uses low-sensitivity counts. |
+| `fc-mouse1`, `fc-mouse2` | Expansion | Same mouse, on D1 of $4016 or $4017. A mouse on D0 of the same register sees the same sensitivity changes. |
+| [`subor-mouse1`, `subor-mouse2`](https://www.nesdev.org/wiki/Subor_Mouse) | 1 or 2 | One strobe. The first byte doubles as pad buttons. Add `@1` for the variant that always sends extended motion, even at rest. |
+| [`macro-mouse`, `mega-mouse`](https://www.nesdev.org/wiki/Macro_Winners_Mouse) | 2 | Macro Winners and Mega Book return one byte for small motion. Larger moves take three strobes, with different positions for the byte number. |
+| [`hori-track`](https://www.nesdev.org/wiki/Hori_Track) | Expansion | Pad buttons, inverted signed nibbles and switches on D1 of $4016. The default `@L/HI/1` sets rotation (`L` or `R`), speed (`HI` or `LO`) and ID (`1` or `2`). Use standard pad button names and supply counts after the speed switch. |
+
+The [serial tests](../tests/test_mice.py) cover the [device](../crates/nes/src/mice.rt)
+through the CPU. The [specification](../crates/nes/specs/Mice.antt) also
+checks example reports and that a new button press cannot change a pending
+continuation byte. UNPINNED are clipping on overflow between polls, the
+initial state of each controller, reads before a complete strobe and
+the unused bits of clone reports. The Hori ID byte has zeroes in the
+unknown low nibble. Positive single steps on Macro Winners and Mega Book
+use code 1. The SNES model covers the original controller with the usual
+sensitivity tables. Rare off-table counts, power-up glitches and the
+optical Hyperkin clone's timing are outside this model.
+
 ## What is checked
 
 The [device code](../crates/nes/src/devices.rt) has a [digital specification](../crates/nes/specs/Devices.antt).
