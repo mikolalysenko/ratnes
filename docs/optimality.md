@@ -868,6 +868,14 @@ from the declarations and exits. Regenerate it on any change. For 2,319,
 For the same source and destination only the smallest spare amount can
 bind. Tied exits keep the first exit number.
 
+The second pass through a compact book only keeps value sets for cells
+that can appear in a price. It still counts the other cells when applying
+insertions, deletions and edits. For [2,329](#the-2329-frame-check), the
+full and filtered readers produced byte-identical indexes for all
+1,697,777 exits across 54,258 rows. On one Mac mini the time to build
+the index fell from 285.43 to 125.75 CPU seconds. At both starting rows
+the largest increase was zero with those prices and destinations fixed.
+
 Write `U` for the original claim less the row's own charge. An exit with
 spare `s` to a destination gaining `x` can pay `U + s + x`.
 For a termless row with a positive offer, round this up to a multiple

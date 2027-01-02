@@ -266,6 +266,60 @@ class PriceBookTests(gate.ThreeBooks):
             pricegraph.add_book(search.Prices(), pricegraph.Gates(gate.pack_gates(self.gates)),
                                 self.bounds, compact(gate.pack_joint(self.books[1])))
 
+    def test_projected_edits(self):
+        # Patch the full list and a sparse projection independently. Mix
+        # unsorted and repeated cells with both long number encodings.
+        fold = pricegraph.fold
+        reader = pricegraph.bookstats.Reader
+        rng = random.Random(8017)
+        cells = {0, 3, 2048}
+        items = [(3, 7), (8, 11), (3, 9)]
+        subset = pricegraph.project_sets(items, cells)
+        for _ in range(600):
+            count = rng.randrange(1, 15)
+            data = bytearray(fold.number(count))
+            pos = 0
+            for _ in range(count):
+                at = rng.randint(pos, len(items))
+                kind = rng.randrange(3) if at < len(items) else 2
+                data.extend(fold.number(4 * (at - pos) + kind))
+                if kind == 2:
+                    data.extend(fold.number(rng.choice((0, 2, 2, 3, 7, 2048))))
+                if kind != 1:
+                    data.extend(fold.number(rng.randrange(100000)))
+                pos = at + int(kind != 2)
+            items = fold.patch(reader(data), items, 1)
+            r = reader(data)
+            subset = pricegraph.patch_sets(r, subset, cells)
+            self.assertEqual(r.pos, len(data))
+            self.assertEqual(subset, pricegraph.project_sets(items, cells))
+        for invalid in (b"\x01\x03", b"\x01\x01", b"\x01\x06\0\0", b"\x01\x02"):
+            with self.assertRaises(ValueError):
+                pricegraph.patch_sets(reader(invalid), (0, []), cells)
+
+    def test_projected_domains(self):
+        self.prepare()
+        book = self.books[0]
+        contract = book.sides[0].contracts[0]
+        exits = [copy.deepcopy(contract.exits[0]) for _ in range(3)]
+        for row, g in zip(exits, (400, 1, 6)):
+            row.g = g
+        contract.exits = exits
+        book.bonds = [(A, [0], [B, B, B])]
+        gates = pricegraph.Gates(gate.pack_gates(self.gates))
+        data = compact(gate.pack_joint(book))
+        read = pricegraph.bookstats.Reader
+        terms, _, raw = pricegraph.header(read(data))
+        _, _, slim = pricegraph.header(read(data), gates, project=True)
+        cells = {c for c, _ in terms}
+        before, after = list(raw), list(slim)
+        self.assertEqual(len(before), len(after))
+        for original, fast in zip(before, after):
+            self.assertEqual(original[:3], fast[:3])
+            for r, q in zip(original[3], fast[3]):
+                self.assertEqual((r.state, r.ram, r.price), (q.state, q.ram, q.price))
+                self.assertEqual([x for x in r.sets if x[0] in cells], q.sets)
+
     def test_differences(self):
         # Two opposite tables of the same cell add to a constant.
         terms = [(1, tuple(range(256))), (1, tuple(reversed(range(256))))]

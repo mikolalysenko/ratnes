@@ -263,7 +263,7 @@ def plain_transfers(r, pairs, sides, summed):
         raise ValueError("trailing bytes after listings")
 
 
-def header(reader, gates=None):
+def header(reader, gates=None, project=False):
     if reader.data[:4] != b"RLTJ":
         raise ValueError("expected RLTJ")
     reader.skip(4)
@@ -299,7 +299,11 @@ def header(reader, gates=None):
             return gates is None or bool(old)
         return needs_table((target - GATE) >> 16)
 
-    return old, step, transfers(reader, pairs, sides, summed, needs_row)
+    cells = None
+    if project and gates is not None:
+        cells = {c for gate in gates.gates for c, _ in gate.terms}
+        cells.update(c for c, _ in old)
+    return old, step, transfers(reader, pairs, sides, summed, needs_row, cells)
 
 
 Price = namedtuple("Price", "price")
@@ -328,7 +332,72 @@ def declarations(reader, pairs, summed):
     return starts, (len(starts), total)
 
 
-def transfers(reader, pairs, sides, summed, needs_row):
+def project_sets(items, cells):
+    """Keep the original positions too. Edits address the unfiltered list."""
+    return len(items), [(i, c, p) for i, (c, p) in enumerate(items) if c in cells]
+
+
+def patch_sets(reader, projection, cells):
+    """Apply a compact list patch to selected cells, including duplicates."""
+    length, selected = projection
+    before = change = j = 0
+    keep = []
+    number = reader.number
+    for _ in range(number()):
+        amount, kind = divmod(number(), 4)
+        end = before + amount
+        if end > length or (kind < 2 and end == length) or kind == 3:
+            raise ValueError("invalid set edit")
+        # The unchanged span and the edited item have positions relative
+        # to the old list. Insertions leave its cursor in place.
+        while j < len(selected) and selected[j][0] < end:
+            i, c, p = selected[j]
+            keep.append((i + change, c, p))
+            j += 1
+        if kind == 2:
+            c, p = number(), number()
+            if c in cells:
+                keep.append((end + change, c, p))
+            change += 1
+        else:
+            if kind == 0:
+                p = number()
+            if j < len(selected) and selected[j][0] == end:
+                if kind == 0:
+                    keep.append((end + change, selected[j][1], p))
+                j += 1
+            if kind == 1:
+                change -= 1
+        before = end + (kind != 2)
+    for i, c, p in selected[j:]:
+        keep.append((i + change, c, p))
+    return length + change, keep
+
+
+def projected_exits(reader, entry, summed, cells, prices, count):
+    """Read just what can affect a term. The first pass checked price deltas."""
+    state, ram = entry.state, entry.ram
+    projection = project_sets(entry.sets, cells)
+    pairs = [(c, p) for _, c, p in projection[1]]
+    for i in range(count):
+        flags = reader.byte()
+        if flags & 1:
+            state = fold.registers(reader, state)
+        if flags & 2:
+            ram = fold.ram_delta(reader, ram)
+        if flags & 12:
+            reader.number()
+        if flags & 16:
+            projection = patch_sets(reader, projection, cells)
+            pairs = [(c, p) for _, c, p in projection[1]]
+        if flags & 32:
+            reader.changes(2)
+        if summed and flags & 64:
+            reader.changes(1)
+        yield fold.Row(state, ram, prices[i], pairs, (), ())
+
+
+def transfers(reader, pairs, sides, summed, needs_row, cells):
     if not sides:
         raise ValueError("no leading book")
     starts, count = declarations(reader, pairs, summed)
@@ -352,11 +421,14 @@ def transfers(reader, pairs, sides, summed, needs_row):
                     needed = j + 1
                     break
         reader.pos = start
-        row = entry
         exits = []
-        for _ in range(needed):
-            row = fold.decode(reader, row, summed)
-            exits.append(row)
+        if cells is None:
+            row = entry
+            for _ in range(needed):
+                row = fold.decode(reader, row, summed)
+                exits.append(row)
+        elif needed:
+            exits.extend(projected_exits(reader, entry, summed, cells, prices, needed))
         exits.extend(Price(value) for value in prices[needed:])
         for label, dest in roots[i]:
             yield label, entry.price, dest, exits
@@ -364,7 +436,7 @@ def transfers(reader, pairs, sides, summed, needs_row):
 
 def add_book(graph, gates, bounds, data):
     reader = bookstats.Reader(data)
-    old, step, rows = header(reader, gates)
+    old, step, rows = header(reader, gates, project=True)
     domains = Domains(reader)
     low = [(c, extrema(row, True)) for c, row in old]
     spans = {}
