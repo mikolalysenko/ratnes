@@ -68,3 +68,19 @@ class Loops(unittest.TestCase):
             for region in ("ntsc", "pal", "dendy"):
                 with self.subTest(program=name, region=region):
                     self.compare(image, region)
+
+    def test_software_interrupts(self):
+        # https://www.nesdev.org/wiki/Instruction_reference#BRK
+        # https://www.nesdev.org/wiki/CPU_interrupts
+        for region in ("ntsc", "pal", "dendy"):
+            for vector in (0, 0x8000, 0x8100, 0x8200):
+                prg = bytearray(32768)
+                # In the first two cases, push the return address and
+                # status repeatedly until the stack wraps many times.
+                # The other handlers use RTI. One also hits a PPU port.
+                prg[:5] = bytes([0, 0xEA, 0x4C, 0, 0x80])
+                prg[0x100:0x103] = bytes([0xE6, 0x3E, 0x40])
+                prg[0x200:0x206] = bytes([0xAD, 2, 0x20, 0xE6, 0x3E, 0x40])
+                prg[-6:] = bytes([0, 0x81, 0, 0x80, vector & 255, vector >> 8])
+                with self.subTest(vector=vector, region=region):
+                    self.compare(nes2(prg, bytes(8192)), region, frames=6)

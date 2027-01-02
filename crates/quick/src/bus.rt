@@ -1,0 +1,98 @@
+//! A slow instruction in a quiet run can still have plain bus cycles.
+//! Run its clocks literally, stopping before the first observed access.
+//! https://www.nesdev.org/wiki/CPU_memory_map
+//! https://www.nesdev.org/wiki/CPU_interrupts
+#![dialect(Rust)]
+
+use cpu::block::{Map, Ran};
+use cpu::Pins;
+use nes::{Input, Nes};
+use crate::{finish_block, lag, Quick};
+
+/// Program bytes have to be below the board's read limit. A store
+/// to any cartridge address ends this run before the write.
+#[inline(always)]
+fn byte(nes: &Nes, map: &Map, p: Pins) -> u32
+    ensures sem { result < 256 → specs.BusByte nes.now map.now p result }
+{
+    if p.addr < 0x2000 {
+        if p.write {
+            return p.data as u32;
+        }
+        return nes.ram[(p.addr % 2048) as usize] as u32;
+    }
+    if p.write || p.addr < 0x8000 || p.addr as u32 >= map.top {
+        return 256;
+    }
+    let page = map.prg[((p.addr / 4096) % 8) as usize];
+    let at = page as usize + (p.addr % 4096) as usize;
+    if at >= nes.cart.rom.prg.len() {
+        return 256;
+    }
+    nes.cart.rom.prg[at] as u32
+}
+
+#[inline(always)]
+fn advance(nes: &mut Nes, map: &Map, nmi: bool, ran: &mut Ran) -> bool
+    requires room { ran.old.cycles < 0xFFFF_FFFF }
+    ensures none { result ≡ false → (nes.new ≡ nes.old) × (ran.new ≡ ran.old) }
+    ensures done {
+        result ≡ true → (ran.new.cycles ≡ ran.old.cycles + 1)
+        × specs.BusClock map.now nmi nes.old ran.old nes.new ran.new
+    }
+{
+    let p = nes.cpu.pins();
+    let value = byte(nes, map, p);
+    if value >= 256 {
+        return false;
+    }
+    let data = value as u8;
+    if p.write {
+        nes.ram[(p.addr % 2048) as usize] = data;
+    }
+    nes.cpu.clock(data, cpu::Lines { irq: map.irq, nmi, rdy: true, reset: false });
+    nes.bus = data;
+    ran.last = p.addr;
+    ran.wrote = p.write;
+    ran.cycles += 1;
+    true
+}
+
+fn walk(nes: &mut Nes, map: &Map, nmi: bool, cap: u32) -> Ran
+    ensures within { result.cycles ≤ cap }
+    ensures sem { specs.BusWalk map.now nmi nes.old nes.new result }
+{
+    let mut ran = Ran { cycles: 0, last: 0, wrote: false, polled: 0 };
+    while ran.cycles < cap {
+        if !advance(nes, map, nmi, &mut ran) {
+            return ran;
+        }
+    }
+    ran
+}
+
+/// Includes the stack writes and vector reads of a BRK, and holds
+/// neither the IRQ line nor the picture past its deadline.
+pub(crate) fn run(nes: &mut Nes, quick: &mut Quick, input: Input) -> bool
+    requires room { (quick.old.owed + quick.old.left < 2 ^ 32) × (quick.old.behind + quick.old.left < 2 ^ 32) }
+    ensures none { result ≡ false → (nes.new ≡ nes.old) × (quick.new ≡ quick.old) }
+    ensures some { result ≡ true → specs.BlockSpan nes.old quick.old input nes.new quick.new }
+{
+    if quick.left < 2 || quick.polled != 0 || quick.map.status_until != 0 {
+        return false;
+    }
+    // Most failed blocks are about to access I/O. The ordinary
+    // single-cycle path is faster there. BRK instead goes to the stack.
+    let first = Pins { addr: nes.cpu.pc, data: 0, write: false };
+    if byte(nes, &quick.map, first) != 0 {
+        return false;
+    }
+    let nmi = nes.ppu.nmi();
+    let ran = walk(nes, &quick.map, nmi, quick.left);
+    if ran.cycles == 0 {
+        return false;
+    }
+    lag::follow(nes, &quick.map, ran, quick.behind, input);
+    finish_block(quick, ran.cycles, 0);
+    true
+}

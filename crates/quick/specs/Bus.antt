@@ -1,0 +1,177 @@
+-- Run ordinary CPU clocks through addresses with no external observer.
+-- The instruction-level decoder need not know the opcode. Every bus
+-- value, write and next CPU state is still witnessed by a full step.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, length, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same
+from Rattle.cpu.types use Cpu, Pins, block-Map as Map, block-Ran as Ran
+from Rattle.cpu.specs.Block use
+    Env, World, env, held_lines, left, nowhere, plain, put_ram, put_wram, start, step_write, takes
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.cpu.specs.CycleStep use cpu_pins_exact_eq
+from Rattle.cpu.specs.Plain use left_plain, plain_low, put_ram_as, put_wram_low
+from Rattle.nes.types use Input, Nes
+from Rattle.nes.specs.Blocks use BusPath, BusRead, BusWrite, later, pins_of
+from Rattle.nes.specs.NesCycle use CpuClockOf, CpuPinsOf, cpu_core_of
+from Rattle.ppu.specs.Ppu use ppu_nmi
+from Rattle.quick.types use Quick
+from Rattle.quick.specs.Behind use BlockSpan, BlockTail, settled
+from Rattle.quick.specs.Lag use byte_or_zero, followed
+from RattleGenerated.Prelude use
+    Bool, Some, cond, false, leb, ltb, refl, true, ◌&&◌, ◌⊎◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub BusByte : Nes → Map → Pins → ℕ → Type 0
+BusByte n m p v =
+  (p.write ≡ true → (p.addr < 8192) × (v ≡ p.«data»))
+  × (p.write ≡ false →
+      ((p.addr < 8192) ⊎ (32768 ≤ p.addr))
+      × (plain (env n.cart.rom.prg m) n.ram n.cart.prg_ram p.addr ≡ Some v))
+
+abbrev pub arrive : Nes → Pins → ℕ → Cpu → Nes
+arrive n p v next = record n {
+  cpu = next; bus = v;
+  ram = cond p.write (set n.ram (p.addr % 2048) v) n.ram;
+}
+
+abbrev pub seen : Ran → Pins → Ran
+seen ran p = record ran { last = p.addr; wrote = p.write; cycles = ran.cycles + 1 }
+
+abbrev pub BusClock : Map → Bool → Nes → Ran → Nes → Ran → Type 0
+BusClock m nmi n ran n1 next =
+  (p : Pins) × (v : ℕ) × CpuPinsOf n.cpu p × BusByte n m p v
+  × CpuClockOf n.cpu v (held_lines (env n.cart.rom.prg m) nmi) n1.cpu
+  × (n1 ≡ arrive n p v n1.cpu)
+  × (next ≡ seen ran p)
+
+abbrev pub world : Nes → Ran → World
+world n r = record {
+  cpu = n.cpu; ram = n.ram; wram = n.cart.prg_ram; bus = n.bus;
+  wrote = r.wrote; last = r.last; polled = 0;
+}
+
+abbrev pub BusWalk : Map → Bool → Nes → Nes → Ran → Type 0
+BusWalk m nmi n0 n r =
+  let e = env n0.cart.rom.prg m in
+  (n ≡ record n0 { cpu = n.cpu; ram = n.ram; bus = n.bus })
+  × (r.polled ≡ 0)
+  × (r.cycles ≡ 0 → n ≡ n0)
+  × (0 < r.cycles → left e n.ram n.cart.prg_ram r.last ≡ Some n.bus)
+  × BusPath e nmi r.cycles (start n0.cpu n0.ram n0.cart.prg_ram n0.bus) (world n r)
+
+same-pins : (cpu : Cpu) (p : Pins) → CpuPinsOf cpu p → p ≡ cpu_pins_fn cpu
+same-pins cpu p h =
+  let q = cpu_pins_fn cpu in
+  let eq = cpu_pins_exact_eq (cpu_core_of cpu) p.addr p.«data» p.write q.addr q.«data» q.write
+    h.1 (pins_of cpu).1 in
+  λ i. record { addr = eq.0 i; «data» = eq.1 i; write = eq.2 i }
+
+split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+split true = inl refl
+split false = inr refl
+
+leg :
+  (m : Map) (nmi : Bool) (n : Nes) (r : Ran) (p : Pins) (v : ℕ) (next : Cpu) →
+  length n.ram ≡ 2048 → CpuPinsOf n.cpu p → BusByte n m p v →
+  CpuClockOf n.cpu v (held_lines (env n.cart.rom.prg m) nmi) next →
+  let e = env n.cart.rom.prg m in
+  let n1 = arrive n p v next in
+  let z = world n1 (seen r p) in
+  (left e n1.ram n.cart.prg_ram p.addr ≡ Some v)
+  × (BusRead e nmi (world n r) z ⊎ BusWrite e nmi (world n r) z)
+unfolding nowhere takes
+leg m nmi n r p v next len pins ok drive =
+  let a = p.addr in
+  let e = env n.cart.rom.prg m in
+  let w = world n r in
+  let mem = n.cart.prg_ram in
+  let k = a % 2048 in
+  let ram = set n.ram k v in
+  let n1 = arrive n p v next in
+  let same = same-pins n.cpu p pins in
+  let addr = ap (λ q. q.addr) same in
+  let write = ap (λ q. q.write) same in
+  elim (split p.write) [
+    inl on ↦
+      let good = ok.0 on in
+      let lo : ltb a 8192 ≡ true = grind good.0 in
+      let v_is = good.1 ∙ ap (λ q. q.«data») same in
+      let bytes : n1.ram ≡ ram = rw on refl in
+      let kept : mem ≡ put_wram m mem (cpu_pins_fn n.cpu).addr (cpu_pins_fn n.cpu).«data» =
+        sym (put_wram_low m mem a v lo) ∙ (λ i. put_wram m mem (addr i) (v_is i)) in
+      let changed : n1.ram ≡ put_ram n.ram (cpu_pins_fn n.cpu).addr (cpu_pins_fn n.cpu).«data» =
+        bytes ∙ sym (ap (λ b. cond b ram n.ram) lo) ∙ put_ram_as n.ram a v ∙ (λ i. put_ram n.ram (addr i) (v_is i)) in
+      ( left_plain e n1.ram mem a (grind good.0) ∙ plain_low e n1.ram mem a lo
+          ∙ ap (λ x. get_elem? x k) bytes ∙ at_set_same n.ram k v (omega len)
+      , inr (sym write ∙ on, rw (sym addr, lo) refl,
+             subst (λ i. CpuClockOf n.cpu i (held_lines e nmi) next) v_is drive,
+             λ i. record w {
+               ram = changed i; wram = kept i; cpu = next; bus = v_is i;
+               last = addr i; wrote = on i; polled = 0;
+             })
+      )
+    | inr off ↦
+      let good = ok.1 off in
+      let gap : nowhere m a ≡ false =
+        elim good.0 [ inl low ↦ grind low | inr high ↦ grind high ] in
+      let not_io : (leb 8192 a && ltb a 16384) ≡ false =
+        elim good.0 [ inl low ↦ grind low | inr high ↦ grind high ] in
+      let bytes : n1.ram ≡ n.ram = rw off refl in
+      ( ap (λ x. left e x mem a) bytes ∙ left_plain e n.ram mem a not_io ∙ good.1
+      , inl (v, sym write ∙ off, rw (sym addr, gap) good.1, drive,
+             λ i. record w {
+               ram = bytes i; cpu = next; bus = v;
+               last = addr i; wrote = off i; polled = 0;
+             })
+      )
+  ]
+
+pub walk-next :
+  (m : Map) (nmi : Bool) (n0 n : Nes) (r : Ran) (n1 : Nes) (s : Ran) →
+  length n.ram ≡ 2048 → BusWalk m nmi n0 n r → BusClock m nmi n r n1 s →
+  BusWalk m nmi n0 n1 s
+walk-next m nmi n0 n r n1 s len h (p, v, pins, byte, clock, after, ran) =
+  let n2 = arrive n p v n1.cpu in
+  let e = env n0.cart.rom.prg m in
+  let first = start n0.cpu n0.ram n0.cart.prg_ram n0.bus in
+  let eq : env n.cart.rom.prg m ≡ e = ap (λ (x : Nes). env x.cart.rom.prg m) h.0 in
+  let w = world n r in
+  let z = world n2 (seen r p) in
+  let step = leg m nmi n r p v n1.cpu len pins byte clock in
+  let more : BusRead e nmi w z ⊎ BusWrite e nmi w z =
+    subst (λ k. BusRead k nmi w z ⊎ BusWrite k nmi w z) eq step.1 in
+  let path : BusPath e nmi (suc r.cycles) first z = (w, h.4, more) in
+  let count : suc r.cycles ≡ r.cycles + 1 = omega in
+  let full : BusWalk m nmi n0 n2 (seen r p) =
+    ( (λ i. record (h.0 i) { cpu = n2.cpu; ram = n2.ram; bus = n2.bus })
+    , h.1
+    , λ bad. absurd (omega bad)
+    , λ _. ap (λ x. left x n2.ram n.cart.prg_ram p.addr) (sym eq) ∙ step.0
+    , subst (λ i. BusPath e nmi i first z) count path
+    ) in
+  subst (λ (x : Nes × Ran). BusWalk m nmi n0 x.0 x.1)
+    (λ i. (sym after i, sym ran i)) full
+
+pub walk-finish :
+  (n0 : Nes) (q : Quick) (input : Input) (n : Nes) (r : Ran) (n1 : Nes) (q1 : Quick) →
+  q.polled ≡ 0 → q.map.status_until ≡ 0 → 0 < r.cycles → r.cycles ≤ q.left →
+  BusWalk q.map (ppu_nmi n0.ppu) n0 n r →
+  n1 ≡ followed q.map n r q.behind input →
+  BlockTail r.cycles 0 q q1 →
+  BlockSpan n0 q input n1 q1
+walk-finish n0 q input n r n1 q1 unpolled quiet some fits path after tail =
+  let w = world n r in
+  let before = start n0.cpu n0.ram n0.cart.prg_ram n0.bus in
+  let d : q.map ≡ record q.map { status_until = 0 } =
+    λ i. record q.map { status_until = quiet i } in
+  let go = subst (λ m. BusPath (env n0.cart.rom.prg m) (ppu_nmi n0.ppu) r.cycles before w) d path.4 in
+  let found : byte_or_zero (left (env n.cart.rom.prg q.map) n.ram n.cart.prg_ram r.last) ≡ n.bus =
+    ap byte_or_zero (ap (λ (x : Nes). left (env x.cart.rom.prg q.map) n.ram n.cart.prg_ram r.last) path.0
+      ∙ path.3 some) in
+  let done : (x : Nes) → ℕ → Nes = λ x b.
+    record (later r.cycles (settled q.behind x) w input) {
+      apu = x.apu; reset_held = x.reset_held; bus = b; internal_bus = b;
+    } in
+  (r.cycles, w, some, fits, inr (unpolled, quiet, refl, inr go),
+   after ∙ (λ i. done (path.0 i) (found i)), tail)
