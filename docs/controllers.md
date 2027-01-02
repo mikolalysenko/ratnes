@@ -82,6 +82,40 @@ The [reader code](../crates/nes/src/readers.rt) has a [specification](../crates/
 [Synthetic programs](../tests/test_readers.py) poll both acknowledgement levels,
 read each bit twice, and strobe the dial on both sides of a conversion.
 
+## Turbo File
+
+Attach an [ASCII Turbo File](https://www.nesdev.org/wiki/Turbo_File) with its own
+battery image. This occupies the expansion socket. The console's controllers
+and a cartridge's separate `--save-ram` still work.
+
+```sh
+ratnes run game.nes --frames 600 --console famicom --turbo-file teams.sav
+ratnes run game.nes --frames 600 --turbo-file league.sav --turbo-bank 3
+ratnes run game.nes --frames 600 --turbo-file data.rom --turbo-bank 2 --turbo-protect
+```
+
+The first example creates an 8192-byte file if it does not exist. Giving
+`--turbo-bank` when creating a file creates a Turbo File II image of
+32768 bytes. New images start at zero. Existing images keep their size.
+Bank numbers run from 1 through 4, with bank 1 selected by default.
+`--turbo-protect` requires an existing image and leaves it untouched.
+It also lets a 32 KiB data ROM serve as the selected read-only pack.
+Switches stay in the selected positions throughout the run.
+
+The game sees a serial bit on $4017 D2. OUT1 low resets the bit address,
+and the falling edge of OUT2 writes OUT0 and advances one bit, least
+significant bit first. A game must write a bit back unchanged to seek past
+it. Write protection inhibits the store while still advancing. Only the
+game knows the directory format and checksums. The emulator saves the
+whole raw image at the end of a successful run. As for other scripted
+devices, recording, state files, state keys and `--blargg` are unavailable.
+
+See the [counter and memory](../crates/nes/src/turbo.rt), the
+[specification](../crates/nes/specs/Turbo.antt) and the [serial tests](../tests/test_turbo_file.py).
+The tests include a full wrap within a selected bank. UNPINNED are power-up
+data in new SRAM, a simultaneous reset and clock, and data changing at the
+clock edge. Neither hot switching nor contact bounce is modelled.
+
 ## What is checked
 
 The [device code](../crates/nes/src/devices.rt) has a [digital specification](../crates/nes/specs/Devices.antt).
