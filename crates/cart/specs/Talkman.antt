@@ -1,0 +1,79 @@
+-- Rinco FIFO and ADPCM clock. The byte counter in Mmc3chip.antt sees the
+-- same integer phase crossing as the read pointer here.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_594
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Iterate use if_true
+from Rattle.cart.specs.Oki use oki_decode, oki_index, oki_level
+from Rattle.cart.specs.Sound use chip_byte, set_chip_byte, set_vram_word, sound_silent, vram_word
+from Rattle.cart.types use
+    board-mmc3chip-Mmc3Chip as Mmc3Chip,
+    board-mmc3chip-Mmc3ChipKind as Mmc3ChipKind,
+    board-sound-Sound as Sound, board-sound-SoundChip as SoundChip
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌/◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub talkman_present : Mmc3Chip → Bool
+talkman_present b = elim b.kind [ Mmc3ChipKind.M594 ↦ true | _ ↦ false ]
+
+abbrev pub talkman_rate : Mmc3Chip → ℕ
+talkman_rate b =
+    let mode = bit_and (get_or b.regs 3 0) 192 in
+    cond (eqb mode 0) 2000 (cond (eqb mode 64) 4000 (cond (eqb mode 128) 8000 16000))
+
+abbrev pub talkman_write : List ℕ → (count addr value : ℕ) → List ℕ
+talkman_write v count addr value =
+    let reg = bit_and addr 61441 in
+    let tail = (vram_word v 5120 + count) % 1024 in
+    cond (eqb reg 20480) (cond (ltb count 1024) (set_chip_byte v tail value) v)
+        (cond (eqb reg 20481) (set_vram_word v 5120 0) v)
+
+abbrev pub talkman_sample : List ℕ → Bool → ℕ → List ℕ
+talkman_sample v last wiring =
+    let head = vram_word v 5120 % 1024 in
+    let byte = chip_byte v head in
+    let lower = cond (eqb (bit_and wiring 2) 0) last (not last) in
+    let code = cond lower (bit_and byte 15) (byte / 16) in
+    let out = oki_decode v 5122 code in
+    cond last (set_vram_word out 5120 ((head + 1) % 1024)) out
+
+abbrev talkman_tick : Mmc3Chip → List ℕ → List ℕ
+talkman_tick b v =
+    let sum = (b.timer + talkman_rate b) % 4294967296 in
+    let wiring = get_or b.regs 4 0 in
+    cond (eqb b.count 0) v
+        (cond (leb 1789773 sum) (talkman_sample v true wiring)
+        (cond (ltb b.timer 894887 && leb 894887 sum) (talkman_sample v false wiring) v))
+
+abbrev pub talkman_clock : Mmc3Chip → List ℕ → List ℕ
+talkman_clock b v = cond (not (talkman_present b)) v (talkman_tick b v)
+
+pub no_talkman_clock : (b : Mmc3Chip) (v : List ℕ)
+    → not (talkman_present b) ≡ true → talkman_clock b v ≡ v
+no_talkman_clock b v = if_true v (talkman_tick b v)
+
+abbrev pub talkman_sound : Mmc3Chip → List ℕ → Sound
+talkman_sound b v =
+    cond (not (talkman_present b)) sound_silent
+        (record {
+            chip = SoundChip.Msm6585;
+            level = oki_level v 5122 % 65536;
+            second = oki_index v 5122 % 65536;
+            third = get_or b.regs 3 0 / 64
+        })
+
+-- This includes a wrapped write pointer equal to the read pointer.
+pub full_rejects : (v : List ℕ) (count addr value : ℕ) →
+    1024 ≤ count → bit_and addr 61441 ≡ 20480 → talkman_write v count addr value ≡ v
+full_rejects v count addr value full data =
+    let no : ltb count 1024 ≡ false = grind only full in
+    rw (no, data) refl
+
+pub empty_holds : (b : Mmc3Chip) (v : List ℕ) → b.count ≡ 0 → talkman_clock b v ≡ v
+empty_holds b v empty =
+    let off : eqb b.count 0 ≡ true = grind only empty in
+    let same : (x : Bool) → cond x v v ≡ v = λ x. elim x as (λ y. cond y v v ≡ v) [
+        true ↦ refl | false ↦ refl
+    ] in
+    rw off (same (not (talkman_present b)))

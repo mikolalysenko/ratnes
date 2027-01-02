@@ -873,9 +873,16 @@ The state (`Mmc3Chip`) is an MMC3, 8 bytes of registers, a timer and a counter; 
   the MMC3's own CHR banks when they are 0; nobody has tried it, and here they do nothing. No image with this number
   was at hand. Two other emulators take the byte from fixed addresses in RAM, which fits the one game only.
 - 451's MP3 player isn't there: `$6003` is open bus.
-- 594 makes no ADPCM sound yet. The queue empties at two samples to a byte, by an NTSC console's clock, so that programs
-  which wait for bit 6 of `$5001` go on. `UNPINNED`: that clock, the exact count at which the bit falls, `$9001`
-  (its use isn't known), and bits 7 and 6 of `$B000` both set.
+- 594 feeds the [MSM6585](https://datasheet.datasheetarchive.com/originals/library/Datasheet-027/DSA00482771.pdf#page=7)
+  at 4, 8, 16 or 32 kHz. Each sample updates the 12-bit predictor and step index. Both are saved along with the
+  FIFO, its read pointer and the fractional phase. A full FIFO rejects further writes. Only D6 drives the bus on reads
+  of `$5001`. The default follows NESdev, where D6 falls at 512 bytes. Select `--board-revision am7202a` to use the
+  [chip's /HF threshold of 513](https://rocelec.widen.net/content/fpsxe16aba/original/AMDIS02260-1.pdf?u=5oefqw&download=true#page=7).
+  The upper nibble plays first. Use `talkman-low` or `am7202a-low` for the opposite order at either threshold.
+  `tests/test_talkman.py` covers both wirings, the full FIFO, all 784 step and code pairs and the audio path.
+  The host approximates the specified 1.6 to 12.8 kHz filter with a seventh-order Butterworth response.
+  The console wiring, oscillator, gain, analog response, FIFO-empty hold, decoder state across a FIFO reset,
+  `$9001` and simultaneous setting of both high bits of `$B000` remain `UNPINNED` on a physical Talkman.
 - `tests/test_board_mmc3chip.py` checks the module against the wiki's tables and the data sheet; no test from hardware
   covers these boards.
 

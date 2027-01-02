@@ -69,12 +69,7 @@ fn n163_step(cart: &Cart) -> i64 {
     }
 }
 
-/// What the cartridge adds to `wav::mix_levels`.
-fn level(cart: &Cart) -> i64 {
-    level_of(cart, cart.sound())
-}
-
-/// The same while its chip puts out `sound`.
+/// What the cartridge adds to `wav::mix_levels` while its chip puts out `sound`.
 fn level_of(cart: &Cart, sound: Sound) -> i64 {
     match sound.chip {
         SoundChip::Silent => 0,
@@ -86,6 +81,8 @@ fn level_of(cart: &Cart, sound: Sound) -> i64 {
             -(pulses + sound.third as i64 * MMC5_CONVERTER_STEP)
         }
         SoundChip::Vrc7 => (sound.level as i64 - 1536) * VRC7_STEP,
+        // UNPINNED. Assign a full DAC excursion one console pulse peak to peak.
+        SoundChip::Msm6585 => (sound.level as i64 - 2048) * 149_375 / 4095,
         SoundChip::Fds => {
             let steps = sound.level as i64 * sound.second as i64 * FDS_DIVIDERS[(sound.third & 0x03) as usize];
             steps * FDS_LOUDEST / 60_480
@@ -106,21 +103,59 @@ fn is_silent(cart: &Cart) -> bool {
     }
 }
 
+/// OKI specifies a cutoff at 0.4 times the sample rate and about 40 dB/octave.
+/// UNPINNED. Approximate the response with a seventh-order Butterworth.
+/// https://datasheet.datasheetarchive.com/originals/library/Datasheet-027/DSA00482771.pdf#page=7
+/// For g = tan(pi * cutoff / 1789773) each row holds g/(1+g), g, then three
+/// pairs a, g*a where a = 1/(1 + g*(2*cos(k*pi/7)+g)), k = 1, 2, 3. Q24.
+const OKI_FILTER: [i64; 32] = [
+    46987, 47119, 16692608, 46881, 16718534, 46954, 16756140, 47059,
+    93712, 94238, 16608588, 93291, 16659998, 93580, 16734854, 94000,
+    186388, 188482, 16442288, 184719, 16543371, 185855, 16691655, 187521,
+    368726, 377012, 16116481, 362164, 16311892, 366555, 16602790, 373092,
+];
+
+/// Tightly bound the products even under repeated changes of rate.
+fn charge(value: i64) -> i64 {
+    let rail: i64 = 68_719_476_736;
+    if value > rail { rail } else if value < -rail { -rail } else { value }
+}
+
+/// A trapezoidal integrator followed by three second-order sections.
+/// Integrator voltages persist across changes of cutoff.
+fn oki_filter(level: i64, mode: u16, z: &mut [i64; 7]) -> i64 {
+    let row = (mode & 3) as usize * 8;
+    let g = OKI_FILTER[row + 1];
+    let input = level * 65_536;
+    let mut low = z[0] + ((OKI_FILTER[row] * (input - z[0]) + 8_388_608) >> 24);
+    z[0] = charge(2 * low - z[0]);
+    let mut i: usize = 1;
+    while i < 7 {
+        let a = OKI_FILTER[row + i + 1];
+        let b = OKI_FILTER[row + i + 2];
+        let band = (a * z[i] + b * (low - z[i + 1]) + 8_388_608) >> 24;
+        low = z[i + 1] + ((g * band + 8_388_608) >> 24);
+        z[i] = charge(2 * band - z[i]);
+        z[i + 1] = charge(2 * low - z[i + 1]);
+        i += 2;
+    }
+    low / 65_536
+}
+
 /// Takes the sound of the CPU cycle that has just run, or of many if the cartridge is silent.
 pub fn hear(nes: &Nes, out: &mut Output, resampler: &mut Resampler) {
-    let level = level(&nes.cart);
-    let filtered = match nes.cart.sound().chip {
-        SoundChip::Fds => true,
-        _ => false,
-    };
+    let sound = nes.cart.sound();
+    let level = level_of(&nes.cart, sound);
     let mut i = 0;
     while i < out.audio.len() {
         let lv = out.audio[i];
-        let beside = if filtered {
-            resampler.held += (level * 65_536 - resampler.held) / 65_536 * FDS_FILTER;
-            resampler.held / 65_536
-        } else {
-            level
+        let beside = match sound.chip {
+            SoundChip::Fds => {
+                resampler.held += (level * 65_536 - resampler.held) / 65_536 * FDS_FILTER;
+                resampler.held / 65_536
+            }
+            SoundChip::Msm6585 => oki_filter(level, sound.third, &mut resampler.oki),
+            _ => level,
         };
         resampler.push(lv.pulse1, lv.pulse2, lv.triangle, lv.noise, lv.dmc, beside);
         i += 1;

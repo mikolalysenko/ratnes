@@ -10,9 +10,9 @@
 //! | Mapper | 0 | 1 | 2 | 3 | 4 | `timer` | `count` |
 //! |---|---|---|---|---|---|---|---|
 //! | 406, 451 | How far a command has got | 1: reads give the chip's identity | DQ7 and DQ3 while it is busy | The sector being erased | 451: its bank register | CPU cycles that it stays busy | |
-//! | 594 | $9000 | $9001 | $B000 | $5001, bits 7 and 6 | | Fraction of a byte's time | Bytes in the queue |
+//! | 594 | $9000 | $9001 | $B000 | $5001, bits 7 and 6 | FIFO wiring | Fraction of a byte's time | Bytes in the queue |
 //!
-//! 292 has its registers in `Cart::vram`. No sound comes of 594's queue yet, and 451's MP3 player isn't there: nothing answers at $6003.
+//! 292 has its registers in `Cart::vram`. 594's FIFO and decoder follow four nametables. 451's MP3 player isn't there: nothing answers at $6003.
 #![dialect(Rust)]
 
 use super::mmc3::Mmc3;
@@ -26,8 +26,10 @@ const CHR_1K: usize = 1024;
 const BANK: usize = 4;
 
 /// The queue is an Am7202A, 1024 bytes long. The decoder is an MSM6585, which takes 4 bits for a
-/// sample, at 4, 8, 16 or 32 kHz. UNPINNED: the console's clock, here an NTSC one, and whether
-/// the flag needs one byte more than the half.
+/// sample, at 4, 8, 16 or 32 kHz. UNPINNED: the console's clock, here an NTSC one.
+/// The wiki reports a threshold of 512. For the bare Am7202A /HF output
+/// use 513 as specified in the Half-Full Flag section on page 7.
+/// https://rocelec.widen.net/content/fpsxe16aba/original/AMDIS02260-1.pdf?u=5oefqw&download=true#page=7
 const QUEUE: u16 = 1024;
 const HALF: u16 = 512;
 pub(crate) const CLOCK: u32 = 1789773;
@@ -158,7 +160,7 @@ impl Mmc3Chip {
     }
 
     /// 594 below $8000: ROM, and in bit 6 of $5001 whether the queue is less than half full. The
-    /// other bits keep the high byte of the address, the last on the bus.
+    /// other bits default to the operand byte here. The console merges the actual floating pins.
     fn read_594(&self, prg: &[u8], addr: u16) -> Option<u8>
         ensures sem { result ≡ specs.mmc3chip_read_594 self.now prg.now addr }
     {
@@ -170,7 +172,8 @@ impl Mmc3Chip {
                 Some(prg[bank_offset(prg.len(), PRG_8K, self.low_page(), addr)])
             }
         } else if (addr & 0xF001) == 0x5001 {
-            if self.count >= HALF { Some(open) } else { Some(open | 0x40) }
+            let threshold = HALF + (self.byte(4) & 1) as u16;
+            if self.count >= threshold { Some(open) } else { Some(open | 0x40) }
         } else {
             None
         }
@@ -342,6 +345,7 @@ impl Mmc3Chip {
     {
         match self.kind {
             Mmc3ChipKind::M292 => self.write_292(vram, addr, data),
+            Mmc3ChipKind::M594 => super::talkman::write(vram, self.count, addr, data),
             _ => self.write_flash(prg, vram, addr, data),
         }
         self.write_board(prg_ram, addr, data);
@@ -356,16 +360,22 @@ impl Mmc3Chip {
     }
 
     /// 594: two samples to a byte, so 2000 bytes a second at 4 kHz.
-    pub(crate) fn clock_594(&mut self)
-        ensures sem { self.new ≡ specs.mmc3chip_clock_594 self.old }
+    pub(crate) fn byte_rate(&self) -> u32
+        ensures small { result ≤ 16000 }
+        ensures sem { result ≡ specs.rate_594 self.now }
     {
-        let rate: u32 = match self.byte(3) & 0xC0 {
+        match self.byte(3) & 0xC0 {
             0x00 => 2000,
             0x40 => 4000,
             0x80 => 8000,
             _ => 16000,
-        };
-        let sum = self.timer.wrapping_add(rate);
+        }
+    }
+
+    pub(crate) fn clock_594(&mut self)
+        ensures sem { self.new ≡ specs.mmc3chip_clock_594 self.old }
+    {
+        let sum = self.timer.wrapping_add(self.byte_rate());
         if sum < CLOCK {
             self.timer = sum;
         } else {

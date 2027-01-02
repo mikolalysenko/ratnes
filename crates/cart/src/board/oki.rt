@@ -1,0 +1,87 @@
+//! Four-bit OKI ADPCM. The signed 12-bit predictor occupies two bytes in
+//! chip storage and the adaptive step index occupies the next byte.
+//! https://www.nesdev.org/wiki/NES_2.0_Mapper_594
+//! https://datasheet.datasheetarchive.com/originals/library/Datasheet-027/DSA00482771.pdf
+//! https://github.com/mamedev/mame/blob/master/src/devices/sound/msm5205.cpp
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+use super::sound::{set_vram_word, vram_word};
+
+/// floor(16 * (11 / 10)^i).
+const STEP: [u16; 49] = [
+    16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552,
+];
+
+/// Sign bit inverted, so zero on the chip gives the centre level of 2048.
+pub fn level(vram: &[u8], at: usize) -> usize
+    requires inside { at < 65536 }
+    ensures small { result < 4096 }
+    ensures sem { result ≡ specs.oki_level vram.now at }
+{
+    (vram_word(vram, at) + 2048) % 4096
+}
+
+pub fn index(vram: &[u8], at: usize) -> usize
+    requires inside { at < 65536 }
+    ensures small { result ≤ 48 }
+    ensures sem { result ≡ specs.oki_index vram.now at }
+{
+    let i = vram_byte(vram, at + 2) as usize;
+    if i > 48 { 48 } else { i }
+}
+
+fn next(i: usize, code: u8) -> usize
+    requires small { i ≤ 48 }
+    ensures stays { result ≤ 48 }
+    ensures sem { result ≡ specs.oki_next i code }
+{
+    let m = (code & 7) as usize;
+    if m < 4 {
+        if i == 0 { 0 } else { i - 1 }
+    } else {
+        let n = i + 2 * (m - 3);
+        if n > 48 { 48 } else { n }
+    }
+}
+
+/// Each bit adds a separately truncated fraction of the old step.
+fn delta(i: usize, code: u8) -> usize
+    requires small { i ≤ 48 }
+    ensures bound { result < 131072 }
+    ensures sem { result ≡ specs.oki_delta i code }
+{
+    let s = STEP[i] as usize;
+    let whole = if code & 4 == 0 { 0 } else { s };
+    let half = if code & 2 == 0 { 0 } else { s / 2 };
+    let quarter = if code & 1 == 0 { 0 } else { s / 4 };
+    whole + half + quarter + s / 8
+}
+
+fn advance(value: usize, change: usize, code: u8) -> usize
+    requires small { value < 4096 }
+    requires bound { change < 131072 }
+    ensures fits { result < 4096 }
+    ensures sem { result ≡ specs.oki_advance value change code }
+{
+    if code & 8 == 0 {
+        let sum = value + change;
+        if sum > 4095 { 4095 } else { sum }
+    } else if change > value {
+        0
+    } else {
+        value - change
+    }
+}
+
+pub fn decode(vram: &mut [u8], at: usize, code: u8)
+    requires inside { at < 65536 }
+    ensures sem { vram.new ≡ specs.oki_decode vram.old at code }
+{
+    let i = index(vram, at);
+    let value = advance(level(vram, at), delta(i, code), code);
+    set_vram_word(vram, at, (value + 2048) % 4096);
+    set_vram_flag(vram, at + 2, next(i, code) as u8);
+}

@@ -1,0 +1,81 @@
+//! Rinco RS-7600. An Am7202A feeds an OKI MSM6585 two samples per byte.
+//! https://www.nesdev.org/wiki/NES_2.0_Mapper_594
+//! https://rocelec.widen.net/content/fpsxe16aba/original/AMDIS02260-1.pdf?u=5oefqw&download=true#page=7
+#![dialect(Rust)]
+
+use super::mmc3chip::{CLOCK, Mmc3Chip, Mmc3ChipKind};
+use super::oki;
+use super::sound::{Sound, SoundChip, chip_byte, set_chip_byte, set_vram_word, vram_word};
+
+// 4096..5120 contain bytes in FIFO order starting at the 10-bit read pointer.
+const HEAD: usize = 5120;
+const SIGNAL: usize = 5122;
+pub const TALKMAN_VRAM: usize = 5125;
+
+pub fn present(b: &Mmc3Chip) -> bool
+    ensures sem { result ≡ specs.mmc3chip_decodes b.now }
+{
+    match b.kind {
+        Mmc3ChipKind::M594 => true,
+        _ => false,
+    }
+}
+
+pub fn write(vram: &mut [u8], count: u16, addr: u16, data: u8)
+    ensures sem { vram.new ≡ specs.talkman_write vram.old count addr «data» }
+{
+    match addr & 0xF001 {
+        0x5000 => if count < 1024 {
+            let tail = (vram_word(vram, HEAD) + count as usize) % 1024;
+            set_chip_byte(vram, tail, data);
+        },
+        // $5001 clears the FIFO. UNPINNED whether this also drives OKI RESET.
+        0x5001 => set_vram_word(vram, HEAD, 0),
+        _ => {}
+    }
+}
+
+/// The multiplexer's order is a board property. Choose high first by default.
+fn sample(vram: &mut [u8], last: bool, wiring: u8)
+    ensures sem { vram.new ≡ specs.talkman_sample vram.old last wiring }
+{
+    let head = vram_word(vram, HEAD) % 1024;
+    let byte = chip_byte(vram, head);
+    let lower = if wiring & 2 == 0 { last } else { !last };
+    let code = if lower { byte & 15 } else { byte / 16 };
+    oki::decode(vram, SIGNAL, code);
+    if last {
+        set_vram_word(vram, HEAD, (head + 1) % 1024);
+    }
+}
+
+/// Run on the old count and phase. The second edge advances the pointer
+/// on the same cycle that Mmc3Chip::clock_594 retires a byte. UNPINNED
+/// empty FIFO holds the output and leaves the sample clock free-running.
+pub fn clock(b: &Mmc3Chip, vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.talkman_clock b.now vram.old }
+{
+    if !present(b) || b.count == 0 {
+        return;
+    }
+    let sum = b.timer.wrapping_add(b.byte_rate());
+    if sum >= CLOCK {
+        sample(vram, true, b.byte(4));
+    } else if b.timer < 894887 && sum >= 894887 {
+        sample(vram, false, b.byte(4));
+    }
+}
+
+pub fn sound(b: &Mmc3Chip, vram: &[u8]) -> Sound
+    ensures sem { result ≡ specs.talkman_sound b.now vram.now }
+{
+    if !present(b) {
+        return Sound::silent();
+    }
+    Sound {
+        chip: SoundChip::Msm6585,
+        level: oki::level(vram, SIGNAL) as u16,
+        second: oki::index(vram, SIGNAL) as u16,
+        third: (b.byte(3) / 64) as u16,
+    }
+}
