@@ -208,7 +208,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `6` to `19`: the other boards written before version `8`; `crates/cart/specs/StateCodec.antt` gives each layout
    - `20`: the single-latch boards — kind tag (`u8`, `latch_kind_tag`), `reg` (`u8`), `aux` (`u8`)
    - `21`: the register-file boards — kind tag (`u8`, `paged_kind_tag`), `sel` (`u8`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_latch` (`u16`), `irq_pending` (`bool`), `a12_last` (`bool`)
-   - `22`: the boards that map nametables page by page — kind tag (`u8`, `ntbank_kind_tag`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_scaler` (`u16`), `irq_latch` (`u8`), `irq_pending` (`bool`)
+   - `22`: the boards that map nametables page by page — kind tag (`u8`, `ntbank_kind_tag`, including `15` for 127 and `16` for 127 with `dd2-90`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_scaler` (`u16`), `irq_latch` (`u8`), `irq_pending` (`bool`)
    - `23`: Bandai's boards — kind tag (`u8`, `fcg_kind_tag`), `regs` (`[u8; 16]`), `irq_count` (`u16`), `irq_latch` (`u16`), `irq_pending` (`bool`)
    - `24`: boards with registers around an MMC3 — kind tag (`u8`, `mmc3x_kind_tag`), `regs` (`[u8; 8]`), then the MMC3 as in tag `4`
    - `25`: boards that choose whole games at once — kind tag (`u8`, `multi_kind_tag`), `regs` (`[u8; 8]`)

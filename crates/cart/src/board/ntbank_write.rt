@@ -8,6 +8,7 @@
 //! - Sunsoft 4: 0 to 3 CHR ($8000-$BFFF), 4 and 5 nametables ($C000, $D000), 8 PRG ($F000)
 //! - UNROM 512, GTROM: in `ntbank_flash.rt`
 //! - 417: 0 to 7 CHR ($8010, $8020), 8 to 11 nametables ($8050), 12 to 14 PRG ($8000)
+//! - 127: as above but slots 12 to 15 hold inverted PRG bank numbers.
 #![dialect(Rust)]
 
 use super::ntbank::{Ntbank, NtbankKind};
@@ -150,6 +151,50 @@ impl Ntbank {
         }
     }
 
+    /// Two boards with the same decode mask and different wiring.
+    /// The mapper number comes from https://www.nesdev.org/wiki/INES_Mapper_127
+    /// The historical convention has the IRQ enable at $8030.
+    /// https://github.com/gmestanley/NintendulatorNRS-DBG/blob/adc6a7436d851f7d11e7254d9cc4cce865759319/src-mappers/src/iNES/mapper127.cpp
+    /// On "90 1 11" U5 has MIRW on Y3, IRQDIS on Y4 and IRQEN on Y5.
+    /// U9 reads its rows with A11,A10 where it writes with A0,A1.
+    /// U8/U12 wire D5,D6 to CHR A16,A15. Use physical ROM order.
+    /// http://krzysiobal.com/carts/?action=view&id=90
+    /// UNPINNED identity of the board, and fixed last bank on the PCB.
+    fn write_127(&mut self, addr: u16, data: u8, pcb: bool)
+        ensures sem { self.new ≡ specs.ntbank_write_127 self.old addr «data» pcb }
+    {
+        if addr < 0x8000 { return; }
+        let low = (addr & 3) as usize;
+        let group = (addr >> 4) & 7;
+        if group == 0 {
+            if low < 3 {
+                self.set(12 + low, (data & 15) ^ 15);
+            } else if !pcb {
+                self.set(15, (data & 3) ^ 3);
+            }
+        } else if group == 1 || group == 2 {
+            let bank = if pcb {
+                (data & 31) | ((data & 32) << 1) | ((data & 64) >> 1)
+            } else {
+                data & 127
+            };
+            let base = if group == 1 { 0 } else { 4 };
+            self.set(base + low, bank);
+        } else if group == 4 {
+            self.irq_count = 0;
+            self.irq_ctl = 0;
+            self.irq_pending = false;
+        } else if group == (if pcb { 3 } else { 5 }) {
+            let page = if pcb { ((low & 1) << 1) | (low >> 1) } else { low };
+            self.set(8 + page, data & 1);
+        } else if group == (if pcb { 5 } else { 3 }) {
+            // Only the elapsed count while enabled matters. An extra
+            // enable without a disable leaves that count untouched.
+            if self.irq_ctl == 0 { self.irq_count = 0; }
+            self.irq_ctl = 1;
+        }
+    }
+
     /// 417 looks at A15, A6 to A4, A1 and A0.
     fn write_417(&mut self, addr: u16, data: u8)
         ensures sem { self.new ≡ specs.ntbank_write_417 self.old addr «data» }
@@ -222,6 +267,8 @@ impl Ntbank {
             NtbankKind::Unrom512 => self.write_unrom512(prg, addr, data),
             NtbankKind::Gtrom => self.write_gtrom(prg, addr, data),
             NtbankKind::M218 => {}
+            NtbankKind::M127 => self.write_127(addr, data, false),
+            NtbankKind::M127Pcb => self.write_127(addr, data, true),
             NtbankKind::M417 | NtbankKind::M417Long => self.write_417(addr, data),
             NtbankKind::M326 => self.write_326(addr, data),
             NtbankKind::M330 => self.write_330(addr, data),
@@ -300,11 +347,18 @@ impl Ntbank {
         }
     }
 
-    /// 417's counter never stops, and interrupts as it goes back to 0 if it may.
+    /// 417's counter never stops. For 127, only the first trip since
+    /// enable is observable. The historical decode has an eight-bit
+    /// counter. On 90 1 11 U2 sees M2 and Q7, Q9, Q11 of the 4020.
+    /// The falling edge with the old count $540 clocks the IRQ latch.
+    /// UNPINNED jumper settings and edge ordering on physical hardware.
+    /// http://krzysiobal.com/carts/?action=getfile&id=90&type=s&seq=0&thumb=0
     fn clock_417(&mut self)
         ensures sem { self.new ≡ specs.ntbank_clock_417 self.old }
     {
         let top: u16 = match self.kind {
+            NtbankKind::M127 => 255,
+            NtbankKind::M127Pcb => 1344,
             NtbankKind::M417Long => 0x0FFF,
             _ => 0x03FF,
         };
@@ -338,7 +392,7 @@ impl Ntbank {
             NtbankKind::N163 => self.clock_n163(),
             NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => {}
             NtbankKind::M330 => self.clock_330(),
-            NtbankKind::M417 | NtbankKind::M417Long => self.clock_417(),
+            NtbankKind::M417 | NtbankKind::M417Long | NtbankKind::M127 | NtbankKind::M127Pcb => self.clock_417(),
             NtbankKind::Sunsoft4Dual | NtbankKind::Unrom512 | NtbankKind::Gtrom => self.clock_licence(),
             _ => self.clock_vrc(),
         }

@@ -59,6 +59,10 @@ ROWS = [
     (85, 1, "w 8000 03;w 8010 04;w 9000 05;w 9018 06", [4, 0, 5, LAST], None),
     (85, 2, "w 8000 03;w 8008 04;w 9000 05;w 9010 06;w 9030 07", [4, 0, 5, LAST], None),
     (68, 0, SUNSOFT_CHR + ";w F000 15", [10, 11, SECOND, LAST], SUNSOFT_PAGES),
+    # 127's historical convention. Upper bits float high in the last slot.
+    (127, 0, "w 8000 E3;w 8001 54;w 8002 B5;w 8003 F1", [3, 4, 5, 13], [0] * 8),
+    (127, 0, CHR_417 + ";w FF8C F7;w 8405 06;w 900E 8B;w 8003 02",
+     [7, 6, 11, 14], [n & 127 for n in EIGHT]),
     # 417 looks at A15, A6 to A4, A1 and A0.
     (417, 0, CHR_417 + ";w 8000 03;w 8001 04;w 8002 05", [3, 4, 5, LAST], EIGHT),
     (417, 1, CHR_417 + ";w FF8C 03;w 8405 04;w 900E 05;w 8003 09;w 0000 07", [3, 4, 5, LAST], EIGHT),
@@ -100,6 +104,8 @@ CIRAM_ROWS = [
     (68, "w E000 01", H),
     (68, "w E000 02", LOW),
     (68, "w EFFF 03", HIGH),
+    (127, "w 8050 FE;w 8051 01;w 8052 02;w 8053 03", V),
+    (127, "w 8050 01;w 8051 00;w 8052 00;w 8053 01", (1, 0, 0, 1)),
     (417, "w 8050 FE;w 8051 01;w 8052 02;w 8053 03", V),
     (417, "w 8050 01;w 8051 00;w 8052 00;w 8053 01", (1, 0, 0, 1)),
     (417, "w 8010 80;w 8011 80", LOW),
@@ -307,6 +313,13 @@ class NtbankBoardTests(unittest.TestCase):
             "w 8010 80", "w 8011 05", "w 8012 85", "w 8013 7F", "w 8050 00", "w 8051 01", "pw 2000 11", "pw 2400 22",
             "pr 2000", "pr 2400", "pr 2800", "pr 2C00", "ci 000", "ci 400", "pr 0405", "pr 0C05"])
         self.assertEqual(got, ["11", "22", "11", "22", "22", "11", "05", "7F"])
+
+    def test_irq_127(self):
+        # A second enable does not lose time or clear a pending IRQ.
+        seq = ("clk 2050;irq;w 8030 00;clk 200;w 803F 11;clk 55;irq;clk 1;irq;"
+               "w FFB1 00;irq;clk 888;irq;w 804F 00;irq;clk 555;irq;"
+               "w 8033 00;clk 255;irq;clk 1;irq")
+        self.assertEqual(self.irqs(127, seq), "001110001")
 
     def test_irq_417(self):
         for submapper, cycles in ((0, 1024), (1, 4096)):

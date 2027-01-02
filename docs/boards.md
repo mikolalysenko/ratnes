@@ -173,10 +173,35 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
 | GTROM | [111](https://www.nesdev.org/wiki/GTROM) | 32 KiB; flash | 8 of 16 KiB of RAM | Four and `$3000-$3EFF`, one of two sets, in 16 KiB of RAM | — |
 | NES-4MROM-512 | [595](https://www.nesdev.org/wiki/NES_2.0_Mapper_595) | 16 KiB + fixed last; flash | 8 KiB of RAM | Four, in the other 8 KiB of that RAM | — |
 | One ROM | [218](https://www.nesdev.org/wiki/INES_Mapper_218) | Fixed 32 KiB | The console's 2 KiB | The same 2 KiB, with its A10 on PPU A10, A11, A12 or A13 by the header | — |
+| *Double Dragon II* copies | [127](https://www.nesdev.org/wiki/INES_Mapper_127), experimental | Four 8 KiB slots | Eight 1 KiB pages | Four separate CIRAM selects | Two proposed circuits below |
 | A copy of *Gryzor* | [326](https://www.nesdev.org/wiki/NES_2.0_Mapper_326) | 8+8+8 KiB + fixed last | Eight 1 KiB | One of the console's two pages each, by a register | — |
 | Discrete logic in place of the 163 | [330](https://www.nesdev.org/wiki/NES_2.0_Mapper_330) | 8+8+8 KiB + fixed last | Eight 1 KiB | One of the console's two pages each, by a register | CPU cycles, 15 bits, up to the carry that clears its own switch |
 | Two copies of licensed games | [417](https://www.nesdev.org/wiki/NES_2.0_Mapper_417); submapper 1: *RoboCop* | 8+8+8 KiB + fixed last | Eight 1 KiB | One of the console's two pages each, by a register, or on submapper 1 by bit 7 of the first four CHR banks | CPU cycles: 1,024 after `$8030` is written, or 4,096 on submapper 1; the counter never stops |
 
+- **Mapper 127 is experimental.** The [wiki](https://www.nesdev.org/wiki/INES_Mapper_127)
+  names one game and gives no registers. [Several boards of this family](https://forums.nesdev.org/viewtopic.php?p=283728#p283728)
+  use the same address mask, $8073. They disagree about the destinations.
+  Both options use $8000–$8003 for PRG, $8010–$8013 and $8020–$8023 for
+  CHR, and $8040 to disable and acknowledge IRQ. Only a fresh enable
+  after a disable starts the interval again. Power-up selects PRG page
+  15 in all four slots. The state stores their inverted low four bits.
+  - By default use the [historical Nintendulator assignment](https://github.com/gmestanley/NintendulatorNRS-DBG/blob/adc6a7436d851f7d11e7254d9cc4cce865759319/src-mappers/src/iNES/mapper127.cpp).
+    The last slot selects pages 12 through 15. $8050–$8053 set CIRAM A10,
+    and $8030 enables the interrupt after 256 CPU clocks.
+  - With `--board-revision dd2-90`, use [the board marked 90 1 11](http://krzysiobal.com/carts/?action=view&id=90).
+    On its [schematic](http://krzysiobal.com/carts/?action=getfile&id=90&type=s&seq=0&thumb=0),
+    U5 sends $8030–$8033 to the CIRAM bank register and $8050 to the
+    interrupt enable. U9 reads the middle two entries in reverse order.
+    U8 and U12 route D5 to CHR A16 and D6 to A15, assuming physical ROM
+    order. The last PRG page stays fixed. With JP3, JP4, JP5 and JP7
+    closed, U2 sees M2 and Q7, Q9 and Q11 of the 4020. Their first
+    coincidence is 64 + 256 + 1,024 = 1,344. The falling edge of M2
+    after that count clocks U1B, so the model interrupts on clock 1,345.
+  - [Tests](../tests/test_mapper127.py) exercise both layouts on synthetic
+    iNES and NES 2.0 images. UNPINNED are the mapper assignment itself,
+    reset values, power-up pages, the last bank's output enable, CHR
+    dump order, jumper settings and the exact IRQ phase. No physical
+    board or game image has been used to confirm either layout.
 - **The Namco 163's RAM.** 128 bytes behind an address and a data port, in the cartridge's `vram`
   with the port and the sound's two counters. The [sound channels](https://www.nesdev.org/wiki/Namco_163_audio)
   keep their phases there, where a program can read them, so they run: one of the enabled channels every
@@ -1549,9 +1574,5 @@ feeds the cartridge whole lines of reads and compares each byte with the descrip
 
 ## Not yet supported
 
-- **Mapper [127](https://www.nesdev.org/wiki/INES_Mapper_127)**, *Double Dragon II* with an interrupt counter of its own: at least two boards of
-  this family exist, whose registers are at different addresses ([one of them](http://krzysiobal.com/carts/?action=view&id=90)),
-  its page has no registers, no image with this number is known here, and [a list of the
-  family](https://forums.nesdev.org/viewtopic.php?p=283728#p283728) does not say which board the number means.
 - **The MMC5A's additions**: its timer (`$5209-$520A`) and its ports (`$5207-$5208`, `$5800-$5BFF`). No game is known to need them.
 - **Other sound in cartridges** ([#40](https://github.com/mikolalysenko/ratnes/issues/40)): the disk system's channel in the boards that carry its games on cartridges, some of which still write to it; the speech chips and converters of the boards that say so above.
