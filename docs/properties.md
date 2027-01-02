@@ -219,5 +219,7 @@ Constants that no test here checks yet are marked `UNPINNED` in the source.
 - **Analog behaviour.** The semantics ends at digital values: palette indices and DAC inputs.
   Colours, composite video artifacts, audio filtering and bus capacitance over long times are
   outside it.
-- **Boards that are not listed as supported,** and peripherals other than two standard controllers.
+- **Unlisted boards and peripherals.** The [controller specifications](semantics-nes.md) cover
+  digital device steps. Host input scripts, physical switches and the [hardware limits](controllers.md#hardware-limits)
+  remain outside those guarantees.
 - **Anything about an unproved build.** `make dev` and `make fast` check no proof.

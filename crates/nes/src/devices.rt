@@ -1,0 +1,292 @@
+//! What a controller sees at the other end of the cable. The host supplies
+//! the buttons each cycle, reads the lines, and clocks the device with the
+//! actual port selects (including DMA) and the old and new OUT pins.
+//! https://www.nesdev.org/wiki/Input_devices
+#![dialect(Rust)]
+
+/// The low three bits written to $4016 and their levels on the expansion
+/// port. The output latches all follow together at the end of GET. See
+/// https://www.nesdev.org/wiki/Controller_reading and the 2A03's out0..out2.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Outputs {
+    pub written: u8,
+    pub pins: u8,
+}
+
+impl Outputs {
+    pub fn power_on() -> Outputs
+        ensures sem { result ≡ specs.outputs_power_on }
+    {
+        Outputs { written: 0, pins: 0 }
+    }
+
+    /// Two consecutive writes, beginning on PUT, can leave only the second
+    /// value visible. `follow` says that a GET ended since the last call.
+    pub fn clock(&mut self, wrote: Option<u8>, follow: bool)
+        ensures sem { self.new ≡ specs.outputs_clock self.old wrote follow }
+    {
+        if let Some(value) = wrote {
+            self.written = value & 7;
+        }
+        if follow {
+            self.pins = self.written;
+        }
+    }
+}
+
+/// The counter on a Family BASIC keyboard. Row 9 has no keys. OUT0 holds
+/// the counter at zero, even on a falling edge of OUT1.
+/// https://www.nesdev.org/wiki/Family_BASIC_Keyboard
+pub fn keyboard_row(row: u8, before: u8, after: u8) -> u8
+    ensures sem { result ≡ specs.keyboard_row row before after }
+{
+    if after & 1 != 0 {
+        return 0;
+    }
+    if before & 2 != 0 && after & 2 == 0 {
+        return row.wrapping_add(1) % 10;
+    }
+    row
+}
+
+/// The two nibbles in a row give the pressed switches on D1..D4 in each
+/// column. While OUT2 is low the matrix has no supply.
+pub fn keyboard_lines(row: u8, pins: u8, held: [u8; 9]) -> u16
+    ensures sem { result ≡ specs.keyboard_lines row pins held }
+{
+    if pins & 4 == 0 {
+        return 0;
+    }
+    if row >= 9 {
+        return 0x1E;
+    }
+    contacts(switches(held, row as usize) as u32, pins)
+}
+
+fn switches(held: [u8; 9], row: usize) -> u8
+    requires { row < 9 }
+    ensures sem { result ≡ specs.switches held row }
+{
+    held[row]
+}
+
+/// OUT1 selects which four switches are visible. Each closed switch
+/// clears the corresponding bit of $4017.
+fn contacts(keys: u32, pins: u8) -> u16
+    ensures sem { result ≡ specs.contacts keys pins }
+{
+    let selected = if pins & 2 == 0 { keys } else { keys >> 4 };
+    0x1E ^ ((selected & 15) << 1) as u16
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    PowerPad,
+    FamilyTrainer,
+    HyperShot,
+    Boxing,
+    Mahjong,
+    PartyTap,
+    TopRider,
+    Network,
+    Snes,
+    VirtualBoy,
+    PortTest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Device {
+    pub kind: Kind,
+    /// True if this device reads on $4017, false for $4016.
+    pub second: bool,
+    pub gated: bool,
+    pub selected: bool,
+    pub shift: u32,
+}
+
+impl Device {
+    /// UNPINNED before the first strobe. The shift register starts clear.
+    pub fn power_on(kind: Kind, second: bool, gated: bool) -> Device
+        ensures sem { result ≡ specs.device_power_on kind second gated }
+    {
+        Device { kind, second, gated, selected: false, shift: 0 }
+    }
+
+    /// While OUT0 is high, the parallel inputs of a 4021 are live. For
+    /// devices without a shift register the switches are always live.
+    /// https://www.nesdev.org/wiki/Controller_reading
+    pub fn line(&self, keys: u32, pins: u8) -> u16
+        ensures sem { result ≡ specs.device_line self.now keys pins }
+    {
+        let shift = if pins & 1 != 0 {
+            report(self.kind, self.second, keys, pins)
+        } else {
+            self.shift
+        };
+        match self.kind {
+            Kind::FamilyTrainer => trainer(keys, pins),
+            Kind::HyperShot => hyper_shot(keys, pins),
+            // https://www.nesdev.org/wiki/Exciting_Boxing_Punching_Bag
+            // Active-low polarity agrees with Mesen. UNPINNED on a bag.
+            Kind::Boxing => contacts(keys, pins),
+            Kind::PowerPad => crate::UNPLUGGED | pair(shift),
+            Kind::TopRider => pair(shift),
+            Kind::PortTest => signature(shift),
+            Kind::PartyTap => ((shift & 7) << 2) as u16,
+            Kind::Snes | Kind::VirtualBoy => if shift & 1 != 0 { crate::UNPLUGGED | crate::FIRST } else { crate::UNPLUGGED },
+            _ => ((shift & 1) << 1) as u16,
+        }
+    }
+
+    /// A rising /OE clocks the serial outputs. A contiguous run of
+    /// reads has one edge unless the console gates /OE with M2.
+    /// https://www.nesdev.org/wiki/DMA#Register_conflicts
+    pub fn clock(&mut self, keys: u32, before: u8, after: u8, reads: u8)
+        ensures sem { self.new ≡ specs.device_clock self.old keys before after reads }
+    {
+        let mask = if self.second { 2 } else { 1 };
+        let selected = reads & mask != 0;
+        let ended = if self.gated { selected } else { self.selected && !selected };
+        if after & 1 != 0 {
+            self.shift = report(self.kind, self.second, keys, after);
+        } else if before & 1 != 0 {
+            self.shift = report(self.kind, self.second, keys, before);
+        } else if ended {
+            self.shift = shifted(self.kind, self.second, self.shift);
+        }
+        self.selected = selected;
+    }
+}
+
+/// The report's first bit is at the low end. For two parallel streams,
+/// the high byte is D4 and the low byte D3. Rows with no shift register
+/// have no report to store.
+fn report(kind: Kind, second: bool, keys: u32, pins: u8) -> u32
+    ensures sem { result ≡ specs.device_report kind second keys pins }
+{
+    match kind {
+        Kind::PowerPad => power_pad(keys),
+        Kind::Mahjong => mahjong(keys, pins),
+        // https://www.nesdev.org/wiki/Partytap
+        Kind::PartyTap => 0x140 | (keys & 0x3F),
+        // https://www.nesdev.org/wiki/Top_Rider_Bike
+        // UNPINNED which of the two outputs latches the handlebars.
+        Kind::TopRider => 0x0100 | (keys & 0xFEF1),
+        // https://www.nesdev.org/wiki/Famicom_Network_Controller
+        Kind::Network => keys & 0xBF_FFFF,
+        // https://www.nesdev.org/wiki/SNES_controller
+        Kind::Snes => keys & 0xFFF,
+        // https://www.nesdev.org/wiki/Virtual_Boy_controller
+        Kind::VirtualBoy => 0x4000 | (keys & 0xBFFF),
+        // https://www.nesdev.org/wiki/Port_test_controller
+        Kind::PortTest => if second { 0xAA } else { 0x55 },
+        _ => 0,
+    }
+}
+
+fn shifted(kind: Kind, second: bool, shift: u32) -> u32
+    ensures sem { result ≡ specs.device_shifted kind second shift }
+{
+    match kind {
+        // The one at bit 7 also overwrites the bit crossing between the streams.
+        // Top Rider's bits after eight reads are UNPINNED.
+        Kind::PowerPad | Kind::TopRider => (shift >> 1) | 0x8080,
+        Kind::PortTest => if second { shift >> 1 } else { (shift >> 1) | 0x80 },
+        // The third read gives $14. UNPINNED beyond it.
+        Kind::PartyTap => (shift >> 3) | 0x140,
+        Kind::Mahjong => (shift >> 1) | 0x80,
+        Kind::Network => (shift >> 1) | 0x80_0000,
+        Kind::Snes | Kind::VirtualBoy => (shift >> 1) | 0x8000,
+        _ => 0,
+    }
+}
+
+fn pair(shift: u32) -> u16
+    ensures sem { result ≡ specs.device_pair shift }
+{
+    let low = if shift & 1 != 0 { 8 } else { 0 };
+    let high = if shift & 256 != 0 { 16 } else { 0 };
+    low | high
+}
+
+/// D4 taps Q8 and D3 taps Q6 of the same register, two places ahead.
+/// https://www.nesdev.org/wiki/Port_test_controller
+fn signature(shift: u32) -> u16
+    ensures sem { result ≡ specs.device_signature shift }
+{
+    let now = if shift & 1 != 0 { 16 } else { 0 };
+    let ahead = if shift & 4 != 0 { 8 } else { 0 };
+    now | ahead
+}
+
+/// Side B numbering. D3 gives 2,1,5,9,6,10,11,7. D4 gives 4,3,12,8
+/// and four ones. All twelve switches work on either face.
+/// https://www.nesdev.org/wiki/Power_Pad
+fn power_pad(keys: u32) -> u32
+    ensures sem { result ≡ specs.power_pad keys }
+{
+    let first = ((keys & 2) >> 1) | ((keys & 1) << 1) | ((keys & 16) >> 2) | ((keys & 256) >> 5);
+    let last = ((keys & 32) >> 1) | ((keys & 0x600) >> 4) | ((keys & 64) << 1);
+    let other = ((keys & 8) << 5) | ((keys & 4) << 7) | ((keys & 2048) >> 1) | ((keys & 128) << 4);
+    0xF000 | first | last | other
+}
+
+/// The Family Trainer and Tap-tap Mat have three active-low row selects.
+/// A pressed switch in any selected row pulls its column low. Diodes keep
+/// the rows separate. https://www.nesdev.org/wiki/Power_Pad#Family_Trainer_Mat
+fn trainer(keys: u32, pins: u8) -> u16
+    ensures sem { result ≡ specs.trainer keys pins }
+{
+    let top = if pins & 4 == 0 { keys } else { 0 };
+    let middle = if pins & 2 == 0 { keys >> 4 } else { 0 };
+    let bottom = if pins & 1 == 0 { keys >> 8 } else { 0 };
+    let row = top | middle | bottom;
+    let left = ((row & 1) << 4) | ((row & 2) << 2);
+    let right = (row & 4) | ((row & 8) >> 2);
+    0x1E ^ (left | right) as u16
+}
+
+/// Konami Hyper Shot. Each player has a separate active-low enable.
+/// https://www.nesdev.org/wiki/Konami_Hyper_Shot
+fn hyper_shot(keys: u32, pins: u8) -> u16
+    ensures sem { result ≡ specs.hyper_shot keys pins }
+{
+    let one = if pins & 2 == 0 { keys & 3 } else { 0 };
+    let two = if pins & 4 == 0 { keys & 12 } else { 0 };
+    ((one | two) << 1) as u16
+}
+
+/// In a matrix without per-switch diodes the other switches in a row
+/// conduct when any closed switch connects it to a selected column.
+/// https://www.nesdev.org/wiki/Jissen_Mahjong_controller
+fn connect(columns: u32, row: u32) -> u32
+    ensures sem { result ≡ specs.connect columns row }
+{
+    if columns & row == 0 { columns } else { columns | row }
+}
+
+/// Follow paths via either of the two other rows, in either order.
+/// A three-row matrix has no longer simple path. This models ideal
+/// contacts. UNPINNED which chords work through real contact resistance.
+fn matrix(selected: u32, a: u32, b: u32) -> u32
+    ensures sem { result ≡ specs.matrix selected a b }
+{
+    connect(connect(connect(selected, a), b), a)
+}
+
+/// The Jissen Mahjong matrix is packed in serial order by row. No
+/// select gives the union of the two letter rows.
+/// https://www.nesdev.org/wiki/Jissen_Mahjong_controller
+fn mahjong(keys: u32, pins: u8) -> u32
+    ensures sem { result ≡ specs.mahjong keys pins }
+{
+    let one = keys & 0xFC;
+    let two = (keys >> 8) & 0xFF;
+    let three = (keys >> 16) & 0xFE;
+    match pins & 6 {
+        0 => connect(one | two, three),
+        2 => matrix(one, two, three),
+        4 => matrix(two, one, three),
+        _ => matrix(three, one, two),
+    }
+}

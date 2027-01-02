@@ -1,0 +1,153 @@
+-- Controller reports and expansion port select lines. The host supplies
+-- one bit per closed switch and clocks the device once per CPU cycle.
+-- https://www.nesdev.org/wiki/Input_devices
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌
+from Rattle.nes.types use devices-Device as Device, devices-Kind as Kind, devices-Outputs as Outputs
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, not, ◌*◌, ◌/◌, ◌&&◌
+from native.List use get_or
+
+abbrev pub outputs_power_on : Outputs
+outputs_power_on = record { written = 0; pins = 0 }
+
+abbrev pub outputs_clock : Outputs → Option ℕ → Bool → Outputs
+outputs_clock o wrote follow =
+  let next : ℕ = elim wrote [ Some v ↦ bit_and v 7 | None ↦ o.written ] in
+  record { written = next; pins = cond follow next o.pins }
+
+-- https://www.nesdev.org/wiki/Family_BASIC_Keyboard
+abbrev pub keyboard_row : (row before after : ℕ) → ℕ
+keyboard_row row before after =
+  cond (not (eqb (bit_and after 1) 0)) 0
+    (cond (not (eqb (bit_and before 2) 0) && eqb (bit_and after 2) 0) (((row + 1) % 256) % 10) row)
+
+-- OUT1 selects a group of four switches on D1-D4, pressed low.
+abbrev pub contacts : (keys pins : ℕ) → ℕ
+contacts keys pins =
+  let group = cond (eqb (bit_and pins 2) 0) keys (keys / 16) in
+  bit_xor 30 (bit_and group 15 * 2 % 65536)
+
+abbrev pub switches : List ℕ → ℕ → ℕ
+switches held row = get_or held row 0
+
+abbrev pub keyboard_lines : (row pins : ℕ) → List ℕ → ℕ
+keyboard_lines row pins held =
+  cond (eqb (bit_and pins 4) 0) 0 (cond (leb 9 row) 30 (contacts (switches held row) pins))
+
+-- Side B numbering. The first eight positions are D3, the next eight D4.
+-- https://www.nesdev.org/wiki/Power_Pad
+abbrev pub power_pad : (keys : ℕ) → ℕ
+power_pad keys =
+  let first = bit_or (bit_or (bit_or (bit_and keys 2 / 2) (bit_and keys 1 * 2))
+    (bit_and keys 16 / 4)) (bit_and keys 256 / 32) in
+  let last = bit_or (bit_or (bit_and keys 32 / 2) (bit_and keys 1536 / 16)) (bit_and keys 64 * 2) in
+  let other = bit_or (bit_or (bit_or (bit_and keys 8 * 32) (bit_and keys 4 * 128))
+    (bit_and keys 2048 / 2)) (bit_and keys 128 * 16) in
+  bit_or (bit_or (bit_or 61440 first) last) other
+
+-- Column order is reversed relative to sensor numbering.
+abbrev pub trainer : (keys pins : ℕ) → ℕ
+trainer keys pins =
+  let top = cond (eqb (bit_and pins 4) 0) keys 0 in
+  let middle = cond (eqb (bit_and pins 2) 0) (keys / 16) 0 in
+  let bottom = cond (eqb (bit_and pins 1) 0) (keys / 256) 0 in
+  let row = bit_or (bit_or top middle) bottom in
+  let left = bit_or (bit_and row 1 * 16) (bit_and row 2 * 4) in
+  let right = bit_or (bit_and row 4) (bit_and row 8 / 4) in
+  bit_xor 30 (bit_or left right % 65536)
+
+-- https://www.nesdev.org/wiki/Konami_Hyper_Shot
+abbrev pub hyper_shot : (keys pins : ℕ) → ℕ
+hyper_shot keys pins =
+  let one = cond (eqb (bit_and pins 2) 0) (bit_and keys 3) 0 in
+  let two = cond (eqb (bit_and pins 4) 0) (bit_and keys 12) 0 in
+  bit_or one two * 2 % 65536
+
+-- https://www.nesdev.org/wiki/Jissen_Mahjong_controller
+abbrev pub connect : (columns row : ℕ) → ℕ
+connect columns row = cond (eqb (bit_and columns row) 0) columns (bit_or columns row)
+
+abbrev pub matrix : (selected a b : ℕ) → ℕ
+matrix selected a b = connect (connect (connect selected a) b) a
+
+abbrev pub mahjong : (keys pins : ℕ) → ℕ
+mahjong keys pins =
+  let one = bit_and keys 252 in
+  let two = bit_and (keys / 256) 255 in
+  let three = bit_and (keys / 65536) 254 in
+  let row = bit_and pins 6 in
+  cond (eqb row 0) (connect (bit_or one two) three)
+    (cond (eqb row 2) (matrix one two three)
+      (cond (eqb row 4) (matrix two one three) (matrix three one two)))
+
+abbrev pub device_power_on : Kind → (second gated : Bool) → Device
+device_power_on kind second gated =
+  record { kind = kind; second = second; gated = gated; selected = false; shift = 0 }
+
+-- Parallel load, including the identification and unused bits.
+abbrev pub device_report : Kind → (second : Bool) → (keys pins : ℕ) → ℕ
+device_report kind second keys pins =
+  elim kind [
+    Kind.PowerPad ↦ power_pad keys
+    | Kind.Mahjong ↦ mahjong keys pins
+    | Kind.PartyTap ↦ bit_or 320 (bit_and keys 63)
+    | Kind.TopRider ↦ bit_or 256 (bit_and keys 65265)
+    | Kind.Network ↦ bit_and keys 12582911
+    | Kind.Snes ↦ bit_and keys 4095
+    | Kind.VirtualBoy ↦ bit_or 16384 (bit_and keys 49151)
+    | Kind.PortTest ↦ cond second 170 85
+    | _ ↦ 0
+  ]
+
+-- Each lane shifts a single bit, except Party Tap's groups of three.
+abbrev pub device_shifted : Kind → (second : Bool) → (shift : ℕ) → ℕ
+device_shifted kind second shift =
+  elim kind [
+    Kind.PowerPad ↦ bit_or (shift / 2) 32896
+    | Kind.TopRider ↦ bit_or (shift / 2) 32896
+    | Kind.PortTest ↦ cond second (shift / 2) (bit_or (shift / 2) 128)
+    | Kind.PartyTap ↦ bit_or (shift / 8) 320
+    | Kind.Mahjong ↦ bit_or (shift / 2) 128
+    | Kind.Network ↦ bit_or (shift / 2) 8388608
+    | Kind.Snes ↦ bit_or (shift / 2) 32768
+    | Kind.VirtualBoy ↦ bit_or (shift / 2) 32768
+    | _ ↦ 0
+  ]
+
+abbrev pub device_pair : ℕ → ℕ
+device_pair shift =
+  bit_or (cond (not (eqb (bit_and shift 1) 0)) 8 0)
+         (cond (not (eqb (bit_and shift 256) 0)) 16 0)
+
+abbrev pub device_signature : ℕ → ℕ
+device_signature shift =
+  bit_or (cond (not (eqb (bit_and shift 1) 0)) 16 0)
+         (cond (not (eqb (bit_and shift 4) 0)) 8 0)
+
+abbrev pub device_line : Device → (keys pins : ℕ) → ℕ
+device_line d keys pins =
+  let bits = cond (not (eqb (bit_and pins 1) 0)) (device_report d.kind d.second keys pins) d.shift in
+  let pad = cond (not (eqb (bit_and bits 1) 0)) 513 1 in
+  elim d.kind [
+    Kind.FamilyTrainer ↦ trainer keys pins
+    | Kind.HyperShot ↦ hyper_shot keys pins
+    | Kind.Boxing ↦ contacts keys pins
+    | Kind.PowerPad ↦ bit_or 1 (device_pair bits)
+    | Kind.TopRider ↦ device_pair bits
+    | Kind.PortTest ↦ device_signature bits
+    | Kind.PartyTap ↦ bit_and bits 7 * 4 % 65536
+    | Kind.Snes ↦ pad
+    | Kind.VirtualBoy ↦ pad
+    | _ ↦ bit_and bits 1 * 2 % 65536
+  ]
+
+abbrev pub device_clock : Device → (keys before after reads : ℕ) → Device
+device_clock d keys before after reads =
+  let selected = not (eqb (bit_and reads (cond d.second 2 1)) 0) in
+  let ended = cond d.gated selected (d.selected && not selected) in
+  let load = device_report d.kind d.second keys in
+  let shift = cond (not (eqb (bit_and after 1) 0)) (load after)
+    (cond (not (eqb (bit_and before 1) 0)) (load before)
+      (cond ended (device_shifted d.kind d.second d.shift) d.shift)) in
+  record d { shift = shift; selected = selected }

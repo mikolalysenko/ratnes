@@ -88,8 +88,10 @@ Hardware sources for console variants:
 - [`crates/nes/specs/Zapper.antt`](../crates/nes/specs/Zapper.antt): the light gun (`crates/nes/src/zapper.rt`), a
   device of the same kind: a charge that light fills and time drains, with two thresholds, and the trigger's line. How much
   light comes in is the host's to say (`src/zapper.rt`), and nothing is proved about that.
-- The keyboard of Family BASIC has no specification: it is all in the host (`src/keyboard.rt`), which looks at what the CPU
-  writes to `$4016` and adds the keyboard's lines to those of `$4017`
+- [`crates/nes/specs/Devices.antt`](../crates/nes/specs/Devices.antt) describes the OUT0–OUT2
+  latches and the parallel and serial [controller protocols](controllers.md). It includes the
+  Family BASIC keyboard counter, column selection and output levels. The host (`src/keyboard.rt`)
+  supplies the key presses and adds the keyboard's lines to those of `$4017`
   ([Family_BASIC_Keyboard](https://www.nesdev.org/wiki/Family_BASIC_Keyboard)). A cartridge that was sold with one has it
   plugged in by itself: *Family BASIC* and *Playbox BASIC* wait for ever without it, because a missing keyboard looks like one
   with every key held down. `ratnes run --keyboard` holds keys: `none`, or `[FRAME=]KEY[+KEY...][,...]` with the names of the

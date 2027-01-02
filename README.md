@@ -280,7 +280,7 @@ All `2,182` commercial images of our library, across 132 mappers, run without a 
 
 - **Sub-dot edges ([#14](https://github.com/mikolalysenko/ratnes/issues/14)):** `44` bytes still differ from the netlists across the 22 stress suites ([details](docs/semantics-ppu.md#known-differences)); APU and cartridge half-cycle edges are still being closed.
 - **PAL, Dendy & analog:** PAL/Dendy sub-dot edges lack a published transistor netlist and stay marked `UNPINNED` ([docs/pinning.md](docs/pinning.md)); analog effects beyond optional `--ntsc` composite decoding and expansion audio mixing sit outside the digital core.
-- **Breadth:** `135` of `607` mappers are experimental; FDS and Vs. System are covered by synthetic tests (no Vs. dual-CPU yet); peripherals beyond standard pads, four-player adapters, the Zapper light gun, Arkanoid Vaus, and the Vs. control panel are not modelled.
+- **Breadth:** `135` of `607` mappers are experimental; FDS and Vs. System are covered by synthetic tests (no Vs. dual-CPU yet); the [controller guide](docs/controllers.md) lists the supported devices, including the Power Pad, Family Trainer, Jissen Mahjong controller and other expansion devices, with their hardware limits.
 
 ---
 

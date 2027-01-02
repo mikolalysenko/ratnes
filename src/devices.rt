@@ -1,0 +1,236 @@
+//! Scripted controllers for `ratnes run`. The game sees the physical
+//! buttons and drives the strobes. The host only changes the buttons
+//! on frame boundaries. See docs/controllers.md.
+#![dialect(Rust)]
+
+use movie::{Movie, PortDevice};
+use nes::devices::{Device, Kind, Outputs};
+use nes::fourpads::Adapter;
+use nes::Nes;
+
+const ONE: u8 = 1;
+const TWO: u8 = 2;
+const EXPANSION: u8 = 4;
+
+struct Turn {
+    frame: u64,
+    keys: u32,
+}
+
+struct Player {
+    device: Device,
+    socket: u8,
+    turns: Vec<Turn>,
+    next: usize,
+    keys: u32,
+}
+
+/// The real sockets occupied, and which report is wired to each.
+fn named(name: &str) -> Option<(Kind, u8)> {
+    match name {
+        "power-pad1" => Some((Kind::PowerPad, ONE)),
+        "power-pad2" => Some((Kind::PowerPad, TWO)),
+        "family-trainer" | "tap-tap" => Some((Kind::FamilyTrainer, EXPANSION)),
+        "hyper-shot" => Some((Kind::HyperShot, EXPANSION)),
+        "boxing" => Some((Kind::Boxing, EXPANSION)),
+        "mahjong" => Some((Kind::Mahjong, EXPANSION)),
+        "party-tap" => Some((Kind::PartyTap, EXPANSION)),
+        "top-rider" => Some((Kind::TopRider, EXPANSION)),
+        "network" => Some((Kind::Network, EXPANSION)),
+        "snes1" => Some((Kind::Snes, ONE)),
+        "snes2" => Some((Kind::Snes, TWO)),
+        "vb1" => Some((Kind::VirtualBoy, ONE)),
+        "vb2" => Some((Kind::VirtualBoy, TWO)),
+        "port-test" => Some((Kind::PortTest, ONE | TWO)),
+        _ => None,
+    }
+}
+
+/// Bit positions in the switch mask consumed by nes::devices. A dash
+/// stands for a hardwired position, never for a key.
+fn names(kind: Kind) -> &'static str {
+    match kind {
+        Kind::PowerPad | Kind::FamilyTrainer => "1 2 3 4 5 6 7 8 9 10 11 12",
+        Kind::HyperShot => "RUN1 JUMP1 RUN2 JUMP2",
+        Kind::Boxing => "LHOOK RIGHT LEFT RHOOK LJAB BODY RJAB STRAIGHT",
+        Kind::Mahjong => "- - N M L K J I H G F E D C B A - RON RIICHI CHII PON KAN START SELECT",
+        Kind::PartyTap => "1 2 3 4 5 6",
+        Kind::TopRider => "TURBO - - - FAST SLOW START SELECT - TILT-R TILT-L RIGHT LEFT BRAKE HIGH WHEELIE",
+        Kind::Network => "A B SELECT START UP DOWN LEFT RIGHT 0 1 2 3 4 5 6 7 8 9 * # . C - END",
+        Kind::Snes => "B Y SELECT START UP DOWN LEFT RIGHT A X L R",
+        Kind::VirtualBoy => "R-DOWN R-LEFT SELECT START UP DOWN LEFT RIGHT R-RIGHT R-UP L R B A - LOW",
+        Kind::PortTest => "",
+    }
+}
+
+fn key(kind: Kind, name: &str) -> Option<u32> {
+    if name.is_empty() || name == "-" {
+        return None;
+    }
+    let mut i = 0;
+    for label in names(kind).split(' ') {
+        if label == name {
+            return Some(1u32 << i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn turn(kind: Kind, part: &str) -> Option<Turn> {
+    let (frame, buttons) = match part.find('=') {
+        Some(at) => (crate::number(&part[..at], 10)?, &part[at + 1..]),
+        None => (0, part),
+    };
+    let mut keys = 0;
+    if buttons != "none" {
+        for button in buttons.split('+') {
+            let bit = key(kind, button)?;
+            if keys & bit != 0 {
+                return None;
+            }
+            keys |= bit;
+        }
+    }
+    if kind == Kind::TopRider {
+        let throttle = keys & 0x31;
+        if throttle != 0 && throttle != 1 && throttle != 16 && throttle != 32 {
+            return None;
+        }
+    }
+    Some(Turn { frame, keys })
+}
+
+fn parse(text: &str, gated: bool) -> Option<Player> {
+    let (name, script) = match text.find(':') {
+        Some(at) => (&text[..at], &text[at + 1..]),
+        None => (text, "none"),
+    };
+    let (kind, socket) = named(name)?;
+    let mut turns: Vec<Turn> = Vec::new();
+    for part in script.split(',') {
+        let change = turn(kind, part)?;
+        if let Some(last) = turns.last() {
+            if change.frame <= last.frame {
+                return None;
+            }
+        }
+        turns.push(change);
+    }
+    let second = socket != ONE && kind != Kind::Network && kind != Kind::PortTest;
+    let device = Device::power_on(kind, second, gated);
+    Some(Player { device, socket, turns, next: 0, keys: 0 })
+}
+
+fn socket(text: &str) -> u8 {
+    if text.starts_with("1:") { ONE } else if text.starts_with("2:") { TWO } else { EXPANSION }
+}
+
+/// Account for every plug, including devices selected by a movie.
+/// https://www.nesdev.org/wiki/Input_devices
+pub fn fit(options: &crate::run::Options, movie: Option<&Movie>, wired: bool, adapter: Adapter) -> bool {
+    let mut used = if options.keyboard.is_some() { EXPANSION } else { 0 };
+    for port in &options.empty_ports {
+        used |= if port == "1" { ONE } else { TWO };
+    }
+    if let Some(m) = movie {
+        if m.header.fourscore {
+            let mask = if adapter == Adapter::FourScore { ONE | TWO } else { EXPANSION };
+            if used & mask != 0 {
+                crate::say("ratnes: the adapter needs a socket that is already in use\n");
+                return false;
+            }
+            used |= mask;
+        }
+        for i in 0..2 {
+            if m.header.ports[i] == PortDevice::Zapper {
+                used |= 1 << i;
+            }
+        }
+    }
+    for text in options.vaus.iter().chain(options.zappers.iter()) {
+        let place = socket(text);
+        if used & place != 0 {
+            crate::say("ratnes: two devices need the same port\n");
+            return false;
+        }
+        used |= place;
+    }
+    if options.devices.is_empty() {
+        return true;
+    }
+    if options.blargg || options.save_state.is_some() || options.save_key.is_some() || options.record.is_some() {
+        crate::say("ratnes: --device cannot be used with --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
+    for text in &options.devices {
+        let place = match parse(text, wired) {
+            Some(player) => player.socket,
+            None => {
+                crate::say("ratnes: --device expects NAME[:[FRAME=]BUTTON[+BUTTON...][,...]] with ascending frames, see docs/controllers.md\n");
+                return false;
+            }
+        };
+        if used & place != 0 || wired && place != EXPANSION {
+            crate::say("ratnes: --device needs a free socket of the right kind on this console\n");
+            return false;
+        }
+        used |= place;
+    }
+    true
+}
+
+pub struct Devices {
+    players: Vec<Player>,
+    out: Outputs,
+    gated: bool,
+}
+
+impl Devices {
+    pub fn new(options: &[String], gated: bool) -> Devices {
+        let mut players = Vec::new();
+        for text in options {
+            if let Some(player) = parse(text, gated) {
+                let both = player.socket == (ONE | TWO);
+                players.push(player);
+                if both {
+                    players.push(Player {
+                        device: Device::power_on(Kind::PortTest, true, gated),
+                        socket: TWO, turns: Vec::new(), next: 0, keys: 0,
+                    });
+                }
+            }
+        }
+        Devices { players, out: Outputs::power_on(), gated }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.players.is_empty()
+    }
+
+    pub fn drive(&mut self, frame: u64, ports: &mut [u16; 2]) {
+        for p in &mut self.players {
+            while p.next < p.turns.len() && p.turns[p.next].frame <= frame {
+                p.keys = p.turns[p.next].keys;
+                p.next += 1;
+            }
+            let i = if p.device.second { 1 } else { 0 };
+            ports[i] |= p.device.line(p.keys, self.out.pins);
+        }
+    }
+
+    pub fn clock(&mut self, nes: &Nes, wrote: Option<u8>, get: bool) {
+        let before = self.out.pins;
+        self.out.clock(wrote, get);
+        let reads = crate::plugged::ports_read(nes, self.gated);
+        for p in &mut self.players {
+            p.device.clock(p.keys, before, self.out.pins, reads);
+        }
+    }
+}
+
+/// A CPU store cannot be stalled by DMA.
+pub fn write(nes: &Nes) -> Option<u8> {
+    let pins = nes.cpu.pins();
+    if pins.write && pins.addr == 0x4016 { Some(pins.data) } else { None }
+}
