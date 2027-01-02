@@ -187,6 +187,58 @@ fn early_half(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     over
 }
 
+/// A late half-line on an ordinary counter (1) or one that also
+/// retains the last graphics address (2).
+fn late_kind(cart: &Cart) -> u8
+    ensures ok {
+        0 < result →
+        ((result ≡ 1) × specs.Counted cart.now)
+        ⊎ ((result ≡ 2) × specs.SlotBoard cart.now)
+    }
+{
+    if clocks::follows(cart) {
+        return 1;
+    }
+    if can_use_slot(cart) { 2 } else { 0 }
+}
+
+// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn finish_line(
+    ppu: &mut Ppu,
+    cart: &mut Cart,
+    look: &Look,
+    kind: u8,
+    beat: &Beat,
+    over: u32,
+    video: &mut Video,
+)
+    requires sees { specs.Sees look.now cart.old }
+    requires board {
+        ((kind ≡ 1) × specs.Counted cart.old)
+        ⊎ ((kind ≡ 2) × specs.SlotBoard cart.old)
+    }
+    requires starts { specs.LateStarts ppu.old }
+    requires beat { specs.LateBeat beat.now }
+    requires enough { specs.past beat.now 341 ≤ over }
+    ensures sem {
+        (ppu.new, cart.new, video.new) ≡ specs.after_late beat.now over (ppu.old, cart.old, video.old)
+    }
+{
+    if kind == 1 {
+        line::counted_late(ppu, cart, look, beat, over, video);
+        return;
+    }
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = line::halves(ppu);
+    line::to_end(ppu, cart, look, video);
+    let saved = detach(cart);
+    clocks::line_late(cart, beat, tiles, &sprites, over);
+    let m = restore_slot(cart, saved);
+    latch(cart, &m, ppu.v);
+    decay(ppu, 84);
+}
+
 /// Dots 257 to 340 of a visible line on a board that counts in them, if all 84 dots are in the
 /// `left` cycles. Returns how many cycles are over: none if not ready or too few cycles are left.
 /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
@@ -201,10 +253,11 @@ fn late_half(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     let step = timing.ppu_div;
     let length = timing.cpu_div;
     let wait = nes.clock.ppu_wait;
+    let kind = late_kind(&nes.cart);
     if !line::late_starts(&nes.ppu)
         || wait == 0
         || wait > length
-        || !clocks::follows(&nes.cart)
+        || kind == 0
         || !look::covers(&nes.cart)
     {
         return 0;
@@ -219,7 +272,7 @@ fn late_half(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from: 257 };
     let frames = nes.ppu.frame;
     let vblanks = nes.ppu.vblanks;
-    line::counted_late(&mut nes.ppu, &mut nes.cart, &look, &beat, over, &mut out.video);
+    finish_line(&mut nes.ppu, &mut nes.cart, &look, kind, &beat, over, &mut out.video);
     nes.clock.ppu_wait = next - over as u64 * length;
     nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
     nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
@@ -331,7 +384,7 @@ pub(crate) fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     let owed = dots_in(left as u64 * length, wait, step);
     let line = if nes.ppu.dot < 257
         && full <= owed
-        && (clocks::follows(&nes.cart) || rambo::has(&nes.cart))
+        && (clocks::follows(&nes.cart) || rambo::has(&nes.cart) || can_use_slot(&nes.cart))
         && look::covers(&nes.cart)
     {
         257 - nes.ppu.dot as u64
