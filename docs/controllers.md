@@ -333,6 +333,44 @@ the trailing level, the firmware version, reply latency, the effect of
 aborting a poll (the queue here retains the byte), and the real buffer size.
 The queue has no fixed size. See the [cable specification](../crates/nes/specs/Miracle.antt).
 
+## Family BASIC Data Recorder
+
+```sh
+ratnes run game.nes --console famicom --frames 900 --tape-in level.wav --tape-start 120
+ratnes run game.nes --frames 900 --keyboard 80=RETURN,86=none --tape-out level.fbt
+```
+
+Choose playback or recording. The [keyboard](https://www.nesdev.org/wiki/Family_BASIC_Keyboard)
+is connected even with no keys pressed. Use `--tape-jack` for a
+[passive adapter](https://www.nesdev.org/tapedrv.PNG) without the keyboard.
+The motor runs from frame zero or `--tape-start FRAME` until the first cycle
+of `--tape-stop FRAME` or the end of the run. The first sample is at startup.
+Use a dedicated path. As with other expansion devices, movie recording,
+state files, keys and the Blargg runner cannot capture this transport.
+
+[Enri's circuit](http://cmpslv3.stars.ne.jp/Famic/Fcbio.png) connects WRITE to
+OUT0 alone. A low OUT2 silences playback at $4016 D1 on the keyboard.
+It leaves the motor and WRITE alone. The [digital model](../crates/nes/src/tape.rt)
+preserves the emitted bit stream as [NESdev describes](https://www.nesdev.org/wiki/Family_BASIC_Data_Recorder).
+`--tape-invert` complements the recorded or played samples. Idle stays low.
+
+| [Format](https://hvc7.dev/notes/famicom-emulator-tape-formats.html) | Samples |
+| --- | --- |
+| Mesen `.fbt` | Low bit first within each byte. The final byte is padded with zeros. |
+| Nintaco `.tape` | Bit count and capacity in the header, then big-endian words filled from bit zero. |
+| Nestopia `.tp`, VirtuaNES `.vtp` | Unsigned 32 kHz. Write $70 or $90. Hold the previous bit between $74 and $8C, excluding the endpoints. |
+| PCM `.wav` | Read mono or stereo 8, 16, 24 or 32 bit integer samples up to 384 kHz. A positive channel sum is high. Write 48 kHz mono 16 bit. |
+
+The two packed formats default to one bit per 88 CPU cycles.
+`--tape-period CYCLES` overrides that interval. Other formats use the
+console's exact clock ratio. The [tests](../tests/test_tape.py) read both
+sides of sample boundaries, toggle all three OUT lines and round-trip
+recordings. The [pin specification](../crates/nes/specs/Tape.antt) and
+[clock arithmetic](../crates/nes/specs/Barcode.antt) cover digital sampling.
+The host's codecs and transport controls are outside the proof. Analog
+filters, comparator offsets, motor speed variation and the phase of a real
+recorder are UNPINNED.
+
 ## What is checked
 
 The [device code](../crates/nes/src/devices.rt) has a [digital specification](../crates/nes/specs/Devices.antt).

@@ -1,0 +1,186 @@
+//! Digital tape interchange. See also https://hvc7.dev/notes/famicom-emulator-tape-formats.html
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Fbt,
+    Nintaco,
+    Nestopia,
+    Wave,
+}
+
+pub fn format(path: &str) -> Option<Format> {
+    if path.ends_with(".fbt") || path.ends_with(".FBT") { return Some(Format::Fbt); }
+    if path.ends_with(".tape") || path.ends_with(".TAPE") { return Some(Format::Nintaco); }
+    if path.ends_with(".tp") || path.ends_with(".vtp") || path.ends_with(".TP") || path.ends_with(".VTP") {
+        return Some(Format::Nestopia);
+    }
+    if path.ends_with(".wav") || path.ends_with(".WAV") { return Some(Format::Wave); }
+    None
+}
+
+/// Sample rate in Hz. Zero denotes files timed in CPU cycles.
+pub fn rate(fmt: Format) -> u64 {
+    match fmt {
+        Format::Nestopia => 32000,
+        Format::Wave => crate::wav::SAMPLE_RATE as u64,
+        _ => 0,
+    }
+}
+
+fn be(bytes: &[u8], i: usize) -> usize {
+    (bytes[i] as usize) << 24 | (bytes[i+1] as usize) << 16
+        | (bytes[i+2] as usize) << 8 | bytes[i+3] as usize
+}
+
+/// Words use Java byte order. Samples fill each word from bit zero.
+/// https://github.com/TechStark/Nintaco/blob/master/src/nintaco/input/familybasic/datarecorder/BitList.java
+fn nintaco(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 12 { return None; }
+    let capacity = be(bytes, 0);
+    let count = be(bytes, 4);
+    let words = be(bytes, 8);
+    if capacity > 0x7FFFFFFF || capacity % 32 != 0 || count > capacity
+        || words != (count + 31) / 32 || bytes.len() != 12 + words * 4 {
+        return None;
+    }
+    let mut bits = Vec::new();
+    for i in 0..words {
+        let word = be(bytes, 12 + 4 * i);
+        for n in 0..32usize {
+            if bits.len() < count { bits.push(((word >> n) & 1) as u8); }
+        }
+    }
+    Some(bits)
+}
+
+/// https://github.com/SourMesen/Mesen2/blob/master/Core/NES/Input/FamilyBasicDataRecorder.h
+pub fn decode(fmt: Format, bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let mut bits = Vec::new();
+    match fmt {
+        Format::Wave => return wave(bytes),
+        Format::Nintaco => bits = nintaco(bytes)?,
+        Format::Fbt => {
+            for i in 0..bytes.len() {
+                for n in 0..8usize { bits.push((bytes[i] >> n) & 1); }
+            }
+        }
+        Format::Nestopia => {
+            let mut high = false;
+            for i in 0..bytes.len() {
+                high = nes::tape::schmitt(bytes[i], high);
+                bits.push(if high { 1 } else { 0 });
+            }
+        }
+    }
+    Some((bits, rate(fmt)))
+}
+
+fn packed(bits: &[u8], width: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if width == 32 {
+        // Match Nintaco's 2048-word blocks, including space for one more bit.
+        if bits.len() >= 0x7FFF0000 { return None; }
+        let count = bits.len() as u32;
+        bytes.extend_from_slice(&((count / 65536 + 1) * 65536).to_be_bytes());
+        bytes.extend_from_slice(&count.to_be_bytes());
+        bytes.extend_from_slice(&((count + 31) / 32).to_be_bytes());
+    }
+    let mut pos = 0;
+    while pos < bits.len() {
+        let mut word = 0u32;
+        for i in 0..width {
+            if pos < bits.len() {
+                word |= (bits[pos] as u32) << i;
+                pos += 1;
+            }
+        }
+        if width == 32 { bytes.extend_from_slice(&word.to_be_bytes()); }
+        else { bytes.push(word as u8); }
+    }
+    Some(bytes)
+}
+
+pub fn encode(fmt: Format, bits: &[u8]) -> Option<Vec<u8>> {
+    match fmt {
+        Format::Fbt => packed(bits, 8),
+        Format::Nintaco => packed(bits, 32),
+        Format::Nestopia => {
+            let mut bytes = Vec::new();
+            for i in 0..bits.len() { bytes.push(if bits[i] != 0 { 0x90 } else { 0x70 }); }
+            Some(bytes)
+        }
+        Format::Wave => {
+            if bits.len() > (4294967295usize - 36) / 2 { return None; }
+            let mut samples: Vec<i16> = Vec::new();
+            for i in 0..bits.len() { samples.push(if bits[i] != 0 { 16384 } else { -16384 }); }
+            Some(crate::wav::encode_wav(&samples))
+        }
+    }
+}
+
+fn le16(bytes: &[u8], i: usize) -> usize {
+    bytes[i] as usize | ((bytes[i + 1] as usize) << 8)
+}
+
+fn le32(bytes: &[u8], i: usize) -> usize {
+    le16(bytes, i) | (le16(bytes, i + 2) << 16)
+}
+
+/// Full-precision signed levels. PCM widths above eight bits use two's complement.
+fn level(bytes: &[u8], start: usize, width: usize) -> i64 {
+    if width == 1 { return bytes[start] as i64 - 128; }
+    let mut sample = 0u32;
+    for i in 0..width { sample |= (bytes[start + i] as u32) << (8 * i); }
+    (sample << (8 * (4 - width))) as i32 as i64
+}
+
+fn pcm(header: &[u8], samples: &[u8]) -> Option<(Vec<u8>, u64)> {
+    if header.len() < 16 || le16(header, 0) != 1 { return None; }
+    let channels = le16(header, 2);
+    let hz = le32(header, 4);
+    let stride = le16(header, 12);
+    let resolution = le16(header, 14);
+    if channels < 1 || channels > 2 || hz < 1 || hz > 384000
+        || resolution == 0 || resolution > 32 || resolution % 8 != 0 { return None; }
+    let width = resolution / 8;
+    if stride != channels * width || samples.len() % stride != 0 { return None; }
+    let mut bits = Vec::new();
+    let mut pos = 0;
+    while pos < samples.len() {
+        let mut sum = level(samples, pos, width);
+        if channels == 2 { sum += level(samples, pos + width, width); }
+        bits.push(if sum > 0 { 1 } else { 0 });
+        pos += stride;
+    }
+    Some((bits, hz as u64))
+}
+
+/// RIFF chunks have a little-endian size, exclusive of their alignment byte.
+/// https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/WAVE.html
+fn wave(bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
+    if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || !bytes[8..].starts_with(b"WAVE") {
+        return None;
+    }
+    let end = le32(bytes, 4) + 8;
+    if end < 12 || end > bytes.len() { return None; }
+    let mut header = None;
+    let mut samples = None;
+    let mut pos = 12;
+    while pos < end {
+        if end - pos < 8 { return None; }
+        let size = le32(bytes, pos + 4);
+        let next = pos + 8 + size;
+        if next > end { return None; }
+        if bytes[pos..].starts_with(b"fmt ") {
+            if header.is_some() { return None; }
+            header = Some(&bytes[pos + 8..next]);
+        } else if bytes[pos..].starts_with(b"data") {
+            if samples.is_some() { return None; }
+            samples = Some(&bytes[pos + 8..next]);
+        }
+        // Some writers omit the last pad byte at EOF.
+        pos = next + size % 2;
+    }
+    pcm(header?, samples?)
+}

@@ -1,0 +1,163 @@
+//! The tape transport belongs to the user. Advance it in CPU time,
+//! even when the program is busy or has disabled the input amplifier.
+//! https://www.nesdev.org/wiki/Family_BASIC_Data_Recorder
+#![dialect(Rust)]
+
+use crate::run::Options;
+use crate::tape_format::{decode, encode, format, rate};
+use nes::barcode::Stream;
+use nes::tape::{input, output};
+
+pub struct Settings {
+    file: Option<String>,
+    record: bool,
+    start: Option<u64>,
+    stop: Option<u64>,
+    period: Option<u64>,
+    pub passive: bool,
+    pub invert: bool,
+}
+
+impl Settings {
+    pub fn new() -> Settings {
+        Settings {
+            file: None, record: false, start: None, stop: None, period: None,
+            passive: false, invert: false,
+        }
+    }
+
+    pub fn active(&self) -> bool { self.file.is_some() }
+
+    pub fn set(&mut self, flag: &str, value: &str) -> Option<()> {
+        match flag {
+            "--tape-in" | "--tape-out" => {
+                if self.active() { return None; }
+                self.file = Some(value.to_string());
+                self.record = flag == "--tape-out";
+            }
+            "--tape-start" => self.start = Some(crate::number(value, 10)?),
+            "--tape-stop" => self.stop = Some(crate::number(value, 10)?),
+            "--tape-period" => self.period = Some(crate::number(value, 10)?),
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+pub fn valid(o: &Options) -> bool {
+    let s = &o.tape;
+    let path = match s.file {
+        Some(ref path) => path,
+        None => {
+            if !s.passive && !s.invert && s.start.is_none() && s.stop.is_none() && s.period.is_none() {
+                return true;
+            }
+            crate::say("ratnes: tape settings need --tape-in or --tape-out\n");
+            return false;
+        }
+    };
+    let fmt = match format(path) {
+        Some(f) => f,
+        None => {
+            crate::say("ratnes: use a .fbt, .tape, .tp, .vtp or .wav tape file\n");
+            return false;
+        }
+    };
+    if s.period == Some(0) || (s.period.is_some() && rate(fmt) != 0) {
+        crate::say("ratnes: --tape-period needs a positive CPU cycle count and .fbt or .tape\n");
+        return false;
+    }
+    if s.stop.unwrap_or(u64::MAX) <= s.start.unwrap_or(0) {
+        crate::say("ratnes: tape stop must follow tape start\n");
+        return false;
+    }
+    if s.passive && o.keyboard.is_some() {
+        crate::say("ratnes: --tape-jack uses the expansion port without a keyboard\n");
+        return false;
+    }
+    if o.blargg || o.save_state.is_some() || o.save_key.is_some() || o.record.is_some() {
+        crate::say("ratnes: tape cannot be used with --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
+    if *path == o.rom || Some(path) == o.movie.as_ref() || Some(path) == o.fds_bios.as_ref()
+        || Some(path) == o.save_ram.as_ref() || Some(path) == o.save_disk.as_ref()
+        || Some(path) == o.png.as_ref() || Some(path) == o.wav.as_ref() || Some(path) == o.coverage.as_ref()
+        || Some(path) == o.miracle_out.as_ref() {
+        crate::say("ratnes: give the tape its own path\n");
+        return false;
+    }
+    true
+}
+
+pub struct Deck {
+    head: Stream,
+    samples: Vec<u8>,
+    step: u64,
+    period: u64,
+    start: u64,
+    stop: u64,
+    record: bool,
+    passive: bool,
+    invert: bool,
+}
+
+fn mount(s: &Settings, region: cart::Region) -> Option<Deck> {
+    let path = s.file.as_ref()?;
+    let fmt = format(path)?;
+    let (samples, hz) = if s.record {
+        (Vec::new(), rate(fmt))
+    } else {
+        let bytes = std::fs::read(path).ok()?;
+        decode(fmt, &bytes)?
+    };
+    let t = nes::clock::timing(region);
+    // Mesen and the Nintaco default count 88 CPU cycles per bit.
+    // https://hvc7.dev/notes/famicom-emulator-tape-formats.html
+    let step = if hz == 0 { 1 } else { hz * t.cpu_div * t.hz_den };
+    let period = if hz == 0 { s.period.unwrap_or(88) } else { t.hz_num };
+    Some(Deck {
+        head: Stream::start(), samples, step, period, start: s.start.unwrap_or(0),
+        stop: s.stop.unwrap_or(u64::MAX), record: s.record, passive: s.passive, invert: s.invert,
+    })
+}
+
+pub fn open(s: &Settings, region: cart::Region) -> Option<Deck> {
+    let deck = mount(s, region);
+    if deck.is_none() { crate::say("ratnes: unreadable or malformed tape\n"); }
+    deck
+}
+
+impl Deck {
+    /// Sample at time zero and on the first CPU cycle at or past each
+    /// following sample boundary. A partial last byte in .fbt is zero padded.
+    pub fn cycle(&mut self, frame: u64, pins: u8) -> u16 {
+        if frame < self.start || frame >= self.stop { return 0; }
+        if self.record {
+            if self.head.position == self.samples.len() {
+                let bit = output(pins);
+                self.samples.push(if self.invert { bit ^ 1 } else { bit });
+            }
+            self.head.clock(usize::MAX, self.step, self.period);
+            return 0;
+        }
+        if self.head.position >= self.samples.len() { return 0; }
+        let high = self.head.line(&self.samples) != self.invert;
+        self.head.clock(self.samples.len(), self.step, self.period);
+        input(pins, high, self.passive)
+    }
+}
+
+pub fn save(o: &Options, device: &Option<Deck>) -> bool {
+    if let (Some(ref path), Some(ref deck)) = (&o.tape.file, device) {
+        if deck.record {
+            if let Some(fmt) = format(path) {
+                if let Some(bytes) = encode(fmt, &deck.samples) {
+                    if std::fs::write(path, &bytes).is_ok() { return true; }
+                }
+            }
+            crate::say("ratnes: cannot write tape\n");
+            return false;
+        }
+    }
+    true
+}
