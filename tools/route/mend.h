@@ -68,11 +68,9 @@ static void write_marks(const RtState *state) {
         || fwrite(state, sizeof *state, road.n / MARK + 1, f) != road.n / MARK + 1 || fclose(f)) die("cannot write the --marks file");
 }
 static const Marks *read_marks(void) {
-    const int fd = open(road.marks, O_RDONLY);
-    const off_t size = fd < 0 ? 0 : lseek(fd, 0, SEEK_END);
-    const Marks *m = size < (off_t)sizeof *m ? MAP_FAILED : mmap(0, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (m == MAP_FAILED || m->size != sizeof(RtState) || (size_t)size != states_at(m->n) + (m->n / MARK + 1) * sizeof(RtState)) die("the --marks file is not for this run");
-    close(fd);
+    size_t size = 0;
+    const Marks *m = rt_map(road.marks, &size);
+    if (!m || size < sizeof *m || m->size != sizeof(RtState) || size != states_at(m->n) + (m->n / MARK + 1) * sizeof(RtState)) die("the --marks file is not for this run");
     return m;
 }
 /* As play_known, with what was written when the run was played. */

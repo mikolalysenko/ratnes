@@ -1,0 +1,304 @@
+-- Specification of the concrete twin-console explorer (`crates/lift/src/explore.rt`).
+--
+-- Connects concrete masks stored in `Vec<u8>` / `Vec<bool>` to the `TwinNear` relation of
+-- `crates/nes/specs/TwinsNear.antt`, states the helper contracts for startup checks, `allowed_work`,
+-- `clear_cycle`, and MMC1 work-RAM writes, and defines `CallsBound` and `Explored` (proved
+-- equivalent to `FlatBound.CallsFrom` in `crates/lift/proofs/ExploreCalls.antt`).
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/PPU_memory_map
+-- - https://www.nesdev.org/wiki/PPU_rendering
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+-- - https://www.nesdev.org/wiki/MMC1
+-- - https://www.nesdev.org/wiki/MMC1#SNROM
+-- - https://www.nesdev.org/wiki/DMA
+-- - https://www.nesdev.org/wiki/APU
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.apu.specs.Hush use Hush
+pub from Rattle.cart.specs.Boards use mmc1_cpu_write_board
+pub from Rattle.cart.specs.Cart use cart_is_snrom
+pub from Rattle.cart.specs.Range use ByteList
+from Rattle.cart.types use Board, Cart, Mirroring, board-mmc1-Mmc1 as Mmc1
+pub from Rattle.cpu.specs.ClockFn use Supported, cpu_pins_fn, sync
+pub from Rattle.cpu.specs.CycleStep use is_official_opcode
+from Rattle.cpu.types use Pins
+from Rattle.lift.specs.Machine use GoalPred, input_start_held
+from Rattle.lift.specs.R1 use Legal, LegalInput, Point, charge, closed, root
+pub from Rattle.lift.specs.R1 use changed
+from Rattle.lift.types use explore-Way as Way
+pub from Rattle.nes.specs.Blind use
+    IsBit, WellFormed, with_known, with_ram_clear, with_ram_set, with_work_clear, with_work_set
+pub from Rattle.nes.specs.NesCycle use nes_cycle_post
+pub from Rattle.nes.specs.Twins use
+    Mmc1Cart, after, after_work, allowed, allowed_work, cart_at_access, dma_idle, mmc1_writes_work
+pub from Rattle.nes.specs.TwinsNear use TwinNear, clear_cycle
+from Rattle.nes.types use Input, Nes, Output
+pub from Rattle.ppu.specs.Facts use PpuBeamValid
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, true, ⊤, ◌&&◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.List use get_or, set
+
+-- ---- Projections from concrete vectors to mask / unknown-cell functions ----
+
+-- Bitmask of known bits at RAM or work-RAM index `i` (0 if out of range).
+abbrev pub mask_fn : List ℕ → (ℕ → ℕ)
+mask_fn xs i = get_or xs i 0
+
+-- Mark bit `w` known at index `i` of a concrete mask vector.
+abbrev pub set_mask : List ℕ → ℕ → ℕ → List ℕ
+set_mask xs i w = set xs i (bit_or (get_or xs i 0) w)
+
+-- Whether nametable cell `i` is unknown (`true` = unknown, `false` = known).
+abbrev pub unk_fn : List Bool → (ℕ → Bool)
+unk_fn xs i = get_or xs i false
+
+-- Number of unknown (0) bits in a byte bitmask `m` (0..8).
+abbrev pub unk_bits_byte : ℕ → ℕ
+unk_bits_byte m =
+  cond (eqb (bit_and m 1) 0) 1 0
+  + cond (eqb (bit_and m 2) 0) 1 0
+  + cond (eqb (bit_and m 4) 0) 1 0
+  + cond (eqb (bit_and m 8) 0) 1 0
+  + cond (eqb (bit_and m 16) 0) 1 0
+  + cond (eqb (bit_and m 32) 0) 1 0
+  + cond (eqb (bit_and m 64) 0) 1 0
+  + cond (eqb (bit_and m 128) 0) 1 0
+
+-- Number of unknown bits in the byte the CPU is about to read (0 if not reading RAM/work RAM).
+abbrev pub read_unk : Nes → List ℕ → List ℕ → ℕ
+read_unk nes ram_m work_m =
+  let pins = cpu_pins_fn nes.cpu in
+  cond (not pins.write && ltb pins.addr 8192)
+    (unk_bits_byte (mask_fn ram_m (pins.addr % 2048)))
+    (cond (not pins.write && leb 24576 pins.addr && ltb pins.addr 32768)
+      (unk_bits_byte (mask_fn work_m (pins.addr - 24576)))
+      0)
+
+-- ---- Precomputed summary of `known.names` ----
+
+-- Every nametable cell in `[lo, hi)` is known (`false`).
+abbrev pub NamesRangeClear : List Bool → ℕ → ℕ → Type 0
+NamesRangeClear xs lo hi = (i : ℕ) → lo ≤ i → i < hi → get_or xs i false ≡ false
+
+-- Soundness of the three summary flags scanned once at startup.
+abbrev pub NamesSummary : List Bool → Bool → Bool → Bool → Type 0
+NamesSummary xs all_k lo_k hi_k =
+  (all_k ≡ true → NamesRangeClear xs 0 2048)
+  × (lo_k ≡ true → NamesRangeClear xs 0 1024)
+  × (hi_k ≡ true → NamesRangeClear xs 1024 2048)
+
+-- ---- Sufficient conditions for `clear_cycle` ----
+
+-- Cartridge wired with 4 KiB cartridge-side four-screen VRAM (never reads console `ciram`).
+-- https://www.nesdev.org/wiki/Mirroring#Four-screen
+abbrev pub FourScreenCart : Cart → Type 0
+FourScreenCart c = (c.rom.header.mirroring ≡ Mirroring.FourScreen) × (4096 ≤ length c.vram)
+
+-- MMC1 `control` register selects a single-screen bank that is fully known.
+-- https://www.nesdev.org/wiki/MMC1#Control_(internal,_$8000-$9FFF)
+abbrev pub ControlSafe : ℕ → Bool → Bool → Type 0
+ControlSafe ctrl lo_k hi_k =
+  ((bit_and ctrl 3 ≡ 0) × (lo_k ≡ true))
+  ⊎ ((bit_and ctrl 3 ≡ 1) × (hi_k ≡ true))
+
+-- MMC1 cartridge whose mirroring stays in a known single-screen bank both before and after
+-- any `$8000-$FFFF` register write in this cycle (not wired for four-screen mirroring).
+abbrev pub SingleScreenSafe : Cart → Bool → Bool → Pins → Type 0
+SingleScreenSafe c lo_k hi_k pins =
+  (c.rom.header.mirroring ≢ Mirroring.FourScreen)
+  × (m : Mmc1) × (c.board ≡ Board.Mmc1 m)
+  × ControlSafe m.control lo_k hi_k
+  × (pins.write ≡ true → 32768 ≤ pins.addr
+      → ControlSafe (mmc1_cpu_write_board m pins.addr pins.«data»).control lo_k hi_k)
+
+-- PPU has rendering off, no pending mask switch or `$2007` transfer, and the CPU neither
+-- writes `$2001` nor accesses `$2007`.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub RenderingOffSafe : Ppu → Pins → Type 0
+RenderingOffSafe p pins =
+  (p.rendering_active ≡ false)
+  × (p.mask_delay ≡ 0)
+  × (p.ppudata_read_pending ≡ 0)
+  × (8192 ≤ pins.addr → pins.addr < 16384 → bit_and pins.addr 7 ≢ 7)
+  × (pins.write ≡ true → 8192 ≤ pins.addr → pins.addr < 16384 → bit_and pins.addr 7 ≢ 1)
+
+-- PPU is inside vertical blank with at least 15 dots before the pre-render line, no pending
+-- `$2007` transfer, and no `$2007` access in this cycle.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Vertical_Blank
+abbrev pub VBlankSafe : Ppu → Pins → Type 0
+VBlankSafe p pins =
+  (241 ≤ p.scanline)
+  × (p.dot < 341)
+  × (p.ppudata_read_pending ≡ 0)
+  × ((p.scanline < (region_timing p.region).vblank_end_line)
+     ⊎ ((p.scanline ≡ (region_timing p.region).vblank_end_line) × (p.dot + 15 < 341)))
+  × (8192 ≤ pins.addr → pins.addr < 16384 → bit_and pins.addr 7 ≢ 7)
+
+-- ---- Console preconditions ----
+
+-- Base cycle conditions independent of RAM and work-RAM bitmasks: CPU address outside
+-- `$4000-$401F`, DMA unit idle, and reset not held.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+-- https://www.nesdev.org/wiki/DMA
+abbrev pub BaseOk : Nes → Type 0
+BaseOk n =
+  let pins = cpu_pins_fn n.cpu in
+  ((ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true)
+  × (dma_idle n.dma ≡ true)
+  × (n.reset_held ≡ false)
+
+-- MMC1 cartridge whose PRG RAM is enabled regardless of PPU A12 (so writes to `$6000-$7FFF`
+-- are guaranteed to land in `prg_ram` at the access instant).
+-- https://www.nesdev.org/wiki/MMC1#SNROM
+abbrev pub WorkWriteAlways : Cart → Type 0
+WorkWriteAlways c =
+  (m : Mmc1) × (c.board ≡ Board.Mmc1 m)
+  × (0 < length c.prg_ram)
+  × ((c.rom.header.mapper ≡ 155) ⊎ (bit_and m.prg_bank 16 ≡ 0))
+  × ((cart_is_snrom c ≡ true) →
+      (bit_and m.chr_bank0 16 ≡ 0)
+      × ((bit_and m.control 16 ≡ 0) ⊎ (bit_and m.chr_bank1 16 ≡ 0)))
+
+-- Per-way invariant preserved across every cycle and every split.
+abbrev pub WayOk : Nes → List ℕ → List ℕ → List Bool → Type 0
+WayOk nes ram_m work_m names =
+  WellFormed nes
+  × (length nes.ppu.ciram ≡ 2048)
+  × PpuBeamValid nes.ppu
+  × Hush nes.apu
+  × (nes.counters.vblanks < 2 ^ 64)
+  × (nes.ppu.vblanks < 2 ^ 64)
+  × (nes.reset_held ≡ false)
+  × Supported nes.cpu
+  × (length ram_m ≡ 2048)
+  × (length work_m ≡ 8192)
+  × (length names ≡ 2048)
+  × ByteList ram_m
+  × ByteList work_m
+
+-- All preconditions checked once at the start of `explore`.
+abbrev pub StartOk : Nes → List ℕ → List ℕ → List Bool → ℕ → ℕ → Type 0
+StartOk nes ram_m work_m names ticks cell =
+  WayOk nes ram_m work_m names × (ticks ≡ 0) × (cell < 2048)
+
+-- Side conditions carried by every concrete twin console being tracked.
+abbrev pub TwinValid : Nes → Type 0
+TwinValid n =
+  WellFormed n × Hush n.apu × (n.counters.vblanks < 2 ^ 64) × (n.ppu.vblanks < 2 ^ 64)
+
+-- One-cycle semantic soundness: every valid twin `n` stepping via `nes_cycle_post` (reset low)
+-- lands in a valid twin `z` with the updated masks and the exact same `changed` flag.
+abbrev pub StepSound :
+    Nes → Nes → List ℕ → List ℕ → List ℕ → List ℕ → List Bool → Type 0
+StepSound old new rm0 wm0 rm1 wm1 names =
+  (n z : Nes) (o y : Output) (i : Input)
+  → TwinValid n
+  → TwinNear (mask_fn rm0) (mask_fn wm0) (unk_fn names) n old
+  → nes_cycle_post n z o y i
+  → i.reset ≡ false
+  → TwinValid z
+    × TwinNear (mask_fn rm1) (mask_fn wm1) (unk_fn names) z new
+    × (changed n z ≡ changed old new)
+
+-- One-split semantic soundness: every valid twin `n` is a twin of either child under the
+-- refined masks.
+abbrev pub SplitSound :
+    Nes → Nes → Nes → List ℕ → List ℕ → List ℕ → List ℕ → List Bool → Type 0
+SplitSound old left right rm0 wm0 rm1 wm1 names =
+  (n : Nes)
+  → TwinValid n
+  → TwinNear (mask_fn rm0) (mask_fn wm0) (unk_fn names) n old
+  → TwinNear (mask_fn rm1) (mask_fn wm1) (unk_fn names) n left
+    ⊎ TwinNear (mask_fn rm1) (mask_fn wm1) (unk_fn names) n right
+
+-- ---- Spec-level equivalent of `FlatBound.CallsFrom` ----
+
+-- Advance a `Point` across one concrete console cycle (identical to `R1Calls.logged`).
+abbrev pub step_point : Point → Input → Nes → Output → Point
+step_point a i z y = record {
+  n = z;
+  out = y;
+  meter = charge a.meter (input_start_held i) (changed a.n z);
+}
+
+-- Raw multi-cycle execution relation via `nes_cycle_post` (identical to `R1Sublevel.Raw`).
+abbrev pub RunRaw : Point → List Input → Point → Type 0
+RunRaw a [] b = a ≡ b
+RunRaw a (i ∷ xs) b =
+  (z : Nes) × (y : Output) × nes_cycle_post a.n z a.out y i
+  × RunRaw (step_point a i z y) xs b
+
+-- Completed-frame lower bound on raw runs (identical to `FlatBound.CallsFrom`).
+abbrev pub CallsBound : Nes → GoalPred → ℕ → Bool → Type 0
+CallsBound n g limit wait =
+  (o : Output) (xs : List Input) (b : Point) (i : Input) (z : Nes) (y : Output)
+  → Legal xs → LegalInput i
+  → RunRaw (root n o) xs b
+  → nes_cycle_post b.n z b.out y i
+  → changed b.n z ≡ true
+  → g z.ram ≡ true
+  → limit ≤ closed (not wait) (step_point b i z y).meter
+
+-- Contract statement carried by `explore`: every well-formed hushed `TwinNear` console
+-- with in-range `u64` vblank counters satisfies `CallsBound` for `(aim.cell == aim.value)`
+-- up to `aim.ticks + 1` frames.
+abbrev pub Explored : Nes → List ℕ → List ℕ → List Bool → ℕ → ℕ → ℕ → Type 0
+Explored start_nes ram_m work_m names cell value aim_ticks =
+  (n : Nes)
+  → WellFormed n
+  → Hush n.apu
+  → n.counters.vblanks < 2 ^ 64
+  → n.ppu.vblanks < 2 ^ 64
+  → TwinNear (mask_fn ram_m) (mask_fn work_m) (unk_fn names) n start_nes
+  → CallsBound n (λ ram. eqb (get_or ram cell 0) value) (aim_ticks + 1) false
+
+-- ---- Layer 3 & 4 invariants: ways, frame-end checks, and stack ----
+
+-- A known bit of `ram[cell]` differs from `value`.
+abbrev pub CellDiffers : List ℕ → List ℕ → ℕ → ℕ → Type 0
+CellDiffers ram ram_m cell value =
+  bit_and (get_or ram cell 0) (get_or ram_m cell 0)
+  ≢ bit_and value (get_or ram_m cell 0)
+
+-- Every valid `TwinNear` console of `(nes, ram_m, work_m, names)` satisfies `CallsBound`
+-- for `(ram[cell] == value)` with remaining frame budget `aim_ticks + 1 - ticks`.
+abbrev pub SafeWay :
+    Nes → List ℕ → List ℕ → List Bool → ℕ → ℕ → ℕ → ℕ → Type 0
+SafeWay nes ram_m work_m names ticks cell value aim_ticks =
+  (n : Nes) → TwinValid n
+  → TwinNear (mask_fn ram_m) (mask_fn work_m) (unk_fn names) n nes
+  → CallsBound n (λ ram. eqb (get_or ram cell 0) value) (aim_ticks + 1 - ticks) false
+
+-- Per-way invariant including fixed nametable flags `names` and `ticks ≤ aim_ticks`.
+abbrev pub WayInv : Way → List Bool → ℕ → Type 0
+WayInv w names aim_ticks =
+  WayOk w.nes w.known.ram w.known.work w.known.names
+  × (w.known.names ≡ names)
+  × (w.ticks ≤ aim_ticks)
+
+-- Every `Way` on a stack satisfies `WayInv`.
+abbrev pub StackInv : List Way → List Bool → ℕ → Type 0
+StackInv [] _ _ = ⊤
+StackInv (w ∷ ws) names aim_ticks = WayInv w names aim_ticks × StackInv ws names aim_ticks
+
+-- Every `Way` on a stack satisfies `SafeWay`.
+abbrev pub AllSafe : List Way → ℕ → ℕ → ℕ → Type 0
+AllSafe [] _ _ _ = ⊤
+AllSafe (w ∷ ws) cell value aim_ticks =
+  SafeWay w.nes w.known.ram w.known.work w.known.names w.ticks cell value aim_ticks
+  × AllSafe ws cell value aim_ticks
+
+-- Termination weight of one way: `3 ^ read_unk` (always in `1..=6561`).
+-- Splitting an unknown read bit replaces `3 ^ k` with `3 ^ (k - 1) + 3 ^ (k - 1) < 3 ^ k`.
+abbrev pub way_weight : Nes → List ℕ → List ℕ → ℕ
+way_weight nes ram_m work_m = 3 ^ read_unk nes ram_m work_m
+
+-- Total termination weight of a stack of ways.
+abbrev pub stack_weight : List Way → ℕ
+stack_weight [] = 0
+stack_weight (w ∷ ws) = way_weight w.nes w.known.ram w.known.work + stack_weight ws

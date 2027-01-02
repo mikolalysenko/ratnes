@@ -168,9 +168,8 @@ class Search:
         """Count a complete history. No successor will ever read its savestate."""
         prior = table.get(None)
         if prior is None or node.rank() < prior.rank():
-            # Lifted branches already provide the exact state, including
-            # any untouched RAM belonging to a different predecessor.
-            if not self.probe:
+            # Batched and lifted branches already provide the exact state.
+            if node.state is None:
                 node.state = self.machine.save()
             table[None] = node
             if prior is None:
@@ -187,13 +186,19 @@ class Search:
         prior.ways += node.ways
         prior.directions = prior.directions.union(node.directions)
 
-    def insert(self, table, parent, i, pad, count, video, chain):
+    def insert(self, table, parent, i, pad, count, video, chain, state=None):
         value = self.matcher.compare(i, video)
         self.stats["trials"] += 1
         if value is None:
-            return
-        state = self.machine.save() if count and not self.terminal else parent.state
+            return chain
+        if chain is None:
+            chain = extend(parent.chain, video)
+        if not count:
+            state = parent.state
+        elif state is None and not self.terminal:
+            state = self.machine.save()
         self.accept(table, parent, (pad,), count, video, chain, state, value)
+        return chain
 
     def accept(self, table, parent, pads, count, video, chain, state, value):
         pad = pads[0]
@@ -226,6 +231,16 @@ class Search:
                 return []
         return list(table.values())
 
+    def trials(self, state, choices, slack):
+        workers = getattr(self.options, "threads", 1)
+        # A possible two-frame step needs the live machine at the end of
+        # the first frame. Keep such steps on the single-input protocol.
+        if not slack and workers > 1 and len(choices) >= 16 and hasattr(self.machine, "branches"):
+            yield from self.machine.branches(state, choices, workers)
+        else:
+            for pad in choices:
+                yield pad, self.machine.branch(state, pad), None
+
     def expand(self, frontier, i):
         table = {}
         self.terminal = (self.exhaustive and self.options.fold_final and
@@ -238,11 +253,18 @@ class Search:
             slack = self.options.jitter if i > getattr(self.options, "lead", 0) and self.matcher.groups[i] else 0
             if slack and drift > -slack:
                 self.insert(table, parent, i, parent.pad, 0, parent.video, parent.chain)
-            for pad in self.schedule[i] if self.schedule else self.options.pads:
-                video = self.machine.branch(parent.state, pad)
-                chain = extend(parent.chain, video)
-                self.insert(table, parent, i, pad, 1, video, chain)
+            previous = chain = None
+            choices = self.schedule[i] if self.schedule else self.options.pads
+            for pad, video, state in self.trials(parent.state, choices, slack):
+                # Sibling inputs can give exactly the same picture. Reuse
+                # its digest only with the same parent and immutable bytes.
+                if video is not previous or not isinstance(video, bytes):
+                    chain = None
+                previous = video
+                chain = self.insert(table, parent, i, pad, 1, video, chain, state)
                 if slack and drift < slack:
+                    if chain is None:
+                        chain = extend(parent.chain, video)
                     video = self.machine.play(pad)
                     self.insert(table, parent, i, pad, 2, video, extend(chain, video))
                 if self.exhaustive and len(table) > self.options.max_states:
