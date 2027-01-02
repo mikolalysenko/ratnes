@@ -12,6 +12,12 @@ const NOISE_PERIOD_NTSC: [u16; 16] = [
     4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
 ];
 
+/// The letterless 2A03 has no periodic mode and a different final tap.
+/// https://www.nesdev.org/wiki/APU_Noise
+const NOISE_PERIOD_EARLY: [u16; 16] = [
+    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 2046,
+];
+
 /// PAL timer periods in CPU cycles, indexed by bits 3-0 of $400E.
 /// https://www.nesdev.org/wiki/APU_Noise
 /// They are on the chip: `tests/test_chip_tables.py` works all 16 out from the 2A07's
@@ -24,10 +30,11 @@ const NOISE_PERIOD_PAL: [u16; 16] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Noise {
     pub pal: bool,
+    pub early: bool,
     pub mode: bool,
     pub period_index: u8,
     pub timer_counter: u16,
-    /// 15-bit LFSR, loaded with 1 on power-up and unaffected by reset.
+    /// 15-bit LFSR, zero at power-up. The first clock shifts in a one.
     pub shift: u16,
     pub envelope: Envelope,
     pub length: LengthCounter,
@@ -55,6 +62,7 @@ impl Noise {
     {
         Noise {
             pal,
+            early: false,
             mode: false,
             period_index: 0,
             timer_counter: NOISE_RESET_TIMER,
@@ -81,12 +89,23 @@ impl Noise {
         self.timer_counter = if odd_cycle { NOISE_RESET_TIMER + 1 } else { NOISE_RESET_TIMER };
     }
 
+    /// No selector exists in the original circuit. Ignore M even if a
+    /// savestate from a test harness has left the latch set.
+    /// https://www.nesdev.org/wiki/APU_Noise
+    pub fn short_tap(&self) -> bool
+        ensures sem { result ≡ specs.noise_short self.now }
+    {
+        !self.early && self.mode
+    }
+
     /// The timer's period in CPU cycles.
     pub fn period_value(&self) -> u16
         ensures sem { result ≡ specs.noise_period_value self.now }
     {
         let index = (self.period_index & 0x0F) as usize;
-        if self.pal {
+        if self.early {
+            NOISE_PERIOD_EARLY[index]
+        } else if self.pal {
             NOISE_PERIOD_PAL[index]
         } else {
             NOISE_PERIOD_NTSC[index]
@@ -103,7 +122,7 @@ impl Noise {
                 self.envelope.write_control(data);
             }
             2 => {
-                self.mode = (data & 0x80) != 0;
+                self.mode = !self.early && (data & 0x80) != 0;
                 self.period_index = data & 0x0F;
             }
             3 => {
@@ -137,7 +156,8 @@ impl Noise {
     fn clock_lfsr(&mut self)
         ensures sem { self.new ≡ specs.noise_clock_lfsr self.old }
     {
-        let tap = if self.mode {
+        let mode = self.short_tap();
+        let tap = if mode {
             (self.shift >> 6) & 1
         } else {
             (self.shift >> 1) & 1

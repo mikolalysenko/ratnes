@@ -109,6 +109,17 @@ Outside the console:
 To add one: add the field with a default that matches the commonest console, add a row here with a
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
 
+## APU wiring
+
+The [sound options](semantics-apu.md#original-famicom-apu) select the early
+noise divider and feedback (`--early-noise`), frame sequencer reset wiring
+(`--keep-frame-phase`) and exchanged pulse duty bits (`--swap-duty`).
+Each is off by default. All three work independently on `run`, `pipe` and
+`apucheck`. The region still sets clock speed. Use both of the first two on
+a first-generation NTSC Famicom, or the third on a clone such as a UA6527.
+See [CPU variants](https://www.nesdev.org/wiki/CPU_variants). RNM v1 recording
+refuses these options.
+
 ## PPU cold start
 
 Both `run` and `pipe` accept `--power-on-vblank` and `--power-on-sprite-overflow`.

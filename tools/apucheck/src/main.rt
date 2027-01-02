@@ -3,11 +3,15 @@
 //! Usage:
 //!   apucheck        # power on NTSC APU
 //!   apucheck pal    # power on PAL APU
+//!   add --early-noise, --keep-frame-phase or --swap-duty to choose wiring
 //!
 //! Protocol (blank lines and lines starting with `#` are ignored):
 //!   w ADDR DATA     write hex byte DATA to hex register ADDR ($4000-$4013, $4015, $4017)
 //!   r               read $4015 and print two-digit uppercase hex (clears frame IRQ flag)
 //!   c N             clock the APU for N decimal CPU cycles
+//!   batch N         check N single clocks against advance, record, save, key, load
+//!   lfsr            print noise shift (hex), countdown and period (decimal)
+//!   phase           print the frame sequencer position
 //!   reset           assert reset on the APU
 //!   noise BITS      put the hex number BITS into the noise's shift register
 //!   irq             print `1` if apu.irq() is true, else `0`
@@ -95,28 +99,6 @@ fn exec_command(runner: &mut Runner, parts: &[&str]) -> Result<(), String> {
             let val = runner.apu.read_status();
             runner.out.push_str(&format!("{:02X}\n", val));
         }
-        "c" => {
-            if parts.len() != 2 {
-                return Err(String::from("usage: c N"));
-            }
-            let count = match parse_dec_u64(parts[1]) {
-                Some(v) => v,
-                None => return Err(format!("bad cycle count: {}", parts[1])),
-            };
-            let mut i = 0u64;
-            while i < count {
-                runner.apu.clock();
-                runner.cycles = runner.cycles.wrapping_add(1);
-                i = i.wrapping_add(1);
-            }
-        }
-        "noise" => {
-            let bits = if parts.len() == 2 { parse_hex_u16(parts[1]) } else { None };
-            runner.apu.noise.shift = match bits {
-                Some(v) => v & 0x7FFF,
-                None => return Err(String::from("usage: noise BITS")),
-            };
-        }
         "reset" => {
             runner.apu.reset();
         }
@@ -142,8 +124,98 @@ fn exec_command(runner: &mut Runner, parts: &[&str]) -> Result<(), String> {
             runner.apu.dmc_supply(data, parts[0] == "load");
         }
         "trace" => exec_trace(runner, parts)?,
+        _ => return exec_timing(runner, parts),
+    }
+    Ok(())
+}
+
+fn exec_timing(runner: &mut Runner, parts: &[&str]) -> Result<(), String> {
+    match parts[0] {
+        "c" => {
+            if parts.len() != 2 {
+                return Err(String::from("usage: c N"));
+            }
+            let count = match parse_dec_u64(parts[1]) {
+                Some(v) => v,
+                None => return Err(format!("bad cycle count: {}", parts[1])),
+            };
+            let mut i = 0u64;
+            while i < count {
+                runner.apu.clock();
+                runner.cycles = runner.cycles.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+        }
+        "lfsr" => {
+            let n = &runner.apu.noise;
+            runner.out.push_str(&format!("{:04X} {} {}\n", n.shift, n.timer_counter, n.period_value()));
+        }
+        "phase" => {
+            runner.out.push_str(&format!("{}\n", runner.apu.frame.cycle));
+        }
+        "noise" => {
+            let bits = if parts.len() == 2 { parse_hex_u16(parts[1]) } else { None };
+            runner.apu.noise.shift = match bits {
+                Some(v) => v & 0x7FFF,
+                None => return Err(String::from("usage: noise BITS")),
+            };
+        }
+        "batch" => {
+            if parts.len() != 2 {
+                return Err(String::from("usage: batch N"));
+            }
+            let count = match parse_dec_u64(parts[1]) {
+                Some(n) => n,
+                None => return Err(format!("bad cycle count: {}", parts[1])),
+            };
+            if count > 65536 {
+                return Err(String::from("batch needs at most 65536 cycles"));
+            }
+            check_batch(runner, count as u32)?;
+        }
         other => return Err(format!("unknown command: {}", other)),
     }
+    Ok(())
+}
+
+/// Include the waveform and the whole state, even if a muted channel
+/// would hide a difference until a much later register write.
+fn check_batch(runner: &mut Runner, count: u32) -> Result<(), String> {
+    let mut fast = runner.apu;
+    let mut heard = runner.apu;
+    let mut groups = Vec::new();
+    apu::many::advance(&mut fast, count);
+    apu::held::record(&mut heard, count, &mut groups);
+    let mut n = 0u64;
+    for group in &groups {
+        for _ in 0..group.cycles {
+            runner.apu.clock();
+            n += 1;
+            if runner.apu.levels() != group.levels {
+                return Err(format!("audio differs at clock {}", n));
+            }
+        }
+    }
+    if n != count as u64 || fast != runner.apu || heard != runner.apu {
+        return Err(String::from("batch state differs"));
+    }
+    let mut saved = Vec::new();
+    let mut key = Vec::new();
+    apu::state::save(&heard, &mut saved);
+    apu::state::key(&heard, &mut key);
+    if key != saved {
+        return Err(String::from("APU key differs from state"));
+    }
+    match apu::state::load(&saved, heard.pal) {
+        Ok((value, length)) => {
+            if value != heard || length != saved.len() {
+                return Err(String::from("APU state did not round trip"));
+            }
+        }
+        Err(_) => return Err(String::from("APU load failed")),
+    }
+    runner.cycles = runner.cycles.wrapping_add(n);
+    runner.out.push_str(&format!("ok {}\n", count));
     Ok(())
 }
 
@@ -171,21 +243,33 @@ fn exec_trace(runner: &mut Runner, parts: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_region() -> Result<bool, String> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() == 1 {
-        Ok(false)
-    } else if args.len() == 2 && args[1] == "pal" {
-        Ok(true)
-    } else if args.len() == 2 && args[1] == "ntsc" {
-        Ok(false)
-    } else {
-        Err(String::from("usage: apucheck [ntsc|pal]"))
+fn initial_apu() -> Result<Apu, String> {
+    let mut region = None;
+    let mut early = false;
+    let mut keep = false;
+    let mut swap = false;
+    for arg in env::args().skip(1) {
+        if arg == "ntsc" && region.is_none() {
+            region = Some(false);
+        } else if arg == "pal" && region.is_none() {
+            region = Some(true);
+        } else if arg == "--early-noise" {
+            early = true;
+        } else if arg == "--keep-frame-phase" {
+            keep = true;
+        } else if arg == "--swap-duty" {
+            swap = true;
+        } else {
+            return Err(String::from("usage: apucheck [ntsc|pal] [--early-noise] [--keep-frame-phase] [--swap-duty]"));
+        }
     }
+    let mut apu = Apu::power_on(region.unwrap_or(false));
+    apu.set_wiring(early, keep, swap);
+    Ok(apu)
 }
 
 fn main() -> ExitCode {
-    let pal = match parse_region() {
+    let apu = match initial_apu() {
         Ok(p) => p,
         Err(msg) => {
             let _ = io::stderr().write_all(msg.as_bytes());
@@ -195,7 +279,7 @@ fn main() -> ExitCode {
     };
 
     let mut runner = Runner {
-        apu: Apu::power_on(pal),
+        apu,
         cycles: 0,
         out: String::new(),
     };

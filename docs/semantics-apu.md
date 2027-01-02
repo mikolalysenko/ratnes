@@ -63,13 +63,31 @@ starts and stops").
   `apu_power_on_swapped pal swapped_duty` when `get_first` is false and that state clocked once
   (`apu_clock`) when it is true, so every APU-clocked unit keeps its phase against GET and PUT.
   `Apu::power_on` and its ensures are unchanged. `nes::PowerOn::get_first` selects it.
-- **Unowned follow-ups needed to expose on `nes::PowerOn` and CLI:**
-  - `src/run.rt:502` (`to_nes_power_on`) and `tools/statecheck/src/main.rt:156` construct
-    `nes::PowerOn { ... }` as struct literals and must be updated when adding `swapped_duty` to
-    `nes::PowerOn`.
-  - `tools/apucheck/src/main.rt` has no flag yet to power on `Apu` with `swapped_duty = true`.
-  - `docs/savestate-format.md` should note the trailing `swapped_duty: bool` byte in the
-    `"APU\0"` section.
+- Use `--swap-duty` with `run`, `pipe` or `apucheck`. The setting is independent of
+  the timing region. A Dendy stays at the old default unless selected explicitly,
+  since both wirings are documented for CPUs sold under the same label.
+
+## Original Famicom APU
+
+The [letterless 2A03](https://www.nesdev.org/wiki/CPU_variants) used two
+circuits which changed on the 2A03E. Use both options together for those
+features, or separately for chips that have only one of them.
+
+- `--early-noise` ignores bit 7 of `$400E`. The [feedback](https://www.nesdev.org/wiki/APU_Noise)
+  always comes from bits 0 and 1, and the interval at index 15 is 2046 CPU
+  cycles. `Noise.antt` checks both properties. The same tap and period are
+  used by `many::advance` and `held::record`.
+- `--keep-frame-phase` leaves the [frame LFSR](https://www.nesdev.org/wiki/CPU_power_up_state)
+  in place on reset. A write to `$4017` still restarts it. `Frame.antt` proves
+  that the position is preserved for either parity. Reset clears the IRQ latch
+  and leaves a pending `$4017` write in flight. These two details and the
+  interval before the first noise shift on a letterless part are UNPINNED.
+
+The [tests](../tests/test_apu_revisions.py) exercise all 16 rates, both
+taps, both pulses, both parities of reset and all eight wiring combinations.
+The `apucheck` command `batch N` compares every DAC level to a single-cycle
+run and checks the final state and codec. The early M2 duty cycle, which affects
+the external bus, is outside these options.
 
 ## The end of a sample on a Dendy
 
@@ -99,7 +117,7 @@ starts and stops").
   - **A second `$4017` write just before or in those cycles:** `frame_raises`, `frame_held_flag` and `drop` in
     `frame_write` say what the new mode and inhibit bit do before the counter restarts; the rule and where it
     comes from are in [pinning.md](pinning.md) ("The cycles between a `$4017` write and its reset").
-  - **Power-on and reset:** the counter begins at `frame_start = 2` if the CPU's reset sequence begins with a GET cycle, and
+  - **Power-on and reset on 2A03E and later**. The counter begins at `frame_start = 2` if the CPU's reset sequence begins with a GET cycle, and
     is at 0 one cycle later if it begins with a PUT cycle. A reset leaves the mode and the inhibit bit. `apu_reset` empties the periods and counters of the other
     channels too. The table and where it comes from are in [pinning.md](pinning.md) ("What a reset leaves of the APU").
   - **PAL (`UNPINNED` with inhibit set):** `frame_step_pal` mirrors NTSC on `33252`/`33253`

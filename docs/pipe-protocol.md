@@ -10,6 +10,7 @@ Because `ratnes` has no windowing library, all presentation lives outside the em
 ```text
 ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring front-loader|ignored]
             [--console nes-001|nes-101|famicom|av-famicom] [--fds-bios FILE]
+            [--early-noise] [--keep-frame-phase] [--swap-duty]
             [--power-on-ppu FILE] [--power-on-vblank] [--power-on-sprite-overflow]
 ```
 
@@ -19,6 +20,9 @@ ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring fro
   Vs. System, since it has no panel.
   A movie with `e` lines (cycle events) is played as `ratnes run` plays it, but can't be combined with
   `--record`, which holds whole frames.
+- The [APU wiring options](nondeterminism.md#apu-wiring) select noise, frame reset and
+  pulse duty circuits. The selected wiring survives movie power cycles and state saves.
+  These options cannot be combined with `--record`.
 - The [PPU cold start options](nondeterminism.md#ppu-cold-start) set the initial nametable,
   sprite and palette memories and two status flags. Movie power cycles reuse the image.
   The options cannot be combined with `--record`.

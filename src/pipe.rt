@@ -55,12 +55,7 @@ struct Session {
     out: Output,
     image: Vec<u8>,
     power_on: PowerOn,
-    picture: Option<nes::PictureOn>,
-    power_on_palette: Option<u8>,
-    ppu_warmup: Option<bool>,
-    chip: Option<nes::Chip>,
-    slow_bits: SlowBits,
-    reset: crate::run::ResetOverrides,
+    changes: Changes,
     loaded_movie: Option<Movie>,
     place: Place,
     disks: crate::fds::Changes,
@@ -110,7 +105,8 @@ pub fn command(args: &[String]) -> ExitCode {
         Some(opts) => opts,
         None => {
             crate::say("usage: ratnes pipe ROM [--region ntsc|pal|dendy] [--power-on-palette zero|blargg-nes] [--ppu-warmup on|off]
-                  [--power-on-ppu FILE] [--power-on-vblank] [--power-on-sprite-overflow] [--ppu 2c02g|2c02e|2c03] [--oam-addr-copies on|off] [--oam-carry delayed|ideal] [--attribute-feedback on|off] [--ppudata-latch address|and|data] [--slow-rise on|off] \
+                  [--power-on-ppu FILE] [--power-on-vblank] [--power-on-sprite-overflow]
+                  [--early-noise] [--keep-frame-phase] [--swap-duty] [--ppu 2c02g|2c02e|2c03] [--oam-addr-copies on|off] [--oam-carry delayed|ideal] [--attribute-feedback on|off] [--ppudata-latch address|and|data] [--slow-rise on|off] \
                 [--console nes-001|nes-101|famicom|av-famicom]
                 [--reset-wiring front-loader|ignored] [--reset-dot-offset N] [--power-on-get-first 0|1] [--power-on-dot-offset N]
                 [--power-on-unexpected-dmc-reload 0|1]");
@@ -188,10 +184,8 @@ fn parse_args(args: &[String]) -> Option<Options> {
         let arg = &args[i];
         if arg == "--force" {
             opts.force = true;
-        } else if arg == "--power-on-vblank" {
-            opts.cold.vblank = true;
-        } else if arg == "--power-on-sprite-overflow" {
-            opts.cold.overflow = true;
+        } else if opts.cold.switch(arg) {
+            // No value follows this setting.
         } else if arg == "--region" || arg == "--power-on-ppu" || arg == "--power-on-palette" || arg == "--power-on-get-first" || arg == "--power-on-unexpected-dmc-reload"
             || arg == "--ppu-warmup" || arg == "--ppu" || arg == "--oam-addr-copies" || arg == "--oam-carry" || arg == "--attribute-feedback" || arg == "--ppudata-latch" || arg == "--slow-rise" || arg == "--console" || arg == "--reset-wiring"
             || arg == "--reset-dot-offset" || arg == "--power-on-dot-offset" || arg == "--movie"
@@ -238,20 +232,8 @@ fn init_session(options: &Options) -> Option<Session> {
         Ok(r) => r,
         Err(()) => return None,
     };
-    let palette_override = match crate::run::parse_power_on_palette(options.power_on_palette.as_deref()) {
-        Ok(p) => p,
-        Err(()) => return None,
-    };
-    let Changes { ppu_warmup, chip, slow_bits, reset } = match console_options(options, &image, loaded_movie.as_ref()) {
+    let changes = match console_options(options, &image, loaded_movie.as_ref()) {
         Ok(c) => c,
-        Err(()) => return None,
-    };
-    let movie_palette = match &loaded_movie {
-        Some(m) => Some(m.header.power_on.palette),
-        None => None,
-    };
-    let (picture, effective_palette) = match options.cold.resolve(options.record.is_some(), palette_override, movie_palette) {
-        Ok(values) => values,
         Err(()) => return None,
     };
     let movie_region = match &loaded_movie {
@@ -264,21 +246,22 @@ fn init_session(options: &Options) -> Option<Session> {
     };
     let mut rom = rom;
     rom.header.region = effective_region;
-    let mut nes = match crate::vs::power_on(&image, rom, power_on) {
+    let nes = match crate::vs::power_on(&image, rom, power_on) {
         Ok(n) => n,
         Err(CartError::UnsupportedMapper(_)) => {
             crate::say("ratnes: this cartridge board is not supported yet\n");
             return None;
         }
     };
-    if let Some(start) = &picture {
-        nes.set_power_on_picture(start);
-    }
-    crate::run::apply_power_on_palette(&mut nes, effective_palette);
-    crate::run::apply_ppu_warmup(&mut nes, ppu_warmup);
-    crate::run::apply_ppu_chip(&mut nes, chip);
-    apply_slow_bits(&mut nes, slow_bits);
-    crate::run::apply_reset_overrides(&mut nes, reset);
+    start_session(options, image, loaded_movie, power_on, changes, nes)
+}
+
+fn start_session(
+    options: &Options, image: Vec<u8>, loaded_movie: Option<Movie>, power_on: PowerOn,
+    changes: Changes, mut nes: Nes,
+) -> Option<Session> {
+    changes.apply(&mut nes);
+    let reset = changes.reset;
     if let Some(ref path) = options.save_ram {
         if crate::run::load_save_ram(path, &mut nes).is_err() {
             return None;
@@ -293,12 +276,7 @@ fn init_session(options: &Options) -> Option<Session> {
         out,
         image,
         power_on,
-        picture,
-        power_on_palette: effective_palette,
-        ppu_warmup,
-        chip,
-        slow_bits,
-        reset,
+        changes,
         loaded_movie,
         place: Place { frame: 0, event: 0, cycles: 0, held: Input::none() },
         disks: crate::fds::Changes::none(),
@@ -365,14 +343,38 @@ fn console_options(options: &Options, image: &[u8], movie: Option<&Movie>) -> Re
     if options.record.is_some() && !crate::run::may_record(against) {
         return Err(());
     }
-    Ok(Changes { ppu_warmup, chip, slow_bits: SlowBits { copies, fast_carry, attribute_feedback, write_latch, rise }, reset })
+    let preset = crate::run::parse_power_on_palette(options.power_on_palette.as_deref())?;
+    let movie_palette = match movie {
+        Some(m) => Some(m.header.power_on.palette),
+        None => None,
+    };
+    let (picture, palette) = options.cold.resolve(options.record.is_some(), preset, movie_palette)?;
+    let slow_bits = SlowBits { copies, fast_carry, attribute_feedback, write_latch, rise };
+    Ok(Changes { sound: options.cold.sound, picture, palette, ppu_warmup, chip, slow_bits, reset })
 }
 
 struct Changes {
+    sound: crate::cold::Sound,
+    picture: Option<nes::PictureOn>,
+    palette: Option<u8>,
     ppu_warmup: Option<bool>,
     chip: Option<nes::Chip>,
     slow_bits: SlowBits,
     reset: crate::run::ResetOverrides,
+}
+
+impl Changes {
+    fn apply(&self, machine: &mut Nes) {
+        self.sound.install(machine);
+        if let Some(start) = &self.picture {
+            machine.set_power_on_picture(start);
+        }
+        crate::run::apply_power_on_palette(machine, self.palette);
+        crate::run::apply_ppu_warmup(machine, self.ppu_warmup);
+        crate::run::apply_ppu_chip(machine, self.chip);
+        apply_slow_bits(machine, self.slow_bits);
+        crate::run::apply_reset_overrides(machine, self.reset);
+    }
 }
 
 fn load_optional_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie>, ()> {
@@ -669,7 +671,7 @@ fn recall(s: &mut Session, i: usize) -> bool {
             s.fast.keyboard = Some(crate::keyboard::Keyboard::untouched());
         }
     }
-    s.resampler = resampler_for(&s.nes, crate::console::circuit(s.reset.pads));
+    s.resampler = resampler_for(&s.nes, crate::console::circuit(s.changes.reset.pads));
     s.owed_vblank_record = false;
     true
 }
@@ -1316,7 +1318,7 @@ fn cmd_load<W: Write>(s: &mut Session, path: &str, out: &mut W) -> io::Result<()
     }
     s.recorded = recorded;
     // A state holds nothing of the sound that was already sent.
-    s.resampler = resampler_for(&s.nes, crate::console::circuit(s.reset.pads));
+    s.resampler = resampler_for(&s.nes, crate::console::circuit(s.changes.reset.pads));
     s.owed_vblank_record = false;
     write_ok(out, &format!("loaded {} {}", s.nes.frames(), s.nes.counters.cycles))
 }
@@ -1444,14 +1446,7 @@ fn power_cycle(s: &mut Session) -> bool {
         Ok(n) => n,
         Err(_) => return false,
     };
-    if let Some(start) = &s.picture {
-        s.nes.set_power_on_picture(start);
-    }
-    crate::run::apply_power_on_palette(&mut s.nes, s.power_on_palette);
-    crate::run::apply_ppu_warmup(&mut s.nes, s.ppu_warmup);
-    crate::run::apply_ppu_chip(&mut s.nes, s.chip);
-    apply_slow_bits(&mut s.nes, s.slow_bits);
-    crate::run::apply_reset_overrides(&mut s.nes, s.reset);
+    s.changes.apply(&mut s.nes);
     if keep_nvram {
         crate::run::restore_nvram(&mut s.nes, &saved);
     }
@@ -1480,12 +1475,12 @@ fn flush_recording(s: &mut Session) -> bool {
     };
     let mut m = Movie::new();
     m.header.region = to_movie_region(s.nes.region);
-    m.header.power_on = to_movie_power_on(s.power_on, s.power_on_palette);
+    m.header.power_on = to_movie_power_on(s.power_on, s.changes.palette);
     m.header.rom_sha256 = Some(hash::sha256::sha256(&s.image));
     m.header.rom_md5 = crate::run::image_md5(&s.image);
     m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
     m.header.expansion = ExpansionDevice::None;
-    m.header.microphone = s.reset.pads.wired;
+    m.header.microphone = s.changes.reset.pads.wired;
     let mut i = 0;
     while i < s.recorded.len() {
         m.frames.push(s.recorded[i]);

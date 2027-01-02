@@ -186,9 +186,14 @@ Owner: `crates/apu/src/state.rt`. Identical in `save` and `key`.
 1. `pal`: `bool` (must match `region == Region::Pal`), `odd_cycle`: `bool`
 2. `pulse1`, `pulse2` (`Pulse`): `duty` (`<= 3`), `duty_pos` (`<= 7`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `Envelope`, `Sweep` (`ones_complement` must be `true` for pulse1, `false` for pulse2), `LengthCounter`, `sum_before` (`Option<u16>`, `<= 0x07FF`: the sweep's sum from before a write in this cycle), `gate` (`bool`: what the output latch holds)
 3. `triangle` (`Triangle`): `control_flag` (`bool`), `linear_reload_value` (`<= 127`), `linear_counter` (`<= 127`), `linear_reload_flag` (`bool`), `linear_reload_pending` (`bool`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `step` (`<= 31`), `LengthCounter`
-4. `noise` (`Noise`): `pal` (`bool`, matches `apu.pal`), `mode` (`bool`), `period_index` (`<= 15`), `timer_counter` (`u16`), `shift` (`u16 <= 0x7FFF`), `Envelope`, `LengthCounter`, `gate` (`bool`)
+4. `noise` (`Noise`): `pal` (`bool`, matches `apu.pal`), `mode` (bit 0) and `early` (bit 7) in one byte, `period_index` (`<= 15`), `timer_counter` (`u16`), `shift` (`u16 <= 0x7FFF`), `Envelope`, `LengthCounter`, `gate` (`bool`)
 5. `dmc` (`Dmc`): `pal` (`bool`, matches `apu.pal`), `irq_enable`, `irq_flag`, `loop_flag`, `rate_index` (`<= 15`), `timer_counter` (`u16`), `output_level` (`<= 127`), `sample_address` (`u16`), `sample_length` (`u16`), `current_address` (`u16`), `bytes_remaining` (`u16`), `sample_buffer` (`Option<u8>`), `shift_register`, `bits_remaining` (`<= 8`), `silence`, `last_byte`, `unseen` (`bool`)
-6. `frame` (`FrameCounter`): `pal` (`bool`, matches `apu.pal`), `five_step`, `irq_inhibit`, `irq_flag`, `irq_clear_pending`, `cycle` (`u32 <= 41566`), `pending_mode` (`Option<bool>`), `pending_delay` (`<= 4`)
+6. `frame` (`FrameCounter`): `pal` (`bool`, matches `apu.pal`), `five_step` (bit 0) and `keeps_phase` (bit 7) in one byte, `irq_inhibit`, `irq_flag`, `irq_clear_pending`, `cycle` (`u32 <= 37281` NTSC or `<= 41565` PAL), `pending_mode` (`Option<bool>`), `pending_delay` (`<= 4`)
+7. `swapped_duty` (`bool`)
+
+The high bit in each packed byte selects a [hardware variation](semantics-apu.md#original-famicom-apu).
+Bits 1 through 6 must be clear. The default encodings and section lengths are unchanged.
+Readers predating this extension reject the new settings as invalid booleans.
 
 Sub-structs:
 - `Envelope`: `start` (`bool`), `start_pending` (`bool`), `loop_flag` (`bool`), `constant_volume` (`bool`), `volume` (`<= 15`), `divider` (`<= 15`), `decay_level` (`<= 15`)
