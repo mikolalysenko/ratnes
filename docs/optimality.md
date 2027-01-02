@@ -987,6 +987,55 @@ bounds and routes fixed. It does not check machine steps. Rebuild the
 segment if its bound changes and run the full `liftcheck` command on the
 resulting files. A limiting path may have no corresponding controller sequence.
 
+### Choosing a minimum-cost set of proposed changes
+
+[`gateplan.py`](../tools/liftcheck/gateplan.py) compares changes that could
+make a request affordable on the fixed routes in a price index. Each change
+has a positive integer cost, paid once, and one or more proposed credits.
+Each credit adds a positive number of units to **all** transfers from a
+source to a target. A selector can be a single gate row (`6:0`), a whole
+gate (`6:*`) or, for targets, a member (`m:112346`). Credits from different
+changes add. Within one change, no two rules may touch the same transfer.
+
+For example, build `prices.rgp` from the [2,329 packet](#the-2329-frame-check)
+with the command above, omitting its requests and `--write-gates`. Model
+three changes with illustrative costs and run
+
+```sh
+cat > menu.json <<'JSON'
+[
+  {"name":"start","cost":1,"credits":[["6:*","7:*",26]]},
+  {"name":"four pixels","cost":3,"credits":[["98:*","16:*",184]]},
+  {"name":"long walk","cost":6,"credits":[["16:*","51:*",160]]}
+]
+JSON
+python3 -B tools/liftcheck/gateplan.py --index prices.rgp --menu menu.json \
+    --limit 1000000 --request 0:0=121 --request 2:0=121
+```
+
+The minimum cost for this menu is 4. Moving the ground handoff by four
+pixels at 46 units per pixel is enough for a one-unit request. Asking for
+121 units at both entrances needs the change at the start too. A new
+book can change the routes, rows and prices. These results only describe
+the stated estimates on the old index.
+
+The planner uses [implicit hitting sets](https://ijcai.org/proceedings/2023/215).
+For a trial selection, propagate requests forward using the same integer
+rounding as `gateprices.py`, subtracting the selected credits on each exit.
+When a walk asks more than a member or the row cap can give, any solution
+must buy at least one unselected change that affects that walk. Dropping
+a selected change can only increase the demand. Remember the set of
+remaining choices with each demand as it propagates, so a walk that
+repeats a row keeps the choices from earlier visits.
+
+Pick a cheapest selection that hits every such set found so far. The
+search uses A* with the sum of the cheapest prices in disjoint sets as
+a lower bound. Each new failing walk excludes the current selection.
+The first feasible selection is optimal in this menu because it was
+cheapest even under the constraints already learned. An empty set of
+choices on a failing walk rules out the entire menu. Exhausting
+`--budget` stops the search with an error and leaves the answer open.
+
 ### Reusing spare credit along a route
 
 A shortfall at an exit may be smaller at the next row. To account for
