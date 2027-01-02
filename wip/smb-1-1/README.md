@@ -7,16 +7,16 @@ As the ending counts the moment when the game enters its final mode in world 8 (
 `$075F = 07`), on any level. The closing text comes later. The console starts with cleared memory, has standard
 controllers and is never reset ([the exact statement](../../docs/optimality.md#the-statement)).
 
-State of 1 January 2027:
+Updated 2 January 2027.
 
-- **Checked: at least 2,275 frames** ([what was checked](../../docs/optimality.md#the-2275-frame-check)).
+- **Checked: at least 2,321 frames** ([what was checked](../../docs/optimality.md#the-2321-frame-check)).
   The proof follows everything the game can do from the first Start press through all of World 1-1
-  and on into 1-2, until Mario is at x 512 there: play, the pipe and the bonus room,
+  and on into 1-2, until Mario is at x 623 there, including play, the pipe and the bonus room,
   lost lives, falling, the restart half way, game over, the title screen, the flagpole, the castle and
   the screens before 1-2. It counts the game clock and how far Mario is: until x 1,088
   of 1-1, in the bonus room and behind the pipe for those who take it, and again in 1-2.
 - **Fastest known finish: 3,389 frames**, [Elián’s replay](../../docs/optimality.md#the-3389-frame-replay).
-  That leaves 1,114 frames between the two.
+  That leaves 1,068 frames between the two.
 - **Checked: no ending before frame 5,839 unless 1-1 was finished before**
   ([what was checked](../../docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames)).
   So a shortcut out of 1-1, known or not, can't beat the fastest known finish. This was checked on a
@@ -44,11 +44,11 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 10 | x 512 in 1-2 | the same, with Mario’s position until x 1,088 on the ground | 2,239 | **accepted** |
 | 11 | x 512 in 1-2 | the same, and that Mario starts from rest in 1-1 | 2,251 | **accepted** |
 | 12 | x 512 in 1-2 | the same, and that he starts from rest in 1-2 as well | 2,275 | **accepted** |
-| 13 | x 512 in 1-2 | the same, and his position on the whole way over the ground | up to about 110 more | in work; see below |
-| 13 | about x 608 in 1-2 | the same, and that the first goombas of 1-2 are gone by then | about 38 more | in work; see below |
+| 13 | x 623 in 1-2 | follow the first two goombas and the lost lives farther | 2,319 | **accepted** |
+| 14 | x 623 in 1-2 | charge the first moves more precisely and count the wait for the next interrupt | 2,321 | **accepted** |
+| 15 | farther over the ground in 1-1 | use Mario's position past x 1,088 | up to about 110 more | in progress |
 
-Only the first twelve numbers are proved. The others are calculated from the books that exist or are
-planned, and can still change.
+The first fourteen bounds are proved. The amount in the last row is an estimate.
 
 There are two ways through 1-1, over the ground and through the pipe. The proof lets the flagpole be
 touched after 1,048 frames on the first and after 1,154 on the second. The bound follows the way that ends
@@ -84,10 +84,9 @@ the sections will be cut at other places.
 after Mario gets control knows how fast he can be by then. That brought nearly 12 frames. In 1-2 he falls from
 the top of the picture first and can hardly speed up before he lands; there the same step brought about 24.
 
-**1-2 in a new form.** There the time since control is counted, and where Mario and the first goombas can
-be follows from it. Seventeen sections are needed. Fifteen are accepted, each on its own and with its small
-sections for lives lost on the way, and a trial of the whole proof with the first nine in it was accepted
-too (1 January). The last two are still missing. See the [page on 1-2](../smb-1-2/).
+**Farther into 1-2.** The proof now reaches x 623 on the first life. The next
+work is to continue play from there and follow the cases where Mario loses a life early.
+See the [page on 1-2](../smb-1-2/).
 
 **From the flagpole into the castle: accepted on their own, but not counting yet.** The slide takes 48
 frames at least, the walk to the castle 57. But the books in front of them still allow a touch near the
@@ -95,7 +94,7 @@ foot of the pole, and from there the way into the castle begins after 2 frames. 
 of the pole have to know how high up he is. On the way through the pipe the first five of them do and are
 accepted. Two are missing, and they also have to show that he can’t get past the pole.
 
-## How the proof is put together
+## How the 2,275-frame proof is put together
 
 **The pieces.** One table that is true for the whole level would say too little about any single
 moment. So the way is cut into pieces. In front stand two lists of situations:
@@ -209,8 +208,8 @@ can’t happen.
 
 1. **A price on Mario’s position behind x 1,088.** The drawing allows 4 pixels a frame, Mario runs
    2.5 at most. This is where most of the missing frames before the flagpole are.
-2. **World 1-2.** The first nine sections are in the proof, for every size of Mario. Everything behind
-   x 512 is open. The [page](../smb-1-2/) says what is known.
+2. **World 1-2.** The current proof ends at x 623 on the first life. Early falls and the return
+   to play after a lost life also need continuations. The [page](../smb-1-2/) says what is known.
 3. **A critical look at the [facts](facts/).** Statements are marked: *READ* (from the program), *RUN*
    (seen in play), *PLANTED* (tried from an altered state), *CALCULATED*, *ARGUED*, *CHECKER*
    (accepted by `liftcheck`).
@@ -223,6 +222,7 @@ You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, an iNE
 `5374abb64cfb9b5d961856c60166cedc55859164cf2b8867730e144fa2bdd594`. No ROM data is in this folder
 or in the releases.
 
+The [newer records](checkpoints/) identify privately held files.
 The [record of the 2,275-frame check](checkpoints/2275.json) has the names, sizes and SHA-256 of all
 files, the commands and the results. The files themselves are in the release
 [`smb-proof-2275`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2275), together with

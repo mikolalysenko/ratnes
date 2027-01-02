@@ -13,6 +13,7 @@ together. The records from 424 to 435 belong to an older series of certificates.
 
 | Frames | Split | Inputs including controls | Bytes | Claim time |
 | ---: | ---: | ---: | ---: | ---: |
+| [2,321](2321.json) | 152 + 2,169 | 121 | 6,401,295,593 | 1,362.6 s |
 | [2,319](2319.json) | 152 + 2,167 | 118 | 6,387,569,816 | 3,875.3 s |
 | [2,275](2275.json) | 152 + 2,123 | 114 | 5,718,670,236 | 2,124.1 s |
 | [2,251](2251.json) | 152 + 2,099 | 113 | 5,605,957,558 | 2,498.2 s |
@@ -39,6 +40,14 @@ together. The records from 424 to 435 belong to an older series of certificates.
 | [426](426.json) | 152 + 274 | 71 | 5,673,327,397 | 2,199.01 s |
 | [425](425.json) | 152 + 273 | 67 | 5,307,945,465 | 2,078.54 s |
 | [424](424.json) | 152 + 272 | 65 | 5,184,871,380 | 2,022.58 s |
+
+The 2,321-frame packet adds three books in 1-2. It distinguishes two
+ways to start moving and charges a wait at the far end of the proof.
+The same [proved checker](https://github.com/mikolalysenko/ratnes/actions/runs/53190747243)
+checked all 114 books from Start, without receipts, in 1,362.571 seconds
+with 14 threads. It refused both altered versions at gate 0. Compared with
+2,319, 108 inputs have the same digest and 13 inputs (2,401,422,777 bytes)
+are new. The files are held privately.
 
 The 2,319-frame packet extends the 1-2 calculation to x = 623. It uses
 111 books with 54,246 gate rows. The [proved checker](https://github.com/mikolalysenko/ratnes/actions/runs/53190747243)

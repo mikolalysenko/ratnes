@@ -1,11 +1,21 @@
-# Super Mario Bros. 1-2: the first nine sections underground
+# Super Mario Bros. 1-2
 
-Work in progress, 1 January 2027. This folder is about the lower bound for the part after
-[1-1](../smb-1-1/). Nine sections are checked so far, for every size of Mario: small, big and with
-fire. They are part of the [checked bound for the whole game](../../docs/optimality.md#the-2275-frame-check),
-and all of their 213 frames count there.
+On 2 January 2027 the [whole-game check](../../docs/optimality.md#the-2321-frame-check)
+reached **2,321 frames from Start**. It now follows play in World 1-2 to x = 623.
+The earlier [2,319-frame check](../smb-1-1/checkpoints/2319.json) added the
+111 pixels beyond x = 512. The [next check](../smb-1-1/checkpoints/2321.json)
+counted more of the first moves from rest and a wait at the new boundary.
 
-## In short
+Four sections can end with Mario still playing at that boundary. Half of
+the 63,108 such exits have no interrupt pending. The next interrupt then
+costs another frame. The other half already carry that allowance in the
+earlier price calculation. A common two-row book handles the wait. The
+proof separately follows the cases where Mario loses a life.
+
+## The nine sections to x = 512
+
+The following describes the 2,275-frame check of 1 January, starting after
+[1-1](../smb-1-1/). These counts refer to the books in that proof.
 
 From the first moment at which the player controls Mario underground in 1-2, it takes **at least
 213 frames** until he is at x 512 in the level, whatever is pressed on both
@@ -35,16 +45,9 @@ and came to 189.
 An early form counted only how far the game has drawn the level, which goes on at up to 4 pixels a frame.
 It gave 32 frames up to column 32; now it is 72.
 
-**What comes next.** The next stretch would lead to x 608, at least 251 frames after the first moment
-of control. That is about 38 frames more. The proof has to know there that the first two goombas of the
-level are gone, whatever Mario does. They walk up and down on the left of the pillar in column 17 until the
-picture leaves them behind. So limits for them have to go through all the sections from the start of 1-2 on.
-
-We tried this in another form first, with the time since control as the count. The checker has accepted
-fifteen of its seventeen sections, each on its own (1 January). But now that the start from rest counts, that
-form would bring only about 15 frames more. So it rests, and we are writing the sections again in today's
-form with the limits for the goombas added. Until they are joined to the whole proof, the 213 frames above
-are what counts.
+The extension keeps track of the first two goombas from the start of the level.
+They walk to the left of the pillar in column 17 until the picture leaves them
+behind. The additional constraints let the proof continue beyond that pillar.
 
 **What a frame is here.** For each picture the game does its work once: it reads the controllers,
 moves everything and prepares the next picture, about 60 times a second. We count these rounds of
@@ -55,7 +58,7 @@ Columns are 16 pixels wide and are drawn ahead of the picture, on the right.
 
 The numbers are small because the sections are short. They add up, section by section.
 
-## Where it starts
+### Where it starts
 
 - 1-2, underground: Mario at x 40, y 48, falling. The picture stands at the left end, the clock
   shows 400, the level is drawn up to column 23, two goombas wait at x 247 and 263.
@@ -70,7 +73,7 @@ The numbers are small because the sections are short. They add up, section by se
 scores holds a number from 0 to 15. The first isn't needed any more, and the second is now part of
 what the section before proves.
 
-## What is proved
+### What the nine sections prove
 
 1. At least 213 frames pass between the start and x 512.
 2. There are only two kinds of way out of each section: Mario is alive when the new column begins
@@ -80,7 +83,7 @@ what the section before proves.
 New in the third section are a brick with several coins, a third goomba, and the first pillars. In the
 fourth section that goomba walks between two pillars, and the books have to know that it stays there.
 
-## How it was checked
+### How the nine sections were checked
 
 - A program that nobody has to trust wrote a list of all situations that can come up: 2,299,167 groups
   for the first section, 823,201 for the second, 1,110,764 for the third, 1,020,280 for the fourth,
@@ -101,5 +104,5 @@ fourth section that goomba walks between two pillars, and the books have to know
 ## What is not proved yet
 
 - What follows after a lost life in 1-2, once the player controls Mario again, and a fall there that isn’t
-  over 254 frames after the hit. That way comes to 2,324 frames and would limit a longer proof.
-- Anything behind x 512.
+  over 254 frames after the hit. That possibility limits how much an extension of ordinary play alone can add.
+- Play beyond x = 623 on the first life.
