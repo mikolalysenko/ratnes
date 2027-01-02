@@ -11,6 +11,7 @@ together. The records from 424 to 435 belong to an older series of certificates.
 
 | Frames | Split | Inputs including controls | Bytes | Claim time |
 | ---: | ---: | ---: | ---: | ---: |
+| [2,329](2329.json) | 152 + 2,177 | 121 | 6,398,361,188 | 1,361.4 s |
 | [2,322](2322.json) | 152 + 2,170 | 121 | 6,399,184,519 | 1,359.9 s |
 | [2,321](2321.json) | 152 + 2,169 | 121 | 6,401,295,593 | 1,362.6 s |
 | [2,319](2319.json) | 152 + 2,167 | 118 | 6,387,569,816 | 3,875.3 s |
@@ -39,6 +40,13 @@ together. The records from 424 to 435 belong to an older series of certificates.
 | [426](426.json) | 152 + 274 | 71 | 5,673,327,397 | 2,199.01 s |
 | [425](425.json) | 152 + 273 | 67 | 5,307,945,465 | 2,078.54 s |
 | [424](424.json) | 152 + 272 | 65 | 5,184,871,380 | 2,022.58 s |
+
+The 2,329-frame packet prices eleven sections of World 1-1 more precisely and uses whole-frame obligations.
+The [proved checker](https://github.com/mikolalysenko/ratnes/actions/runs/53344249791)
+checked all 114 books from Start in 1,361.419 seconds on 14 threads.
+It refused both altered versions. The packet shares 105 inputs
+with 2,322 by digest. The other 16 total 2,672,529,237 bytes.
+The files are held privately.
 
 The 2,322-frame packet prices eight sections of World 1-1 more precisely.
 The [proved checker](https://github.com/mikolalysenko/ratnes/actions/runs/53344249791)

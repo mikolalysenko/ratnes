@@ -1,7 +1,7 @@
 # Super Mario Bros. 1-2
 
-On 2 January 2027 the [whole-game check](../../docs/optimality.md#the-2322-frame-check)
-reached **2,322 frames from Start**. It now follows play in World 1-2 to x = 623.
+On 2 January 2027 the [whole-game check](../../docs/optimality.md#the-2329-frame-check)
+reached **2,329 frames from Start**. It now follows play in World 1-2 to x = 623.
 The earlier [2,319-frame check](../smb-1-1/checkpoints/2319.json) added the
 111 pixels beyond x = 512. The [next check](../smb-1-1/checkpoints/2321.json)
 counted more of the first moves from rest and a wait at the new boundary.

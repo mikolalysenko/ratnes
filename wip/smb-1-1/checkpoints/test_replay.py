@@ -24,6 +24,8 @@ class Checkpoints(unittest.TestCase):
         records = [
             (2322, 2321, 13, 2440301835,
              "d4afcdfafb2ba36d4be1788f27b2dfb317bdf190e63646748278d831ad6609dd"),
+            (2329, 2322, 16, 2672529237,
+             "f078a0eef3cc4357813d3b9214de4dc26aa0c15c095daf13a26bafe09b0f44e1"),
         ]
         for n, previous, count, size, digest in records:
             with self.subTest(bound=n):
