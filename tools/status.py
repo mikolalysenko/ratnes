@@ -9,6 +9,8 @@ Usage:
 Counting rules (matching tests/test_rules.py and README.md commit c9f2d4c):
 - Source lines (`rt_lines`, `spec_lines`, `proof_lines`, `py_lines`, `md_lines`):
   raw newline count (`wc -l`, i.e. `data.count(b"\\n")`).
+  Python totals include tracked files and new files eligible for the next
+  snapshot. Local ignored experiments and generated builds stay out.
 - Function count (`fns`): lines (with `//` comments stripped) matching
   `^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:const\\s+)?fn\\s+\\w+`.
 - `#[partial]` count: lines matching `^\\s*#\\[partial\\]` (comments stripped).
@@ -528,6 +530,31 @@ def collect_crate_stats(crates_dir):
     return stats
 
 
+def python_sources(root):
+    """Use the same source set as the builder, including new scripts."""
+    try:
+        names = subprocess.check_output(
+            ["git", "-C", root, "ls-files", "-z", "--cached", "--others",
+             "--exclude-standard", "--", "*.py"],
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        # Exported source trees have no Git metadata.
+        build = os.path.join(root, "build", "")
+        return [p for p in walk_files(root, ".py") if not p.startswith(build)]
+    sources = set()
+    for name in names.split(b"\0"):
+        if not name:
+            continue
+        parts = os.fsdecode(name).split("/")
+        if any(p.startswith(".") or p == "__pycache__" for p in parts):
+            continue
+        path = os.path.join(root, *parts)
+        if os.path.isfile(path):
+            sources.add(path)
+    return sorted(sources)
+
+
 def git_commit_count(root):
     try:
         out = subprocess.check_output(
@@ -616,7 +643,7 @@ def collect_metrics(root=ROOT):
     src_rt = sum(count_lines(p) for p in walk_files(os.path.join(root, "src"), ".rt"))
     tools_rt = sum(count_lines(p) for p in walk_files(os.path.join(root, "tools"), ".rt"))
     tools_antt = sum(count_lines(p) for p in walk_files(os.path.join(root, "tools"), ".antt"))
-    py_lines = sum(count_lines(p) for p in walk_files(root, ".py"))
+    py_lines = sum(count_lines(p) for p in python_sources(root))
     docs_md = sum(count_lines(p) for p in walk_files(os.path.join(root, "docs"), ".md"))
 
     metrics["src.rt_lines"] = src_rt

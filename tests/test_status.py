@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "tools", "status.py")
@@ -69,6 +70,27 @@ class StatusScriptOnTree(unittest.TestCase):
 
 
 class StatusCountingFunctions(unittest.TestCase):
+    def test_python_sources_ignore_local_experiments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kept = [write_file(tmp, name, "pass\n") for name in ("tool.py", "new file.py")]
+            write_file(tmp, "games/example/private.py", "pass\n")
+            write_file(tmp, ".local/test.py", "pass\n")
+            write_file(tmp, "build/test.py", "pass\n")
+            listed = b"tool.py\0new file.py\0.local/test.py\0deleted.py\0"
+            with patch.object(status.subprocess, "check_output", return_value=listed) as git:
+                self.assertEqual(sorted(status.python_sources(tmp)), sorted(kept))
+                for flag in ("--cached", "--others", "--exclude-standard", "-z"):
+                    self.assertIn(flag, git.call_args[0][0])
+
+    def test_python_sources_in_exported_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = write_file(tmp, "tools/check.py", "pass\n")
+            write_file(tmp, "build/generated.py", "pass\n")
+            write_file(tmp, ".local/test.py", "pass\n")
+            for exc in (FileNotFoundError(), subprocess.CalledProcessError(128, "git")):
+                with patch.object(status.subprocess, "check_output", side_effect=exc):
+                    self.assertEqual(status.python_sources(tmp), [script])
+
     def test_expected_verdicts_and_screen_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = write_file(
