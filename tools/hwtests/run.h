@@ -140,4 +140,5 @@ int main(int argc, char **argv) {
         if (++passed > most) { printf("%d stopped after %ld cycles\n", mine, passed); return 0; }
     }
     fail("the start never came to `launch`");
+    return 1;
 }

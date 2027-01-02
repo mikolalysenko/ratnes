@@ -211,6 +211,44 @@ The last one also needs the simulator of both chips, which isn't in the reposito
 the netlists. `ppu.py` says what `FOLDER` must hold. Each answer goes into a journal there at once, under a checksum of the simulator, the
 netlists and the runner, so a run that was stopped goes on where it was, and no answer of another runner is taken.
 
+### OUT pins and DMC samples
+
+This smaller check needs only the [Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03)
+netlist. From the repository root, set `FOLDER` to the directory containing
+its JS files. It makes its own test programs in a temporary directory.
+
+```sh
+set -e
+d=$(mktemp -d)
+python3 -B tools/hwtests/netlist.py "$FOLDER" > "$d/portpins.net"
+cc -O3 '-DPROGRAM="portpins.h"' tools/hwtests/chip.c -o "$d/portpins"
+PYTHONPATH=tests python3 -B - "$d" <<'PY'
+from pathlib import Path
+from sys import argv
+from test_dma_registers import image
+for i in range(4):
+    (Path(argv[1]) / f'dma{i}.prg').write_bytes(image(i, 0xff, keyboard=True)[16:])
+PY
+"$d/portpins" "$d/portpins.net"
+for i in 0 1 2 3; do
+    port=0
+    if [ "$i" = 1 ]; then port=2; fi
+    "$d/portpins" "$d/portpins.net" "$d/dma$i.prg" "$port"
+done
+rm -r "$d"
+```
+
+The first run measures OUT0 through OUT2 at every cycle boundary. For
+`INC $4016` at cycles 55 and 56 they show the first write at 55 and the
+second at 57. With the opposite parity at 64 and 65 the first value never
+appears. The second run of the four DMA cases selects port 2 at cycle
+10909, when the sample fetch reaches $C017. The CPU pins and PCM buffer
+read $5E. The ROM supplies that byte, including the bits that an idle
+Family BASIC keyboard would drive. The simulator samples the port enables,
+without modelling the external keyboard or competing drivers. Compare
+[`test_dma_registers.py`](../../tests/test_dma_registers.py), which runs
+the same program with a keyboard connected to ratnes.
+
 ## Credit
 
 The idea of one ROM with a page of results that names each fault is 100thCoin's
