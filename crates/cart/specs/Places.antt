@@ -59,6 +59,7 @@ from Rattle.cart.specs.Mmc3x use
 from Rattle.cart.specs.Mmc5 use
     mmc5_cpu_read, mmc5_cpu_write_board, mmc5_cpu_write_ram, mmc5_cpu_write_vram, mmc5_prg_ram_writable,
     mmc5_prg_slot_mapping, mmc5_ram_answers, mmc5_ram_page
+from Rattle.cart.specs.Outer use outer_page
 from Rattle.cart.specs.Multi use multi_bank, multi_fixed_bank, multi_layout, multi_lines, multi_page, multi_reg
 from Rattle.cart.specs.Ntbank use
     flash_clean, flash_clean_at, ntbank_cpu_write_reg, ntbank_cpu_write_vram, ntbank_is_busy, ntbank_prg_page,
@@ -72,6 +73,7 @@ from Rattle.cart.specs.Vrc5 use vrc5_prg_page, vrc5_ram_addr, vrc5_reg
 from Rattle.cart.types use
     Board, Cart, Rom, board-event-Event as Event, board-fcg-Fcg as Fcg, board-fcg-FcgKind as FcgKind,
     board-fme7-Fme7 as Fme7, board-latch-Latch as Latch, board-latch-LatchKind as LatchKind,
+    board-outer-Outer as Outer, board-outer-OuterKind as OuterKind,
     board-lone-Lone as Lone, board-lone-LoneKind as LoneKind, board-mmc1-Mmc1 as Mmc1,
     board-mmc1multi-Mmc1Multi as Mmc1Multi, board-mmc1multi-Mmc1MultiKind as Mmc1MultiKind,
     board-mmc24-Mmc24 as Mmc24, board-mmc3-Mmc3 as Mmc3, board-mmc3x-Mmc3x as Mmc3x,
@@ -107,6 +109,16 @@ ntbank_paged_ok b =
     ntbank_paged b.kind
     && not (ntbank_rewritable b && (ntbank_is_busy b || not (eqb (ntbank_reg b 2) 0)))
 
+abbrev pub outer_paged : OuterKind → Bool
+outer_paged kind = elim kind [
+    OuterKind.M31 ↦ false
+    | OuterKind.M236 ↦ false
+    | OuterKind.M236Ram ↦ false
+    | OuterKind.M237 ↦ false
+    | OuterKind.M332 ↦ false
+    | _ ↦ true
+]
+
 -- The boards that this is about.
 abbrev pub rom_paged : Board → Bool
 rom_paged b = elim b [
@@ -137,6 +149,7 @@ rom_paged b = elim b [
     | Board.Txsrom _ ↦ true
     | Board.Mmc3x _ ↦ true
     | Board.Lone u ↦ lone_sided u.kind
+    | Board.Outer u ↦ outer_paged u.kind
     | Board.Event u ↦ event_whole u
     | Board.Vrc5 _ ↦ true
     | _ ↦ false
@@ -352,7 +365,18 @@ event_bank b addr =
 -- and cartridge RAM at $6000 and $7000 has two independent 4 KiB banks.
 -- https://www.nesdev.org/wiki/NES_2.0_Mapper_547
 abbrev pub board_answers : Board → Bool
-board_answers b = elim b [ Board.Vrc5 _ ↦ true | _ ↦ false ]
+board_answers b = elim b [ Board.Vrc5 _ ↦ true | Board.Outer _ ↦ true | _ ↦ false ]
+
+-- Leave the half page containing the 533 latch to the ordinary bus.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_533
+abbrev pub outer_here : OuterKind → ℕ → Bool
+outer_here k addr = elim k [
+    OuterKind.M533 ↦ not (eqb (bit_and addr 61440) 57344)
+    | _ ↦ true
+]
+
+abbrev pub outer_place : Outer → (len addr : ℕ) → ℕ
+outer_place b len addr = cond (outer_here b.kind addr) (bank_offset len 8192 (outer_page b len addr) addr) 4294967295
 
 abbrev pub vrc5_rom_here : (addr : ℕ) → Bool
 vrc5_rom_here addr = not (eqb (bit_and addr 61440) 53248)
@@ -371,6 +395,7 @@ rom_here b len vram addr = elim b [
     | Board.Mmc5 u ↦ not (mmc5_prg_slot_mapping u addr).0
     | Board.Multi u ↦ multi_rom_here u len addr
     | Board.Lone u ↦ lone_rom_here u len addr
+    | Board.Outer u ↦ outer_here u.kind addr
     | Board.Vrc5 _ ↦ vrc5_rom_here addr
     | _ ↦ true
 ]
@@ -402,6 +427,7 @@ rom_place mmc1a b len vram addr = elim b [
     | Board.Txsrom u ↦ bank_offset len 8192 (mmc3_prg_bank u.mmc3 len addr) addr
     | Board.Mmc3x u ↦ bank_offset len 8192 (mmc3x_prg_page u (bit_and (addr / 8192) 3)) addr
     | Board.Lone u ↦ lone_place u len addr
+    | Board.Outer u ↦ outer_place u len addr
     | Board.Event u ↦ bank_offset len 16384 (event_bank u addr) addr
     | Board.Vrc5 u ↦ vrc5_place u len addr
     | _ ↦ (addr - 32768) % len
@@ -706,6 +732,29 @@ vrc5_reads c b a ans h0 h1 =
         (eqb-eq-false_iff (bit_and a 65280) 56576).1 (λ e. ne (omega (vrc5_mask a, vrc5_hi a, e))) in
     rw (h0, h1, off, r1, r2) refl
 
+outer_byte : (v : Option ℕ) → elim v [ Some x ↦ Some x | None ↦ None ] ≡ v
+outer_byte (Some _) = refl
+outer_byte None = refl
+
+outer_reads : (c : Cart) (b : Outer) (a : ℕ) → outer_paged b.kind ≡ true → outer_here b.kind a ≡ true
+    → leb 32768 a ≡ true → eqb (length c.rom.prg) 0 ≡ false
+    → cart_cpu_read (record c { board = Board.Outer b }) a ≡ get_elem? c.rom.prg (outer_place b (length c.rom.prg) a)
+outer_reads c b a pages here h0 h1 =
+    elim b.kind as (λ (k : OuterKind). let u = record b { kind = k } in
+        outer_paged k ≡ true → outer_here k a ≡ true
+        → cart_cpu_read (record c { board = Board.Outer u }) a
+            ≡ get_elem? c.rom.prg (outer_place u (length c.rom.prg) a)) [
+        OuterKind.M31 ↦ λ bad _. absurd (cc only (bad))
+        | OuterKind.M236 ↦ λ bad _. absurd (cc only (bad))
+        | OuterKind.M236Ram ↦ λ bad _. absurd (cc only (bad))
+        | OuterKind.M237 ↦ λ bad _. absurd (cc only (bad))
+        | OuterKind.M332 ↦ λ bad _. absurd (cc only (bad))
+        | OuterKind.M533 ↦ λ _ ans.
+            let high = unflipped (eqb (bit_and a 61440) 57344) ans in
+            rw (h0, h1, high) (outer_byte _)
+        | _ ↦ λ _ _. rw (h0, h1) (outer_byte _)
+    ] pages here
+
 pub rom_read :
     (c : Cart) (a : ℕ)
     → rom_paged c.board ≡ true
@@ -748,6 +797,7 @@ rom_read c a hb here ha under hl =
         | Board.Mmc1Multi _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Txsrom _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Mmc3x _ ↦ λ _ _ _. rw (h0, h1) refl
+        | Board.Outer b ↦ λ s ans _. outer_reads c b a s ans h0 h1
         | Board.Lone b ↦ λ s ans _. lone_reads c b a s ans ha h1
         | Board.Event _ ↦ λ whole _ _. rw (low, h1, whole) refl
         | Board.Vrc5 b ↦ λ _ ans _. vrc5_reads c b a ans h0 h1
@@ -818,6 +868,7 @@ hollow board =
         | Board.Ntbank u ↦ ntbank_mute u.kind
         | Board.Mmc3x u ↦ mmc3x_mute u.kind
         | Board.Lone u ↦ lone_mute u.kind
+        | Board.Outer _ ↦ false
         | Board.Mmc5 _ ↦ false
         | _ ↦ true
     ]
@@ -987,6 +1038,7 @@ low_read c b a hb hh hl =
         | Board.Mmc1Multi _ ↦ λ _ _. rw (h0, h1) refl
         | Board.Txsrom _ ↦ λ _ _. rw (h0, h1) refl
         | Board.Mmc3x u ↦ λ _ m. mmc3x_low c u a m h0 h1
+        | Board.Outer _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Lone u ↦ λ _ m. lone_low c u a m hl
         | Board.Event _ ↦ λ _ _. rw (lt32, h0, h1) refl
         | Board.Vrc5 _ ↦ λ _ _. rw (h0, h1) refl
@@ -1067,6 +1119,7 @@ opened len large snrom mmc1a board = elim board [
     | Board.Mmc3 b ↦ not (mmc3_is_mmc6 b) && b.prg_ram_enable
     | Board.Latch b ↦ latch_has_ram b.kind
     | Board.Multi _ ↦ false
+    | Board.Outer _ ↦ false
     | Board.Paged b ↦ paged_ram_open b
     | Board.Vrc24 b ↦ vrc24_is_vrc2 b.variant || ltb 4096 len
     | Board.Fcg b ↦ fcg_ram_open b
@@ -1143,6 +1196,7 @@ ram_writes board = elim board [
     | Board.Nina001 _ ↦ false
     | Board.Latch b ↦ not (latch_spread b.kind)
     | Board.Multi _ ↦ false
+    | Board.Outer _ ↦ false
     | Board.Paged b ↦ paged_ram_writable b
     | Board.Ntbank b ↦ ntbank_ram_writes b
     | Board.Mmc5 b ↦ mmc5_prg_ram_writable b
@@ -1391,6 +1445,7 @@ ram_read c a hb ho ha hl hprg_pos some =
         | Board.Irem78 _ ↦ λ _ _. rw (h0, h1, h2) refl
         | Board.Unrom180 _ ↦ λ _ _. rw (h0, h1, h2) refl
         | Board.Latch _ ↦ λ _ o. rw (h0, h1, o, h2) refl
+        | Board.Outer _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Multi _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Paged b ↦ λ _ o. paged_ram_read c b a o h0 h1 h2
         | Board.Vrc24 b ↦ λ _ o. vrc24_ram_read c b a o h0 h1 h2
@@ -1953,6 +2008,7 @@ ram_write c a v hb ho hw ha hl some =
         | Board.Unrom180 _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
         | Board.Nina001 _ ↦ λ _ _ bad. absurd (cc only (bad))
         | Board.Latch b ↦ λ _ o w. latch_writes c b a v o w h0 h1 h2 h6 h4
+        | Board.Outer _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.Multi _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.Paged b ↦ λ _ o w. paged_writes c b a v o w h0 h1 h2 h4
         | Board.Vrc24 b ↦ λ _ o _. vrc24_writes c b a v o h0 h1 h2 h4
@@ -2414,6 +2470,30 @@ vrc5_page b len a ans hl hlen =
         (sym (if_false 4294967295
             (bank_offset len 8192 (vrc5_prg_page b len (bit_and (page_of a / 8192) 3)) (page_of a)) off1))
 
+outer_here_same : (k : OuterKind) (a : ℕ) → outer_here k a ≡ outer_here k (page_of a)
+outer_here_same k a =
+    elim k as (λ q. outer_here q a ≡ outer_here q (page_of a)) [
+        OuterKind.M533 ↦ ap (λ (x : ℕ). not (eqb x 57344)) (vrc5_here_same a)
+        | _ ↦ refl
+    ]
+
+outer_page_same : (b : Outer) (len a : ℕ) → outer_page b len a ≡ outer_page b len (page_of a)
+outer_page_same b len a =
+    let upper : leb 49152 a ≡ leb 49152 (page_of a) = above 49152 a refl in
+    let slot : a / 8192 ≡ page_of a / 8192 = omega in
+    rw (upper, slot, outer_page) refl
+
+outer_place_page :
+    (b : Outer) (len a : ℕ) → outer_here b.kind a ≡ true → 0 < len → len % 4096 ≡ 0
+    → outer_place b len a ≡ outer_place b len (page_of a) + a % 4096
+outer_place_page b len a here hl hlen =
+    let here1 : outer_here b.kind (page_of a) ≡ true = sym (outer_here_same b.kind a) ∙ here in
+    if_true (bank_offset len 8192 (outer_page b len a) a) 4294967295 here
+    ∙ place_8k len (outer_page b len a) a hl hlen
+    ∙ ap (λ (p : ℕ). bank_offset len 8192 p (page_of a) + a % 4096) (outer_page_same b len a)
+    ∙ ap (λ (x : ℕ). x + a % 4096)
+        (sym (if_true (bank_offset len 8192 (outer_page b len (page_of a)) (page_of a)) 4294967295 here1))
+
 -- What follows a page's beginning follows its place.
 pub rom_place_page :
     (mmc1a : Bool) (b : Board) (len : ℕ) (vram : List ℕ) (a : ℕ) → rom_here b len vram a ≡ true → 32768 ≤ a → 0 < len → len % 4096 ≡ 0
@@ -2445,6 +2525,7 @@ rom_place_page mmc1a b len vram a here ha hl hlen =
         | Board.Mmc1Multi u ↦ λ _. mmc1multi_page u len a hl hlen
         | Board.Txsrom u ↦ λ _. mmc3_page u.mmc3 len a ha hl hlen
         | Board.Mmc3x u ↦ λ _. mmc3x_page u len a hl hlen
+        | Board.Outer u ↦ λ ans. outer_place_page u len a ans hl hlen
         | Board.Lone u ↦ λ ans. lone_place_page u len a ans hl hlen
         | Board.Event u ↦ λ _. event_page u len a hl hlen
         | Board.Vrc5 u ↦ λ ans. vrc5_page u len a ans hl hlen
@@ -2477,6 +2558,9 @@ no_rom_page mmc1a b len vram a other ha =
         | Board.Multi u ↦ λ silent.
             let off : multi_rom_here u len (page_of a) ≡ false = sym (multi_here_same u len a) ∙ silent in
             if_false (bank_offset len 8192 (multi_page u (page_of a)) (page_of a)) 4294967295 off
+        | Board.Outer u ↦ λ silent.
+            let off : outer_here u.kind (page_of a) ≡ false = sym (outer_here_same u.kind a) ∙ silent in
+            if_false (bank_offset len 8192 (outer_page u len (page_of a)) (page_of a)) 4294967295 off
         | Board.Lone u ↦ λ silent.
             let slot : a / 8192 ≡ page_of a / 8192 = omega in
             let off : lone_rom_here u len (page_of a) ≡ false =
@@ -2737,6 +2821,7 @@ rom_here_half b len vram a ha h8 plain =
         | Board.Lone u ↦ λ _.
             let slot : (a + 4096) / 8192 ≡ a / 8192 = omega (h8) in
             ap (λ (x : ℕ). elim (lone_rom_page u len (bit_and x 3)) [ Some _ ↦ true | None ↦ false ]) slot
+        | Board.Outer _ ↦ λ bad. absurd (cc only (bad))
         | Board.Vrc5 _ ↦ λ bad. absurd (cc only (bad))
         | _ ↦ λ _. refl
     ] plain
@@ -2753,6 +2838,8 @@ no_rom_at mmc1a b len vram a away =
             if_true 4294967295 (bank_offset len 8192 m.1 a) (unturned m.0 ram)
         | Board.Multi u ↦ λ silent.
             if_false (bank_offset len 8192 (multi_page u a) a) 4294967295 silent
+        | Board.Outer u ↦ λ silent.
+            if_false (bank_offset len 8192 (outer_page u len a) a) 4294967295 silent
         | Board.Lone u ↦ λ silent.
             elim (lone_rom_page u len (bit_and (a / 8192) 3)) as (λ (o : Option ℕ).
                 elim o [ Some _ ↦ true | None ↦ false ] ≡ false
@@ -2803,6 +2890,9 @@ rom_place_lt mmc1a b len vram a here hl =
         | Board.Irem78 u ↦ λ _. bank_offset_lt_len len 16384 (cond (ltb a 49152) u.prg_bank (last_bank len 16384)) a hl
         | Board.Unrom180 u ↦ λ _. bank_offset_lt_len len 16384 (cond (ltb a 49152) 0 u.prg_bank) a hl
         | Board.Latch u ↦ λ _. bank_offset_lt_len len 16384 (latch_prg_bank u len a) a hl
+        | Board.Outer u ↦ λ ans.
+            subst (λ (x : ℕ). x < len) (sym (if_true (bank_offset len 8192 (outer_page u len a) a) 4294967295 ans))
+                (bank_offset_lt_len len 8192 (outer_page u len a) a hl)
         | Board.Multi u ↦ λ ans.
             subst (λ (x : ℕ). x < len) (sym (if_true (bank_offset len 8192 (multi_page u a) a) 4294967295 ans))
                 (bank_offset_lt_len len 8192 (multi_page u a) a hl)
@@ -3038,6 +3128,7 @@ rom_place_half mmc1a b len vram a here ha h8 hl hlen plain =
             let bank : event_bank u (a + 4096) ≡ event_bank u a = cc only (side) in
             place_16k_half len (event_bank u (a + 4096)) a h8 hl hlen
             ∙ ap (λ (n : ℕ). bank_offset len 16384 n a + 4096) bank
+        | Board.Outer _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Vrc5 _ ↦ λ _ bad. absurd (cc only (bad))
         | _ ↦ λ _ _. flat
     ] here plain
@@ -3138,6 +3229,7 @@ ram_place_next_half large b len hl hlen plain =
                 (cond_add_lt (leb 32768 len) (bank_offset len 8192 n0 24576) (bank_offset len 8192 n2 24576)
                     4096 len (bank_lt n0) (bank_lt n2))
             )
+        | Board.Outer _ ↦ λ bad. absurd (cc only (bad))
         | Board.Vrc5 _ ↦ λ bad. absurd (cc only (bad))
         | _ ↦ λ _. (flat_eq, flat_lt)
     ] plain
@@ -3241,6 +3333,7 @@ rom_here_by b lic len fv addr = elim b [
     | Board.Mmc5 u ↦ not (mmc5_prg_slot_mapping u addr).0
     | Board.Multi u ↦ multi_rom_here u len addr
     | Board.Lone u ↦ lone_rom_here u len addr
+    | Board.Outer u ↦ outer_here u.kind addr
     | Board.Vrc5 _ ↦ vrc5_rom_here addr
     | _ ↦ true
 ]

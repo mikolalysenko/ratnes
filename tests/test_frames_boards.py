@@ -587,7 +587,7 @@ class Compared(unittest.TestCase):
                 read.append(f.read())
         return read + [b""] * (not listens)
 
-    def both(self, rom, *options, listens=True):
+    def both(self, rom, *options, listens=True, headless=False):
         frames = 90
         with open(self.path("board.nes"), "wb") as f:
             f.write(rom)
@@ -597,6 +597,11 @@ class Compared(unittest.TestCase):
         self.assertEqual(blocks[1], cycles[1], "the console")
         self.assertEqual(blocks[2], cycles[2], "the sound")
         self.assertEqual(blocks[0], cycles[0], "the pictures")
+        if headless:
+            done = ratnes("run", self.path("board.nes"), "--save-state", self.path("silent.state"), *options)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            with open(self.path("silent.state"), "rb") as silent:
+                self.assertEqual(silent.read(), cycles[1], "headless replay")
         # They are not all the same picture. Each line has the number of its frame too.
         pictures = {part for part in blocks[0].split() if part.startswith(b"sha256=")}
         self.assertGreater(len(pictures), frames // 2)
@@ -624,13 +629,7 @@ class Boards(Compared):
                 with self.subTest(mapper=mapper, submapper=sub):
                     calls = (0x20, 0xC0) if mapper == 553 else (0x60, 0x80)
                     rom = board_rom(mapper, sub, 128, 64, writes, calls=calls)
-                    self.both(rom)
-                    done = ratnes("run", self.path("board.nes"), "--frames", "90",
-                                  "--save-state", self.path("silent.state"))
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                    with open(self.path("silent.state"), "rb") as silent:
-                        with open(self.path("cycles.state"), "rb") as cycles:
-                            self.assertEqual(silent.read(), cycles.read(), "headless replay")
+                    self.both(rom, headless=True)
 
     def test_karaoke_pages(self):
         # With and without the expansion, including a write selecting
@@ -638,7 +637,27 @@ class Boards(Compared):
         for size, region in ((1024, "ntsc"), (1152, "pal"), (1056, "dendy")):
             with self.subTest(size=size, region=region):
                 rom = board_rom(515, 0, size, 0, anywhere(), calls=(0x20, 0xC0))
-                self.both(rom, "--region", region)
+                self.both(rom, "--region", region, headless=True)
+
+    def test_outer_pages(self):
+        # Reads at either edge of the latch on 533 feed the next iteration.
+        # 521 has a separate fixed bank and can have a non-power-of-two size.
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_533
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_521
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_389
+        boards = (122, 166, 167, 274, 286, 289, 293, 294, 310, 314, 319, 320, 324,
+                  335, 336, 337, 350, 389, 396, 403, 434, 437, 439, 470, 487, 493, 521, 533)
+        writes = anywhere(0x80, 0xFF, 8, 0xFF) + anywhere(0x60, 0x7F, 4, 0xFF)
+        writes += [(0x5020, *ANYTHING), (0x5030, *ANYTHING)]
+        edges = []
+        for addr in (0xDFFF, 0xE000, 0xEFFF, 0xF000):
+            edges += [0xAD, addr & 0xFF, addr >> 8] + MIX
+        for mapper in boards:
+            for sub in range({336: 3, 396: 4}.get(mapper, 1)):
+                with self.subTest(mapper=mapper, submapper=sub):
+                    prg, chr_ = (144, 0) if mapper == 521 else (128, 64)
+                    rom = board_rom(mapper, sub, prg, chr_, writes, more=edges if mapper == 533 else ())
+                    self.both(rom, headless=True)
 
     def test_latches(self):
         self.each(LATCHES)
