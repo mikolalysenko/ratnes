@@ -45,6 +45,24 @@ def crossing(addr, step, write, cycle):
     return finish(code)
 
 
+def indexed(addr, step, cycle):
+    """X=8 puts the dummy and effective addresses at $2007 and $2107.
+    The preceding low address in the external latch is $C3.
+    """
+    code = bytearray((0xA9, 4 if step == 32 else 0, 0x8D, 0, 0x20))
+    for byte in (addr >> 8, addr & 255):
+        code.extend((0xA9, byte, 0x8D, 6, 0x20))
+    code += bytes.fromhex("A918 8D0120")
+    delay = cycle - 31
+    if delay % 2:
+        code += bytes.fromhex("2400")
+        delay -= 3
+    code += b"\xea" * (delay // 2)
+    code += bytes.fromhex("A208 A9BF BDFF20 8C0120 8D0003")
+    store_read(code, 7, 1)
+    return finish(code)
+
+
 def dma():
     """The $2BD7 read in this transfer straddles the line in position 2.
     The mistake only shows in CPU RAM after two more $2007 reads by DMA.
@@ -113,6 +131,27 @@ LATE = (
 
 
 class PreRenderBus(unittest.TestCase):
+    def test_dummy_read_opens_latch_at_dot_zero(self):
+        # At cycle 1708, ALE from the second read opens the latch before
+        # the first reply. At 1707 and 1709 that collision is absent.
+        rows = (
+            (0x2185, 1, "0062 00bc 002e"),
+            (0x23FF, 32, "0097 00d8 0000"),
+            (0x3F1F, 1, "1804 18b2 0000"),
+            (0x1FFF, 32, "00a3 00b8 00ed"),
+            (0x2000, 1, "0058 0024 0000"),
+            (0x3EEF, 32, "0045 002d 0041"),
+            (0x2FBE, 1, "0071 009e 000b"),
+            (0x2F00, 32, "0012 00e4 00bc"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for addr, step, row in rows:
+                for cycle, want in enumerate(row.split(), 1707):
+                    with self.subTest(addr=hex(addr), step=step, cycle=cycle):
+                        code = indexed(addr, step, cycle)
+                        got = ram_after(tmp, "indexed", code, cycle + 50, 0)
+                        self.assertEqual(got[RESULTS:RESULTS + 2].hex(), want)
+
     def test_first_tile(self):
         with tempfile.TemporaryDirectory() as tmp:
             for addr, write, cycle, row in LATE:
