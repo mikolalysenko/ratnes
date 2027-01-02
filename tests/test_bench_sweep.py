@@ -35,7 +35,8 @@ class Sweep(unittest.TestCase):
             sweep.report([(1000, 1, 0, 1)], 0, 1000, False)
 
     def test_alternating_replays_use_medians_and_reject_differences(self):
-        args = SimpleNamespace(exe="new", against="old", frames=7, repeat=3, seed=0)
+        args = SimpleNamespace(exe="new", against="old", frames=7, repeat=3, seed=0,
+                               check=False, check_only=False)
         timing = b"frames: 7\nlag: 1\nexact: 1 + 0/1 s\n"
         info = (b"region: ntsc\nmapper: 0\n", 100)
         results = [info] + [(timing, n) for n in (1000000, 2000000, 2000000, 9000000, 1000000, 3000000)]
@@ -51,7 +52,7 @@ class Sweep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             args = SimpleNamespace(exe=harness.RATNES, against=None, games=folder,
-                                   frames=5, repeat=1, seed=17, details=False)
+                                   frames=5, repeat=1, seed=17, details=False, check=True, check_only=False)
             with zipfile.ZipFile(folder / "private.zip", "w") as z:
                 z.writestr("a.nes", harness.ines([0x4C, 0, 0x80]))
                 z.writestr("b.NES", harness.ines([0xEA]))
@@ -64,3 +65,35 @@ class Sweep(unittest.TestCase):
             self.assertEqual(failures, 2)
             self.assertNotIn("private", output.getvalue())
             self.assertIn("3 images", output.getvalue())
+
+    def test_check_only_and_missing_or_different_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            args = SimpleNamespace(exe="new", against="old", frames=1, repeat=3, seed=0,
+                                   check=False, check_only=True)
+
+            def fake(exe, command):
+                if command[0] == "info":
+                    return b"region: pal\nmapper: 4\n", 1
+                draw = "--wav" in command
+                ref = "--coverage" in command
+                out = b"frames: 1\nexact: 0 + 1/50 s\n"
+                data = b"bad" if failure == "headless" and not draw else b"state"
+                if exe == "old" and failure == "old":
+                    data = b"different"
+                (folder / "end.state").write_bytes(data)
+                if draw:
+                    if ref or failure != "missing":
+                        mismatch = failure == "audio" and not ref or failure == "old sound" and exe == "old"
+                        sound = b"noise" if mismatch else b"sound"
+                        (folder / "audio.wav").write_bytes(sound)
+                    out += b"sha256=bad\n" if failure == "picture" and not ref else b"sha256=abc\n"
+                return out, 1
+
+            with patch.object(sweep, "execute", side_effect=fake) as calls:
+                failure = None
+                self.assertEqual(sweep.measure(args, folder / "game.nes"), (4, None, None))
+                self.assertEqual(calls.call_count, 6)
+                for failure in ("headless", "missing", "audio", "picture", "old", "old sound"):
+                    with self.subTest(failure=failure), self.assertRaises((OSError, ValueError)):
+                        sweep.measure(args, folder / "game.nes")
