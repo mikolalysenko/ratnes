@@ -14,6 +14,7 @@ import collections
 import contextlib
 import io
 import os
+from pathlib import Path
 import random
 import re
 import struct
@@ -585,6 +586,42 @@ FN u32 lift_step(Ctx *c) {
 
 
 class RouteSourceTests(unittest.TestCase):
+    def test_fast_loop_scan_includes_every_possible_end(self):
+        """Compare with decoding every byte, including operands and the ends of banks."""
+        with tempfile.TemporaryDirectory() as d:
+            rom = Path(d) / 'game.nes'
+            rom.write_bytes(walker())
+            g = lift.Game(str(rom))
+            prg = bytearray(g.prg)
+            prg[0x1000:0x1800] = bytes(range(256)) * 8
+            prg[0x1FF8:0x2000] = bytes.fromhex('CA D0 FD 4C F8 9F D0 4C')
+            g.prg = bytes(prg)
+            for sliced in (False, True):
+                g.sliced, g.waits_of = sliced, (None, None)
+                fast = g.waits()
+                self.assertTrue(any(fast))
+                g.waits_of = (None, None)
+                with unittest.mock.patch.object(lift, 'LOOP_END', re.compile(b'.', re.S)):
+                    self.assertEqual(g.waits(), fast)
+
+    def test_translate_only_marks_loops_at_executed_addresses(self):
+        with tempfile.TemporaryDirectory() as d:
+            rom = Path(d) / 'game.nes'
+            rom.write_bytes(walker())
+            g = lift.Game(str(rom))
+            code, marks = bytearray(g.prg), bytearray(len(g.prg))
+            code[0x102:0x105] = bytes.fromhex('4C 00 81')
+            code[0x112:0x114] = bytes.fromhex('D0 FC')
+            marks[0x102], marks[0x112] = lift.LOOK, lift.COUNT
+            g.prg, g.marks = bytes(code), bytes(marks)
+            seen = {(0x112, 0x8112): 2, (0x112, 0xC112): 3}
+            branch = set(range(0x110, 0x114))
+            self.assertEqual(translate.Translator(g, seen).idle, branch)
+            seen[0x102, 0x8102] = 1
+            jump = set(range(0x100, 0x105))
+            self.assertEqual(translate.Translator(g, seen).idle, jump | branch)
+            self.assertEqual(translate.Translator(g, seen, plain=True).idle, jump)
+
     def test_no_names_that_the_card_s_language_keeps(self):
         """The card compiles the same headers as OpenCL C, which keeps more words than C. The suite has no card to find out.
         https://registry.khronos.org/OpenCL/specs/3.0-unified/html/OpenCL_C.html#keywords"""
@@ -671,6 +708,70 @@ def share_out(states, had, width, quota, share):
     won = first
     for more in (last, [i for i in range(len(states)) if i not in first + last]): won = won + best(more, width - len(won))
     return sorted(won)
+
+
+class RouteCacheTests(unittest.TestCase):
+    def setUp(self):
+        harness.need_c()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        (self.root / 'walker.nes').write_bytes(walker())
+        route.write_pads(self.root / 'start.pads', [(0, 0)] * START)
+        self.learn = self.root / 'learn.pads'
+        route.write_pads(self.learn, [(0, 0)] * (START + 6))
+        self.args = self.root / 'q.txt'
+        self.args.write_text(QUESTION + 'learn = learn.pads\nignore = auto\nwidth = 300\n')
+        env = unittest.mock.patch.dict(os.environ, ROUTE_CACHE=str(self.root / 'cache'), ROUTE_FORM='')
+        env.start()
+        self.addCleanup(env.stop)
+
+    def build(self, gpu=False):
+        q = route.Question(str(self.args))
+        q.gpu = gpu
+        with unittest.mock.patch.object(subprocess, 'run', wraps=subprocess.run) as calls:
+            b = route.Build(q)
+            b.lock.close()
+        trials = [args[0] for args, _ in calls.call_args_list if '--ways' in args[0]]
+        self.assertTrue(all('--cover' in c and '--carried' in c for c in trials))
+        folder = Path(b.dir)
+        results = [q.carried, (folder / 'blocks.inc').read_bytes(), Path(b.image).read_bytes()]
+        return folder, results, len(trials)
+
+    def test_one_profile_and_no_card_on_cpu(self):
+        folder, original, count = self.build()
+        self.assertEqual(count, 1)
+        self.assertFalse((folder / 'card').exists())
+        self.assertFalse((folder / 'tries.once').exists())
+        with unittest.mock.patch.object(translate.Translator, 'run', side_effect=AssertionError('retranslated')):
+            self.assertEqual(self.build(), (folder, original, 0))
+        self.assertEqual(self.build(gpu=True), (folder, original, 1))
+        self.assertTrue((folder / 'card' / 'blocks.inc').is_file())
+        self.assertTrue((folder / 'tries.once').is_file())
+        self.assertEqual(self.build(gpu=True), (folder, original, 0))
+        self.assertEqual(self.build(), (folder, original, 1))
+
+    def test_changed_movie_and_cartridge_in_the_same_paths(self):
+        folder, original, _ = self.build()
+        route.write_pads(self.learn, [(0, 0)] * START + [(1, 0)] * 6)
+        new, _, count = self.build()
+        self.assertEqual((new, count), (folder, 1))
+        (self.root / 'walker.nes').write_bytes(walker(wind=True))
+        new, changed, count = self.build()
+        self.assertEqual(count, 1)
+        self.assertNotEqual(new, folder)
+        self.assertNotEqual(changed[-1], original[-1])
+
+    def test_missing_or_damaged_profile_and_translation(self):
+        folder, original, _ = self.build()
+        for name in ('tries.cover', 'tries.carried', 'tries.key', 'blocks.inc', 'lifted.bin', 'blocks.key'):
+            with self.subTest(file=name):
+                path = folder / name
+                saved = path.read_bytes()
+                if name.endswith('.key'): path.unlink()
+                else: path.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+                self.assertEqual(self.build(), (folder, original, int(name.startswith('tries.'))))
+                self.assertEqual(path.read_bytes(), saved)
 
 
 class RouteTests(unittest.TestCase):
@@ -950,6 +1051,22 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(one, self.layers(self.search(more + "lift = plain\n")))
         self.assertEqual(one, self.layers(self.search(more, form="card")))
         self.assertEqual(one, self.layers(self.search(more + "lift = plain\n", form="card")))
+
+    def test_wide_odd_beam_has_identical_layers_and_movie(self):
+        """Cross the scheduling threshold and leave one more state than a multiple of the batch size."""
+        self.write("width = 4097\nframes = 100\n", wind=True)
+        movie = self.path("q.fm2")
+        runs = []
+        for threads in ("1", "8"):
+            cmd = [sys.executable, "-B", route.__file__, "search", self.path("q.txt"), "--threads", threads, "--every", "1"]
+            run = subprocess.run(cmd, env=dict(os.environ, ROUTE_CACHE=self.path("cache")), capture_output=True,
+                                 text=True, timeout=600)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            rows = self.layers(run.stderr)
+            self.assertTrue(any("4097 states" in row for row in rows), rows)
+            runs.append((rows, Path(movie).read_bytes()))
+            Path(movie).unlink()
+        self.assertEqual(runs[0], runs[1])
 
     def test_memory_that_carries_nothing(self):
         text = self.search("width = 200000\nlift = plain\nignore = auto 0x1A 0x70-0x7F\n")

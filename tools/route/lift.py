@@ -2,7 +2,7 @@
 (program, characters and marks at waiting loops) and, from the places that a run has used, lifted.h.
 
 All three are made from the game, so they stay out of the repository."""
-import os, sys
+import os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import m6502
@@ -15,6 +15,8 @@ BOARDS = {0: (lambda s: False, 0x8000), 1: (lambda s: False, 0x4000), 2: (lambda
 LOOK, POLL, COUNT, MIX, STIR = 1, 2, 3, 4, 255   # the marks at waiting loops, as in machine.h
 COUNTED = dict(INX=3, DEX=4, INY=5, DEY=6) # short codes for a loop that gives up when this instruction has brought a register to 0
 ALWAYS = 0x80                  # in a program that slice.h has changed: a branch that is always taken
+# Only an absolute JMP or a relative branch can close one of the loops below.
+LOOP_END = re.compile(b'[' + re.escape(bytes([0x4C, ALWAYS] + [op for op, mode in MODES.items() if mode == 'REL'])) + b']')
 
 
 READS = {op for op in OPS if OPS[op] in LOADS and MODES[op] in ('AB', 'AX', 'AY')}
@@ -100,7 +102,8 @@ class Game:
         if self.marks: return self.marks
         if self.waits_of[0] is self.prg: return self.waits_of[1]
         out, prg = bytearray(len(self.prg)), self.prg
-        for p in range(len(prg)):
+        for hit in LOOP_END.finditer(prg):
+            p = hit.start()
             d = self.decode(p)
             if not d: continue
             op, mode, arg = d

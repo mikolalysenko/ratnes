@@ -37,12 +37,14 @@ class Translator:
         self.g, self.most, self.waits, self.once, self.plain = game, most, game.waits(), once, plain
         # A waiting loop as a whole is the interpreter's: it leaves out the turns that change nothing.
         self.idle = set()
-        for p, mark in enumerate(self.waits):
+        # Look up just the executed addresses. An offset in a bank can
+        # have several CPU addresses, each with its own target.
+        for p, pc in seen:
+            mark = self.waits[p]
             if mark not in (0, STIR) and not (plain and (mark & 7 == COUNT or mark in COUNTED.values())):
-                for (q, pc) in [at for at in seen if at[0] == p]:
-                    op, mode, arg = game.decode(p)
-                    head = arg if OPS[op] == 'JMP' else (pc + 2 + (arg ^ 0x80) - 0x80) & 0xFFFF
-                    self.idle.update(range(p - (pc - head), p + LEN[mode]))
+                op, mode, arg = game.decode(p)
+                head = arg if OPS[op] == 'JMP' else (pc + 2 + (arg ^ 0x80) - 0x80) & 0xFFFF
+                self.idle.update(range(p - (pc - head), p + LEN[mode]))
         self.count = collections.Counter(seen)
         self.ids, self.todo, self.text = {}, [], {}
 

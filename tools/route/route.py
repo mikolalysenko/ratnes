@@ -334,6 +334,28 @@ def digest(*files):
     return h.hexdigest()[:16]
 
 
+def contents(files, mode=''):
+    """Include the boundaries between inputs, even when some are empty."""
+    h = hashlib.sha256(mode.encode())
+    for name in files:
+        with open(name, 'rb') as f: h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
+
+
+def reusable(record, key, outputs):
+    """The question's lock is held. A partial write or a lost file means a fresh run."""
+    try:
+        with open(record, 'rb') as f: saved = f.read(129)
+        return saved[:64] == key.encode() and saved[64:] == contents(outputs).encode()
+    except FileNotFoundError:
+        return False
+
+
+def remember(record, key, outputs):
+    with open(record + '.new', 'wb') as f: f.write((key + contents(outputs)).encode())
+    os.replace(record + '.new', record)
+
+
 def inlined(path, dirs, done=None):
     """The text of a kernel file with its includes in place."""
     done = set() if done is None else done
@@ -354,6 +376,7 @@ class Build:
     def __init__(self, q, translated=True, **more):
         self.q, self.more = q, more
         self.as_card = os.environ.get('ROUTE_FORM') == 'card' # the processor runs the translated code in its form for a card: for the tests
+        self.for_card = self.as_card or getattr(q, 'gpu', True)
         self.game = lift.Game(q.rom, phase=q.phase, **more)
         if self.game.left_out and any('wram' in str(v) for v in q.text.values()): raise Needs('wram')
         home = os.path.join(cache(), self.game.sha[:16])
@@ -381,7 +404,7 @@ class Build:
         self.fast, self.translated, self.whole, self.lifted, self.clock, self.hand = translated, False, None, False, False, None
         self.auto = 'auto' in q.text.get('ignore', '').split()
         self.own = q.lift if q.lift not in LIFTS else None
-        if not self.game.sound or not self.game.ram_code or self.game.left_out: self.tries(self.dir, '--cover') # raises Needs if it lacks one
+        if not self.game.sound or not self.game.ram_code or self.game.left_out: self.tries(self.dir) # raises Needs if it lacks one
         if q.lift == 'clock' and self.game.mapper == 4: raise Mistake('lift = clock does not know the counter of the MMC3: use lift = plain or no')
         if self.own and q.reduce != 'no': raise Mistake('reduce is for the whole game and for lift = plain')
         if self.own and self.auto: self.find_carried() # what the whole machine carries
@@ -476,18 +499,29 @@ class Build:
 
     def translate(self):
         """Which places the game runs, from the start of the question and from the movies to learn from."""
-        once = os.path.join(self.dir, 'tries.once')
-        seen = translate.seen_in(self.tries(self.dir, '--cover', '--once', once), len(self.game.prg))
-        with open(once, 'rb') as f: once = f.read()
+        profile = self.tries(self.dir)
+        blocks, image, record = (os.path.join(self.dir, name) for name in ('blocks.inc', 'lifted.bin', 'blocks.key'))
+        plain = self.lifted and not self.clock
+        # The program may have been reduced. Identify the actual machine and
+        # bytes in use, including the marks for waiting loops and the coverage.
+        sources = [__file__, translate.__file__, lift.__file__, lift.m6502.__file__, lift.m6502.cpu.__file__]
+        key = contents(sources + [os.path.join(self.dir, 'spec.h'), self.image, profile['cover']], str(plain))
+        outputs = [blocks, image]
+        seen = None
+        if not reusable(record, key, outputs):
+            seen = translate.seen_in(profile['cover'], len(self.game.prg))
+            t = translate.Translator(self.game, seen, plain=plain)
+            t.run()
+            t.write(blocks + '.new')
+            os.replace(blocks + '.new', blocks)
+            with open(image, 'wb') as f: f.write(self.game.image() + t.index())
+            remember(record, key, outputs)
         self.translated = True
-        t = translate.Translator(self.game, seen, plain=self.lifted and not self.clock)
-        t.run()
-        tmp = os.path.join(self.dir, 'blocks.new')
-        t.write(tmp)
-        os.replace(tmp, os.path.join(self.dir, 'blocks.inc'))
-        self.image = os.path.join(self.dir, 'lifted.bin')
-        with open(self.image, 'wb') as f: f.write(self.game.image() + t.index())
-        t = translate.Translator(self.game, seen, 200, once=True, plain=self.lifted and not self.clock)
+        self.image = image
+        if not self.for_card: return
+        if seen is None: seen = translate.seen_in(profile['cover'], len(self.game.prg))
+        with open(profile['once'], 'rb') as f: once = f.read()
+        t = translate.Translator(self.game, seen, 200, once=True, plain=plain)
         t.run()
         # what a card has to interpret costs it dearly, but its compiler takes half a minute for all: only a long search gets that back
         n = self.q.numbers
@@ -579,23 +613,35 @@ class Build:
         self.translated, self.lifted = was
         return exe
 
-    def tries(self, folder, extra, *more):
+    def tries(self, folder):
         """What replay.c counts on random walks, on the movies to learn from and on what else is known."""
         fast, self.translated = self.translated, False
         tool = self.compile('cover', 'replay.c', ['-DCOVER'])
         self.translated = fast
-        pads, ways, out = (os.path.join(folder, 'tries.' + n) for n in ('pads', 'ways', 'out'))
+        stem = os.path.join(folder, 'tries.' if not self.lifted else 'tries.lift.')
+        pads, ways, record = (stem + n for n in ('pads', 'ways', 'key'))
         write_pads(pads, [] if self.lifted else self.q.start)
         put_ways(ways, [(0, w) for w in self.walks(16, 240)] + self.q.ways + [(0, m) for m in self.learned()])
-        how = [tool, self.image if self.lifted or not self.whole else self.whole, pads, '--ways', ways, extra, out, *more]
-        if self.lifted: how += ['--hand', self.hand]
-        elif self.whole: how += ['--then', self.image]
+        # A single replay collects both tables. A card also needs instruction
+        # order. The learning movies can change in place between searches.
+        tables = dict(cover=stem + 'cover', carried=stem + 'carried')
+        if self.fast and self.for_card: tables['once'] = stem + 'once'
+        start = self.image if self.lifted or not self.whole else self.whole
+        option, data = '', []
+        if self.lifted: option, data = '--hand', [self.hand]
+        elif self.whole: option, data = '--then', [self.image]
+        key = contents([__file__, tool, start, pads, ways] + data, option + ' ' + ' '.join(tables))
+        if reusable(record, key, tables.values()): return tables
+        how = [tool, start, pads, '--ways', ways]
+        if option: how += [option, *data]
+        for name, path in tables.items(): how += ['--' + name, path]
         r = subprocess.run(how, capture_output=True, text=True)
         if not self.game.sound and re.search('(ends|error 4) at (....)?(4010|4015|4017)', r.stdout): raise Needs('sound')
         if not self.game.ram_code and re.search('(ends|error 2) at (0000)?[01]...(?![0-9A-F])', r.stdout): raise Needs('ram_code')
         if self.game.left_out and re.search('(ends|error [24]) at (....)?[67]...(?![0-9A-F])', r.stdout): raise Needs('wram')
         if r.returncode: raise Mistake('cannot see what the program runs: %s' % r.stdout.strip())
-        with open(out, 'rb') as f: return f.read()
+        if not r.stdout.strip(): remember(record, key, tables.values())
+        return tables
 
     def learned(self): return [read_pads(m)[len(self.q.start):] for m in self.q.learn]
 
@@ -669,7 +715,7 @@ class Build:
 
     def find_carried(self):
         """The memory in which one frame leaves something for a later one. States that only differ elsewhere are the same."""
-        all_ = self.q.carried = self.tries(self.dir, '--carried')
+        with open(self.tries(self.dir)['carried'], 'rb') as f: all_ = self.q.carried = f.read()
         print('auto: %d bytes of memory carry something from frame to frame' % sum(all_[:0x800] + (all_[0x6000:0x6000 + self.game.wram])), file=sys.stderr)
 
     def leave_out(self):
@@ -679,7 +725,7 @@ class Build:
         size = len(self.game.prg)
         pads = os.path.join(where, 'start.pads')
         write_pads(pads, self.q.start)
-        seen = translate.seen_in(self.tries(where, '--cover'), size)
+        seen = translate.seen_in(self.tries(where)['cover'], size)
         calls = {}
         for (p, pc), n in seen.items():
             if self.game.prg[p] == 0x20 and self.game.decode(p): calls[p] = calls.get(p, 0) + n
@@ -870,6 +916,7 @@ def ready(a):
     """The question, and the programs for it."""
     q = Question(a.question)
     q.threads = a.threads
+    q.gpu = getattr(a, 'gpu', False)
     for k in NUMBERS:
         if getattr(a, k, None) is not None: q.numbers[k] = getattr(a, k)
     if q.numbers['quota'] is None: q.numbers['quota'] = QUOTA if 'niche' in q.text else 0
