@@ -1,0 +1,144 @@
+//! Expansion controllers with raw positions. The host supplies the pen
+//! coordinates or the dial's threshold and advances the electronics at
+//! the console's CPU frequency.
+#![dialect(Rust)]
+
+use nes::devices::{Device, Kind};
+use nes::readers::{Dial, Tablet};
+use nes::Nes;
+
+enum Sensor {
+    Pen(Tablet),
+    Knob(Dial, Device, u64),
+}
+
+struct Sample {
+    frame: u64,
+    value: u32,
+}
+
+pub struct Reader {
+    sensor: Sensor,
+    script: Vec<Sample>,
+    next: usize,
+    value: u32,
+}
+
+/// Three separate response times in CPU cycles. The two waits in the
+/// test driver take 11 cycles per poll. UNPINNED representative values
+/// in the observed ranges, without the occasional much longer waits.
+/// https://github.com/pinobatch/little-things-nes/tree/master/oekakids
+fn pen(times: Option<(u64, u64, u64)>) -> Option<Sensor> {
+    let (first, release, data) = times.unwrap_or((154, 110, 246));
+    if first > 65535 || release > 65535 || data > 65535 {
+        return None;
+    }
+    Some(Sensor::Pen(Tablet::power_on(first as u16, release as u16, data as u16)))
+}
+
+/// Oscillator frequency (Hz), starting counter and power-on conversion.
+/// UNPINNED on an individual controller. The frequency is nominal.
+/// https://www.nesdev.org/wiki/Coconuts_Pachinko#Hardware
+fn knob(settings: Option<(u64, u64, u64)>, gated: bool) -> Option<Sensor> {
+    let (hz, start, value) = settings.unwrap_or((20000, 0, 0));
+    if hz == 0 || hz > 1000000 || start > 127 || value > 127 {
+        return None;
+    }
+    let dial = Dial::power_on(start as u8, value as u8);
+    Some(Sensor::Knob(dial, Device::power_on(Kind::Pachinko, false, gated), hz))
+}
+
+fn triple(text: &str) -> Option<(u64, u64, u64)> {
+    let first = text.find('/')?;
+    let rest = &text[first + 1..];
+    let second = rest.find('/')?;
+    Some((crate::number(&text[..first], 10)?, crate::number(&rest[..second], 10)?,
+          crate::number(&rest[second + 1..], 10)?))
+}
+
+/// Raw device coordinates include the toolbar. With no touch the two
+/// coordinate fields are unspecified on hardware. Here both are zero.
+/// https://www.nesdev.org/wiki/Oeka_Kids_tablet
+fn position(text: &str) -> Option<u32> {
+    if text == "none" { return Some(0); }
+    if text == "CLICK" { return Some(1); }
+    let (xy, click) = match text.find('+') {
+        Some(i) => {
+            if &text[i + 1..] != "CLICK" { return None; }
+            (&text[..i], 1)
+        }
+        None => (text, 0),
+    };
+    let at = xy.find('/')?;
+    let x = crate::number(&xy[..at], 10)?;
+    let y = crate::number(&xy[at + 1..], 10)?;
+    if x > 239 || y > 255 { return None; }
+    Some(((x as u32) << 10) | ((y as u32) << 2) | 2 | click)
+}
+
+fn dial(text: &str) -> Option<u32> {
+    if text == "none" { return Some(0); }
+    let mut parts = text.split('+');
+    let level = crate::number(parts.next()?, 10)?;
+    if level > 127 { return None; }
+    let mut value = (level as u32) << 8;
+    for name in parts {
+        let bit = crate::devices::key(Kind::Pachinko, name)?;
+        if value & bit != 0 { return None; }
+        value |= bit;
+    }
+    Some(value)
+}
+
+pub fn parse(text: &str, gated: bool) -> Option<Reader> {
+    let (device, input) = match text.find(':') {
+        Some(i) => (&text[..i], &text[i + 1..]),
+        None => (text, "none"),
+    };
+    let (name, settings) = match device.find('@') {
+        Some(i) => (&device[..i], Some(triple(&device[i + 1..])?)),
+        None => (device, None),
+    };
+    let sensor = match name {
+        "tablet" => pen(settings)?,
+        "pachinko" => knob(settings, gated)?,
+        _ => return None,
+    };
+    let mut script: Vec<Sample> = Vec::new();
+    for part in input.split(',') {
+        let (frame, action) = match part.find('=') {
+            Some(i) => (crate::number(&part[..i], 10)?, &part[i + 1..]),
+            None => (0, part),
+        };
+        if let Some(last) = script.last() {
+            if frame <= last.frame { return None; }
+        }
+        let value = if name == "tablet" { position(action)? } else { dial(action)? };
+        script.push(Sample { frame, value });
+    }
+    Some(Reader { sensor, script, next: 0, value: 0 })
+}
+
+impl Reader {
+    pub fn drive(&mut self, frame: u64, pins: u8, ports: &mut [u16; 2]) {
+        while self.next < self.script.len() && self.script[self.next].frame <= frame {
+            self.value = self.script[self.next].value;
+            self.next += 1;
+        }
+        match self.sensor {
+            Sensor::Pen(ref pen) => ports[1] |= pen.lines,
+            Sensor::Knob(ref dial, ref pad, _) => ports[0] |= pad.line(dial.word(self.value as u8), pins),
+        }
+    }
+
+    pub fn clock(&mut self, nes: &Nes, before: u8, after: u8, reads: u8) {
+        match self.sensor {
+            Sensor::Pen(ref mut pen) => pen.clock(self.value, before, after),
+            Sensor::Knob(ref mut dial, ref mut pad, hz) => {
+                let time = nes::clock::timing(nes.region);
+                dial.clock((self.value >> 8) as u8, hz * time.cpu_div * time.hz_den, time.hz_num);
+                pad.clock(dial.word(self.value as u8), before, after, reads);
+            }
+        }
+    }
+}

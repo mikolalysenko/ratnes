@@ -25,6 +25,8 @@ sensitive. Quote arguments containing shell metacharacters such as `*`.
 | [`party-tap`](https://www.nesdev.org/wiki/Partytap) | Expansion | `1` through `6` |
 | [`top-rider`](https://www.nesdev.org/wiki/Top_Rider_Bike) | Expansion | `TILT-L TILT-R LEFT RIGHT BRAKE HIGH WHEELIE START SELECT`, plus at most one of `SLOW FAST TURBO`. |
 | [`network`](https://www.nesdev.org/wiki/Famicom_Network_Controller) | Expansion | `A B SELECT START UP DOWN LEFT RIGHT`, digits `0` through `9` and `* # . C END`. This is the HVC-051 keypad only. |
+| [`tablet`](https://www.nesdev.org/wiki/Oeka_Kids_tablet) | Expansion | `X/Y` touches the Oeka Kids tablet. Add `+CLICK` to hold the bar. `CLICK` holds it with no touch. |
+| [`pachinko`](https://www.nesdev.org/wiki/Coconuts_Pachinko) | Expansion | Raw dial value, optionally followed by buttons from `A B SELECT START UP DOWN LEFT RIGHT`. |
 | [`snes1`, `snes2`](https://www.nesdev.org/wiki/SNES_controller) | Controller 1 or 2 | `B Y SELECT START UP DOWN LEFT RIGHT A X L R` |
 | [`vb1`, `vb2`](https://www.nesdev.org/wiki/Virtual_Boy_controller) | Controller 1 or 2 | `A B L R SELECT START UP DOWN LEFT RIGHT R-UP R-DOWN R-LEFT R-RIGHT`. `LOW` sets the battery flag. |
 | [`port-test`](https://www.nesdev.org/wiki/Port_test_controller) | Both controller ports | No switches. D3 and D4 tap the alternating test patterns two bits apart. |
@@ -43,6 +45,42 @@ four pads can select `--four-player four-score`, `hori` or `simple`.
 The saved state, state key and movie recording formats do not store these
 scripted devices. `--device` rejects `--save-state`, `--save-key`, `--record`
 and `--blargg`.
+
+## Tablet and dial
+
+```sh
+ratnes run game.nes --console famicom --frames 180 --device tablet:10/17,60=120/120+CLICK,121=none
+ratnes run game.nes --console famicom --frames 180 --device pachinko:0,60=70+A,120=4,140=0
+```
+
+Coordinates are decimal readings from the tablet, X from 0 to 239 and Y
+from 0 to 255, including the toolbar. The tablet answers on $4017 D2 and
+D3. Both [keytest](https://github.com/zorchenhimer/keytest/blob/master/tablet.asm)
+and [Oeka Kids test](https://github.com/pinobatch/little-things-nes/blob/master/oekakids/src/main.s)
+wait for D2 high after writing $01 and low after $03. Some diagrams and comments
+reverse the levels. The code follows the branches the drivers actually take.
+Each acknowledged $03 presents one inverted bit, starting with the high bit of X.
+
+`tablet@154/110/246` shows the default waits in CPU cycles for the first $01,
+subsequent $01 writes and each $03. Use values from 0 to 65535. [Measurements](https://github.com/pinobatch/little-things-nes/tree/master/oekakids)
+vary from bit to bit. The model uses fixed waits, holds the previous reply
+until each acknowledgement, and samples throughout OUT0 low. These choices,
+an interrupted request, zero coordinates without touch and the bits past the
+18th are UNPINNED.
+
+The Pachinko dial uses decimal values from 0 to 127. The physical end stop is
+usually near 114 to 116. The counter runs even during serial reads. Strobing
+copies the last completed conversion into the two shift registers. Returning
+the dial to 0, 1 or 2 leaves the old conversion intact. `pachinko@20000/0/0`
+shows the defaults for oscillator frequency in Hz, initial counter and initial
+conversion. The frequency range is 1 to 1000000 Hz, and both initial values
+are seven bits. UNPINNED are the individual oscillator, its starting phase,
+the response to a discontinuous turn and an edge coincident with a strobe.
+The model omits spring motion, analogue settling and counter ripple.
+
+The [reader code](../crates/nes/src/readers.rt) has a [specification](../crates/nes/specs/Readers.antt).
+[Synthetic programs](../tests/test_readers.py) poll both acknowledgement levels,
+read each bit twice, and strobe the dial on both sides of a conversion.
 
 ## What is checked
 

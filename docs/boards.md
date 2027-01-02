@@ -70,7 +70,8 @@ and how its bits are wired. All power on with the latch at 0 (`UNPINNED`: undefi
 | [240](https://www.nesdev.org/wiki/INES_Mapper_240) | `$4020-$5FFF` | 32 KiB | 8 KiB | Header | No |
 | [241](https://www.nesdev.org/wiki/INES_Mapper_241) | `$8000-$FFFF` | 32 KiB | Fixed | Header | No |
 
-The drawing tablet that mapper 96's two games use is not modelled.
+The two games for mapper 96 use the [Oeka Kids drawing tablet](controllers.md#tablet-and-dial).
+Connect it to the expansion port with `--device tablet`.
 
 Mapper 185 is a CNROM board whose latch only switches its 8 KiB of CHR ROM on or off, as a copy
 protection. [Submappers 4 to 7](https://www.nesdev.org/wiki/NES_2.0_submappers) name the latch value

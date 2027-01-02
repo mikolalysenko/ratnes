@@ -1,0 +1,118 @@
+//! Two expansion controllers that take time to produce a report.
+//! The input of each is a physical reading in the units of the device.
+#![dialect(Rust)]
+
+/// Oeka Kids. OUT0 low samples a position. While OUT0 is high the
+/// tablet acknowledges OUT1, presenting one bit per rising edge.
+/// https://www.nesdev.org/wiki/Oeka_Kids_tablet
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tablet {
+    /// In CPU cycles. UNPINNED, the controller's response varies even
+    /// within a single report. The host picks three representative times.
+    pub first: u16,
+    pub release: u16,
+    pub data: u16,
+    pub wait: u16,
+    pub shift: u32,
+    /// D2 and D3 of $4017. The previous reply stays up until the next.
+    pub lines: u16,
+}
+
+impl Tablet {
+    pub fn power_on(first: u16, release: u16, data: u16) -> Tablet
+        ensures sem { result ≡ specs.tablet_power_on first release data }
+    {
+        Tablet { first, release, data, wait: 0, shift: 0, lines: 0 }
+    }
+
+    /// The two published drivers actually wait for D2 high after $01
+    /// (BNE after BIT with A=$04), low after $03. The drawing on the
+    /// wiki has these levels reversed. D3 is inverted, X's MSB first.
+    /// https://www.nesdev.org/wiki/Oeka_Kids_tablet#Output_($4017_read)
+    /// https://github.com/pinobatch/little-things-nes/blob/master/oekakids/src/main.s
+    /// https://github.com/zorchenhimer/keytest/blob/master/tablet.asm
+    fn ack(&mut self, advance: bool)
+        ensures sem { self.new ≡ specs.tablet_ack self.old advance }
+    {
+        if advance {
+            self.lines = if self.shift & 0x20000 == 0 { 8 } else { 0 };
+            self.shift = (self.shift << 1) & 0x3FFFF;
+        } else {
+            self.lines = 4;
+        }
+    }
+
+    /// `pen` is X, Y, touch, click, high to low. UNPINNED whether
+    /// the tablet keeps sampling for the whole low interval, what
+    /// it does if asked again too early, and bits beyond the report.
+    pub fn clock(&mut self, pen: u32, before: u8, after: u8)
+        ensures sem { self.new ≡ specs.tablet_clock self.old pen before after }
+    {
+        if after & 1 == 0 {
+            self.shift = pen & 0x3FFFF;
+            self.wait = 0;
+            self.lines = 0;
+            return;
+        }
+        let advance = after & 2 != 0;
+        if before & 3 != after & 3 {
+            self.wait = if advance { self.data } else if before & 1 == 0 { self.first } else { self.release };
+        } else if self.wait != 0 {
+            self.wait -= 1;
+        } else {
+            return;
+        }
+        if self.wait == 0 {
+            self.ack(advance);
+        }
+    }
+}
+
+/// Coconuts Pachinko's 4024 and the latch between it and the two 4021s.
+/// The oscillator keeps running whether or not the game reads the pad.
+/// https://www.nesdev.org/wiki/Coconuts_Pachinko#Hardware
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Dial {
+    pub phase: u64,
+    pub counter: u8,
+    pub above: bool,
+    pub latched: u8,
+}
+
+impl Dial {
+    pub fn power_on(counter: u8, latched: u8) -> Dial
+        ensures sem { result ≡ specs.dial_power_on counter latched }
+    {
+        Dial { phase: 0, counter: counter & 127, above: true, latched: latched & 127 }
+    }
+
+    /// `step / period` is the ratio of the oscillator to the CPU clock.
+    /// `dial` is the first counter value above the player's threshold.
+    /// Below 3 the comparator stays high, retaining the last conversion.
+    /// https://www.nesdev.org/wiki/Coconuts_Pachinko#Output_($4016_read)
+    pub fn clock(&mut self, dial: u8, step: u64, period: u64)
+        ensures sem { self.new ≡ specs.dial_clock self.old dial step period }
+    {
+        self.phase = self.phase.wrapping_add(step);
+        if self.phase >= period {
+            self.phase -= period;
+            self.counter = self.counter.wrapping_add(1) & 127;
+        }
+        let above = dial < 3 || self.counter >= dial;
+        if !self.above && above && dial >= 3 {
+            self.latched = self.counter;
+        }
+        self.above = above;
+    }
+
+    /// Pad in normal order, a one, then seven inverted bits high first.
+    /// https://www.nesdev.org/wiki/Coconuts_Pachinko#Output_($4016_read)
+    pub fn word(&self, buttons: u8) -> u32
+        ensures sem { result ≡ specs.dial_word self.now buttons }
+    {
+        let v = (self.latched ^ 127) as u32;
+        let hi = ((v & 64) << 3) | ((v & 32) << 5) | ((v & 16) << 7);
+        let lo = ((v & 8) << 9) | ((v & 4) << 11) | ((v & 2) << 13) | ((v & 1) << 15);
+        (buttons as u32) | 256 | hi | lo
+    }
+}
