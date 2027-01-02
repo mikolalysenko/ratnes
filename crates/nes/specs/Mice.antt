@@ -1,6 +1,6 @@
 -- Displacements are sign-magnitude, with bit 7 denoting left or up.
--- Every report starts with bit 31 of shift. Only the multi-strobe
--- formats fill pending, with a nonzero two-bit tag in each byte.
+-- Every report starts with bit 31 of shift. Pending holds either
+-- tagged continuation bytes or a Yuxing serial bit count.
 
 from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌
 from Rattle.nes.types use mice-Kind as Kind, mice-Mouse as Mouse
@@ -28,10 +28,17 @@ mouse_add_axis a b =
 abbrev pub mouse_motion : Mouse → (x y : ℕ) → Mouse
 mouse_motion m x y = record m { x = mouse_add_axis m.x x; y = mouse_add_axis m.y y }
 
+abbrev pub mouse_serial : Kind → Bool
+mouse_serial k = elim k [ Kind.Yuxing ↦ true | _ ↦ false ]
+
 abbrev pub mouse_line : Mouse → (buttons pins : ℕ) → ℕ
 mouse_line m buttons pins =
-  let one = cond (eqb (bit_and pins 1) 0) (not (eqb (bit_and m.shift 2147483648) 0))
-    (not (mouse_is_snes m.kind) && not (eqb (bit_and buttons 1) 0)) in
+  let output = not (eqb (bit_and m.shift 2147483648) 0) in
+  let low = eqb (bit_and pins 1) 0 in
+  let active = not (eqb buttons 0) || not (eqb m.x 0) || not (eqb m.y 0) in
+  let one = cond (mouse_serial m.kind)
+    (cond (not (eqb (bit_and pins 4) 0)) active (not low && output))
+    (cond low output (not (mouse_is_snes m.kind) && not (eqb (bit_and buttons 1) 0))) in
   cond m.expansion (cond one 2 0) (cond one 513 1)
 
 -- https://www.nesdev.org/wiki/Super_NES_Mouse#Sensitivity
@@ -107,6 +114,23 @@ mouse_winners mega x y buttons =
   let c = cond mega (bit_or 48 (bit_and v 15)) (bit_or (bit_and v 15 * 4) 3) in
   cond short (word, 0) (word, bit_or (b * 256) c)
 
+-- https://www.nesdev.org/wiki/Yuxing_Mouse
+abbrev pub mouse_signed : ℕ → ℕ
+mouse_signed a = cond (eqb (bit_and a 128) 0) a ((256 - bit_and a 127) % 256)
+
+abbrev pub mouse_framed : ℕ → ℕ
+mouse_framed bits = bit_or 256 (bit_xor (bit_and bits 127) 127 * 2)
+
+abbrev pub mouse_yuxing : (mode x y buttons : ℕ) → ℕ
+mouse_yuxing mode x y buttons =
+  let dx = mouse_signed x in
+  let dy = mouse_signed y in
+  let flags = bit_or (bit_or 64 (bit_and (bit_xor buttons mode) 1 * 32)) (bit_and buttons 2 * 8) in
+  let header = bit_or (bit_or flags (dx / 64 * 4)) (dy / 64) in
+  bit_or (bit_or (mouse_framed header * 8388608 % 4294967296)
+                 (mouse_framed (bit_and dy 63) * 16384 % 4294967296))
+         (mouse_framed (bit_and dx 63) * 32 % 4294967296)
+
 abbrev pub mouse_packet : Kind → (mode x y buttons : ℕ) → (ℕ × ℕ)
 mouse_packet k mode x y buttons =
   elim k [
@@ -115,6 +139,7 @@ mouse_packet k mode x y buttons =
     | Kind.Subor ↦ (mouse_subor mode x y buttons, 0)
     | Kind.Macro ↦ mouse_winners false x y buttons
     | Kind.Mega ↦ mouse_winners true x y buttons
+    | Kind.Yuxing ↦ (mouse_yuxing mode x y buttons, 27)
   ]
 
 abbrev pub mouse_load : Mouse → ℕ → Mouse
@@ -125,6 +150,13 @@ mouse_load m buttons =
     (record m { shift = bit_and m.pending 65280 * 65536; pending = m.pending * 256 % 65536 })
     (record m { shift = pair.0; pending = pair.1; x = bit_and m.x keep; y = bit_and m.y keep })
 
+abbrev pub mouse_advance : Mouse → (buttons before after : ℕ) → Mouse
+mouse_advance m buttons before after =
+  cond (eqb (bit_and before 1) 0 && eqb (bit_and after 5) 1)
+    (cond (eqb m.pending 0) (mouse_load m buttons)
+      (record m { pending = m.pending - 1; shift = m.shift * 2 % 4294967296 }))
+    m
+
 abbrev pub mouse_clock : Mouse → (buttons before after reads : ℕ) → Mouse
 mouse_clock m buttons before after reads =
   let selected = not (eqb (bit_and reads (cond m.second 2 1)) 0) in
@@ -134,8 +166,9 @@ mouse_clock m buttons before after reads =
   let snes = mouse_is_snes m.kind in
   let mode = cond snes (((m.mode + 1) % 256) % 3) m.mode in
   let bits = bit_or (m.shift * 2 % 4294967296) (cond snes 1 0) in
-  cond (low && not (eqb (bit_and before 1) 0)) (mouse_load n buttons)
-    (cond ended (cond (not low) (record n { mode = mode }) (record n { shift = bits })) n)
+  cond (mouse_serial m.kind) (mouse_advance n buttons before after)
+    (cond (low && not (eqb (bit_and before 1) 0)) (mouse_load n buttons)
+      (cond ended (cond (not low) (record n { mode = mode }) (record n { shift = bits })) n))
 
 -- A read on the other port with an idle clock has no side effects,
 -- irrespective of intervening motion, sensitivity or button state.
@@ -143,8 +176,18 @@ pub mouse_other_port :
     (k : Kind) (g : Bool) (s x y b : ℕ) →
     let m = mouse_motion (mouse_power_on k true false g s) x y in
     mouse_clock m b 1 1 1 ≡ m
-mouse_other_port k false s x y b = refl
-mouse_other_port k true s x y b = refl
+mouse_other_port Kind.Snes false s x y b = refl
+mouse_other_port Kind.Snes true s x y b = refl
+mouse_other_port Kind.Track false s x y b = refl
+mouse_other_port Kind.Track true s x y b = refl
+mouse_other_port Kind.Subor false s x y b = refl
+mouse_other_port Kind.Subor true s x y b = refl
+mouse_other_port Kind.Macro false s x y b = refl
+mouse_other_port Kind.Macro true s x y b = refl
+mouse_other_port Kind.Mega false s x y b = refl
+mouse_other_port Kind.Mega true s x y b = refl
+mouse_other_port Kind.Yuxing false s x y b = refl
+mouse_other_port Kind.Yuxing true s x y b = refl
 
 -- A continuation byte belongs to the old report. New motion must
 -- survive and new button presses cannot change this byte.
@@ -156,11 +199,12 @@ mouse_continuation m b = refl
 
 -- Packed report bytes, in the same order a program reads the pins.
 -- SNES 00 41 0A 85, Subor A9 02 7F, Hori 92 1C 90,
--- Macro Winners 71 16 0F and Mega Book 5C 25 33.
+-- Macro Winners 71 16 0F, Mega Book 5C 25 33 and Yuxing 6D 06 3D.
 pub mouse_reports :
     (mouse_packet Kind.Snes 0 133 10 1 ≡ (4262533, 0))
     × (mouse_packet Kind.Subor 0 2 255 1 ≡ (2835513088, 0))
     × (mouse_packet Kind.Track 144 3 130 73 ≡ (2451345408, 0))
     × (mouse_packet Kind.Macro 0 149 3 2 ≡ (1895825408, 5647))
     × (mouse_packet Kind.Mega 0 149 3 2 ≡ (1543503872, 9523))
-mouse_reports = (refl, refl, refl, refl, refl)
+    × (mouse_packet Kind.Yuxing 0 131 70 1 ≡ (2457645184, 27))
+mouse_reports = (refl, refl, refl, refl, refl, refl)

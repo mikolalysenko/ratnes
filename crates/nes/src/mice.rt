@@ -11,6 +11,7 @@ pub enum Kind {
     Subor,
     Macro,
     Mega,
+    Yuxing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,7 +27,8 @@ pub struct Mouse {
     pub y: u8,
     /// The next serial bit is always bit 31.
     pub shift: u32,
-    /// Up to two more bytes for the next two strobes, high byte first.
+    /// Two continuation bytes, high byte first. On a Yuxing mouse this
+    /// holds the number of serial bits left, including the present one.
     pub pending: u16,
 }
 
@@ -50,7 +52,13 @@ impl Mouse {
     pub fn line(&self, buttons: u8, pins: u8) -> u16
         ensures sem { result ≡ specs.mouse_line self.now buttons pins }
     {
-        let high = if pins & 1 == 0 {
+        let high = if serial(self.kind) {
+            if pins & 4 != 0 {
+                buttons != 0 || self.x != 0 || self.y != 0
+            } else {
+                pins & 1 != 0 && self.shift & 0x8000_0000 != 0
+            }
+        } else if pins & 1 == 0 {
             self.shift & 0x8000_0000 != 0
         } else {
             !is_snes(self.kind) && buttons & 1 != 0
@@ -59,6 +67,24 @@ impl Mouse {
             if high { 2 } else { 0 }
         } else {
             if high { crate::UNPLUGGED | crate::FIRST } else { crate::UNPLUGGED }
+        }
+    }
+
+    /// The Yuxing interface clocks out one bit per rising OUT0 while
+    /// OUT2 is low. Repeated reads of that bit do not advance the mouse.
+    /// UNPINNED activity indication with OUT2 high and final drain clock.
+    /// https://www.nesdev.org/wiki/Yuxing_Mouse
+    /// https://github.com/gmestanley/NintendulatorNRS-DBG/blob/adc6a7436d851f7d11e7254d9cc4cce865759319/src-main/src/c_s_mouse_yuxing.cpp
+    fn advance(&mut self, buttons: u8, before: u8, after: u8)
+        ensures sem { self.new ≡ specs.mouse_advance self.old buttons before after }
+    {
+        if before & 1 == 0 && after & 5 == 1 {
+            if self.pending == 0 {
+                self.load(buttons);
+            } else {
+                self.pending -= 1;
+                self.shift <<= 1;
+            }
         }
     }
 
@@ -94,7 +120,9 @@ impl Mouse {
         let selected = reads & mask != 0;
         let ended = if self.gated { selected } else { self.selected && !selected };
         self.selected = selected;
-        if after & 1 == 0 && before & 1 != 0 {
+        if serial(self.kind) {
+            self.advance(buttons, before, after);
+        } else if after & 1 == 0 && before & 1 != 0 {
             self.load(buttons);
         } else if ended {
             if after & 1 != 0 {
@@ -106,6 +134,15 @@ impl Mouse {
                 self.shift = (self.shift << 1) | tail;
             }
         }
+    }
+}
+
+fn serial(kind: Kind) -> bool
+    ensures sem { result ≡ specs.mouse_serial kind }
+{
+    match kind {
+        Kind::Yuxing => true,
+        _ => false,
     }
 }
 
@@ -143,6 +180,7 @@ fn packet(kind: Kind, mode: u8, x: u8, y: u8, buttons: u8) -> (u32, u16)
         Kind::Subor => (subor(mode, x, y, buttons), 0),
         Kind::Macro => winners(false, x, y, buttons),
         Kind::Mega => winners(true, x, y, buttons),
+        Kind::Yuxing => (yuxing(mode, x, y, buttons), 27),
     }
 }
 
@@ -277,4 +315,32 @@ fn winners(mega: bool, x: u8, y: u8, buttons: u8) -> (u32, u16)
     let second = if mega { 32 | (h & 15) } else { ((h & 15) << 2) | 2 };
     let third = if mega { 48 | (v & 15) } else { ((v & 15) << 2) | 3 };
     (word, ((second as u16) << 8) | third as u16)
+}
+
+/// https://www.nesdev.org/wiki/Yuxing_Mouse
+fn signed(a: u8) -> u8
+    ensures sem { result ≡ specs.mouse_signed a }
+{
+    if a & 128 == 0 { a } else { 0u8.wrapping_sub(a & 127) }
+}
+
+/// Inverted 7-bit serial word, start and stop included.
+fn framed(bits: u8) -> u32
+    ensures sem { result ≡ specs.mouse_framed bits }
+{
+    256 | ((((bits & 127) ^ 127) as u32) << 1)
+}
+
+/// Header, Y then X. The diagram labels the left button active low
+/// before inversion, but Nintendulator sends 1. Mode 1 selects the
+/// former interpretation. UNPINNED on a physical mouse.
+/// https://www.nesdev.org/wiki/Yuxing_Mouse#Response
+fn yuxing(mode: u8, x: u8, y: u8, buttons: u8) -> u32
+    ensures sem { result ≡ specs.mouse_yuxing mode x y buttons }
+{
+    let dx = signed(x);
+    let dy = signed(y);
+    let flags = 64 | (((buttons ^ mode) & 1) << 5) | ((buttons & 2) << 3);
+    let header = flags | ((dx >> 6) << 2) | (dy >> 6);
+    (framed(header) << 23) | (framed(dy & 63) << 14) | (framed(dx & 63) << 5)
 }

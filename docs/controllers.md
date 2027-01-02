@@ -134,6 +134,7 @@ the whole set. Use `none` to release them without adding motion.
 | [`snes-mouse1`, `snes-mouse2`](https://www.nesdev.org/wiki/Super_NES_Mouse) | 1 or 2 | Four bytes. Initial sensitivity is low. Add `@0`, `@1` or `@2` to select low, medium or high. High-strobe reads change sensitivity. Motion uses low-sensitivity counts. |
 | `fc-mouse1`, `fc-mouse2` | Expansion | Same mouse, on D1 of $4016 or $4017. A mouse on D0 of the same register sees the same sensitivity changes. |
 | [`subor-mouse1`, `subor-mouse2`](https://www.nesdev.org/wiki/Subor_Mouse) | 1 or 2 | One strobe. The first byte doubles as pad buttons. Add `@1` for the variant that always sends extended motion, even at rest. |
+| [`yuxing-mouse1`, `yuxing-mouse2`](https://www.nesdev.org/wiki/Yuxing_Mouse) | 1 or 2 | Clock each bit by writing 0 then 1. The inverted nine-bit words carry the header, then Y, then X. Add `@1` for a left button that is active low before inversion. |
 | [`macro-mouse`, `mega-mouse`](https://www.nesdev.org/wiki/Macro_Winners_Mouse) | 2 | Macro Winners and Mega Book return one byte for small motion. Larger moves take three strobes, with different positions for the byte number. |
 | [`hori-track`](https://www.nesdev.org/wiki/Hori_Track) | Expansion | Pad buttons, inverted signed nibbles and switches on D1 of $4016. The default `@L/HI/1` sets rotation (`L` or `R`), speed (`HI` or `LO`) and ID (`1` or `2`). Use standard pad button names and supply counts after the speed switch. |
 
@@ -147,6 +148,14 @@ unknown low nibble. Positive single steps on Macro Winners and Mega Book
 use code 1. The SNES model covers the original controller with the usual
 sensitivity tables. Rare off-table counts, power-up glitches and the
 optical Hyperkin clone's timing are outside this model.
+
+For Yuxing the [diagram](https://www.nesdev.org/wiki/Yuxing_Mouse#Response)
+shows the opposite left-button polarity from
+[NintendulatorNRS](https://github.com/gmestanley/NintendulatorNRS-DBG/blob/adc6a7436d851f7d11e7254d9cc4cce865759319/src-main/src/c_s_mouse_yuxing.cpp).
+The default follows Nintendulator. Reading with OUT2 high reports held
+buttons or motion accumulated since the last sample. One more rising edge
+after the third stop bit empties the queue. These choices are UNPINNED
+on a physical mouse.
 
 ## Keyboards
 

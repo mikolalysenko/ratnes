@@ -12,6 +12,14 @@ def packet(*values):
     return [(v >> i) & 1 for v in values for i in range(7, -1, -1)]
 
 
+def yuxing(*words):
+    # https://www.nesdev.org/wiki/Yuxing_Mouse#Response
+    bits = []
+    for word in words:
+        bits.extend([1] + [bit ^ 1 for bit in packet(word)[1:]] + [0])
+    return bits
+
+
 class Mice(unittest.TestCase):
     setUp = readers.Readers.setUp
     sample = readers.Readers.sample
@@ -90,12 +98,31 @@ class Mice(unittest.TestCase):
                        packet(0x92, axes, flags, 0x92, 0xFF, flags), 1, "--console", "famicom")
         self.check("hori-track:7/-8", latch() + read(P1, 24), packet(0, 0x78, 0x90), 1)
 
+    def test_yuxing_clocks(self):
+        # Low strobe reads zero. High strobe reads one inverted bit,
+        # stable across multiple port reads. Y comes before X.
+        for name, port, flags in (("1", P1, 0x6D), ("2@1", P2, 0x4D)):
+            seq = (store(0) + read(port) + store(1) + read(port, 2)) * 27
+            bits = yuxing(flags, 6, 61)  # -3, +70
+            self.check("yuxing-mouse" + name + ":-3/70+L", seq, [v for b in bits for v in (0, b, b)])
+
+    def test_yuxing_activity_and_drain(self):
+        # OUT2 inhibits the serial clock. The 28th rising edge pops
+        # the last stop bit, then a new sample sees no more motion.
+        rise = store(0) + store(1) + read(P2)
+        activity = store(4) + store(5) + read(P2)
+        seq = activity + rise * 9 + activity + rise * 19 + rise * 27
+        self.check("yuxing-mouse2:127/-127+R", seq,
+                   [1] + yuxing(0x56) + [1] + yuxing(1, 63) + [0] + yuxing(0x50, 0, 0))
+        self.check("yuxing-mouse2:1/0", activity + rise + activity + rise, [1, 1, 0, 0])
+
     def test_rejected(self):
         self.path.write_bytes(readers.once(b""))
         for device in ("snes-mouse1:1", "snes-mouse2:128/0", "fc-mouse1:0/-128",
                        "snes-mouse1@3", "hori-track@L/HI/3", "hori-track:0/0+L",
                        "subor-mouse1@2", "subor-mouse2:0/0+R+R", "mega-mouse@1",
-                       "macro-mouse:5=5/5,1=1/1", "mega-mouse:0/0+A", "fc-mouse1:2//3"):
+                       "macro-mouse:5=5/5,1=1/1", "mega-mouse:0/0+A", "fc-mouse1:2//3",
+                       "yuxing-mouse1@2", "yuxing-mouse2:0/128"):
             self.assertNotEqual(ratnes("run", self.path, "--device", device, "--cycles", 100).returncode,
                                 0, device)
         for a, b in (("snes-mouse1", "snes1"), ("fc-mouse2", "pachinko"), ("snes-mouse2", "mega-mouse")):
