@@ -710,6 +710,21 @@ class Boards(Compared):
                 with self.subTest(name=name, region=region):
                     self.both(board_rom(*board, first=TXSROM_FIRST), *region)
 
+    def test_cpu_counter_pages(self):
+        """A12 changes between IRQ edges on a free-running processor counter."""
+        # https://www.nesdev.org/wiki/INES_Mapper_168
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_526
+        for mapper, image in (
+            (168, board_rom(168, 0, 64, 0, [(0x8000, 0, 0xCF, 0)] * 3 + [(0xC000, 0, 4, 0)],
+                            [(0xC000, 4), (0xC000, 0)], ram=0, chr_ram=10)),
+            # Exercise all eight CHR bank lines, including on turns with a PRG or timer write.
+            (526, board_rom(526, 0, 256, 128, [(0x8000, 15, 0xFF, 0)], [(0x800D, 0), (0x800F, 0)],
+                            more=NUMBER + [0x29, 7, 0xAA] + NUMBER + [0x9D, 0x00, 0x80])),
+        ):
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(mapper=mapper, region=region):
+                    self.both(image, "--region", region, headless=True)
+
     def test_multichip_pages(self):
         """Switch away from the MMC3 and back while rendering, banking and counting interrupts."""
         # https://www.nesdev.org/wiki/INES_Mapper_014
