@@ -404,6 +404,14 @@ the same search order. Use `--every 1` to see the states and best score at
 each layer. Compare identical questions with warm caches and include the
 first compilation when measuring time to the first answer.
 
+The CPU planner skips GPU translation. One set of trial runs records both
+the instructions used and the memory that carries information across frames.
+On repeat searches the planner checks the contents of its inputs and saved
+files before reusing those results or the translated program. Changing a
+learning movie in place makes the planner try the new inputs. A missing or
+damaged profile gets rebuilt. The planner still replays a route from power-on
+before writing a movie. Keep the cache private because it contains game data.
+
 On Apple silicon, the OpenCL driver can spend many minutes optimizing the full
 picture model or a large translation. The planner requests a quick compilation
 in those cases. Small lifts keep driver optimization enabled. Set

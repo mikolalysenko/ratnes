@@ -100,9 +100,15 @@ static void *play_some(void *arg) {
     u8 *carried_ = calloc(0x8000, 1);
     if (!cover_ || !wrote_ || !carried_) exit(2);
 #ifdef COVER
-    u32 (*once_)[3] = calloc(4u * RT_PRG, sizeof *once_), *path = malloc(RT_PATH * sizeof *path);
-    u8 *times = calloc(4u * RT_PRG, 1);
-    if (!once_ || !path || !times) exit(2);
+    /* Only a card needs the per-frame order of instruction visits. */
+    u32 (*once_)[3] = NULL, *path = NULL;
+    u8 *times = NULL;
+    if (once_to) {
+        once_ = calloc(4u * RT_PRG, sizeof *once_);
+        path = malloc(RT_PATH * sizeof *path);
+        times = calloc(4u * RT_PRG, 1);
+        if (!once_ || !path || !times) exit(2);
+    }
 #endif
     for (size_t k; (k = __atomic_fetch_add(&next_way, 1, __ATOMIC_RELAXED)) < ways_n; ) {
         RtState s = *ways_from;
@@ -113,7 +119,7 @@ static void *play_some(void *arg) {
         c.cover = cover_;
         c.wrote = wrote_;
         c.carried = carried_;
-        c.path = once_to ? path : 0;
+        c.path = path;
 #endif
         for (size_t i = way_at[k]; i < way_at[k + 1]; i++) {
 #ifdef COVER
@@ -125,6 +131,7 @@ static void *play_some(void *arg) {
             if (e == RT_UNMODELLED || e == RT_PC_OPEN) __atomic_store_n(&unmodelled, c.err_at | 1u << 31, __ATOMIC_RELAXED);
             if (e) break;
 #ifdef COVER
+            if (!once_to) continue;
             for (size_t j = 0; j < c.path_n; j++) if (times[path[j]] < 2) times[path[j]]++;
             for (size_t j = 0; j < c.path_n; j++) {
                 u32 *const o = once_[path[j]];
@@ -139,7 +146,7 @@ static void *play_some(void *arg) {
     for (size_t i = 0; i < 4u * RT_PRG; i++) cover[i] += cover_[i];
     for (size_t i = 0; i < 0x8000; i++) carried[i] |= carried_[i];
 #ifdef COVER
-    for (size_t i = 0; i < 4u * RT_PRG; i++) for (u32 j = 0; j < 3u; j++) once[i][j] += once_[i][j];
+    if (once_to) for (size_t i = 0; i < 4u * RT_PRG; i++) for (u32 j = 0; j < 3u; j++) once[i][j] += once_[i][j];
 #endif
     rt_unlock(&one);
 #ifdef COVER
@@ -172,6 +179,7 @@ static int play_ways(const char *path, const char *then, const RtState *from, co
     long k = rt_processors();
     if (k < 1) k = 1;
     if (k > THREADS) k = THREADS;
+    if ((size_t)k > ways_n) k = (long)ways_n;
     for (long i = 0; i < k; i++) if (rt_start(&t[i], play_some, 0)) exit(2);
     for (long i = 0; i < k; i++) rt_join(t[i]);
     if (unmodelled) printf("a way ends at %04X, which the machine leaves out\n", unmodelled & 0xFFFFu);

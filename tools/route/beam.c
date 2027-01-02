@@ -138,8 +138,16 @@ typedef struct {
 typedef struct { u64 frames, errors, goals, goal_at, twins, old, lost; i32 top; } Facts; /* about a layer's children */
 
 enum { CHUNK = 256, FINE = 16 };
-/* So many states a thread takes at a time: few in a narrow layer, or most threads would have nothing to do. */
-static size_t chunk_of(size_t n) { return n < CHUNK * 16 ? FINE : CHUNK; }
+/* Keep large blocks when every thread has at least eight. With less
+ * work, give faster cores a chance to take more blocks before the last
+ * slow one finishes. The indices of parents and children stay fixed. */
+static size_t chunk_of(size_t n) {
+    if (n < CHUNK * 16) return FINE;
+    if (n >= (size_t)CHUNK * 8 * threads) return CHUNK;
+    size_t size = CHUNK;
+    while (size > FINE && size * threads * 16u > n) size /= 2;
+    return size;
+}
 /* --hold: a frame that doesn't read the pads gives one child for all inputs. If states keep the input that they choose here, a later
  * frame may read it, so there is a child for each, and they count as different. phase: how far the children are within the hold, 0 if
  * they choose again. States that keep different inputs and become equal later are still taken for one: keeping them all apart
