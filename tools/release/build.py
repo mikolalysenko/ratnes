@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from runtime import ASSETS
+import profile_native
 
 HERE = Path(__file__).resolve().parent
 
@@ -17,20 +18,36 @@ def run(script, *args):
     subprocess.run([sys.executable, "-B", HERE / script, *args], check=True)
 
 
-def build(target, folder):
+def build(target, folder, rustc):
     windows = target.startswith("windows")
     linux = target.startswith("linux")
     suffix = ".exe" if windows else ""
     native = ["--sentar", folder / ("sentar" + suffix), "--probe", folder / ("probe" + suffix)]
-    if not linux:
-        native.extend(("-o", folder / ("ratnes" + suffix)))
+    flags = ["--rustflag=--remap-path-prefix=" + str(Path.cwd()) + "=ratnes"]
     if windows:
-        native.append("--rustflag=-Clink-arg=/STACK:16777216")
+        flags.append("--rustflag=-Clink-arg=/STACK:16777216")
     elif not linux:
         os.environ["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
-        native.append("--rustflag=-Clink-arg=-Wl,-stack_size,0x1000000")
-    native.append("--rustflag=--remap-path-prefix=" + str(Path.cwd()) + "=ratnes")
-    run("native.py", *native)
+        flags.append("--rustflag=-Clink-arg=-Wl,-stack_size,0x1000000")
+    if linux:
+        run("native.py", *native, *flags)
+    else:
+        # Count only generated programs. Start with fresh counters every time.
+        folder.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            work = Path(tmp).resolve()
+            raw, profile = work / "counts", work / "train.profdata"
+            raw.mkdir()
+            exe = work / ("counted" + suffix)
+            merge = profile_native.profdata(rustc, folder)
+            run("native.py", "-o", exe, *flags, f"--rustflag=-Cprofile-generate={raw}")
+            profile_native.train(exe, work)
+            files = [p for p in raw.glob("*.profraw") if not p.name.startswith(".")]
+            if not files:
+                raise RuntimeError("no profile counts from training")
+            subprocess.run([merge, "merge", "-o", profile, *files], check=True)
+            run("native.py", *native, "-o", folder / ("ratnes" + suffix), *flags,
+                f"--rustflag=-Cprofile-use={profile}")
     if windows:
         run("smb.py", folder / "sentar-lift.dll", "--cc", "clang", "--msvc")
     else:
@@ -63,10 +80,12 @@ def main():
     print(platform.platform(), subprocess.check_output([rustc, "-V"], text=True).strip(), flush=True)
     docs = Path(subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip()) / "share/doc/rust"
     folder = args.work / args.target
-    build(args.target, folder)
+    build(args.target, folder, rustc)
     flags = ["--msvc"] if os.name == "nt" else []
     if args.checked:
         flags.extend(("--checked", args.checked))
+    if not args.target.startswith("linux"):
+        flags.append("--pgo")
     run("package.py", args.target, "--revision", args.revision, "--out", args.out, "--bin", folder,
         "--assets", args.work / "assets", "--download", "--rust-doc", docs, *flags)
     archive, = args.out.iterdir()

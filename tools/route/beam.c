@@ -55,24 +55,73 @@ static void *room(size_t bytes) {
     return p;
 }
 
-/* ---- threads: f(k, arg) for k < n, whoever is free takes the next */
+/* ---- One team for the whole search. Only the main thread calls each().
+ * A layer makes many small passes. Starting and joining a thread for each
+ * pass used to cost more than the work in a narrow layer. */
 
 typedef struct { void (*f)(size_t, void *); void *arg; size_t n; size_t next; } Job;
-static void *worker(void *p) {
-    Job *j = p;
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t start, idle;
+    Job *job;
+    u32 busy, count;
+    int stop;
+    pthread_t helpers[255];
+} team = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
+
+static void work(Job *j) {
     for (;;) {
         const size_t k = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
-        if (k >= j->n) return 0;
+        if (k >= j->n) return;
         j->f(k, j->arg);
     }
 }
+static void *worker(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&team.lock);
+    for (;;) {
+        while (!team.job && !team.stop) pthread_cond_wait(&team.start, &team.lock);
+        if (team.stop) break;
+        Job *j = team.job;
+        team.busy++;
+        pthread_mutex_unlock(&team.lock);
+        work(j);
+        pthread_mutex_lock(&team.lock);
+        /* All pieces have now been claimed. Late wakeups can skip this
+         * pass. The caller waits for everyone who took a reference to j. */
+        team.job = 0;
+        if (!--team.busy) pthread_cond_signal(&team.idle);
+    }
+    pthread_mutex_unlock(&team.lock);
+    return 0;
+}
+static void finish_team(void) {
+    pthread_mutex_lock(&team.lock);
+    team.stop = 1;
+    pthread_cond_broadcast(&team.start);
+    pthread_mutex_unlock(&team.lock);
+    for (u32 i = 0; i < team.count; i++) pthread_join(team.helpers[i], 0);
+}
 static void each(size_t n, void (*f)(size_t, void *), void *arg) {
+    if (threads == 1 || n < 2) {
+        for (size_t k = 0; k < n; k++) f(k, arg);
+        return;
+    }
     Job j = {f, arg, n, 0};
-    pthread_t t[256];
-    const u32 k = threads < n ? threads : (u32)n;
-    for (u32 i = 1; i < k; i++) if (pthread_create(&t[i], 0, worker, &j)) die("no thread");
-    worker(&j);
-    for (u32 i = 1; i < k; i++) pthread_join(t[i], 0);
+    const u32 wanted = threads < n ? threads : (u32)n;
+    while (team.count + 1 < wanted) {
+        if (pthread_create(&team.helpers[team.count], 0, worker, 0)) die("no thread");
+        team.count++;
+    }
+    pthread_mutex_lock(&team.lock);
+    team.job = &j;
+    pthread_cond_broadcast(&team.start);
+    pthread_mutex_unlock(&team.lock);
+    work(&j);
+    pthread_mutex_lock(&team.lock);
+    team.job = 0;
+    while (team.busy) pthread_cond_wait(&team.idle, &team.lock);
+    pthread_mutex_unlock(&team.lock);
 }
 
 /* ---- where layers are computed */
@@ -143,7 +192,7 @@ enum { PARTS = 256 };
 typedef struct {
     const Child *child;
     size_t n;                   /* children */
-    size_t count[PARTS + 1], used[PARTS];
+    size_t count[PARTS + 1], used[PARTS], offset[PARTS];
     size_t *place;              /* per block of children and part */
     size_t *to;                 /* where each block's winners go */
     Cand *a, *b;                /* room for all children each */
@@ -210,8 +259,14 @@ static void unique_part(size_t k, void *arg) {
     const size_t n = q->count[k + 1] - q->count[k];
     size_t size = 16, m = 0, old = 0;
     while (size < 2 * n) size *= 2;
-    u32 *t = calloc(size, sizeof *t);
-    if (!t) die("not enough memory");
+    if (!n) { q->used[k] = 0; return; }
+    u32 small[512];
+    u32 *t = small;
+    if (size <= 512) memset(t, 0, size * sizeof *t);
+    else {
+        t = calloc(size, sizeof *t);
+        if (!t) die("not enough memory");
+    }
     for (size_t i = 0; i < n; i++) {
         if (q->seen && i + 12 < n) __builtin_prefetch(&q->seen[(a[i + 12].key >> 8) & q->seen_mask]);
         if (was_seen(q, a[i].key)) { old++; continue; }
@@ -220,7 +275,7 @@ static void unique_part(size_t k, void *arg) {
         if (!t[p]) { t[p] = (u32)m + 1; a[m++] = a[i]; }
         else { Cand *o = &a[t[p] - 1]; if (a[i].score > o->score) *o = a[i]; } /* `at` rises with i */
     }
-    free(t);
+    if (t != small) free(t);
     q->used[k] = m;
     __atomic_fetch_add(&q->old, old, __ATOMIC_RELAXED);
     __atomic_fetch_add(&q->twins, n - m - old, __ATOMIC_RELAXED);
@@ -228,21 +283,22 @@ static void unique_part(size_t k, void *arg) {
 /* The parts of `a` one after another into `b`. */
 static void close_part(size_t k, void *arg) {
     Choice *q = arg;
-    size_t to = 0;
-    for (size_t p = 0; p < k; p++) to += q->used[p];
-    memcpy(q->b + to, q->a + q->count[k], q->used[k] * sizeof(Cand));
+    memcpy(q->b + q->offset[k], q->a + q->count[k], q->used[k] * sizeof(Cand));
 }
 /* The candidates by niche, as the children by key before. */
+/* For a fixed high byte this permutes all 256 low bytes. Thus within one
+ * part the high byte alone identifies a niche, even on a hash collision. */
+static u32 niche_part(u32 niche) { return (niche ^ mixed(niche >> 8)) & 255u; }
 static void count_niches(size_t k, void *arg) {
     Choice *q = arg;
     size_t *c = &q->place[k * PARTS];
     memset(c, 0, PARTS * sizeof *c);
-    for (size_t i = k * BLOCK_; i < q->cands && i < (k + 1) * BLOCK_; i++) c[mixed(q->a[i].niche) % PARTS]++;
+    for (size_t i = k * BLOCK_; i < q->cands && i < (k + 1) * BLOCK_; i++) c[niche_part(q->a[i].niche)]++;
 }
 static void deal_niches(size_t k, void *arg) {
     Choice *q = arg;
     size_t *c = &q->place[k * PARTS];
-    for (size_t i = k * BLOCK_; i < q->cands && i < (k + 1) * BLOCK_; i++) q->b[c[mixed(q->a[i].niche) % PARTS]++] = q->a[i];
+    for (size_t i = k * BLOCK_; i < q->cands && i < (k + 1) * BLOCK_; i++) q->b[c[niche_part(q->a[i].niche)]++] = q->a[i];
 }
 static int by_niche(const void *x, const void *y) {
     const Cand *a = x, *b = y;
@@ -250,12 +306,38 @@ static int by_niche(const void *x, const void *y) {
     const u64 p = rank_of(a), q = rank_of(b);
     return p > q ? -1 : p < q;
 }
+/* With a small quota, keep just the best ranks up through the first to
+ * miss the cut. Everyone tied with that first loser has to wait as well. */
+enum { SMALL_QUOTA = 8 };
+static void short_lists(Choice *q, const Cand *b, size_t n) {
+    u64 ranks[256][SMALL_QUOTA + 1];
+    u8 count[256] = {0};
+    const u32 quota = q->quota;
+    for (size_t i = 0; i < n; i++) {
+        const u32 id = b[i].niche >> 8;
+        const u64 score = rank_of(&b[i]);
+        u64 *list = ranks[id];
+        u32 j = count[id];
+        if (j <= quota) count[id]++;
+        else if (list[quota] >= score) continue;
+        else j = quota;
+        while (j && score > list[j - 1]) { list[j] = list[j - 1]; j--; }
+        list[j] = score;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const u32 id = b[i].niche >> 8;
+        if (count[id] > quota && rank_of(&b[i]) <= ranks[id][quota]) q->win[b[i].at] |= 2;
+    }
+}
+
 /* The niches that fall in part k: all but the best `quota` of each get bit 1 in `win`, and wait. Equal ranks
  * win or lose together, here and in take(): then the order in which anybody looks at them doesn't matter. */
 static void quota_part(size_t k, void *arg) {
     Choice *q = arg;
     Cand *b = q->b + q->count[k];
     const size_t n = q->count[k + 1] - q->count[k];
+    if (n <= q->quota) return;
+    if (q->quota <= SMALL_QUOTA) { short_lists(q, b, n); return; }
     qsort(b, n, sizeof *b, by_niche);
     size_t run = 0;
     for (size_t i = 0; i < n; i++) {
@@ -354,11 +436,38 @@ static void mark_part(size_t k, void *arg) {
         if ((m->win[m->a[i].at] & 6) == m->must && (m->all || rank_of(&m->a[i]) > m->cut)) { m->win[m->a[i].at] |= 1; won++; }
     __atomic_fetch_add(&m->won, won, __ATOMIC_RELAXED);
 }
+
+/* A single block needs neither atomic histograms nor a succession of
+ * scans of the whole layer. Retain only ranks in the bucket that still
+ * straddles the cut. The prefix ends at the first rank that cannot fit. */
+static size_t take_block(const Cand *a, size_t n, u8 *win, u8 must, size_t want) {
+    static u64 ranks[BLOCK_]; /* only the caller of each() uses this */
+    size_t left = 0;
+    for (size_t i = 0; i < n; i++)
+        if ((win[a[i].at] & 6) == must) ranks[left++] = rank_of(&a[i]);
+    Mark m = {a, n, win, must, 0, left <= want, 0};
+    for (int shift = 56; !m.all && shift >= 0; shift -= 8) {
+        u32 bins[256] = {0};
+        for (size_t i = 0; i < left; i++) bins[(ranks[i] >> shift) & 255u]++;
+        u32 bucket = 255;
+        while (bins[bucket] <= want) want -= bins[bucket--];
+        m.cut |= (u64)bucket << shift;
+        if (!want) { m.cut |= (1ull << shift) - 1; break; }
+        if (bins[bucket] == left) continue;
+        size_t kept = 0;
+        for (size_t i = 0; i < left; i++)
+            if (((ranks[i] >> shift) & 255u) == bucket) ranks[kept++] = ranks[i];
+        left = kept;
+    }
+    mark_part(0, &m);
+    return m.won;
+}
 static size_t take(const Cand *a, size_t n, u8 *win, u8 must, size_t want) {
     static u32 *hist;
-    if (!hist) hist = room(4u << 16);
     if (!want || !n) return 0;
-    const int bits = n < BLOCK_ / 4 ? 8 : 16;
+    if (n <= BLOCK_) return take_block(a, n, win, must, want);
+    if (!hist) hist = room(4u << 16);
+    const int bits = 16;
     Hist h = {a, n, win, must, 64 - bits, bits, 0, hist};
     const size_t blocks = (n + BLOCK_ - 1) / BLOCK_;
     size_t above = 0;
@@ -416,12 +525,16 @@ static size_t choose(Choice *q, Pick *pick, size_t width) {
     each(blocks, deal_part, q);
     each(PARTS, unique_part, q);
     size_t n = 0;
-    for (u32 p = 0; p < PARTS; p++) n += q->used[p];
+    for (u32 p = 0; p < PARTS; p++) { q->offset[p] = n; n += q->used[p]; }
     each(PARTS, close_part, q);
     Cand *const swap = q->a; q->a = q->b; q->b = swap;
     q->cands = n;
     size_t won;
-    if (n <= width) won = take(q->a, n, q->win, 0, n);
+    if (n <= width) {
+        Mark all_fit = {q->a, n, q->win, 0, 0, 1, 0};
+        each((n + BLOCK_ - 1) / BLOCK_, mark_part, &all_fit);
+        won = n;
+    }
     else if (!q->quota) won = take(q->a, n, q->win, 0, width);
     else {
         const size_t rows = (n + BLOCK_ - 1) / BLOCK_;
@@ -956,5 +1069,6 @@ int main(int argc, char **argv) {
     if (!found) printf(l.n ? "no goal in %zu layers\n" : "no goal: nothing was left to try after %zu layers\n", depth);
     if (told.f && fclose(told.f)) die("cannot write the --tell file");
     if (g) gpu_close(g);
+    if (team.count) finish_team();
     return found ? exact ? 4 : 0 : exact ? 5 : 1;
 }

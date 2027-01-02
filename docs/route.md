@@ -14,6 +14,15 @@ The second makes a run shorter that you have already: [searches within a run](#s
 It needs Python 3.9, a C compiler and nothing else; `--gpu` needs a driver with OpenCL 1.2. No game comes with it.
 What it makes from a game (its translated code) stays in a private folder, `~/.cache/ratnes-route` or `$ROUTE_CACHE`.
 
+This planner runs from a source checkout on a Unix host with POSIX threads. For
+Windows or a game outside [the supported NTSC boards](#which-games), use
+[`ratnes search`](search.md#beam-and-longer-holds) in the release archive.
+It expands a beam on the full emulator for supported cartridge images, including
+PAL and Dendy. It takes controller 1 buttons, RAM conditions and a score made
+from RAM bytes. The two tools have different input formats. There is a
+[worked example](quickstart.md#search-for-a-button-press) with a generated cartridge.
+The `sentar route` command fits a recording of Super Mario Bros. to a route.
+
 The planner's machine is written in C and is not proved. [Tests](../tests/test_route.py) compare it with `ratnes`.
 To be sure of a run, play it on `ratnes`: `ratnes run GAME.nes --movie OUT.fm2`.
 
@@ -379,6 +388,18 @@ exist. If nothing was dropped the planner says so, and then no way with these in
 A proof is something else: [optimality.md](optimality.md).
 
 ## How fast it is
+
+Start with the CPU for short searches. It reuses a team of workers across
+layers. Set `--threads N` to limit the team. The choice of worker count keeps
+the same search order. Use `--every 1` to see the states and best score at
+each layer. Compare identical questions with warm caches and include the
+first compilation when measuring time to the first answer.
+
+On Apple silicon, the OpenCL driver can spend many minutes optimizing the full
+picture model or a large translation. The planner requests a quick compilation
+in those cases. Small lifts keep driver optimization enabled. Set
+`ROUTE_APPLE_OPT=1` to try driver optimization for a long job. Changing the
+compiler options selects a separate cached kernel.
 
 Frames of the whole game per second, on *Super Mario Bros.*, World 1-1, ten inputs, measured on 30 December 2026. The PC has
 a GeForce RTX 5090 and a Ryzen 7 9850X3D (8 cores, 16 threads) and little else to do. The question is the way to the first pipe, 180 inputs.

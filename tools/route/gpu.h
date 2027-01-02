@@ -125,11 +125,18 @@ static cl_program gpu_program(Gpu *g, cl_context ctx, cl_device_id dev, const ch
     char how[64] = "-cl-std=CL1.2";
     u32 most = 0;
     if (sscanf(text, "/* registers: %u */", &most) == 1 && most && !strncmp(name, "NVIDIA", 6)) snprintf(how, sizeof how, "-cl-std=CL1.2 -cl-nv-maxrregcount=%u", most);
-    /* What the driver made of a text is kept beside it, under a name made of the text, the card and the driver. */
+    /* Apple's Metal compiler can spend over 15 minutes at kernel creation
+     * on the full picture machine and on large translations. Small lifts
+     * compile in seconds with optimization. Let a newer driver try it on request. */
+    if (!strncmp(name, "Apple ", 6) && (size > 256 * 1024 || !strstr(text, "#define RT_PLAIN 1\n"))
+        && !getenv("ROUTE_APPLE_OPT"))
+        strcpy(how, "-cl-std=CL1.2 -cl-opt-disable");
+    /* The text, options, card and driver all belong in the cache key. */
     char driver[256] = "", kept[4096];
     g->GetDeviceInfo(dev, CL_DRIVER, sizeof driver - 1, driver, 0);
     u64 h = 0xCBF29CE484222325ull;
     for (size_t i = 0; i < size; i++) h = (h ^ (u8)text[i]) * 0x100000001B3ull;
+    for (size_t i = 0; how[i]; i++) h = (h ^ (u8)how[i]) * 0x100000001B3ull;
     for (size_t i = 0; i < 256u; i++) h = ((h ^ (u8)name[i]) * 0x100000001B3ull ^ (u8)driver[i]) * 0x100000001B3ull;
     snprintf(kept, sizeof kept, "%s.%016llx", path, (unsigned long long)h);
     cl_program p = gpu_kept(g, ctx, dev, kept, how);

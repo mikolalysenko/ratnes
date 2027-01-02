@@ -63,6 +63,14 @@ def example(folder, ratnes, sentar, env, lifted=False, video=False):
     require("found depth 1 moves A" in found, "unexpected search witness")
     check = run([ratnes, "run", "dots.nes", "--movie", "press.rnm", "--peek", "0000"], dest, env)
     require("peek 0000=01" in check, "the witness did not replay")
+    # Exercise the actual worker API on every OS, with an exact witness to compare.
+    beam = [ratnes, "search", "dots.nes", "--start-movie", "guess.rnm", "--start-frames", "7",
+            "--buttons", "-,R,L,U,D,B,RB,LB,UB,DB,RA,LA,UA,DA,AB,A", "--goal", "eq:0000:01",
+            "--max-depth", "2", "--beam", "8", "--score", "0000"]
+    serial = run([*beam, "--threads", "1"], dest, env)
+    parallel = run([*beam, "--threads", "2", "--write-movie", "beam.rnm"], dest, env)
+    require(serial == parallel and "found depth 1 frames 1 moves A" in parallel, "beam search differs")
+    require((dest / "beam.rnm").read_bytes() == (dest / "press.rnm").read_bytes(), "wrong beam witness")
 
 
 def verify_files(root):

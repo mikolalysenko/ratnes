@@ -19,7 +19,29 @@ A formally verified, cycle-accurate NES emulator written in [Rattle](https://git
 
 ## Quick start
 
-### Building
+### Run the example
+
+Download the [release archive](https://github.com/mikolalysenko/ratnes/releases) for Linux x86-64,
+Windows x64, Apple silicon or Intel Mac. Check its SHA-256 and extract the entire folder.
+The [walkthrough](docs/quickstart.md) includes PowerShell commands and expected results.
+You can generate your first game and recording locally with no external downloads.
+
+```sh
+./sentar demo example
+./sentar example/dots.nes example/clip.rgb --raw --start 7 --pads all --exhaustive 0 -o example/guess.rnm --review example/review.html
+./ratnes run example/dots.nes --movie example/guess.rnm --time --hash --png example/last.png
+```
+
+Open `example/review.html` to compare all twelve pictures. For route planning on any
+supported standard-controller cartridge, start with [`ratnes search`](docs/search.md).
+Use `--beam` and `--score` for a multi-core search. On supported NTSC boards,
+[`tools/route`](docs/route.md) in the source tree can translate the game for faster searches.
+
+The checked Rattle emulator and `liftcheck` ship in the Linux archive. The native Mac and Windows
+emulators use the same sources with an **unverified** Rust build. On every platform, sentar
+and its helpers are outside the proof. See [release builds and cross-platform tests](tools/release/README.md).
+
+### Building from source
 
 The Rattle compiler runs on x86-64-v3 Linux. Keep the unaudited preview compiler inside a sandbox (`tools/sandbox.sh`).
 

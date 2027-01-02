@@ -603,7 +603,7 @@ CHOICE = """/* layers of children by hand, through choose() in beam.c: "number w
 #include "beam.c"
 #undef main
 int main(int argc, char **argv) {
-    enum { MOST = 20000 };
+    enum { MOST = 70000 };
     static Child child[MOST];
     static Pick pick[MOST];
     Choice q = {0};
@@ -612,20 +612,46 @@ int main(int argc, char **argv) {
     q.child = child; q.quota = 2;
     q.a = room(MOST * sizeof(Cand)); q.b = room(MOST * sizeof(Cand)); q.win = room(MOST);
     q.place = room(2 * PARTS * sizeof(size_t)); q.to = room(2 * sizeof(size_t)); q.keys = room(MOST * 8);
+#if SEEK_SHARE
     q.had = room(HAD_SLOTS * sizeof(u64));
+#else
+    q.quota = (u32)atoi(argv[2]);
+#endif
     while (scanf("%u %u", &n, &width) == 2) {
         for (unsigned i = 0; i < n; i++) {
             if (scanf("%u %u %u", &score, &key, &niche) != 3) return 2;
-            child[i].key[0] = i; child[i].key[1] = key; child[i].score = (i32)score; child[i].info = niche & 0xFFFFu; child[i].niche = niche;
+            child[i].key[0] = i; child[i].key[1] = key; child[i].score = (i32)score; child[i].info = niche & 0xFFFFu;
+#if SEEK_SHARE
+            child[i].niche = niche;
+#endif
         }
         q.n = n;
         const size_t m = choose(&q, pick, width);
         for (size_t i = 0; i < m; i++) printf("%u ", pick[i].parent);
         printf("\\n");
     }
+    if (team.count) finish_team();
     return 0;
 }
 """
+
+
+def quota_out(states, width, quota):
+    """Order by score and upper key. If the next rank would be split, none of that rank advances."""
+    def best(group, count):
+        rank = lambda i: states[i][:2]
+        ordered = sorted(group, key=rank, reverse=True)
+        if len(ordered) <= count: return ordered
+        return [i for i in ordered[:count] if rank(i) > rank(ordered[count])]
+    if len(states) <= width: return list(range(len(states)))
+    if not quota: return sorted(best(range(len(states)), width))
+    groups = collections.defaultdict(list)
+    for i, state in enumerate(states): groups[state[2]].append(i)
+    first = {i for group in groups.values() for i in best(group, quota)}
+    won = best(first, width)
+    if len(won) < width:
+        won += best(set(range(len(states))) - first, width - len(won))
+    return sorted(won)
 
 
 def share_out(states, had, width, quota, share):
@@ -1100,9 +1126,8 @@ class RouteTests(unittest.TestCase):
             finally:
                 self.best = best
 
-    def test_what_a_niche_offers(self):
-        """The rule of `share` in layer.h, and the choice between children made by hand, against the same rule in Python."""
-        self.write("width = 10\nniche = score, ram[0x13]\nquota = 2\nshare = 5\n")
+    def build_choice(self, share):
+        self.write("width = 10\nniche = score, ram[0x13]\nquota = 2\nshare = %d\n" % share)
         with contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.dict(os.environ, ROUTE_CACHE=self.path("cache")):
             q = route.Question(self.path("q.txt"))
             q.numbers["quota"] = 2
@@ -1110,6 +1135,28 @@ class RouteTests(unittest.TestCase):
             where = b.goal()
         with open(self.path("choice.c"), "w") as f: f.write(CHOICE)
         subprocess.run(["cc", "-O1", "-w", "-I" + where, "-I" + b.dir, "-I" + ROUTE, "-o", self.path("choice"), self.path("choice.c"), "-lm", "-ldl", "-lpthread"], check=True)
+
+    def test_quota_and_rank_ties_across_block_sizes(self):
+        """Short lists, sorting and radix selection must agree with the same stable rule at every width."""
+        self.build_choice(0)
+        rnd = random.Random(713)
+        for quota in (0, 1, 3, 8, 9, 40):
+            text, want = [], []
+            for n, width in ((1, 1), (132, 170), (4099, 43), (17000, 700), (65536, 2400), (70000, 7000), (60, 2)):
+                scores = (-(1 << 31), -5, 0, 17, (1 << 31) - 1)
+                states = [(rnd.choice(scores), rnd.getrandbits(8 if i % 3 else 32),
+                           rnd.choice((0, 65535, 0xFE11, 17, rnd.getrandbits(16)))) for i in range(n)]
+                won = quota_out(states, width, quota)
+                want.append(" ".join(map(str, won)))
+                text.append("%d %d\n" % (n, width) + "".join("%d %d %d\n" % item for item in states))
+            for threads in ("1", "6"):
+                r = subprocess.run([self.path("choice"), threads, str(quota)], input="".join(text),
+                                   capture_output=True, text=True, timeout=60, check=True)
+                self.assertEqual([line.strip() for line in r.stdout.splitlines()], want)
+
+    def test_what_a_niche_offers(self):
+        """The rule of `share` in layer.h, and the choice between children made by hand, against the same rule in Python."""
+        self.build_choice(5)
         rnd = random.Random(1)
         had, text, want = {}, [], []
         for layer in range(60):

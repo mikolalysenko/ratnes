@@ -91,6 +91,8 @@ def contents(args):
             "The notices directory and app/numpy-*.dist-info contain third-party licenses.", ""]
     if linux:
         info.append("Checked artifact SHA-256 " + digest(args.checked))
+    elif args.pgo:
+        info.append("Native ratnes uses full LTO and profile-guided optimization on synthetic programs.")
     for src in ASSETS[args.target].values():
         info.extend([src["url"], "SHA-256 " + src["sha256"]])
     yield "BUILD.txt", ("\n".join(info) + "\n").encode()
@@ -152,6 +154,7 @@ def main():
     p.add_argument("--rust-doc", required=True, type=Path, help="Rust toolchain's share/doc/rust")
     p.add_argument("--mingw", type=Path, help="LLVM-MinGW root for Windows license notices")
     p.add_argument("--msvc", action="store_true", help="Windows programs built with the Microsoft toolchain")
+    p.add_argument("--pgo", action="store_true", help="native ratnes was trained with profile_native.py")
     p.add_argument("--checked", type=Path, help="ratnes-linux-x86_64.tar.gz from ratnes-checked")
     p.add_argument("--revision", required=True, help="source commit ID")
     p.add_argument("--out", required=True, type=Path)
