@@ -95,13 +95,21 @@ class AttributeBus(unittest.TestCase):
                         self.assertEqual(ram[RESULTS:RESULTS + len(want) // 2].hex(), want)
 
     def test_cpu_address_before_the_first_fetch(self):
-        # The first write retires before rendering in the middle case,
-        # and still writes $01 to $2185. One cycle later the buffer has already moved to $62.
+        # At 1706 the digital latch stores $01 at $2186. A real board can
+        # leave the low address or the AND instead. At 1707 the CPU advances
+        # the write to dot zero and $01 reaches $2186 in all three models.
+        rows = (
+            ("data", "bf86b859a2098601"),
+            ("address", "bf86b859a2098686"),
+            ("and", "bf86b859a2098600"),
+        )
         with tempfile.TemporaryDirectory() as tmp:
-            for cycle, want in enumerate(("bf86b859a2098601", "bf86b859a2098601", "bf6221aac1278662"), 1706):
-                code = transfer(0xEE, cycle=cycle)
-                ram = ram_after(tmp, "inc", code, cycle + 145, 1)
-                self.assertEqual(ram[RESULTS:RESULTS + 8].hex(), want, cycle)
+            for latch, start in rows:
+                for cycle, want in enumerate((start, "bf86b859a2098601", "bf6221aac1278662"), 1706):
+                    code = transfer(0xEE, cycle=cycle)
+                    ram = ram_after(tmp, "inc", code, cycle + 145, 1,
+                                    "--ppudata-latch", latch, "--attribute-feedback", "on")
+                    self.assertEqual(ram[RESULTS:RESULTS + 8].hex(), want, (latch, cycle))
 
     def test_save_key_and_load(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,6 +130,7 @@ class AttributeBus(unittest.TestCase):
                 self.assertEqual(len(versions[1]), len(versions[2]))
                 self.assertEqual([a ^ b for a, b in zip(*versions[1:]) if a != b], [128])
             for verb in ("run", "pipe"):
-                bad = ratnes(verb, rom, "--attribute-feedback", "maybe")
+                timing = ("--cycles", "1") if verb == "run" else ()
+                bad = ratnes(verb, rom, *timing, "--attribute-feedback", "maybe")
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertIn(b"--attribute-feedback", bad.stderr)

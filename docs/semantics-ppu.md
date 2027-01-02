@@ -1565,14 +1565,33 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    wins on a console, PAL behaviour and sprite fetches are unmeasured.
 
    Two writes with rendering off, as `INC $2007` makes them, store three bytes (`write_data`). /WR goes low
-   for the first while ALE is still high, so the memory takes the low half of the address, which is on
-   the data pins. The second byte then takes its place, the octal latch catches it as ALE falls, and it is
+   for the first while ALE is still high. The low half of the address is on
+   the data pins. The second byte takes its place, the octal latch catches it as ALE falls, and it is
    stored at the address with that low half. Then comes the second write itself, at the next address.
    Two things here are the console's and not the netlist's, which has no delays: what the
    latch catches, and that the early pulse also comes in position 3, where M2 rises just as the PPU
    decides about it. There the second write itself is lost. For the palette /WR stays high, and it takes the
    second byte in both places. With rendering on no record of a console shows which way
    position 3 goes, so there it is as in the netlist (UNPINNED).
+
+   `--ppudata-latch` selects the value left in memory under the first
+   address. On the NES-CPU-10 in [100thCoin's tests](https://github.com/100thCoin/NES-INC2007Alignment)
+   it is the low address byte (`address`, the default). On console B
+   the first location gets the new byte (`data`). The first write in the
+   [A10 source](https://github.com/100thCoin/NES-INC2007Alignment/blob/main/source/INC2007Alignment_A10.asm)
+   consistently leaves the AND of those two values (`and`). With a buffer
+   of `$55` and address `$2110` these leave `$11`, `$56` and `$10` at
+   `$2111` respectively. The next two writes have separate addresses.
+   [Tests](../tests/test_ppu_write_latch.py) cover all four positions
+   with both absolute and indexed INC. A10 tests the displaced write
+   at `$2111` and `$2101` in positions 1 and 2, as seen in the actual
+   LDY operands. Its readme gives `$2156` for both.
+
+   These are rules for the first location. The other A recording
+   differs from A10 on the indexed pair in position 3. On console B
+   the final indexed store appears to miss `$2113` in positions 0 and 2.
+   Neither variation is explained yet. Other data patterns, memory
+   speeds and non-NTSC hardware are UNPINNED.
 5. **`$2004`, read.** It returns what OAM showed in the last dot that ended before the fall
    (`read_oam_data`). So a read whose dot is dot 0 of the line after the picture still gets the picture's last byte, and one
    in dot 0 of the pre-render line the byte at OAMADDR. On the pre-render line it is `$FF` in dots 1 to 64, with nothing written,
