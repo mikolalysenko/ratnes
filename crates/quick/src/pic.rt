@@ -1,4 +1,4 @@
-//! Mapper 355 runs the PIC and the CPU together, deferring only the PPU.
+//! Mapper 355 runs the PIC and the CPU together, deferring sound and picture.
 //! https://www.nesdev.org/wiki/NES_2.0_Mapper_355
 #![dialect(Rust)]
 
@@ -25,6 +25,52 @@ fn supported(pins: Pins) -> bool
     pins.addr < 0x2000 || (!pins.write && pins.addr >= 0x4020)
 }
 
+#[inline(always)]
+fn pulled(external: bool, sound: bool, board: bool) -> bool
+    ensures sem { result ≡ (external || (sound || board)) }
+{
+    external || (sound || board)
+}
+
+fn burst(nes: &mut Nes, input: Input, wiring: &Wiring, out: &Output, limit: u32, cap: u32) -> u32
+    requires board { specs.PicBoard nes.old.cart }
+    requires playing { (input.reset ≡ false) × (nes.old.reset_held ≡ false) }
+    requires silent { out.now.want_audio ≡ false }
+    requires far { specs.Far (limit * (specs.timing_spec nes.old.region).cpu_div) nes.old }
+    requires small { cap ≤ limit }
+    requires sound { specs.PicSound cap nes.old }
+    requires idle { specs.DmaIdle nes.old.dma }
+    ensures within { result ≤ cap }
+    ensures sem { specs.PicHeld wiring.now input nes.old out.now result nes.new }
+{
+    let mut k = 0u32;
+    while k < cap {
+        let pins = nes.cpu.pins();
+        if !supported(pins) {
+            return k;
+        }
+        let lines = wiring.at(nes);
+        let odd = nes.apu.odd_cycle != (k % 2 == 1);
+        let board = nes.cart.irq();
+        let sound = nes.apu.irq();
+        let irq = pulled(lines.irq, sound, board);
+        nes::apart::silent_lines(nes, pins, input, lines, odd, irq);
+        k += 1;
+    }
+    k
+}
+
+// The audio chip may catch up in one pass while its IRQ is steady
+// and no sample fetch will interrupt the CPU.
+// https://www.nesdev.org/wiki/APU_DMC
+fn duration(nes: &Nes, limit: u32) -> u32
+    ensures small { result ≤ limit }
+    ensures sound { specs.PicSound result nes.now }
+{
+    let quiet = apu::many::quiet(&nes.apu);
+    if quiet < limit { quiet } else { limit }
+}
+
 fn run(nes: &mut Nes, input: Input, wiring: &Wiring, out: &Output, limit: u32) -> u32
     requires board { specs.PicBoard nes.old.cart }
     requires playing { (input.reset ≡ false) × (nes.old.reset_held ≡ false) }
@@ -33,20 +79,13 @@ fn run(nes: &mut Nes, input: Input, wiring: &Wiring, out: &Output, limit: u32) -
     ensures within { result ≤ limit }
     ensures sem { specs.PicTrace wiring.now input nes.old out.now result nes.new }
 {
-    let mut k = 0u32;
-    while k < limit {
-        if !quiet::dma_idle(&nes.dma) {
-            return k;
-        }
-        let pins = nes.cpu.pins();
-        if !supported(pins) {
-            return k;
-        }
-        let lines = wiring.at(nes);
-        nes::apart::sounding_lines(nes, pins, input, lines);
-        k += 1;
+    if !quiet::dma_idle(&nes.dma) {
+        return 0;
     }
-    k
+    let cap = duration(nes, limit);
+    let done = burst(nes, input, wiring, out, limit, cap);
+    apu::many::advance(&mut nes.apu, done);
+    done
 }
 
 /// Stop before the first cycle that may depend on the picture chip.

@@ -1,7 +1,14 @@
 -- Mapper 355 samples CPU pins and may assert IRQ on each processor clock.
--- Only the PPU work is deferred. PPU writes may still change either memory.
+-- APU and PPU work can be deferred. PPU writes may still change either memory.
 -- https://www.nesdev.org/wiki/NES_2.0_Mapper_355
 
+from Rattle.apu.specs use apu_irq, apu_dmc_request
+from Rattle.apu.specs.Many use Quiet, apu_clocks, apu_clocks-suc
+from Rattle.apu.types use Apu
+from Rattle.nes.specs.Apart use SilentLines, passed_lines, told_rests
+from Rattle.quick.specs.Behind use settled
+from RattleGenerated.Prelude use None
+from Rattle.cpu.types use Cpu
 from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.cart.specs.Cart use
     cart_cpu_clock, cart_irq, cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val,
@@ -370,3 +377,108 @@ pic_end w input n0 out k limit n n1 out1 hv held far (h, trace) hk done =
     λ i. to_blank (record n { region = h.0 i; clock = h.1 i; ppu = h.2 i; reset_held = (h.4 ∙ sym held) i }) input in
   subst (λ (x : Nes × Output). PicPrefix w input n0 out x.0 x.1) (sym done)
     (k, trace, same, omega (he, drops, before))
+
+-- Leave the sound chip behind too if no DMC request or sound IRQ
+-- transition can intervene. Still sample the board's IRQ every cycle.
+-- https://www.nesdev.org/wiki/APU_DMC
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub PicSound : ℕ → Nes → Type 0
+PicSound limit n = Quiet limit n.apu × (0 < limit → apu_dmc_request n.apu ≡ None)
+
+abbrev pub PicHeld : Wiring → Input → Nes → Output → ℕ → Nes → Type 0
+PicHeld w input n0 out k n =
+  (n.apu ≡ n0.apu) × DmaIdle n.dma × PicTrace w input n0 out k (settled k n)
+
+abbrev LeavesSound : Nes → Apu → Pins → Input → Type 0
+LeavesSound n a p input =
+  let r = access n p input in
+  (access (record n { apu = a }) p input ≡ (record r.0 { apu = a }, r.1))
+  × (r.0.apu ≡ n.apu) × (DmaIdle n.dma → DmaIdle r.0.dma)
+  × (cart_irq r.0.cart ≡ cart_irq n.cart)
+
+leaves-sound :
+  (n : Nes) (a : Apu) (p : Pins) (input : Input) (b : Pic) → pic_pins p ≡ true →
+  LeavesSound (record n { cart = install b n.cart }) a p input
+leaves-sound n a p input b ok =
+  let addr = p.addr in
+  let n5 : eqb addr 16405 ≡ false = grind (ok) in
+  let n6 : eqb addr 16406 ≡ false = grind (ok) in
+  let n7 : eqb addr 16407 ≡ false = grind (ok) in
+  elim (either (ltb addr 8192)) [
+    inl low ↦ elim (either p.write) [
+        inl hput ↦ rw (hput, n5, n6, low) (refl, refl, (λ h. h), refl)
+        | inr hget ↦ rw (hget, n5, n6, n7, low) (refl, refl, (λ h. h), refl)
+      ]
+    | inr high ↦
+        let hget : p.write ≡ false = grind (ok, high) in
+        let past : ltb addr 16384 ≡ false = grind (ok, high) in
+        let bus : ltb addr 16416 ≡ false = grind (ok, high) in
+        rw (hget, n5, n6, n7, high, past, bus) (refl, refl, (λ h. h), refl)
+  ]
+
+pic-keeps :
+  (n : Nes) (a : Apu) (p : Pins) (input : Input) (l : Wires) → PicBoard n.cart →
+  pic_pins p ≡ true → DmaIdle n.dma →
+  let r = access_lines n p input l in
+  (access_lines (record n { apu = a }) p input l ≡ (record r.0 { apu = a }, r.1))
+  × (r.0.apu ≡ n.apu) × DmaIdle r.0.dma × (cart_irq r.0.cart ≡ cart_irq n.cart)
+pic-keeps n a p input l (b, board) ok idle =
+  let same : LeavesSound n a p input =
+    subst (λ (x : Nes). LeavesSound x a p input) (λ i. record n { cart = record n.cart { board = sym board i } })
+      (leaves-sound n a p input b ok) in
+  let acc = access-plain n p input l ok in
+  ( access-plain (record n { apu = a }) p input l ok ∙ same.0
+      ∙ (λ i. (record (sym acc i).0 { apu = a }, (sym acc i).1))
+  , ap (λ (x : Nes × ℕ). x.0.apu) acc ∙ same.1
+  , subst (λ (x : Nes × ℕ). DmaIdle x.0.dma) (sym acc) (same.2 idle)
+  , ap (λ (x : Nes × ℕ). cart_irq x.0.cart) acc ∙ same.3
+  )
+
+pub pic_burst :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) (k limit cap : ℕ)
+  (n n1 : Nes) (p : Pins) →
+  n0.counters.vblanks < 2 ^ 64 →
+  Far (limit * (timing_spec n0.region).cpu_div) n0 →
+  input.reset ≡ false → out.want_audio ≡ false →
+  PicSound cap n0 → cap ≤ limit →
+  PicHeld w input n0 out k n → k < cap →
+  pic_pins p ≡ true → CpuPinsOf n.cpu p →
+  let l = wire_at w n in
+  let irq = l.irq || (apu_irq n.apu || cart_irq n.cart) in
+  SilentLines n n1 p input l (apu_clocks k n.apu).odd_cycle irq →
+  PicHeld w input n0 out (suc k) n1
+pic_burst w input n0 out k limit cap n n1 p hv far reset silent sound small held hk ok pins (next, drive, step) =
+  let a0 = n.apu in
+  let a = apu_clocks k a0 in
+  let s = settled k n in
+  let l = wire_at w n in
+  let r = access_lines n p input l in
+  let sh = pic-keeps n a p input l held.2.0.5 ok held.1 in
+  let hush : PicSound cap n = subst (λ (x : Apu). Quiet cap x × (0 < cap → apu_dmc_request x ≡ None))
+    (sym held.0) sound in
+  let none = hush.1 (omega (hk)) in
+  let before = (hush.0 k (omega (hk))).1 ∙ none in
+  let after = sym (ap apu_dmc_request (apu_clocks-suc k a0)) ∙ (hush.0 (suc k) (omega (hk))).1 ∙ none in
+  let idle = told_rests r.0.dma a (apu_clock a) sh.2 before after in
+  let ha : n1.apu ≡ a0 = ap (λ (x : Nes). x.apu) step ∙ sh.1 in
+  let same : settled (suc k) n1 ≡ ended_lines (record r.0 { apu = a }) next input l =
+    let up = ap (apu_clocks (suc k)) ha ∙ apu_clocks-suc k a0 in
+    (λ i. record (step i) { apu = up i })
+    ∙ (λ i. record (ended_lines (record r.0 { apu = a }) next input l) { dma = sym idle i }) in
+  let acted = record r.0 { apu = a } in
+  let actual : SoundingLines s (settled (suc k) n1) p input l =
+    subst (λ (x : Nes × ℕ).
+      (cpu : Cpu) × CpuClockOf x.0.cpu x.1 (lines_of_ext l.irq x.0 (ppu_nmi s.ppu) (cart_irq x.0.cart)) cpu
+      × (settled (suc k) n1 ≡ ended_lines x.0 cpu input l))
+      (sym sh.0)
+      ( next
+      , subst (λ (irq : Bool). CpuClockOf acted.cpu r.1
+                 (record { irq = irq; nmi = ppu_nmi s.ppu; rdy = true; reset = false }) next)
+          (λ i. l.irq || (sym (hush.0 k (omega (hk))).0 i || sym sh.3 i)) drive
+      , same
+      ) in
+  ( ha ∙ held.0
+  , subst (λ (x : Nes). DmaIdle x.dma) (sym step) sh.2
+  , pic_more w input n0 out k limit s (settled (suc k) n1) p hv far reset silent held.2
+      (omega (hk, small)) ok held.1 pins actual
+  )

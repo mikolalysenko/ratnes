@@ -811,6 +811,21 @@ class Boards(Compared):
             with self.subTest(region=region):
                 self.both(rom + program, "--region", region, headless=True)
 
+    def test_pic_sample(self):
+        """Keep the PIC on the live bus during a repeating DMC sample, including the wrap through $FFFF."""
+        # https://www.nesdev.org/wiki/APU_DMC
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+        from test_board_pic import PORTB, op, rom_of
+
+        # Accumulate the input values during the sample in a register serialized with the board.
+        program = rom_of([], [op("MOVF", PORTB, 0), op("ADDWF", 12, 1), op("GOTO", 0x100)])
+        sample = store(0x4F, 0x4010) + store(0xFF, 0x4012) + store(8, 0x4013) + store(0x1F, 0x4015)
+        rom = bytearray(board_rom(355, 0, 32, 0, anywhere(), ram=0, more=sample))
+        rom[14] = 1
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region=region):
+                self.both(rom + program, "--region", region, headless=True)
+
     def test_ppu_slot_pieces(self):
         """Cross tile boundaries with IRQs active and stop in the middle of fetches."""
         # https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
