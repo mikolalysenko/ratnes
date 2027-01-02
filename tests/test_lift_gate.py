@@ -268,6 +268,42 @@ class ChainTests(ThreeBooks):
             g.claim = CLAIM + 1
         self.rejects(self.go(), f"gate=2 row=0 exit=0: {PRICE} [b2]")
 
+    def scaled(self, step):
+        for gate, book in zip(self.gates, self.books):
+            gate.per = book.per = step
+            gate.claim *= step
+            gate.terms = []
+            gate.rows[0].g *= step
+            contract = book.sides[0].contracts[0]
+            rows = [contract.entry, *contract.rows, *contract.exits]
+            for row in {id(r): r for r in rows}.values():
+                row.g *= step
+
+    def test_whole_frames_between_gates(self):
+        self.scaled(3)
+        # The middle row advertises nine units at three units a frame.
+        # Its last exit can pay only seven, enough for exactly the same
+        # strict whole-frame requests (0, 1 and 2).
+        self.gates[2].claim -= 2
+        self.accepts(self.go())
+        self.gates[2].claim -= 1
+        self.rejects(self.go(), f"gate=1 row=0 exit=0: {PRICE} [b1]")
+
+    def test_whole_frames_on_return_to_a_member(self):
+        self.scaled(120)
+        # Leave just one unit above a frame. The last row must cover one
+        # frame. Raising its claim above two frames would require two.
+        self.books[2].sides[0].contracts[0].exits[0].g -= 119
+        self.accepts(self.go())
+        self.gates[2].claim += 1
+        self.rejects(self.go(), f"gate=2 row=0 exit=0: {PRICE} [b2]")
+
+    def test_nonconstant_terms_keep_the_original_price_check(self):
+        self.scaled(3)
+        self.gates[1].terms = [(DONE, itself())]
+        self.gates[2].claim -= 2
+        self.rejects(self.go(), f"gate=1 row=0 exit=0: {PRICE} [b1]")
+
     def test_claim_too_large_to_add(self):
         for k, at in ((2, "gate=1 row=0 exit=0"), (0, "gate=0 row=0")):
             for claim in (1 << 48, (1 << 64) - 1):
