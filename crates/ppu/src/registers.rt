@@ -1071,6 +1071,45 @@ fn begin_access(ppu: &mut Ppu, wait: u8, moment: Moment, cart: &mut Cart)
     ppu.bg.next_access = wait;
 }
 
+/// The attribute address is wired to X2..4 and Y2..4 of v. While
+/// /WR for the first write overlaps the second CPU write, low bits
+/// of that second byte can also pull these six counters low. Apply
+/// this before incrementing either coordinate. Measured on the
+/// 2C02G netlist. UNPINNED on a physical part, 2C07 and UA6538.
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+/// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+/// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+fn attribute_collision(v: u16, data: u8, dot: u16, first: u8, moment: Moment) -> u16
+    ensures sem { result ≡ specs.reg_attribute_collision v data dot first moment }
+{
+    let span = if first > super::PPUDATA_WRITE_FINISH { first - super::PPUDATA_WRITE_FINISH } else { 0 };
+    let early = span > 0 && !loses_second(moment);
+    let distance = if early { span - 1 } else { span };
+    let at = dot.wrapping_add(distance as u16);
+    if at > 336 || (at > 256 && at <= 320) {
+        return v;
+    }
+    let phase = at & 7;
+    if phase != 3 && phase != 4 {
+        return v;
+    }
+    let x = (data as u16 & 7) << 2;
+    let y = (data as u16 & 56) << 4;
+    v & (0xFC63 | x | y)
+}
+
+/// When M2 falls just after dot 0, the next write may already
+/// have shortened /WR for the previous byte. Its address is still
+/// the CPU's, so it increments by 1 or 32 before the first fetch.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+fn pre_render_store(ppu: &Ppu, moment: Moment) -> bool
+    ensures sem { result ≡ specs.reg_pre_render_store ppu.now moment }
+{
+    ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH
+        && ppu.dot == 1 && ppu.scanline == timing::region_timing(ppu.region).pre_render_line
+        && timing::is_rendering(ppu) && !loses_second(moment)
+}
+
 /// A write of `data` to `$2007`. The PPU's own half of the access comes later, and stores what is in the
 /// I/O latch (`finish_access`) or, while rendering, something else (`background::bus_ale`,
 /// `background::names_ale`).
@@ -1100,13 +1139,21 @@ fn write_data(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
     ensures sem { (ppu.new, cart.new) ≡ specs.reg_write_data ppu.old «data» moment cart.old }
 {
     let addr = ppu.v & 0x3FFF;
-    let writes = ppu.ppudata_read_pending >= super::PPUDATA_WRITE_FINISH;
+    let first = ppu.ppudata_read_pending;
+    let writes = first >= super::PPUDATA_WRITE_FINISH;
+    let wait = super::PPUDATA_READ_MAX + access_wait(moment);
     if writes && addr < 0x3F00 && !timing::is_rendering(ppu) {
         let low = ppu.addr_latch;
         cart.ppu_write((addr & 0x3F00) | (low as u16), low, &mut ppu.ciram);
         ppu.addr_latch = data;
+    } else if pre_render_store(ppu, moment) {
+        finish_access(ppu, cart);
+        ppu.ppudata_read_pending = wait;
+        return;
+    } else if writes && timing::is_rendering(ppu) {
+        ppu.v = attribute_collision(ppu.v, data, ppu.dot, first, moment);
     }
-    begin_access(ppu, super::PPUDATA_READ_MAX + access_wait(moment), moment, cart);
+    begin_access(ppu, wait, moment, cart);
 }
 
 fn read_data(ppu: &mut Ppu, moment: Moment, cart: &mut Cart) -> u8
