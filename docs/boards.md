@@ -8,6 +8,7 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | Mapper | Submappers | Board / Chip | PRG Banking | CHR Banking | Mirroring | Bus Conflicts | IRQ | Power-On State | Notes / NESdev Reference |
 |---|---|---|---|---|---|---|---|---|---|
 | 0 | — | NROM | 16 or 32 KiB fixed | 8 KiB fixed | Header | No | No | Fixed | [NROM](https://www.nesdev.org/wiki/NROM) |
+| 0 | — | NROM-368 | 46 KiB at `$4800–$FFFF` | 8 KiB fixed | Header | No | No | Fixed | [NROM-368](https://www.nesdev.org/wiki/NROM-368) uses the last 46 KiB of a padded 48 KiB image, as on 474.1. No battery, trainer or NES 2.0 PRG RAM. Use `ratnes search` for this board. The translated planner and lifted NROM proofs exclude it. |
 | 1 | — | MMC1 (SxROM) | 16/32 KiB switchable | 4/8 KiB switchable | Dynamic (4-way) | No | No | `control = 0x0C` (fix last PRG bank), `UNPINNED` bank regs | Consecutive-write filter via `cpu_clock`. On SOROM, SUROM, SXROM and SZROM the CHR register that the PPU's A12 selects also banks PRG ROM and RAM, so different upper bits in the two switch them as the PPU renders; [MMC1](https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM) |
 | 155 | — | MMC1A | As mapper 1; `$E000` bit 4 lets bit 3 choose the fixed bank's 128 KiB half | As mapper 1 | As mapper 1 | No | No | As mapper 1 | PRG RAM can't be disabled. Pinned by the [banks read on an MMC1A](https://forums.nesdev.org/viewtopic.php?t=23619); [MMC1](https://www.nesdev.org/wiki/MMC1#ASIC_Revisions) |
 | 161 | — | Mapper 1 by [another number](https://www.nesdev.org/wiki/INES_Mapper_161) | As 1 | As 1 | As 1 | No | No | As 1 | |
@@ -1545,7 +1546,6 @@ feeds the cartridge whole lines of reads and compares each byte with the descrip
 
 ## Not yet supported
 
-- **NROM-368 (mapper 0, 48 KiB PRG)**: deferred as a saved patch (`nrom368.diff`) pending the `crates/lift` owner's decision on `R1Loader.{constructed, ready, initial}`, which currently assume any mapper-0 ROM yields `Board.Nrom`.
 - **Mapper [127](https://www.nesdev.org/wiki/INES_Mapper_127)**, *Double Dragon II* with an interrupt counter of its own: at least two boards of
   this family exist, whose registers are at different addresses ([one of them](http://krzysiobal.com/carts/?action=view&id=90)),
   its page has no registers, no image with this number is known here, and [a list of the

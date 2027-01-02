@@ -7,7 +7,8 @@
  * takes longer the step ends with RT_LONG and the search drops it. Reads of $2002 give the vertical blank
  * flag once and sprite 0's in turns, so every loop that waits for one of them goes on at once. The time of
  * that hit is a guess from the sprite's height; it only matters for RT_LONG. Writes to picture and sound
- * are left out. Reading them back, or a number that a waiting loop stirs, ends the step with RT_UNMODELLED.
+ * are left out. Reading them back, or a number that a waiting loop changes, ends the step with RT_UNMODELLED.
+ * With RT_CLOCK there is a clock, and the step is the whole machine's without the picture: clock.h.
  * The interrupts of an MMC3 come when the program waits, one after another, as many as fit into the picture's
  * lines.
  *

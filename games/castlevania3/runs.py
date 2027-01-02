@@ -3,7 +3,7 @@ import itertools
 import os
 import re
 
-from tools.kit import checks
+from tools.kit import checks, pads
 from tools.kit.lift import require
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +17,22 @@ def image(im):
 
 def splits(out):
     return {name: int(frame) for name, frame in re.findall(r"^split (\w+) at=\w+ frame=(\d+) ", out, re.M)}
+
+
+def title(im):
+    """One short, reproducible route through the menu. Frame numbers start at zero."""
+    inputs = [(0, 0)] * 302
+    inputs[4] = (4, 0)  # Select
+    for frame in (10, 175, 300):
+        inputs[frame] = (8, 0)  # Start
+    with checks.files(im) as (folder, rom):
+        movie = os.path.join(folder, "title.rnm")
+        pads.write(movie, pads.Movie(inputs), im)
+        out = checks.ratnes("run", rom, "--movie", movie, "--frames", str(len(inputs)),
+                            "--split", "start=press-any:T", "--split", "play=ram:eq:0018:04")
+    at = splits(out)
+    require("start" in at and "play" in at, "the menu replay did not reach play")
+    return dict(at, frames=at["play"] - at["start"] + 1)
 
 
 def credits(im):
@@ -41,8 +57,12 @@ def phases(im):
             movie = os.path.join(folder, "phase.rnm")
             with open(movie, "w") as f:
                 f.write(changed)
-            at = splits(checks.ratnes("run", rom, "--movie", movie, "--frames", "13800", *SPLITS[:4]))
-            if "credits" in at:
-                ends.append("%d/%d/%d" % (dots, get, alignment))
-                frames.add(at["credits"])
+            out = checks.ratnes("run", rom, "--movie", movie, "--frames", "13800", *SPLITS[:4],
+                                optional_split="credits")
+            if out is None:
+                continue
+            at = splits(out)
+            require("start" in at and "credits" in at, "unexpected phase replay output: " + out[-200:])
+            ends.append("%d/%d/%d" % (dots, get, alignment))
+            frames.add(at["credits"])
     return {"tried": 24, "ends": ends, "frames": sorted(frames)}

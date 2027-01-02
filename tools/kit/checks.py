@@ -53,18 +53,24 @@ def files(image):
         yield folder, path
 
 
-def _output(command):
+def _output(command, optional_split=None):
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    # docs/timing.md specifies a separate diagnostic for each missing split.
+    # Only a single expected miss counts. Other diagnostics still reject the run.
+    if done.returncode == 1 and optional_split is not None:
+        expected = "ratnes: split '%s' did not occur during the run" % optional_split
+        if done.stdout.splitlines() == [expected]:
+            return None
     if done.returncode:
         raise Rejected("%s ends with %d: %s" % (os.path.basename(command[0]), done.returncode, done.stdout[-300:].strip()))
     return done.stdout
 
 
-def ratnes(*args):
-    """What `ratnes` prints."""
+def ratnes(*args, optional_split=None):
+    """What ratnes prints, or None if only the named optional split was missed."""
     for path in (os.environ.get("RATNES", ""), os.path.join(ROOT, "build", "ratnes-dev"), "/work/build/ratnes-dev"):
         if os.path.isfile(path):
-            return _output([path, *args])
+            return _output([path, *args], optional_split)
     raise Skip("it needs ratnes, see tools/builder.sh")
 
 

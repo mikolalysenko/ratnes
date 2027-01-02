@@ -8,6 +8,13 @@ It tries different controller inputs in the real emulator, writes a playable
 It writes a JSON report beside the movie, including where the pictures disagree
 and which other inputs the search found.
 
+The [downloadable archives](https://github.com/mikolalysenko/ratnes/releases)
+include both commands, a private runtime and the optional helpers. Start with
+the [twelve-picture example](../../docs/quickstart.md). It generates a cartridge
+and recording with `./sentar demo example` or `.\sentar.exe demo example`.
+For local commands in this guide, replace `python3 tools/sentar` with the path
+to that executable. Commands in other `tools/` directories need a source checkout.
+
 For a standalone SMB cartridge, [search a route from power-on](../docs/sentar/route.md).
 Use [`route --auto`](../docs/sentar/route.md#search-a-two-warp-attempt-automatically)
 for a trimmed two-warp attempt. It fits a fixed TV camera, reads the scenes
@@ -157,11 +164,28 @@ two pictures require opposing directions.
 
 ## Start with a short clip
 
-Run from the repository root with Python 3.9+, FFmpeg and ffprobe. No Python packages
-are needed. Use a local Linux ratnes executable via `--ratnes PATH`, `$RATNES` or
+The examples below run from the repository root with Python 3.9+, FFmpeg and ffprobe.
+The basic search uses the standard library. Select a local ratnes executable via `--ratnes PATH`, `$RATNES` or
 the normal build directory. The ROM can also be a ZIP containing a single
 `.nes` file. sentar records both hashes and binds the movie to the cartridge.
 Use a checked executable for untrusted inputs.
+
+Recent builds keep the initial console and a ring of recent branch points
+in the emulator. The [pipe](../../docs/pipe-protocol.md) accepts `snapshot`,
+`recall` and `trial`. It sends a repeat marker only after comparing every
+pixel with the preceding trial. The cache holds at most 256 snapshots and
+16 MiB of state data. A cache miss loads the full saved bytes. With an
+older ratnes, sentar detects the missing command and uses temporary files
+automatically. The recovered movie still has to replay from power-on.
+
+For beam or exhaustive searches, sentar tries sets of 16 or more inputs
+in parallel on up to eight available CPUs. Set `--threads 4` to cap that
+work at four CPUs, or `--threads 1` to run one trial at a time. Valid
+values are 1–16. Each [`branches` reply](../../docs/pipe-protocol.md#branching-a-video-search)
+contains complete child states in the original order. Unchanged rows can
+be omitted from the picture. Steps that allow timing jitter, small input
+sets and older pipes use individual trials. The separate lift, tracking
+and backtracking algorithms have their own schedules.
 
 For a complete example without a commercial game, try the
 [12-frame test cartridge](experiments.md#when-the-buttons-are-visible).
@@ -1581,8 +1605,9 @@ opposite directions leaves 8,916,100,448,256. A movie that starts with
 three neutral rows is only one witness. This reduction depends on the
 actual trace. The same game often reads both pads completely.
 
-The optional helper needs the matching Rattle sources and a Linux
-toolchain. `--builder` builds it in the sandbox for one invocation.
+The release archives include a native, unverified observer for `--lift`.
+Building the helper with Rattle requires the matching Rattle sources and a Linux
+toolchain. In a source checkout, `--builder` builds it in the sandbox for one invocation.
 On a Linux checkout set `RATTLE` as for `make dev`, or set
 `SENTAR_PROBE` to a trusted matching binary built as follows.
 
