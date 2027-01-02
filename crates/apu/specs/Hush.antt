@@ -1,0 +1,208 @@
+-- A hushed sound unit: its interrupt line stays low and its DMC asks for no DMA.
+--
+-- The frame counter's interrupt is inhibited (`irq_inhibit = true`), the DMC's interrupt flag is
+-- down (`irq_flag = false`), and the DMC is idle (`bytes_remaining = 0`, `sample_buffer = None`).
+-- Together these make `apu_irq u = false` and `apu_dmc_request u = None`, and `apu_clock` keeps
+-- all four equations (`hush_clock`), as does `apu_reset` (`hush_reset`).
+--
+-- Note on `frame.irq_flag`: on 2A03 hardware, a 4-step frame counter still transiently raises
+-- `frame.irq_flag` on cycles 29828 and 29829 (NTSC) / 33252 and 33253 (PAL) even when
+-- `irq_inhibit` is set, clearing it on 29830 / 33254, while `/IRQ` stays gated by `!irq_inhibit`
+-- (`Frame.antt`, AccuracyCoin tests J-M). So `Hush` requires `irq_inhibit = true` rather than
+-- `irq_flag = false`; that keeps `/IRQ` low in both 4-step and 5-step modes.
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/APU
+-- - https://www.nesdev.org/wiki/APU_Frame_Counter
+-- - https://www.nesdev.org/wiki/APU_DMC
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.apu.specs.Apu use apu_clock, apu_dmc_request, apu_irq, apu_reset
+from Rattle.apu.specs.Dmc use dmc_clock_output_unit, dmc_clock_timer, dmc_rate_value
+from Rattle.apu.specs.Frame use frame_clock, frame_raises, frame_step_ntsc, frame_step_pal
+from Rattle.apu.types use Apu, dmc-Dmc, frame-FrameCounter, frame-FrameTick
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Helpers ----
+
+and-false : (b : Bool) → (b && false) ≡ false
+and-false true = refl
+and-false false = refl
+
+cond-holds : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → P x → P y → P (cond b x y)
+cond-holds _ true _ _ hx _ = hx
+cond-holds _ false _ _ _ hy = hy
+
+-- ---- Definition ----
+
+-- An APU whose interrupt line is low and whose DMC is idle.
+-- https://www.nesdev.org/wiki/APU_Frame_Counter
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub Hush : Apu → Type 0
+Hush u =
+  (u.frame.irq_inhibit ≡ true)
+  × (u.dmc.irq_flag ≡ false)
+  × (u.dmc.bytes_remaining ≡ 0)
+  × (u.dmc.sample_buffer ≡ None)
+
+-- ---- Interrupt line and DMA request ----
+
+-- Under `Hush`, the APU's interrupt line is low.
+-- https://www.nesdev.org/wiki/APU#Status
+pub hush_irq : (u : Apu) → Hush u → apu_irq u ≡ false
+hush_irq u h =
+  (λ i. (u.frame.irq_flag && not (h.0 i)) || h.1 i)
+  ∙ ap (λ (b : Bool). b || false) (and-false u.frame.irq_flag)
+
+-- Under `Hush`, the DMC asks for no DMA fetch.
+-- https://www.nesdev.org/wiki/APU_DMC
+pub hush_dmc_request : (u : Apu) → Hush u → apu_dmc_request u ≡ None
+hush_dmc_request u h =
+  λ i. elim (h.3 i) [
+    Some _ ↦ None
+  | None ↦ cond (ltb 0 (h.2 i)) (Some u.dmc.current_address) None
+  ]
+
+-- ---- Preservation under `frame_clock` ----
+
+frame-step-ntsc-inhibit : (f : frame-FrameCounter) → (frame_step_ntsc f).0.irq_inhibit ≡ f.irq_inhibit
+frame-step-ntsc-inhibit f =
+  let P : (frame-FrameCounter × frame-FrameTick) → Type 0 = λ q. q.0.irq_inhibit ≡ f.irq_inhibit in
+  cond-holds P (eqb f.cycle 7457) _ _ refl
+    (cond-holds P (eqb f.cycle 14913) _ _ refl
+      (cond-holds P (eqb f.cycle 22371) _ _ refl
+        (cond-holds P (eqb f.cycle 29828) _ _
+          (cond-holds P (frame_raises f) _ _ refl refl)
+          (cond-holds P (eqb f.cycle 29829) _ _
+            (cond-holds P f.five_step _ _ refl refl)
+            (cond-holds P (eqb f.cycle 29830) _ _
+              (cond-holds P f.five_step _ _ refl refl)
+              (cond-holds P (eqb f.cycle 37281) _ _ refl
+                (cond-holds P (eqb f.cycle 37282) _ _ refl refl)))))))
+
+frame-step-pal-inhibit : (f : frame-FrameCounter) → (frame_step_pal f).0.irq_inhibit ≡ f.irq_inhibit
+frame-step-pal-inhibit f =
+  let P : (frame-FrameCounter × frame-FrameTick) → Type 0 = λ q. q.0.irq_inhibit ≡ f.irq_inhibit in
+  cond-holds P (eqb f.cycle 8313) _ _ refl
+    (cond-holds P (eqb f.cycle 16627) _ _ refl
+      (cond-holds P (eqb f.cycle 24939) _ _ refl
+        (cond-holds P (eqb f.cycle 33252) _ _
+          (cond-holds P (frame_raises f) _ _ refl refl)
+          (cond-holds P (eqb f.cycle 33253) _ _
+            (cond-holds P f.five_step _ _ refl refl)
+            (cond-holds P (eqb f.cycle 33254) _ _
+              (cond-holds P f.five_step _ _ refl refl)
+              (cond-holds P (eqb f.cycle 41565) _ _ refl
+                (cond-holds P (eqb f.cycle 41566) _ _ refl refl)))))))
+
+frame-restart-inhibit :
+  (f : frame-FrameCounter) (t : frame-FrameTick) (m : Option Bool)
+  → (elim m as (λ _. frame-FrameCounter × frame-FrameTick) [
+      None ↦ (f, t)
+    | Some new_five_step ↦
+        let delay = cond (ltb 0 f.pending_delay) (f.pending_delay - 1) f.pending_delay in
+        let t1 = cond (eqb delay 1 && f.five_step) (record { quarter = true; half = true }) t in
+        cond (eqb delay 0)
+          (record f {
+             pending_mode = None;
+             pending_delay = 0;
+             five_step = new_five_step;
+             cycle = 0;
+           }, t1)
+          (record f { pending_delay = delay; five_step = new_five_step }, t1)
+    ]).0.irq_inhibit ≡ f.irq_inhibit
+frame-restart-inhibit _ _ None = refl
+frame-restart-inhibit f t (Some new_five_step) =
+  let delay = cond (ltb 0 f.pending_delay) (f.pending_delay - 1) f.pending_delay in
+  let P : (frame-FrameCounter × frame-FrameTick) → Type 0 = λ q. q.0.irq_inhibit ≡ f.irq_inhibit in
+  cond-holds P (eqb delay 0) _ _ refl refl
+
+-- `frame_clock` never alters `irq_inhibit`.
+pub frame_clock_keeps_inhibit :
+  (f : frame-FrameCounter) (odd : Bool) → (frame_clock f odd).0.irq_inhibit ≡ f.irq_inhibit
+frame_clock_keeps_inhibit f odd =
+  let f1 =
+    cond (not odd)
+      (cond f.irq_clear_pending
+        (record f { irq_flag = false; irq_clear_pending = false })
+        f)
+      f in
+  let h1 : f1.irq_inhibit ≡ f.irq_inhibit =
+    cond-holds (λ (g : frame-FrameCounter). g.irq_inhibit ≡ f.irq_inhibit) (not odd) _ _
+      (cond-holds (λ (g : frame-FrameCounter). g.irq_inhibit ≡ f.irq_inhibit) f.irq_clear_pending _ _
+        refl refl)
+      refl in
+  let f2 = record f1 { cycle = (f1.cycle + 1) % (2 ^ 32) } in
+  let stepped = cond f2.pal (frame_step_pal f2) (frame_step_ntsc f2) in
+  let h2 : stepped.0.irq_inhibit ≡ f2.irq_inhibit =
+    cond-holds (λ (q : frame-FrameCounter × frame-FrameTick). q.0.irq_inhibit ≡ f2.irq_inhibit) f2.pal
+      (frame_step_pal f2) (frame_step_ntsc f2)
+      (frame-step-pal-inhibit f2) (frame-step-ntsc-inhibit f2) in
+  frame-restart-inhibit stepped.0 stepped.1 stepped.0.pending_mode ∙ h2 ∙ h1
+
+-- ---- Preservation under `dmc_clock_timer` and `apu_clock` ----
+
+abbrev DmcHush : dmc-Dmc → Type 0
+DmcHush d = (d.irq_flag ≡ false) × (d.bytes_remaining ≡ 0) × (d.sample_buffer ≡ None)
+
+dmc-output-hush : (d : dmc-Dmc) → DmcHush d → DmcHush (dmc_clock_output_unit d)
+dmc-output-hush d h =
+  let next_level =
+    cond d.silence
+      d.output_level
+      (cond (not (eqb (bit_and d.shift_register 1) 0))
+        (cond (leb d.output_level 125) (d.output_level + 2) d.output_level)
+        (cond (leb 2 d.output_level) (d.output_level - 2) d.output_level)) in
+  let shifted = d.shift_register / 2 in
+  let next_bits = cond (ltb 0 d.bits_remaining) (d.bits_remaining - 1) d.bits_remaining in
+  let done_branch : Option ℕ → dmc-Dmc = λ buf.
+    elim buf [
+      Some byte ↦ cond d.unseen
+        (record d {
+          output_level = next_level;
+          shift_register = shifted;
+          bits_remaining = 8;
+          silence = true;
+          unseen = false;
+        })
+        (record d {
+          output_level = next_level;
+          shift_register = byte;
+          bits_remaining = 8;
+          sample_buffer = None;
+          silence = false;
+        })
+    | None ↦ record d {
+        output_level = next_level;
+        shift_register = shifted;
+        bits_remaining = 8;
+        silence = true;
+      }
+    ] in
+  cond-holds DmcHush (eqb next_bits 0) (done_branch d.sample_buffer)
+    (record d { output_level = next_level; shift_register = shifted; bits_remaining = next_bits })
+    (subst (λ (buf : Option ℕ). DmcHush (done_branch buf)) (sym h.2) h)
+    h
+
+dmc-clock-hush : (d : dmc-Dmc) → DmcHush d → DmcHush (dmc_clock_timer d)
+dmc-clock-hush d h =
+  cond-holds DmcHush (eqb d.timer_counter 0)
+    (record (dmc_clock_output_unit d) { timer_counter = dmc_rate_value d - 1 })
+    (record d { timer_counter = d.timer_counter - 1 })
+    (dmc-output-hush d h)
+    h
+
+-- One CPU cycle of the APU (`apu_clock`) keeps `Hush`.
+-- https://www.nesdev.org/wiki/APU
+pub hush_clock : (u : Apu) → Hush u → Hush (apu_clock u)
+hush_clock u h =
+  let d = dmc-clock-hush u.dmc (h.1, h.2, h.3) in
+  (frame_clock_keeps_inhibit u.frame u.odd_cycle ∙ h.0, d.0, d.1, d.2)
+
+-- Asserting reset (`apu_reset`) also keeps `Hush`.
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+pub hush_reset : (u : Apu) → Hush u → Hush (apu_reset u)
+hush_reset _ h = (h.0, refl, refl, refl)

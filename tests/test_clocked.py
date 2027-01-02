@@ -9,6 +9,9 @@ A second program is for AxROM with character RAM: it draws tiles and names of it
 the picture, waits for sprite 0 and then moves the picture, runs a routine in RAM that switches banks
 and the nametable, and reads video memory back.
 
+A third is for the MMC5: its line counter interrupts the program at moments that move, also while it holds
+interrupts back, and the picture goes off and on again in the middle of a frame.
+
 The other two are for unofficial opcodes, and for code at addresses where nothing is connected.
 """
 import os
@@ -284,6 +287,71 @@ def open_game(seed):
     return bytes(image)
 
 
+def line_game(seed):
+    """An MMC5 game with eight pages of 8 KiB in one of the four modes. $34 is stirred by the waiting loop, by both
+    handlers and by a routine in every page. It decides the line of the next interrupt and what that does: ask for
+    another one, ask for none, switch the picture off and on again, or multiply. $61 counts interrupts, $62 the times
+    that the picture went off, and $68 to $6F how often the routine of each page ran."""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    mode = seed % 4
+    reset = asm(0xE100, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"), lda_sta(mode, 0x5100),
+        lda_sta(0x80, 0x5114), lda_sta(0x81, 0x5115), lda_sta(0x82, 0x5116), lda_sta(0xFF, 0x5117),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000), h("58"),
+        ("idle",), h("E6 34 18 A5 34 65 1A 85 34"), (0x4C, "idle")])
+    wait = lambda n: [bytes([0xA6, rnd.choice([0x34, 0x34, 0x04, 0x1A])]), ("d%d" % n,), h("CA"), (0xD0, "d%d" % n)]
+    nmi = asm(0xE200, [
+        h("48 8A 48 98 48 E6 1A AD 02 20"), lda_sta(rnd.choice([0x1E, 0x08, 0x10]), 0x2001),
+        lda_sta(0, 0x2003), lda_sta(2, 0x4014),
+        h("A5 34 29 7F 8D 03 52"), lda_sta(0x80, 0x5204), h("58"),
+        h("A2 01 8E 16 40 CA 8E 16 40 A0 08"),
+        ("pad",), h("AD 16 40 4A 26 04 AD 17 40 4A 26 05 88"), (0xD0, "pad")] + wait(0) + [
+        # A starts a sample, which may loop; whether one plays is all that $4015 is asked for
+        h("A5 04 10"), bytes([22]), h("A5 34 29 4F 8D 10 40 A9 00 8D 12 40 A9 01 8D 13 40"), lda_sta(0x10, 0x4015),
+        h("AD 15 40 29 10 18 65 35 85 35"),
+        h("08 78")] + wait(1) + [h("28")] + wait(2) + [     # interrupts are held back for a while
+        # every page in turn, in each window that the mode has
+        h("A5 34 29 07 09 80 8D 14 51 20 00 80 A5 34 4A 29 07 09 80 8D 15 51 20 00 A0"),
+        h("A5 34 29 07 09 80 8D 16 51 20 00 C0"),
+        h("68 A8 68 AA 68 40")])
+    irq = asm(0xE400, [
+        h("48 8A 48 E6 61 AD 04 52 65 34 85 34 29 03 AA CA"), (0x30, "more"), (0xF0, "none"), h("CA"), (0xF0, "dark"),
+        h("A5 34 8D 05 52 A5 1A 8D 06 52 AD 05 52 6D 06 52 65 34 85 34"), (0x4C, "out"),
+        ("more",), h("A5 34 4A 69 10 8D 03 52"), (0x4C, "out"),
+        ("none",), lda_sta(0, 0x5204), (0x4C, "out"),
+        ("dark",), h("E6 62"), lda_sta(0, 0x2001), h("A5 34 29 3F AA"), ("d",), h("CA"), (0x10, "d"), lda_sta(0x1E, 0x2001), h("A5 34 29 0F 69 01 8D 03 52"),
+        ("out",), h("68 AA 68 40")])
+    pages = [bytearray((bytes([0xA5, 0x34, 0x69, 17 * n + 1, 0x85, 0x34, 0xE6, 0x68 + n, 0x60])).ljust(0x2000, bytes([n]))) for n in range(8)]
+    for at, code in ((0xE100, reset), (0xE200, nmi), (0xE400, irq), (0xFFFA, h("00 E2 00 E1 00 E4"))):
+        pages[7][at - 0xE000:at - 0xE000 + len(code)] = code
+    out = bytearray(harness.ines(b"".join(bytes(p) for p in pages), bytes(0x2000), mapper=5))
+    out[7] |= 8   # NES 2.0: no RAM on the cartridge
+    return bytes(out)
+
+
+def poll_game(seed):
+    """Starts a short sample in every frame and asks $4015 until it has ended. The last byte often comes in the very
+    cycle of such a read, which the processor then repeats: https://www.nesdev.org/wiki/DMA#Register_conflicts"""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000), ("idle",), h("E6 36"), (0x4C, "idle")])
+    # $34 depends on how often each frame had to ask, and decides when the next sample starts
+    nmi = asm(0xD000, [
+        h("E6 1A A5 34 4A AA"), ("d",), h("CA"), (0x10, "d"), h("A5 34 29 01 F0 00"),
+        lda_sta(rnd.choice([0x0D, 0x0E, 0x0F]), 0x4010), lda_sta(0, 0x4012), lda_sta(seed % 2, 0x4013), lda_sta(0x10, 0x4015),
+        ("ask",), h("E6 35")] + [h("EA")] * (seed % 5) + [h("AD 15 40 29 10"), (0xD0, "ask"),
+        h("A5 34 0A 65 35 85 34 40")])
+    high = bytearray(b"\xEA" * 0x8000)
+    for at, code in ((0xC000, reset), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        high[at - 0x8000:at - 0x8000 + len(code)] = code
+    return harness.ines(bytes(high), bytes(0x2000))
+
+
 def inputs(seed):
     """Buttons held for some frames; seldom Start, which makes long handlers."""
     rnd, out, now = random.Random(seed), [], [0, 0]
@@ -343,6 +411,13 @@ class ClockedTests(unittest.TestCase):
         self.assertGreater(nested, 0)      # the games did what they are here for
         self.assertGreater(switched, 0)
 
+    def test_reads_of_4015_while_the_last_byte_comes(self):
+        ends = set()
+        for seed in range(6):
+            self.compare(seed, seed % 3, seed % 2, poll_game)
+            ends |= {self.want[f * 2048 + 0x34] for f in range(FRAMES)}
+        self.assertGreater(len(ends), 100)
+
     def test_reports_who_writes_and_what_runs(self):
         self.compare(3, 0, 0, split_game, ["--ram-code", "--watch", "1A-1A", "--reach", "0:C000,1:8000,3:FFF0"])
         lines = [l.split() for l in self.out.splitlines()]
@@ -364,7 +439,7 @@ class ClockedTests(unittest.TestCase):
 
     def test_the_places_that_run(self):
         """Every instruction in ROM is counted once, under the name that tools/kit gives its place."""
-        for make, mapper in ((game, 2), (chr_game, 3), (split_game, 7), (latch_game, 9)):
+        for make, mapper in ((game, 2), (chr_game, 3), (split_game, 7), (line_game, 5), (latch_game, 9)):
             cover = self.path("cover.txt")
             self.compare(1, 0, 0, make, ["--ram-code", "--cover", cover])
             with open(self.path("g.nes"), "rb") as f:
@@ -374,8 +449,11 @@ class ClockedTests(unittest.TestCase):
             with open(cover) as f:
                 rows = [line.split() for line in f]
             ran, every = sum(int(n) for _, n in rows), int(self.out.split(" instructions")[0].split()[-1])
-            self.assertTrue(ran == every if make is game else every * 0.99 < ran < every, (ran, every))     # the others run a routine in RAM
-            self.assertEqual([board.name(board.parse(p)) for p, _ in rows], [p for p, _ in rows])
+            self.assertTrue(ran == every if make in (game, line_game) else every * 0.99 < ran < every, (ran, every))     # the others run a routine in RAM
+            names = [board.name(board.parse(p)) for p, _ in rows]
+            if make is line_game:       # a page can stand in any window: the tool names the one in which it ran, the kit its usual one
+                names = [p[:3] + "%04X" % (int(p[3:], 16) & 0xE000 | int(n[3:], 16) & 0x1FFF) if p[:3] == n[:3] else n for n, (p, _) in zip(names, rows)]
+            self.assertEqual(names, [p for p, _ in rows])
             it = listing.Listing(im, [(board.parse(p), int(p.split(":")[1], 16)) for p, _ in rows])
             self.assertLessEqual({board.parse(p) for p, _ in rows}, set(it.code))
 
@@ -412,6 +490,16 @@ class ClockedTests(unittest.TestCase):
         self.assertGreater(hits, 300)
         self.assertGreater(misses, 10)      # the sprite is seldom empty here
         self.assertGreater(switched, 0)
+
+    def test_mmc5_with_interrupts_by_line(self):
+        ran, dark, pages = 0, 0, [0] * 8
+        for seed in range(24):
+            self.compare(seed, seed % 3, seed // 4 % 2, line_game)
+            ran, dark = ran + self.last[0x61], dark + self.last[0x62]
+            pages = [a + b for a, b in zip(pages, self.last[0x68:0x70])]
+        self.assertGreater(ran, 1000)      # the counters wrap, so these are the least that ran
+        self.assertGreater(dark, 200)
+        self.assertGreater(min(pages), 0)
 
     def test_unofficial_opcodes(self):
         ends = set()

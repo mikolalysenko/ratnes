@@ -13,7 +13,7 @@ import tempfile
 from tools.video.movie_util import PAD_ORDER
 from tools.video.pipe_client import PipeClientError
 from .capture import Capture, HEIGHT, WIDTH, decode, digest
-from . import preset
+from . import __version__, preset
 from .replay import solve
 from .review import page
 from .search import opposing
@@ -116,10 +116,11 @@ def source_options(source, prefix):
 def arguments():
     parser = argparse.ArgumentParser(prog="sentar", description=(
         "Infer controller inputs from video using ratnes. A replay cannot establish cheating."),
-        epilog="Other commands: sync (opening), splits (transfer marks), time (marked events), "
+        epilog="Try 'sentar demo example' to create a sample. Other commands: sync (opening), splits (transfer marks), time (marked events), "
                "scan (known TAS), compare (two recordings), tally (counter changes), verify (fresh replay), "
                "inputs (two RNMs), route (SMB from power-on), continuity (picture and sound timing).",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--version", action="version", version="sentar " + __version__)
     recording_options(parser)
     result_options(parser)
     search = parser.add_argument_group("input search")
@@ -804,6 +805,9 @@ def extract_main(argv):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
+        if argv and argv[0] == "demo":
+            from .demo import demo_main
+            return demo_main(argv[1:])
         if argv and argv[0] == "continuity":
             from .continuity import continuity_main
             return continuity_main(argv[1:])

@@ -270,6 +270,17 @@ class OneBus(Case):
             self.assertNotEqual(done.returncode, 0)
             self.assertIn(b"one bus", done.stderr)
 
+    def test_beam_replays_with_one_bus(self):
+        path = self.write("start.rnm", make_rnm(self.image, ["f . ........ -"]))
+        done = ratnes("search", self.rom, "--start-movie", path, "--start-frames", 0,
+                      "--buttons", "-,R,L,D,U,B,RB,LB,UB,DB,A,RA,LA,UA,DA,AB",
+                      "--goal", "eq:0010:57", "--max-depth", 8, "--beam", 8,
+                      "--score", "0010", "--threads", 2, "--write-movie", self.out)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn(b"found depth", done.stdout)
+        self.assertNotIn(b"Every sequence", done.stdout)
+        self.replays()
+
     def test_opening_refuses_them(self):
         """Its checked model has another board here, for which it would state a bound that this console breaks."""
         done = ratnes("run", self.rom, "--frames", 8, "--cycles", 200_000, "--peek", "0010")

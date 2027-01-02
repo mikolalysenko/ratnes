@@ -1,0 +1,99 @@
+name: Build ratnes and sentar
+on:
+  workflow_dispatch:
+  push:
+    branches: ['try/release-*']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-22.04
+          - target: windows-x86_64
+            os: windows-2025-vs2026
+          - target: macos-arm64
+            os: macos-15
+          - target: macos-x86_64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the checked Linux artifact from this revision
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The check on this SHA may still be proving or running the test shards.
+          for attempt in {1..200}; do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?head_sha=$GITHUB_SHA&per_page=10" \
+              --jq '.workflow_runs | map(select(.head_branch == env.GITHUB_REF_NAME)) | first | [.id, .conclusion] | @tsv') || status=
+            read -r id result <<< "$status"
+            if [[ "$result" == success ]]; then
+              gh run download "$id" -n ratnes-checked -D "$RUNNER_TEMP/checked"
+              exit 0
+            fi
+            if [[ -n "$result" ]]; then echo "Check run $id ended with $result"; exit 1; fi
+            sleep 30
+          done
+          echo "No successful check for $GITHUB_SHA on $GITHUB_REF_NAME"
+          exit 1
+      - name: Optimize, package, extract and test
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PYTHONUTF8: "1"
+        run: |
+          extra=()
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            extra=(--checked "$RUNNER_TEMP/checked/ratnes-linux-x86_64.tar.gz")
+          fi
+          "$py" -B tools/release/build.py "$TARGET" --revision "$GITHUB_SHA" \
+            --work "$RUNNER_TEMP/release" --out dist "${extra[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare every target to the checked emulator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" -p 'bundle-*' -D tested
+          python3 -B tools/release/parity.py tested/bundle-linux-*/linux-*.json \
+            tested/bundle-macos-*/macos-*.json tested/bundle-windows-*/windows-*.json
+          mkdir release
+          cp tested/*/*.tar.gz tested/*/*.zip release/
+          cd release
+          test "$(ls ratnes-sentar-* | wc -l)" = 4
+          sha256sum ratnes-sentar-* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ratnes-sentar
+          path: release/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
