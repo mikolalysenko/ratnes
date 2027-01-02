@@ -70,7 +70,7 @@ Parameters of single chips sit beside the chip's other state and are set by its 
 | Field | What varies on hardware | Default |
 |---|---|---|
 | `Ppu::power_on_oam`, `Ppu::power_on_palette` | Sprite and palette memory at power-on ([`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)). A reset leaves both as they are; for the palette that is what the page says, but for sprite memory it has "unspecified", because its cells lose their charge while nothing refreshes them, and ratnes doesn't model that. Palette presets are defined in [`crates/ppu/src/palette.rt`](../crates/ppu/src/palette.rt) (`PowerOnPalette`) and selected via `--power-on-palette NAME` on `ratnes run`, `ratnes pipe`, and `ratnes search`, or via the optional `.rnm` header key `power-on.palette` (CLI overrides the movie header): `zero` (all zeros, default, keeps default power-on state bit-identical) or `blargg-nes` (the 32-byte table measured on blargg's NTSC NES, from `blargg_ppu_tests_2005.09.15b/source/power_up_palette.asm` and `readme.txt`: *"Reports whether initial values in palette at power-up match those that my NES has. These values are probably unique to my NES."*). | All zero (`zero`) |
-| `Ppu::power_on_vblank`, `Ppu::power_on_sprite_overflow` | Initial `$2002` vertical-blank (bit 7) and sprite-overflow (bit 5) flags at power-on; undefined on hardware and often set ([`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)). Set via `Ppu::power_on_with_flags`; not yet exposed on `nes::PowerOn`. | `false`, `false` |
+| `Ppu::power_on_vblank`, `Ppu::power_on_sprite_overflow` | Initial `$2002` vertical-blank (bit 7) and sprite-overflow (bit 5) flags at power-on; undefined on hardware and often set ([`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)). Set via `Ppu::power_on_with_flags` or [the cold start options](#ppu-cold-start). | `false`, `false` |
 | `Ppu::latch_decay_dots` | How long an undriven bit of the PPU's I/O latch holds its value. The sources differ: the readme of blargg's `ppu_open_bus` has about 600 ms, and [`PPU_registers`](https://www.nesdev.org/wiki/PPU_registers) "at least one bit in this value decays after 3ms to 30ms, faster when the PPU is warm". Here all bits last equally long | About 600 ms (UNPINNED) |
 | `Ppu::warmup_enabled` | Whether the PPU ignores `$2000`/`$2001`/`$2005`/`$2006` writes until pre-render dot 1 (`(261, 1)` NTSC, `(311, 1)` PAL/Dendy) after power-on or PPU reset ([`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)). Selected via `--ppu-warmup on\|off` of `ratnes run` and `ratnes pipe` (default `on`; `pipe` refuses `--record` with `off`, which a movie cannot express). All standard 2C02/2C07 PPUs enforce the lockout when CPU and PPU reset together (NES-001 front-loader: cold-boot hangs ROMs such as `scrolltest/scroll.nes` that enable NMI immediately without a warm-up wait); original Famicom / Twin Famicom tie PPU `/RST` to +5V with an RC capacitor delay on CPU `/RST` so the PPU starts ~1 frame ahead (`Magic John`, `The Lord of King`), which `--console famicom`, a movie with a microphone and the games of `tools/boards/famicom.txt` choose too (UNPINNED: the wiki says that the time has not been measured); and the menu of a flash cartridge also starts a ROM with a PPU that is past it (`--ppu-warmup off`). Of the NES-101 and the AV Famicom at power-on that page says nothing, so they start as the NES-001 does. | `true` (`on`) |
 | `Ppu::oam_prerender_copy` | Whether rendering starting on pre-render dot 0 with `OAMADDR >= 8` copies the 8-byte row at `OAMADDR & $F8` over `OAM[0..8]` ([`PPU_registers#OAMADDR_precautions`](https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions), [`Errata#Video`](https://www.nesdev.org/wiki/Errata#Video)): occurs on 2C02C/E/G/H (NTSC) and UA6538 (Dendy), not on 2C07 (PAL), 2C02 letterless/A/B/D, or 2C03/2C04/2C05. The same chips copy a row the other way in dot 0 of the line after the picture ([semantics-ppu.md](semantics-ppu.md#rules); UNPINNED on consoles). For the Dendy the sources disagree: the wiki says that it has this fault, and the [photographs of a UA6538](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/umc6538.md) show the 2C07's circuit at OAM's address, and the 2C07 doesn't have it. ratnes follows the wiki; `UNPINNED`. Set with the chip (`--ppu`, next row). | `true` on NTSC/Dendy (`!forced_oam_refresh`); `false` on PAL |
@@ -108,6 +108,34 @@ Outside the console:
 
 To add one: add the field with a default that matches the commonest console, add a row here with a
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
+
+## PPU cold start
+
+Both `run` and `pipe` accept `--power-on-vblank` and `--power-on-sprite-overflow`.
+Each sets one flag in the initial value of `$2002`. They can be used alone or with
+`--power-on-ppu FILE`, a binary image of 2337 bytes. Use the same image and settings
+to repeat a boot. No host randomness is sampled.
+
+| Offset | Length | Contents |
+|---:|---:|---|
+| 0 | 1 | Initial PPUSTATUS bits 7 and 5. All other bits must be clear. |
+| 1 | 2048 | Two physical [CIRAM pages](https://www.nesdev.org/wiki/PPU_memory_map), before cartridge mirroring. |
+| 2049 | 256 | [OAM](https://www.nesdev.org/wiki/PPU_OAM) in byte order. Bits 2 through 4 of each attribute byte are discarded. |
+| 2305 | 32 | [Palette](https://www.nesdev.org/wiki/PPU_palettes) at `$3F00–$3F1F`. Only six bits per color exist. The values at `$3F00/04/08/0C` supply their four aliases at `$3F10/14/18/1C`. |
+
+The file takes precedence over a movie palette. An explicit `--power-on-palette`
+takes precedence over both. A movie power event reapplies the original image from
+memory. A reset or state load leaves the image alone and uses live or restored
+memory. These options apply to both sides of a DualSystem. Recording refuses them,
+since RNM v1 cannot describe them. The default stays zero. OAM decay and the
+distribution of startup bits between consoles are unknown.
+
+In the core, `Nes::set_power_on_picture` applies a normalized `PictureOn` before the
+first cycle. [Launch.antt](../crates/nes/specs/Launch.antt) proves that this step
+keeps the machine deterministic and that a second installation replaces the first.
+[CPU probes](../tests/test_ppu_power_on.py) check the file layout and reads.
+
+## Remaining parameters
 
 Known gaps, to be turned into parameters as each part is written: per-bit decay of the open bus
 latches, the PPU's alignment within a dot and the APU's alignment at reset, and CPU/APU revision

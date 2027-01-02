@@ -10,6 +10,7 @@ Because `ratnes` has no windowing library, all presentation lives outside the em
 ```text
 ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring front-loader|ignored]
             [--console nes-001|nes-101|famicom|av-famicom] [--fds-bios FILE]
+            [--power-on-ppu FILE] [--power-on-vblank] [--power-on-sprite-overflow]
 ```
 
 - `ROM` is an iNES or NES 2.0 image, or a `.fds` disk image with `--fds-bios FILE` ([docs/disk-system.md](disk-system.md)).
@@ -18,6 +19,9 @@ ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring fro
   Vs. System, since it has no panel.
   A movie with `e` lines (cycle events) is played as `ratnes run` plays it, but can't be combined with
   `--record`, which holds whole frames.
+- The [PPU cold start options](nondeterminism.md#ppu-cold-start) set the initial nametable,
+  sprite and palette memories and two status flags. Movie power cycles reuse the image.
+  The options cannot be combined with `--record`.
 - `--force` bypasses the ROM hash mismatch check when loading `--movie`.
 - `--record FILE.rnm` records every executed frame (`step`, `step_n`, `step_movie`, `reset`) and
   writes the resulting `.rnm` movie on `quit` or end-of-input.
