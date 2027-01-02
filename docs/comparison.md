@@ -223,56 +223,59 @@ Notes:
 
 </details>
 
-### Measured here (CI run `50557343641`, libretro cores)
+### Libretro measurements for 0.1.0
 
-Versions differ from the TASVideos page above, so the numbers are not directly
-identical to that page's figures (full breakdown and core memory-API notes in
-[compare-libretro.md](compare-libretro.md)). All four cores were run with
-`tools/compare/libretro/host.c` using the suite's own verdict parsers:
+The [comparison workflow](../.github/workflows/compare.yml) runs four
+pinned cores through [the same host](../tools/compare/libretro/host.c).
+The [293-row table](../tests/expected/compare-public.txt) records RAM
+comparisons separately from test verdicts. A core can disagree with
+ratnes on RAM and still pass a test.
 
-| Emulator (measured build) | Version on TASVideos | `blargg.txt` (114) | `onscreen.txt` | `AccuracyCoin` (147) |
+The TASVideos column identifies the published versions. The other columns
+show measurements for the builds in the first column. A score counts
+passes out of all tests in the column. An unreadable result (unr) means
+the harness could not recover the verdict. The older
+[libretro report](compare-libretro.md) describes the memory interfaces.
+
+| Emulator (measured build) | Version on TASVideos | `blargg.txt` (114) | `onscreen.txt` (73) | `AccuracyCoin` (147) |
 | --- | --- | ---: | ---: | ---: |
-| **Nestopia** (`2.0.0 d071ee0`) | `1.53.1` (156/156, 100%) | **97/114** (0 fail, 17 unr) | **65/72** (7 fail: PAL APU in NTSC) | **147/147** |
-| **FCEUmm** (`fb919fb`) | FCEUX `r2085` (75–84/156) | **60/114** (53 fail, 1 unr) | **32/72** (40 fail) | unfinished (`$0037=0`) |
-| **QuickNES** (`26bb785`) | unknown (108/156, 69.23%) | **5/114** (3 fail, 1 to, 105 unr) | 0/72 (72 unr) | unfinished (`$0037=0`) |
-| **Mesen** (`0.9.9 db07fcf`) | unknown (156/156, 100%) | **102/114** (0 fail, 12 unr) | 0/72 (72 unr) | **109/147** (38 fail) |
+| **Nestopia** (`2.0.0 d071ee0`) | `1.53.1` (156/156, 100%) | **97/114** (0 fail, 17 unr) | **65/73** (8 fail) | **147/147** |
+| **FCEUmm** (`fb919fb`) | FCEUX `r2085` (75–84/156) | **60/114** (53 fail, 1 unr) | **32/73** (41 fail) | unfinished (`$0037=0`) |
+| **QuickNES** (`26bb785`) | unknown (108/156, 69.23%) | **5/114** (3 fail, 1 timeout, 105 unr) | 0/73 (73 unr) | unfinished (`$0037=0`) |
+| **Mesen** (`0.9.9 db07fcf`) | unknown (156/156, 100%) | **102/114** (0 fail, 12 unr) | 0/73 (73 unr) | **109/147** (38 fail) |
 | **ratnes** (`tests/expected/`) | — | **112/114** (2 fail) | **73/73** (0 fail) | **147/147** |
 
-The older comparison runs predate the new screen check for NROM-368.
 The two blargg failures match [reported console results](test-roms.md#two-tests-that-consoles-fail).
+The [NROM-368 screen test](test-roms.md) checks seven strings at known
+positions in the nametable. The 48 KiB padded image now runs with 46 KiB
+of mapped program ROM. The 32 KiB control retains its earlier mapping.
+With this test in the screen suite, Nestopia and FCEUmm each have one
+additional failure. QuickNES and Mesen 0.9.9 expose no readable nametable
+for the check.
 
-Where our measurement differs from (or cannot check) the TASVideos claims:
-- **Nestopia (`2.0.0 d071ee0` vs `1.53.1`):** passes **every** readable NTSC
-  Blargg and onscreen ROM (passing all 6 NTSC ROMs that failed in `ratnes` at
-  that run: `5.MMC3_rev_A`, both `4-scanline_timing` ROMs, `6-MMC6`,
-  `6-MMC3_alt`, and `power_up_palette`, plus `AccuracyCoin` `147/147`; all
-  6 now pass in `ratnes`, with `power_up_palette` run under `--power-on-palette blargg-nes`). The 7
-  `onscreen.txt` fails are `pal_apu_tests/{04,05,06,07,08,10,11}` (run in NTSC
-  mode because their headers lack a PAL flag; `ratnes` now runs them with
-  `--region pal` and passes all 10, while `fceumm` fails them in NTSC mode). The 17 `unreadable` Blargg ROMs reflect missing `$6000` mapping
-  on NROM and shifted/custom CHR fonts or reset-request screens.
-- **FCEUmm (`fb919fb` vs FCEUX `r2085`):** different lineage build/version;
-  fails all 6 NTSC ROMs that failed in `ratnes` at that run (`5.MMC3_rev_A`
-  `#2`, both `4-scanline_timing` `02`, `6-MMC6` `02`, `6-MMC3_alt` `02`, and
-  `power_up_palette` `$02`), matching TASVideos' `FCEUX r2085` fails where
-  listed, and fails 93 of 185 readable ROMs across `blargg.txt` + `onscreen.txt` (including all
-  `mmc3_test*`, `mmc3_irq_tests`, `vbl_nmi_timing`, and 10 of 11
-  `ppu_vbl_nmi`). Unlike TASVideos' `r2085` note for `exram/mmc5exram`, our
-  harness marks it `unsupported` across all cores.
-- **QuickNES (`26bb785` vs unstated version):** exposes `$6000` WRAM only on
-  the 9 MMC1 multi-test ROMs: passes `instr_misc`,
-  `instr_test-v3/{all_instrs,official_only}`, and
-  `instr_test-v5/{all_instrs,official_only}`; **fails**
-  `apu_test/apu_test.nes` (`01`), `cpu_interrupts_v2/cpu_interrupts.nes` (`01`),
-  and `ppu_vbl_nmi/ppu_vbl_nmi.nes` (`01`); **times out** on
-  `instr_timing/instr_timing.nes` (1,500f). All other 105 Blargg ROMs and all
-  72 onscreen ROMs are `unreadable`.
-- **Mesen (`0.9.9 db07fcf` vs unstated TASVideos version):** passes all **102**
-  readable Blargg ROMs (`0` fail), cannot read the 12 `mmc3_test*` ROMs (MMC3
-  leaves `$6000` disabled under `All 0s` without `$A001`) or the 72
-  `onscreen.txt` ROMs (no nametable exposure), and differs sharply from modern
-  Mesen on AccuracyCoin (**109/147**, failing 38 sub-tests; list in
-  [compare-libretro.md](compare-libretro.md)).
+- **Nestopia** passes all 97 readable blargg ROMs. Its other seven screen
+  failures are `pal_apu_tests/{04,05,06,07,08,10,11}`. Those games lack a
+  PAL flag in the header. The harness runs ratnes with `--region pal` for
+  these tests. The 17 unreadable blargg results include missing `$6000`
+  mappings, custom character sets and reset requests.
+- **FCEUmm** fails 94 of 186 readable ROMs across the two suites. The
+  failures include the MMC3 IRQ tests, `vbl_nmi_timing` and 10 of 11
+  `ppu_vbl_nmi` tests. The measured build differs from FCEUX `r2085`.
+- **QuickNES** exposes `$6000` work RAM for nine MMC1 multi-test ROMs.
+  It passes `instr_misc` and both programs in each of `instr_test-v3` and
+  `instr_test-v5`. It fails `apu_test`, `cpu_interrupts_v2` and
+  `ppu_vbl_nmi`. The run of `instr_timing` times out after 1,500 frames.
+- **Mesen 0.9.9** passes its 102 readable blargg ROMs. Work RAM remains
+  disabled for the 12 `mmc3_test*` ROMs under the all-zero initial
+  settings.
+
+A [separate run of Mesen 2.1.1](../tests/expected/compare-mesen2.txt)
+used its built-in test runner on the same 293 ROMs. It passed 112/114
+blargg tests, 64/73 screen tests and 128/147 AccuracyCoin checks. Its
+two blargg failures were MMC3 revision tests. The screen failures were
+NROM-368, one MMC3 revision test and the seven untagged PAL tests.
+The harness selects the region and board revision for ratnes on these
+tests. Mesen 2 used the header and its default board settings.
 
 ### Breaknes, a simulation of the chips' gates
 

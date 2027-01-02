@@ -107,8 +107,9 @@ class Machine(PipeSession):
         self.source = Path(folder, "parent")
         self.target = Path(folder, "child")
         self.written = None
-        self.opening = (command, rom, str(movie))
-        super().__init__(command, rom, movie=str(movie))
+        prefix = str(movie) if movie is not None else None
+        self.opening = (command, rom, prefix)
+        super().__init__(command, rom, movie=prefix)
         self._trials = True
         self._batches = True
         self._slots = {}

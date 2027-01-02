@@ -1,5 +1,8 @@
 # Comparing ratnes with libretro NES cores
 
+For 0.1.0, see the [current results](comparison.md#libretro-measurements-for-010).
+The runs below record earlier builds and the checks used at the time.
+
 > **Hardware rule:** another emulator is not hardware. Agreement across
 > Mesen 2, Nestopia, FCEUmm, QuickNES, and Mesen 0.9.9 pins nothing and removes
 > no `UNPINNED` mark. A disagreement among references marks the **noise floor**

@@ -57,6 +57,9 @@ def files(folder, dest):
 
 
 def application():
+    guide = (ROOT / "docs/guide.html").read_bytes()
+    yield "guide.html", (guide.replace(b'href="quickstart.md"', b'href="README.md"')
+                         .replace(b'href="../tools/release/README.md"', b'href="BUILD.txt"'))
     yield "app/smoke.py", (ROOT / "tools/release/smoke.py").read_bytes()
     yield "app/check_pixels.py", (ROOT / "tools/release/check_pixels.py").read_bytes()
     for module in ("sentar", "video"):

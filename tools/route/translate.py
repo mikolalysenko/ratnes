@@ -74,12 +74,17 @@ class Translator:
     def go(self, addr, p, pc):
         q, addr = self.past(self.place(addr, p, pc), addr)
         if q is None: return 'GO(0x%04Xu);' % addr
-        if self.g.decode(q) is None or not self.useful(q, addr): return 'LEAVE(0x%04Xu);' % addr
+        if not self.useful(q, addr): return 'LEAVE(0x%04Xu);' % addr
         return 'TO(%d);' % self.need(q, addr)
 
-    def useful(self, p, pc):
+    def useful(self, p, pc, decoded=None):
         """Is there anything to translate at this place, or would the block give up at once?"""
-        op, mode, arg = self.g.decode(p)
+        # Even a frequently taken branch may land on an instruction whose
+        # operand crosses an 8 KiB bank. The interpreter fetches it at runtime.
+        if p is None: return False
+        if decoded is None: decoded = self.g.decode(p)
+        if decoded is None: return False
+        op = decoded[0]
         if op == ALWAYS: return True
         what = OPS[op]
         return not (what in ('BRK', 'CLI', 'PLP', 'RTI') or p in self.idle or (what == 'JMP' and self.waits[p]))
@@ -110,25 +115,31 @@ class Translator:
         after, comes = set(), set() # what follows an instruction, but for jumps: where something is done, and all
         for (p, pc) in self.count:
             d = self.g.decode(p)
-            if d and KIND[d[0]] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH'): comes.add((p + LEN[d[1]], pc + LEN[d[1]]))
-            if d and self.past(p, pc) == (p, pc) and self.useful(p, pc) and not self.board(d) and KIND[d[0]] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH'): after.add(self.past(p + LEN[d[1]], pc + LEN[d[1]]))
+            if not d or KIND[d[0]] in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH'): continue
+            n = LEN[d[1]]
+            comes.add((p + n, pc + n))
+            if self.past(p, pc) == (p, pc) and self.useful(p, pc, d) and not self.board(d):
+                after.add(self.past(p + n, pc + n))
         self.heads = set()
         if self.once:
             for (p, pc) in self.count:
-                op, mode, arg = self.g.decode(p) or (0xEA, 'IMP', 0)
+                d = self.g.decode(p)
+                if not d: continue
+                op, mode, arg = d
                 to = [arg] if KIND[op] in ('JMP', 'JSR') else [(pc + 2 + (arg ^ 0x80) - 0x80) & 0xFFFF] if KIND[op] == 'BRANCH' else []
                 if KIND[op] == 'JSR': to.append(pc + 3)
                 for t in to: self.heads.add(self.past(self.place(t, p, pc) if t != pc + 3 or (p + 3) % self.g.window else None, t))
                 # behind what a card leaves to the interpreter or to its one place for writes: from there it goes on only where a block begins
-                known = self.g.decode(p) and KIND[op] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH') and (p + LEN[mode]) % self.g.window
-                if known and (not self.useful(p, pc) or self.ends((op, mode, arg))):
+                known = KIND[op] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH') and (p + LEN[mode]) % self.g.window
+                if known and (not self.useful(p, pc, d) or self.ends(d)):
                     at = self.past(p + LEN[mode], pc + LEN[mode])
-                    if at in self.count and self.g.decode(at[0]) and self.useful(*at): self.heads.add(at); self.need(*at)
-        for at in sorted({self.past(*at) for at in self.count}):
-            if at not in after and self.g.decode(at[0]) and self.useful(*at): self.need(*at)
+                    if at in self.count and self.useful(*at): self.heads.add(at); self.need(*at)
+        starts = {self.past(*at) for at in self.count}
+        for at in sorted(at for at in starts if at[0] is not None):
+            if at not in after and self.useful(*at): self.need(*at)
         for at in sorted(self.count):
             to = self.past(*at)
-            if to != at and at not in comes and self.g.decode(to[0]) and self.useful(*to): self.need(*to)
+            if to != at and at not in comes and self.useful(*to): self.need(*to)
         while self.todo:
             at = self.todo.pop()
             self.text[at] = self.block(*at)
@@ -166,7 +177,7 @@ class Translator:
         while True:
             d = g.decode(p) if p is not None else None
             if p is None: flush(); out.append('GO(0x%04Xu);' % pc); break
-            if d is None or ((p, pc) != start and not self.useful(p, pc)): leave(pc); break
+            if d is None or ((p, pc) != start and not self.useful(p, pc, d)): leave(pc); break
             if (p, pc) in vis or left == 0 or ((p, pc) in self.heads and (p, pc) != start): flush(); out.append(self.go(pc, p, pc)); break
             op, mode, arg = d
             if op == ALWAYS: op, mode, arg = 0x4C, 'AB', (pc + 2 + (arg ^ 0x80) - 0x80) & 0xFFFF
@@ -200,7 +211,7 @@ class Translator:
                 back = pc + 2
                 out.append('CALL(0x%02Xu, 0x%02Xu);' % (back >> 8, back & 255))
                 if not self.once: calls.append((after, nxt))
-                if after is not None and g.decode(after) and self.useful(after, nxt): self.need(after, nxt)
+                if self.useful(after, nxt): self.need(after, nxt)
                 p, pc = self.place(arg, p, pc), arg
                 continue
             if what == 'RTS':
@@ -266,7 +277,7 @@ class Translator:
             if onto:
                 out.append('%s WRITE_BOARD(%s);' % (where, how))
                 to = self.past(after, nxt) if after is not None else (None, nxt)
-                if to[0] is not None and g.decode(to[0]) and self.useful(*to): self.need(*to)
+                if self.useful(*to): self.need(*to)
                 break
             out.append('%s %s %s_%s(%s);' % (where, over, kind, 'IO' if mode == 'AB' else 'ANY', how))
             check(nxt)

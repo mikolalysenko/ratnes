@@ -9,7 +9,9 @@ into the archives. The build generates its own test programs.
 
 Each archive contains `ratnes`, `sentar`, `ratnes-route`, a private Python runtime, NumPy,
 the sentar modules, the probe, playback and search benchmarks, and the
-shared library for picture comparisons and the optional SMB lift.
+shared library for picture comparisons and the optional SMB lift. An
+[offline walkthrough](../../docs/guide.html) builds commands and route
+files in a browser without accessing the game or recording.
 Keep the directory together. The three commands take paths relative to your
 working directory. See `BUILD.txt` for the source revision and compiler
 information, `SHA256SUMS` for file hashes and `notices/` for licenses.
@@ -124,6 +126,8 @@ interpreter. It checks the example pictures, recovered pads, timing,
 states, sound, screenshot, exact search, parallel beam and winning movie.
 To repeat this after extraction, run the self-test in the quick start.
 Append `--video` to also test a lossless FFV1 recording with FFmpeg.
+Append `--planner` to compare every RAM byte of the 19-frame example on
+both planner CPUs and replay the translated search. This needs a C compiler.
 
 [parity.py](parity.py) compares every picture from 119 generated programs
 over 24 frames each, plus audio, final states and search keys. Each

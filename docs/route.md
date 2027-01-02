@@ -30,6 +30,80 @@ The `sentar route` command fits a recording of Super Mario Bros. to a route.
 The planner's machine is written in C and is not proved. [Tests](../tests/test_route.py) compare it with `ratnes`.
 To be sure of a run, play it on `ratnes`: `ratnes run GAME.nes --movie OUT.fm2`.
 
+## Find a goal
+
+`ratnes-route probe` uses the full emulator. It works without a C compiler,
+including on boards outside the translator's list. Start from a movie that
+gets you past the title screen, then try the following in the release folder.
+
+```sh
+./ratnes-route probe game.nes --start-movie intro.rnm --buttons "R,L,A,RA" --hold 12
+./ratnes-route probe game.nes --start-movie intro.rnm --buttons "R,L,A,RA" --hold 12 --after 5
+./ratnes-route probe game.nes --start-frames 0 --buttons "T,A" --hold 4 --scan 600
+```
+
+The probe replays the intro once and saves a snapshot. From there it tries
+idle and each listed move for the same number of frames. It shows only the
+CPU RAM bytes that differ across these trials. The second command adds five
+idle frames to each trial to help filter out copies of the current input.
+The third command looks for an input response during the opening. It tries
+Start and A separately at frames 0, 4, 8 and so on, through frame 600.
+It stops at the first window with a RAM difference. Only idle input
+advances the starting state between windows.
+
+- Use `--start-frames N` to play the first N movie frames or wait that long
+  without a movie. The default is the entire movie or 60 idle frames.
+- `--scan N` allows up to N **additional** idle frames before the last
+  trial. Successive starting frames are spaced by `--hold` plus `--after`.
+  A game can respond and then clear the byte within one window. To inspect
+  every frame, use `--hold 1 --after 0`.
+- Buttons use the [full emulator's syntax](search.md). For example,
+  `--buttons "R,-/R,R/R"` compares Right on either or both gamepads.
+- The first 32 rows appear in order of decreasing number of distinct
+  values, then by address. Use `--limit 2048` for all changes. Add `--json`
+  for a column list and numeric values keyed by hexadecimal address.
+
+A difference might reflect position, animation, a sound effect or a scratch
+byte. Check the same address at several places in a movie before using it
+as a score or goal. The [example](quickstart.md#search-for-a-button-press)
+shows how to turn a row into a search.
+
+## Check your game
+
+Before a long search, try a sample from power-on and then a movie that reaches
+the area you care about. For example, in an extracted release, run
+
+```sh
+./ratnes-route check game.nes
+./ratnes-route check game.nes --movie start.fm2
+./ratnes-route check game.nes --movie finish.fm2 --frames 600
+```
+
+With no movie, the command waits 32 frames, presses Start and tries a
+repeatable mix of directions and buttons over 1,200 frames. With a movie it
+uses both gamepads and the specified console phase. `--frames N` sets the
+length of the sample or limits the check to the first N inputs in the movie.
+The maximum is 1,048,576 frames. Allow 2 KiB of temporary disk space per
+frame plus room for compilation. The temporary files are removed on exit.
+Use `--ratnes PATH` to choose the reference executable when working from source.
+
+The command compares all 2,048 bytes of CPU RAM after **every frame** with
+`ratnes`. It checks the interpreter first, then compiles the code reached by
+the movie and checks the translated CPU. Use `--interpret` to skip the second
+pass. Both modes require a C compiler.
+
+| Exit | Meaning | Next step |
+| --- | --- | --- |
+| 0 | RAM matches for this sequence | Try a search. Replay its result on `ratnes`. |
+| 1 | A RAM byte differs or the planner stopped early | Check the first failing frame, numbered from zero. Use `ratnes search` for this game. |
+| 2 | Unsupported board, invalid input or setup error | Read the diagnostic. Check your files and compiler or use `ratnes search`. |
+
+On a difference, each entry gives the address, planner byte and reference
+byte in hexadecimal. For example, `002A=04/05` means the planner has 4
+where ratnes has 5. This check covers CPU RAM along one path. It cannot
+establish correctness of other inputs, the graphics or audio, the GPU
+kernel or a custom lift.
+
 ## A question
 
 A question is a text file. This one asks for the fastest way to a pipe:

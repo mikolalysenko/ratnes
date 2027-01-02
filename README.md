@@ -23,7 +23,8 @@ A formally verified, cycle-accurate NES emulator written in [Rattle](https://git
 
 Download the [release archive](https://github.com/mikolalysenko/ratnes/releases) for Linux x86-64,
 Windows x64, Apple silicon or Intel Mac. Check its SHA-256 and extract the entire folder.
-The [walkthrough](docs/quickstart.md) includes PowerShell commands and expected results.
+Open **guide.html** in the extracted folder for an interactive walkthrough.
+The [text guide](docs/quickstart.md) includes PowerShell commands and expected results.
 You can generate your first game and recording locally with no external downloads.
 
 ```sh
@@ -34,9 +35,12 @@ You can generate your first game and recording locally with no external download
 
 Open `example/review.html` to compare all twelve pictures. For route planning on any
 supported standard-controller cartridge, start with [`ratnes search`](docs/search.md).
-Use `--beam` and `--score` for a multi-core search. On supported NTSC boards,
+Use `./ratnes-route probe game.nes` to find RAM bytes that change with input
+and `--beam` and `--score` in `ratnes search` for a multi-core search. On supported NTSC boards,
 [`ratnes-route`](docs/route.md) uses a local C compiler to translate the game for faster
-searches. Try `./ratnes-route search example/press.txt -o example/translated.fm2`.
+searches. [Check a game](docs/route.md#check-your-game) with
+`./ratnes-route check game.nes`. To search the example, run
+`./ratnes-route search example/press.txt -o example/translated.fm2`.
 
 The checked Rattle emulator and `liftcheck` ship in the Linux archive. The native Mac and Windows
 emulators use the same sources with an **unverified** Rust build. On every platform, sentar
