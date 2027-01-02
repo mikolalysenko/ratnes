@@ -63,6 +63,28 @@ class Devices(unittest.TestCase):
         got = [int(found["%04X" % (0x300 + i)], 16) & mask for i in range(len(want))]
         self.assertEqual(got, [(0x40 | v) & mask for v in want], devices)
 
+    def test_bandai_combines_two_independent_reports(self):
+        # https://www.nesdev.org/wiki/Bandai_Hyper_Shot
+        # OUT1 and OUT2 drive the vibration unit and speaker. They
+        # must not alter either the embedded pad or the trigger line.
+        for outputs in range(4):
+            with self.subTest(outputs=outputs):
+                body = store(2 * outputs + 1) + read(P1, 2) + store(2 * outputs)
+                body += (read(P1) + read(P2)) * 10
+                want = [0, 0] + [v for bit in bits(0xCA, 8) + [2, 2] for v in (bit, 24)]
+                self.check(body, want, "bandai-shot:away+TRIGGER+B+START+LEFT+RIGHT",
+                           mask=0x1E, options=("--console", "famicom"))
+        self.check(latch() + read(P1, 8) + read(P2), [0] * 8 + [24],
+                   "bandai-shot:away+TRIGGER", mask=0x1E)
+
+    def test_bandai_aim_validation(self):
+        for script in ("away+A", "away+TRIGGER+TRIGGER", "256/12", "1/240",
+                       "away+LEFT,0=10/10", "B", "12/10+"):
+            r = self.run_reader(b"", 1, "--device", "bandai-shot:" + script)
+            self.assertNotEqual(r.returncode, 0, script)
+        r = self.run_reader(b"", 1, "--device", "bandai-shot", "--zapper", "expansion:away")
+        self.assertNotEqual(r.returncode, 0)
+
     def test_power_pad_each_contact_both_streams(self):
         # https://www.nesdev.org/wiki/Power_Pad
         for key in range(1, 13):

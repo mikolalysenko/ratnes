@@ -20,6 +20,7 @@ sensitive. Quote arguments containing shell metacharacters such as `*`.
 | [`power-pad1`, `power-pad2`](https://www.nesdev.org/wiki/Power_Pad) | Controller 1 or 2 | `1` through `12` in side B order. The two faces use the same switches. |
 | [`family-trainer`, `tap-tap`](https://www.nesdev.org/wiki/Power_Pad#Family_Trainer_Mat) | Expansion | `1` through `12` in side B order, from top left to bottom right. |
 | [`hyper-shot`](https://www.nesdev.org/wiki/Konami_Hyper_Shot) | Expansion | `RUN1 JUMP1 RUN2 JUMP2` on the Konami controller. |
+| [`bandai-shot`](https://www.nesdev.org/wiki/Bandai_Hyper_Shot) | Expansion | Aim at `X/Y` or `away`, then append buttons from `TRIGGER B SELECT START UP DOWN LEFT RIGHT`. |
 | [`boxing`](https://www.nesdev.org/wiki/Exciting_Boxing_Punching_Bag) | Expansion | `LHOOK RHOOK LJAB RJAB LEFT RIGHT BODY STRAIGHT` |
 | [`mahjong`](https://www.nesdev.org/wiki/Jissen_Mahjong_controller) | Expansion | `A` through `N`, `RON RIICHI CHII PON KAN START SELECT` |
 | [`party-tap`](https://www.nesdev.org/wiki/Partytap) | Expansion | `1` through `6` |
@@ -115,6 +116,18 @@ See the [counter and memory](../crates/nes/src/turbo.rt), the
 The tests include a full wrap within a selected bank. UNPINNED are power-up
 data in new SRAM, a simultaneous reset and clock, and data changing at the
 clock edge. Neither hot switching nor contact bounce is modelled.
+
+## Bandai Hyper Shot
+
+```sh
+ratnes run game.nes --frames 120 --device bandai-shot:128/100+TRIGGER,30=64/90+TRIGGER+B,60=away
+```
+
+Space Shadow reads the embedded controller on $4016 D1. Its first bit
+is always zero. B throws a grenade. The trigger stays high on $4017 D4
+until released. The light sensor on $4017 D3 uses the Zapper's response
+curve, UNPINNED for this gun. OUT1 and OUT2 control the motor and
+speaker. Their mechanical and audio effects are absent.
 
 ## Mice and trackball
 

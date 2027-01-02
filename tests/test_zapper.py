@@ -121,6 +121,18 @@ class Zapper(unittest.TestCase):
                 got = self.samples(rom, "--zapper", "2:away,10=away+,30=away", frames=frames)
                 self.assertEqual({byte >> 4 & 1 for byte in got}, {high})
 
+    def test_bandai_continuous_fire(self):
+        # https://www.nesdev.org/wiki/Bandai_Hyper_Shot
+        # A fully held switch is still high after the time that a
+        # regular Zapper's capacitor takes to discharge.
+        rom = self.save("bandai.nes", program(0x30, 0x30))
+        options = ("--device", "bandai-shot:128/120+TRIGGER,10=away,15=away+TRIGGER,16=away")
+        for frames, high, lines in ((8, 1, 26), (12, 0, 0), (18, 0, 0)):
+            with self.subTest(frames=frames):
+                got = self.samples(rom, *options, frames=frames)
+                self.assertEqual({byte >> 4 & 1 for byte in got}, {high})
+                self.assertEqual(len(self.lit(got)), lines)
+
     def test_each_socket(self):
         for socket, port in (("1", 0), ("2", 1), ("expansion", 1)):
             with self.subTest(socket=socket):
