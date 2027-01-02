@@ -1,6 +1,7 @@
 """The release walkthrough must also work with a checkout and a checked executable."""
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -10,11 +11,27 @@ import harness
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools.release import native, smoke
+from tools.release import native, package, smoke
 from tools.sentar import __version__
+from tools.sentar.demo import KEYS
+from tools.video.movie_util import format_pad_str
 
 
 class Quickstart(unittest.TestCase):
+    def test_windows_runtime_check(self):
+        package.check_windows_runtime("ratnes.exe", b"KERNEL32.dll\0msvcrt.dll\0ntdll.dll\0")
+        for dll in (b"VCRUNTIME140.dll", b"vcruntime140_1.DLL", b"MSVCP140.dll", b"MSVCR120.dll"):
+            with self.subTest(dll=dll), self.assertRaisesRegex(ValueError, "probe.exe references"):
+                package.check_windows_runtime("probe.exe", b"MZ\0" + dll + b"\0")
+
+    def test_offline_guide(self):
+        guide = (ROOT / "docs/guide.html").read_text(encoding="utf-8")
+        answers, = re.findall(r"^const answers = \[(.+)\];$", guide, re.M)
+        self.assertEqual(answers.split(","), [repr(format_pad_str(key)) for key in KEYS])
+        self.assertNotIn("<script src=", guide)
+        self.assertNotIn("https://", guide)
+        self.assertNotIn("http://", guide)
+
     def test_example(self):
         exe = str(Path(harness.RATNES).resolve())
         env = dict(os.environ, RATNES=exe)

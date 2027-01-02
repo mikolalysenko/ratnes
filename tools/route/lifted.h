@@ -41,7 +41,9 @@ LIFTED void lifted_write(Ctx *c, u32 ad, u32 m, u32 cyc) {
 #endif
 
 #ifdef RT_COUNT
-#define INSTR c->inside++
+/* Blocks skip the opcode dispatch that counts interpreted instructions.
+ * Include each translated instruction in both the total and its subset. */
+#define INSTR (c->instrs++, c->inside++)
 #else
 #define INSTR (void)0
 #endif

@@ -9,10 +9,9 @@ import sys
 import tarfile
 import zipfile
 
-from runtime import ASSETS, digest, runtime_files
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from tools.release.runtime import ASSETS, digest, runtime_files
 from tools.sentar import __version__
 
 
@@ -26,6 +25,16 @@ def binary_target(data):
         if data[p:p+6] == b"PE\x00\x00\x64\x86":
             return "windows-x86_64"
     return None
+
+
+def check_windows_runtime(name, data):
+    """Reject references to a separately installed Visual C++ runtime in our own programs."""
+    # Import names are zero-terminated. Build hosts typically have these DLLs
+    # installed, so simply running on a host can mask a missing dependency.
+    dependency = re.search(rb"(?:vcruntime|msvcp|msvcr|concrt)[0-9][a-z0-9_]*\.dll\x00", data, re.I)
+    if dependency:
+        dll = dependency[0][:-1].decode("ascii")
+        raise ValueError(f"{name} references {dll}. Link the Windows runtime statically.")
 
 
 def programs(args):
@@ -57,6 +66,9 @@ def files(folder, dest):
 
 
 def application():
+    guide = (ROOT / "docs/guide.html").read_bytes()
+    yield "guide.html", (guide.replace(b'href="quickstart.md"', b'href="README.md"')
+                         .replace(b'href="../tools/release/README.md"', b'href="BUILD.txt"'))
     yield "app/smoke.py", (ROOT / "tools/release/smoke.py").read_bytes()
     yield "app/check_pixels.py", (ROOT / "tools/release/check_pixels.py").read_bytes()
     for module in ("sentar", "video"):
@@ -115,6 +127,8 @@ def contents(args):
     for name, data in programs(args):
         if binary_target(data) != args.target:
             raise ValueError(f"wrong executable architecture for {name}")
+        if args.target.startswith("windows"):
+            check_windows_runtime(name, data)
         yield name, data
     yield from application()
     yield from licenses(args)

@@ -97,7 +97,9 @@ def verify_files(root):
         require(name not in names, f"duplicate file {name}")
         names.add(name)
         require(sha256(path.read_bytes()).hexdigest() == expected, f"damaged file {name}")
-    require({"BUILD.txt", "LICENSE", "app/smoke.py"}.issubset(names), "incomplete package")
+    require({"BUILD.txt", "LICENSE", "guide.html", "app/smoke.py"}.issubset(names), "incomplete package")
+    guide = (root / "guide.html").read_text(encoding="utf-8")
+    require('href="README.md"' in guide and 'href="BUILD.txt"' in guide, "guide links are missing")
     print("Verified", len(names), "file checksums.")
 
 
@@ -105,11 +107,13 @@ def check_planner(folder, ratnes, planner, env):
     """Exercise translation and full replay with independent cache and input paths."""
     env = dict(env, ROUTE_CACHE=str(folder / "planner cache"))
     dest = folder / "my example"
+    check = run([planner, "check", "dots.nes", "--movie", "guess.rnm"], dest, env)
+    require(check.count(", 19 frames equal") == 2, "planner and ratnes disagree on demo RAM")
     report = run([planner, "search", "press.txt", "--threads", "2", "-o", "translated.fm2"], dest, env)
     require("goal after 1 inputs, frame 8" in report, "translated search missed the goal")
     result = run([ratnes, "run", "dots.nes", "--movie", "translated.fm2", "--peek", "0000"], dest, env)
     require("peek 0000=01" in result, "translated result failed independent replay")
-    print("Verified translated search and replay at frame 8.")
+    print("Verified 19 frames of RAM on both planner CPUs, translated search and replay at frame 8.")
 
 
 def check_bundle(root, folder, video, translate=False):
@@ -119,8 +123,9 @@ def check_bundle(root, folder, video, translate=False):
         env.pop(var, None)
     suffix = ".exe" if os.name == "nt" else ""
     ratnes, sentar = root / ("ratnes" + suffix), root / ("sentar" + suffix)
+    planner = root / ("ratnes-route" + suffix)
     version = (root / "BUILD.txt").read_text(encoding="utf-8").splitlines()[0].split()[-1]
-    for program in (ratnes, sentar):
+    for program in (ratnes, sentar, planner):
         reported = run([program, "--version"], folder, env).strip()
         expected = program.stem + " " + version
         if program == ratnes and not (root / "liftcheck").is_file():
@@ -146,8 +151,13 @@ def check_bundle(root, folder, video, translate=False):
     layers = run([python, "-I", "-B", bench / "beam.py", ratnes, demo, "--threads", "2",
                   "--layers", "3", "--repeat", "1"], folder, env)
     require("3 layers" in layers and "Speedup" in layers, "the beam benchmark failed")
-    planner = root / ("ratnes-route" + suffix)
     run([planner, "--help"], folder, env)
+    probe = json.loads(run([planner, "probe", demo, "--start-frames", "7",
+                            "--buttons", "A,B", "--json"], folder, env))
+    require(probe["ram"]["0000"] == [0, 1, 2], "controller probe missed the demo goal byte")
+    scan = json.loads(run([planner, "probe", demo, "--start-frames", "0", "--scan", "7",
+                           "--buttons", "A,B", "--json"], folder, env))
+    require(0 < scan["start"] < 7 and scan["ram"]["0000"] == [0, 1, 2], "input scan failed")
     if translate:
         check_planner(folder, ratnes, planner, env)
 

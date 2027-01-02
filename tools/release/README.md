@@ -9,7 +9,9 @@ into the archives. The build generates its own test programs.
 
 Each archive contains `ratnes`, `sentar`, `ratnes-route`, a private Python runtime, NumPy,
 the sentar modules, the probe, playback and search benchmarks, and the
-shared library for picture comparisons and the optional SMB lift.
+shared library for picture comparisons and the optional SMB lift. An
+[offline walkthrough](../../docs/guide.html) builds commands and route
+files in a browser without accessing the game or recording.
 Keep the directory together. The three commands take paths relative to your
 working directory. See `BUILD.txt` for the source revision and compiler
 information, `SHA256SUMS` for file hashes and `notices/` for licenses.
@@ -44,6 +46,14 @@ generated programs with and without audio and video, plus a beam search.
 The final compile uses the merged profile. Rattle uses the separate
 [emulator profile](../profile/README.md). Neither the native translation
 nor a matching set of test results transfers the Rattle proofs.
+
+The Windows build uses Rust's [static C runtime](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes)
+for the executables in the root folder and `app/probe.exe`. The bundled
+Python interpreter has its own runtime DLLs in `python/`. The other
+executables run in separate directories with their own
+[DLL search paths](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order#search-order-for-unpackaged-apps).
+Packaging checks the built programs for Visual C++ runtime references
+that a developer machine could satisfy from a system installation.
 
 The launchers, probe, Python modules, C picture operations and C lift are outside the proofs on
 all platforms. The specialized CPU/OpenCL planner in
@@ -124,6 +134,8 @@ interpreter. It checks the example pictures, recovered pads, timing,
 states, sound, screenshot, exact search, parallel beam and winning movie.
 To repeat this after extraction, run the self-test in the quick start.
 Append `--video` to also test a lossless FFV1 recording with FFmpeg.
+Append `--planner` to compare every RAM byte of the 19-frame example on
+both planner CPUs and replay the translated search. This needs a C compiler.
 
 [parity.py](parity.py) compares every picture from 119 generated programs
 over 24 frames each, plus audio, final states and search keys. Each
