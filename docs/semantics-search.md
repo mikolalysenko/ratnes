@@ -576,6 +576,25 @@ An optimization that needs a prescribed first press must retain the
 more detailed alphabet above. This reduction alone supplies no numeric
 bound or finite limit on waiting.
 
+### Certifying independence of initial shift registers
+
+One released-input trajectory can suffice for all 65,536 initial
+controller register pairs. [`Cold.Wakes`](../crates/exact/specs/Cold.antt)
+requires that it reaches a high external strobe with both output
+enables clear at the end of every preceding cycle, including the
+one on which the strobe went high. A trajectory which reads first
+does not pass this sufficient test.
+
+[`ColdTrace.all`](../crates/exact/proofs/ColdTrace.antt) establishes
+a relation between any two such launches. Prior to the high strobe
+there is no controller read on any input trajectory. At high strobe
+the earlier serial contents cease to affect future reads. From that
+point the usual two-controller simulation applies.
+[`WholeSparse.unchanged`](../crates/exact/proofs/WholeSparse.antt)
+then gives the identical bill and closing RAM test on the same legal
+sequence of pad pairs. It includes any earlier Start on either pad.
+This argument requires no instruction monitor.
+
 ### Checking a single closing frame
 
 [`silent::exclude`](../crates/exact/src/silent.rt) takes a checkpoint,
@@ -591,6 +610,34 @@ second observation, an insufficient limit or an actual hit can all give
 false. A false result does not settle reachability. Its console and output
 arguments are scratch. The result concerns this checkpoint. Using it for
 a game-wide lower bound requires a proof covering all relevant checkpoints.
+
+### Which prefixes a checkpoint excludes
+
+[`image::after`](../crates/exact/src/image.rt) starts from an image,
+checks the RAM goal after each complete frame of the held prefix and
+checks the validity of the ports at the endpoint. A successful exclusion
+also rules out the next frame, allowing the two controller bytes to
+change on every CPU cycle. [`CheckpointCost.two-bytes`](../crates/exact/proofs/CheckpointCost.antt)
+therefore puts any victory at least `n - i + 2` charged frames from
+Start if a button pair at index `i` of the `n`-frame prefix holds Start
+on either controller. Both endpoints count. An earlier Start can only
+add frames.
+
+[`CheckpointTrace.Compatible`](../crates/exact/proofs/CheckpointTrace.antt)
+allows other prefixes too. Compare inputs on the trajectory of the
+held recording. On a falling edge, require both complete bytes to
+match. On a high read, require just the A bit of the pad being read.
+On every silent cycle allow any pair of bytes. The proof carries the
+console relation through the actual calls of each frame, preserving
+the first vblank and the RAM test. It assumes no outcome for the
+alternate trajectory.
+
+[`CheckpointMatch.lower`](../crates/exact/proofs/CheckpointMatch.antt)
+gives the same lower bound for any such prefix with a Start press in
+frame `i`, measured on the alternate controller inputs. After its
+last frame there are no matching constraints. These theorems cover
+the specified inputs. A global lower bound still needs coverage of
+the other prefixes.
 
 ### Cycles in which no button can be seen
 

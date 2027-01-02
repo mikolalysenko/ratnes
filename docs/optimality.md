@@ -121,6 +121,45 @@ The [downloadable 3,416-frame
 movie](../runs/README.md) finishes 27 frames later. Its comparison with Mesen
 applies to that recording alone.
 
+### The last two frames of the 3,389-frame replay
+
+Fix the first 3,427 frames of the recording above, numbered 0 through
+3,426. The first Start press was in frame 40, so 3,387 frames
+have already been charged. From the resulting checkpoint
+both controllers may change on every CPU cycle. Reset stays released.
+
+The [checkpoint checker](semantics-search.md#checking-a-single-closing-frame)
+can rule out victory on frame 3,427. That costs at least two more
+charged frames for any finish from this prefix. The recording wins
+on 3,428, so its final **two frames are optimal given this prefix**.
+The bound for different openings still requires their own coverage.
+
+To repeat the check, first prepare `win.pads` as above, then run
+
+```sh
+python3 -B - <<'PYTHON'
+import hashlib
+from pathlib import Path
+
+prefix = Path("win.pads").read_bytes()[:2 * 3427]
+assert len(prefix) == 6854
+assert hashlib.sha256(prefix).hexdigest() == "b20fcd1663ec26b3dd67fecdd0905d7c8aa3460584f728678c8446885e54bf17"
+assert next(j // 2 for j, b in enumerate(prefix) if b & 8) == 40
+with open("prefix.pads", "xb") as out:
+    out.write(prefix)
+PYTHON
+ratnes opening smb.nes --region ntsc --power-on-get-first 0 --power-on-dot-offset 0 \
+    --after-pairs prefix.pads --silent 962 --cycles 32000 \
+    --goal eq:075f:07 --goal eq:0770:02
+```
+
+The command checks the prefix from power-on. At cycle 102,055,411
+it begins the new frame, follows 962 silent cycles and checks all
+65,536 pairs at the latch. Success prints `excluded frame=3427`.
+Changing the hint to 963 or the tail limit to zero should instead
+report an inconclusive check. [`CheckpointCost.two-bytes`](../crates/exact/proofs/CheckpointCost.antt)
+relates a successful exclusion to the inclusive bill from Start.
+
 ## What the theorem trusts
 
 - The bytes of the cartridge image, by hash.

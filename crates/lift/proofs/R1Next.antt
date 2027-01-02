@@ -1,0 +1,136 @@
+-- From an active clock the next closing call already costs one.
+-- Excluding its RAM sample therefore puts the next win at least
+-- two charged frames away. Inputs can change on every CPU cycle.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.AbsProofs use bit_and_255_eq
+from Rattle.lift.crate.proofs.R1Calls use logged
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Keyed use Cost, Lower, Wins, step
+from Rattle.lift.crate.proofs.R1Shifted use Least
+from Rattle.lift.crate.proofs.R1Switch use AtCut, Cuts, Dual, extend, refine
+from Rattle.lift.specs.Cert use goal_holds_spec, goal_rec_holds
+from Rattle.lift.specs.Machine use GoalPred
+from Rattle.lift.specs.R1 use Legal, LegalInput, Point, changed, root
+from Rattle.lift.types use cert-GoalRec as Goal
+from Rattle.nes.specs.Closing use Excludes, Pads, Quiet, State, Until, buttons, next, two
+from Rattle.nes.specs.EqualFrames use nes_cycle_written
+from Rattle.nes.specs.EqualFutures use nes_cycle_lines_fn
+from Rattle.nes.specs.Lines use no_lines
+from Rattle.nes.specs.NesCycle use nes_cycle_post
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use List, [], bit_and, eqb, false, length, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Bool use eqb-eq-true_iff
+from native.List use get_or
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, ◌∙◌
+
+abbrev state : Point → State
+state a = (a.n, a.out)
+
+abbrev direct : Input → Pads
+direct i = (get_or i.pads 0 0, get_or i.pads 1 0)
+
+shape : (ps : List ℕ) → length ps ≡ 2 → ps ≡ get_or ps 0 0 ∷ get_or ps 1 0 ∷ []
+shape [] size = grind only size
+shape (_ ∷ []) size = grind only size
+shape (_ ∷ _ ∷ []) size = refl
+shape (_ ∷ _ ∷ _ ∷ _) size = grind only size
+
+move : (a : Point) (i : Input) → LegalInput i → state (step a i) ≡ next (state a) (direct i)
+move a i valid =
+    let ps = shape i.pads valid.1 in
+    let packed : i ≡ buttons (direct i) = λ j. record { pads = ps j; reset = valid.0 j } in
+    ap (λ x. nes_cycle_lines_fn a.n a.out x no_lines) packed
+
+abbrev Visible : (List ℕ → Type 0) → State → Type 0
+Visible test s = (xs : List Pads) × (v : Pads) × Until test s xs v
+
+-- The list can end in any instruction, including one outside
+-- the domain of the instruction monitor.
+decide : (g : GoalPred) (test : List ℕ → Type 0) → ((ram : List ℕ) → g ram ≡ true → test ram) →
+    (a : Point) (xs : List Input) (i : Input) (k : ℕ) → a.meter.started ≡ true →
+    Wins g a xs i k → (2 ≤ k) ⊎ ((k ≡ 1) × Visible test (state a))
+decide g test goal a [] i k on (legal, hit, amount) =
+    let u = state (step a i) in
+    let one : Cost a i ≡ 1 = rw (on, hit.0) refl in
+    let paid : k ≡ 1 = omega only (amount, one) in
+    let seen : (¬ Quiet (state a) u) × test u.0.ram =
+        (λ quiet. absurd (grind only (quiet, hit.0)), goal u.0.ram hit.1) in
+    let actual = subst (λ s. (¬ Quiet (state a) s) × test s.0.ram) (move a i legal) seen in
+    inr (paid, ([], direct i, ((legal.2, legal.3), actual.0, actual.1)))
+decide g test goal a (i ∷ xs) z k on (legal, d, win, amount) =
+    let b = step a i in
+    let live : b.meter.started ≡ true = rw on refl in
+    elim (decide g test goal b xs z d live win) [
+        inl later ↦ inl (omega only (later, amount))
+      | inr detail ↦
+        let one = detail.0 in
+        let ys = detail.1.0 in
+        let v = detail.1.1 in
+        let rest = detail.1.2 in
+        elim (cases-bit (changed a.n b.n)) [
+            inl closed ↦
+                let first : Cost a i ≡ 1 = rw (on, closed) refl in
+                inl (omega only (first, one, amount))
+          | inr quiet ↦
+                let first : Cost a i ≡ 0 = rw quiet refl in
+                let same : Quiet (state a) (state b) = grind only quiet in
+                let all = subst (λ s. Quiet (state a) s × Until test s ys v) (move a i legal) (same, rest) in
+                inr (omega only (amount, one, first), (direct i ∷ ys, v, ((legal.2, legal.3), all.0, all.1))) ] ]
+
+pub lower : (g : GoalPred) (test : List ℕ → Type 0) → ((ram : List ℕ) → g ram ≡ true → test ram) →
+    (a : Point) → a.meter.started ≡ true → Excludes test a.n → Lower g a 2
+lower g test goal a on miss xs i k win =
+    elim (decide g test goal a xs i k on win) [
+        inl later ↦ later
+      | inr detail ↦ absurd (miss a.out detail.1.0 detail.1.1 detail.1.2) ]
+
+-- This is the universal coverage obligation. A certificate for
+-- just one checkpoint cannot increase the global bound.
+pub cut : (g : GoalPred) (test : List ℕ → Type 0) → ((ram : List ℕ) → g ram ≡ true → test ram) →
+    (d : ℕ) (a : Point) → Cuts d a (λ b. Excludes test b.n) → AtCut g d 2 a
+cut g test goal d a all xs b i z y ok valid path post whole end on at =
+    lower g test goal (logged b i z y) on (all xs b i z y ok valid path post whole end on at)
+
+pub raise : (gs : List Goal) (test : List ℕ → Type 0) →
+    ((ram : List ℕ) → goal_holds_spec gs ram ≡ true → test ram) →
+    (n : Nes) (d : ℕ) → 0 < d → Least gs true (d + 1) n → (o : Output) →
+    Cuts d (root n o) (λ b. Excludes test b.n) →
+    (xs : List Input) (b : Point) (i : Input) (z : Nes) (y : Output) →
+    Legal xs → LegalInput i → Dual (root n o) xs b → nes_cycle_post b.n z b.out y i →
+    nes_cycle_written b.n b.out i z y → changed b.n z ≡ true → goal_holds_spec gs z.ram ≡ true →
+    d + 2 ≤ (logged b i z y).meter.billed
+raise gs test goal n d positive least o all =
+    extend gs n d 2 positive least o (cut (goal_holds_spec gs) test goal d (root n o) all)
+
+-- A raw byte equality implies the corresponding FF mask test
+-- even without a separate range proof for every reached RAM.
+abbrev pub byte : ℕ → ℕ → Goal
+byte a x = record { addr = a; mask = 255; val = x }
+
+masked : (a x : ℕ) → x < 256 → (ram : List ℕ) →
+    eqb (get_or ram a 0) x ≡ true → goal_rec_holds (byte a x) ram ≡ true
+masked a x small ram hit =
+    let raw = (eqb-eq-true_iff (get_or ram a 0) x).0 hit in
+    (eqb-eq-true_iff (bit_and (get_or ram a 0) 255) x).1
+        (ap (λ v. bit_and v 255) raw ∙ bit_and_255_eq x small)
+
+both-bytes : (a x b y : ℕ) → x < 256 → y < 256 → (ram : List ℕ) →
+    two a x b y ram ≡ true → goal_holds_spec (byte a x ∷ byte b y ∷ []) ram ≡ true
+both-bytes a x b y first last ram win =
+    let left = masked a x first ram (grind_qf only win) in
+    let right = masked b y last ram (grind_qf only win) in
+    grind_qf only (left, right)
+
+pub pair-bound : (a x b y : ℕ) → x < 256 → y < 256 →
+    (n : Nes) (d : ℕ) → 0 < d →
+    Least (byte a x ∷ byte b y ∷ []) true (d + 1) n → (o : Output) →
+    Cuts d (root n o) (λ c. Excludes (λ ram. two a x b y ram ≡ true) c.n) →
+    (xs : List Input) (p : Point) (i : Input) (z : Nes) (u : Output) →
+    Legal xs → LegalInput i → Dual (root n o) xs p → nes_cycle_post p.n z p.out u i →
+    nes_cycle_written p.n p.out i z u → changed p.n z ≡ true → two a x b y z.ram ≡ true →
+    d + 2 ≤ (logged p i z u).meter.billed
+pair-bound a x b y first last n d positive least o all =
+    let g = two a x b y in
+    let watch = cut g (λ ram. g ram ≡ true) (λ _ h. h) d (root n o) all in
+    refine (byte a x ∷ byte b y ∷ []) g (both-bytes a x b y first last) n d 2 positive least o watch
