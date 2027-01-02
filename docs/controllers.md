@@ -148,6 +148,49 @@ use code 1. The SNES model covers the original controller with the usual
 sensitivity tables. Rare off-table counts, power-up glitches and the
 optical Hyperkin clone's timing are outside this model.
 
+## Keyboards
+
+```sh
+ratnes run game.fds --fds-bios disksys.rom --frames 120 --device doremikko:20+24+27,40=none
+ratnes run game.nes --frames 120 --device subor:SHIFT+A,20=none --device subor-mouse2:2/-3+L
+```
+
+Both keyboards occupy the expansion socket. The standard script rules
+apply to chords. The host supplies closed switches, and the program
+selects each row and column. Use `--keyboard` for Family BASIC.
+
+- [Doremikko](https://www.nesdev.org/wiki/Doremikko_Keyboard) takes key
+  numbers 1 through 36, from the lowest F to the highest E. Middle C
+  is 20. The two successive reads of $4017 give the two columns,
+  with a set bit for each pressed key. OUT1 selects row 0. The default
+  `@rise` advances on the rising edge of OUT0, as in
+  [MAME](https://github.com/mamedev/mame/blob/master/src/devices/bus/nes_ctrl/dorepiano.cpp).
+  Use `doremikko@fall` to try the other edge. UNPINNED are the edge,
+  column reset on row change, blank row 7, unused switches and wrap to row 0.
+- The [Subor keyboard](https://www.nesdev.org/wiki/NES_2.0#Default_Expansion_Device)
+  reads pressed keys low. OUT2 enables it, OUT0 resets the row and the
+  falling edge of OUT1 advances to the next of 13 rows. `subor@extended`
+  (default) pulls D1 low on the second column of row 9 as in
+  [Mesen](https://github.com/SourMesen/Mesen2/blob/2.1.1/Core/NES/Input/SuborKeyboard.h).
+  `subor@plain` omits that signal. The [layout](../src/keys.rt) uses
+  uppercase letters, digits, `F1` through `F12` and the names below.
+  UNPINNED are this identification signal, duplicate contacts for
+  `SPACE`, `KP4`, `KP6` and `KP8`, levels with OUT2 low, and differences
+  in keypad wiring among clones.
+
+```
+ESC TAB CAPS SHIFT CTRL ALT SPACE BACK ENTER PAUSE
+INS DEL HOME END PGUP PGDN LEFT RIGHT UP DOWN
+MINUS EQUAL GRAVE LBRACKET RBRACKET BACKSLASH SEMI QUOTE COMMA DOT SLASH
+NUMLOCK KP0 KP1 KP2 KP3 KP4 KP5 KP6 KP7 KP8 KP9
+KPDIV KPMUL KPMINUS KPPLUS KPDOT KPENTER
+```
+
+[CPU tests](../tests/test_keys.py) scan every piano key and both halves of
+the Subor matrix. The [counter and contacts](../crates/nes/src/keys.rt)
+follow the [digital specification](../crates/nes/specs/Keys.antt).
+The host does not model key bounce, analogue settling or audio synthesis.
+
 ## What is checked
 
 The [device code](../crates/nes/src/devices.rt) has a [digital specification](../crates/nes/specs/Devices.antt).
