@@ -77,6 +77,8 @@ pub struct Options {
     pub hash: bool,
     /// Print frame hash line every K completed frames.
     pub hash_every: u64,
+    /// Draw even the pictures no output requests. Useful for profiling.
+    pub draw_all: bool,
     /// Print the first nametable (32x30 tiles) as ASCII text at end of run.
     pub screen: bool,
     /// Write 16-bit mono 48 kHz WAV audio of the run.
@@ -177,6 +179,7 @@ impl Options {
             png_every: 0,
             hash: false,
             hash_every: 0,
+            draw_all: false,
             screen: false,
             wav: None,
             sound_filter: None,
@@ -1756,6 +1759,44 @@ fn step_fast_frame(
     finish_frame(nes, out, state, frame_start_master, frame_start_lag, cur_frame, false, options)
 }
 
+/// An event-only movie with no explicit limit ends just after its last event.
+fn event_limit(events: &[CycleEvent], use_last: bool) -> Option<u64> {
+    if !use_last || events.is_empty() {
+        return None;
+    }
+    let last = events[events.len() - 1].cycle;
+    if last == u64::MAX { None } else { Some(last + 1) }
+}
+
+/// Between consecutive vertical blanks a complete picture replaces the
+/// previous one. A reset can restart the PPU partway into the first line,
+/// leaving some old pixels in place. Keep them for runs with such commands,
+/// cycle events or a final picture that might stop in the middle of a line.
+fn continuous_video(state: &RunState, options: &Options, movie: Option<&Movie>) -> bool {
+    if options.draw_all || !state.plugged.is_empty() || state.cabinet.is_some() {
+        return true;
+    }
+    if !options.hash && options.hash_every == 0 && options.png.is_none() {
+        return false;
+    }
+    if options.cycles != 0 || options.hash_every == 1 || options.png_every == 1 {
+        return true;
+    }
+    if let Some(m) = movie {
+        if !m.events.is_empty() { return true; }
+        for f in &m.frames {
+            if f.reset { return true; }
+        }
+    }
+    false
+}
+
+fn requested_picture(options: &Options, frame: u64, last: u64) -> bool {
+    (frame == last && (options.hash || (options.png.is_some() && options.png_every == 0)))
+        || (options.hash_every != 0 && frame % options.hash_every == 0)
+        || (options.png_every != 0 && frame % options.png_every == 0)
+}
+
 fn run_normal(
     nes: &mut Nes,
     out: &mut Output,
@@ -1769,6 +1810,7 @@ fn run_normal(
     intervals: Vec<crate::events::IntervalSpec>,
 ) -> ExitCode {
     let mut state = new_run_state(nes, image, options, split_specs, intervals, overrides, loaded_movie);
+    let continuous = continuous_video(&state, options, loaded_movie);
     let movie_len = match loaded_movie {
         Some(m) => Some(m.frames.len() as u64),
         None => None,
@@ -1777,18 +1819,11 @@ fn run_normal(
         Some(m) => &m.events,
         None => &[],
     };
-    let pure_event_movie = match loaded_movie {
-        Some(m) => m.frames.is_empty() && !m.events.is_empty(),
-        None => false,
-    };
+    let pure_event_movie = movie_len == Some(0) && !events.is_empty();
+    let last = if options.frames == 0 { movie_len.unwrap_or(0) } else { options.frames };
     state.record_flat = options.record.is_some() && options.cycles != 0 && !pure_event_movie;
     let no_explicit_limit = options.frames == 0 && options.cycles == 0;
-    let stop_after_cycle = if pure_event_movie && no_explicit_limit {
-        let last = events[events.len() - 1].cycle;
-        if last == u64::MAX { None } else { Some(last + 1) }
-    } else {
-        None
-    };
+    let stop_after_cycle = event_limit(events, pure_event_movie && no_explicit_limit);
     let frame_cycle_bound = max_frame_cycles(nes.region);
     let mut event_idx: usize = 0;
     let mut cur_frame = frame_for(loaded_movie, 0);
@@ -1803,6 +1838,7 @@ fn run_normal(
             break;
         }
         if !in_frame {
+            out.video.blind = !continuous && !requested_picture(options, state.completed_frames.wrapping_add(1), last);
             pending_power = false;
             if !pure_event_movie {
                 if state.completed_frames > 0 && cur_frame.power {
@@ -2133,7 +2169,9 @@ fn power_cycle(
         restore_nvram(nes, &saved);
     }
     crate::fds_save::put_back(nes, disks);
+    let blind = out.video.blind;
     *out = Output::new();
+    out.video.blind = blind;
     out.want_audio = want_audio;
     true
 }

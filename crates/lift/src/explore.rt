@@ -1,0 +1,781 @@
+//! Concrete exploration of all consoles that are `TwinNear` of a given starting console.
+//!
+//! Runs a stack of `Way`s cycle by cycle using `Nes::cycle` with a fixed input without reset,
+//! splitting on the lowest unknown bit of any internal RAM or MMC1 work-RAM byte about to be
+//! read, and checking that `aim.cell != aim.value` at the first `aim.ticks` frame ends.
+//!
+//! Hardware references:
+//! - https://www.nesdev.org/wiki/CPU_memory_map
+//! - https://www.nesdev.org/wiki/PPU_memory_map
+//! - https://www.nesdev.org/wiki/PPU_rendering
+//! - https://www.nesdev.org/wiki/PPU_frame_timing
+//! - https://www.nesdev.org/wiki/MMC1
+//! - https://www.nesdev.org/wiki/MMC1#SNROM
+//! - https://www.nesdev.org/wiki/DMA
+//! - https://www.nesdev.org/wiki/APU
+#![dialect(Rust)]
+
+use apu::Apu;
+use cart::board::mmc1::Mmc1;
+use cart::{Board, Cart, Mirroring, Region, Rom};
+use cpu::monitor::{official, supported};
+use cpu::{Cpu, Pins};
+use nes::dma::{Dma, DmcPhase};
+use nes::{Input, Nes, Output};
+use ppu::Ppu;
+
+/// Known bitmasks for 2 KiB internal RAM (`ram`), 8 KiB MMC1 work RAM (`work`),
+/// and unknown-byte flags for 2 KiB nametable RAM (`names`, `true` = unknown).
+/// https://www.nesdev.org/wiki/CPU_memory_map
+/// https://www.nesdev.org/wiki/PPU_memory_map
+#[derive(Clone)]
+pub struct Known {
+    pub ram: Vec<u8>,
+    pub work: Vec<u8>,
+    pub names: Vec<bool>,
+}
+
+/// One branch of the exploration: a concrete console, its known-bit masks, and how many
+/// frame ends have already been cleared.
+pub struct Way {
+    pub nes: Nes,
+    pub known: Known,
+    pub ticks: u32,
+}
+
+/// Target byte that must not match `value` at any of the first `ticks` frame ends.
+#[derive(Clone, Copy)]
+pub struct Aim {
+    pub cell: u16,
+    pub value: u8,
+    pub ticks: u32,
+}
+
+/// Precomputed summary of `known.names`, scanned once at startup for O(1) cycle checks.
+#[derive(Clone, Copy)]
+struct NamesInfo {
+    all_known: bool,
+    lo_known: bool,
+    hi_known: bool,
+}
+
+/// Returns the lowest set bit of a nonzero byte (`1, 2, 4, ..., 128`).
+fn lowest_bit(x: u8) -> u8
+    requires nonzero { 0 < x }
+    ensures bit { specs.explore.IsBit result }
+    ensures in_x { bit_and x result ≡ result }
+{
+    if (x & 0x01) != 0 { return 0x01; }
+    if (x & 0x02) != 0 { return 0x02; }
+    if (x & 0x04) != 0 { return 0x04; }
+    if (x & 0x08) != 0 { return 0x08; }
+    if (x & 0x10) != 0 { return 0x10; }
+    if (x & 0x20) != 0 { return 0x20; }
+    if (x & 0x40) != 0 { return 0x40; }
+    0x80
+}
+
+/// Checks whether the 2A03 DMA unit is completely idle.
+/// https://www.nesdev.org/wiki/DMA
+fn is_dma_idle(d: &Dma) -> bool
+    ensures sem { result ≡ specs.explore.dma_idle d.now }
+{
+    let idle = match d.dmc_phase {
+        DmcPhase::Idle => true,
+        _ => false,
+    };
+    idle && !d.oam_pending && !d.oam_active
+        && d.dmc_enable_delay == 0
+        && d.dmc_disable_delay == 0
+        && d.dmc_after_load == 0
+}
+
+/// Checks whether the APU is hushed (frame IRQ inhibited, DMC idle and its IRQ down).
+/// https://www.nesdev.org/wiki/APU_Frame_Counter
+/// https://www.nesdev.org/wiki/APU_DMC
+fn is_hush(u: &Apu) -> bool
+    ensures sem { result ≡ true → specs.explore.Hush u.now }
+{
+    let empty_buf = match u.dmc.sample_buffer {
+        None => true,
+        Some(_) => false,
+    };
+    u.frame.irq_inhibit && !u.dmc.irq_flag && u.dmc.bytes_remaining == 0 && empty_buf
+}
+
+/// Checks whether the cartridge uses mapper 1 (`Board::Mmc1`).
+/// https://www.nesdev.org/wiki/MMC1
+fn is_mmc1(c: &Cart) -> bool
+    ensures sem { result ≡ true → specs.explore.Mmc1Cart c.now }
+{
+    match &c.board {
+        Board::Mmc1(_) => true,
+        _ => false,
+    }
+}
+
+/// Scans `names` once at startup to determine whether all 2048 bytes, the lower 1024 bytes,
+/// or the upper 1024 bytes of `ciram` are completely known.
+/// https://www.nesdev.org/wiki/PPU_memory_map
+fn summarize_names(names: &[bool]) -> NamesInfo
+    requires len { length names.now ≡ 2048 }
+    ensures summary {
+        specs.explore.NamesSummary names.now result.all_known result.lo_known result.hi_known
+    }
+{
+    let mut lo = true;
+    let mut hi = true;
+    let mut i: usize = 0;
+    while i < 2048 {
+        if names[i] {
+            if i < 1024 {
+                lo = false;
+            } else {
+                hi = false;
+            }
+        }
+        i += 1;
+    }
+    NamesInfo { all_known: lo && hi, lo_known: lo, hi_known: hi }
+}
+
+/// Checks whether the PPU beam `(scanline, dot)` is within the region's frame geometry.
+/// https://www.nesdev.org/wiki/PPU_frame_timing
+fn is_beam_valid(p: &Ppu) -> bool
+    ensures sem { result ≡ true → specs.explore.PpuBeamValid p.now }
+{
+    let lines: u16 = match p.region {
+        Region::Ntsc => 262,
+        Region::Pal => 312,
+        Region::Dendy => 312,
+    };
+    p.scanline < lines && p.dot < 341
+}
+
+/// Checks that the console and PPU vblank counters are valid `u64` values (`< 2^64`).
+fn check_vblanks(n: &Nes) -> bool
+    ensures sem {
+        result ≡ true → (n.now.counters.vblanks < 2 ^ 64) × (n.now.ppu.vblanks < 2 ^ 64)
+    }
+{
+    n.counters.vblanks <= u64::MAX && n.ppu.vblanks <= u64::MAX
+}
+
+/// Fixed controller input with no buttons held and reset low.
+fn quiet_input() -> Input
+    ensures no_reset { result.reset ≡ false }
+{
+    Input { pads: [0, 0], reset: false }
+}
+
+/// Wrapper around `Cpu::pins` exposing equality with `cpu_pins_fn` and byte-bounded `data`.
+fn cpu_pins(c: &Cpu) -> Pins
+    ensures exact { result ≡ specs.explore.cpu_pins_fn c.now }
+    ensures data_byte { result.data < 256 }
+{
+    c.pins()
+}
+
+/// Checks all starting preconditions required by `explored`.
+fn check_start(start: &Way, aim: &Aim) -> bool
+    ensures ok {
+        result ≡ true →
+        specs.explore.StartOk
+            start.now.nes start.now.known.ram start.now.known.work start.now.known.names
+            start.now.ticks aim.now.cell
+    }
+{
+    if start.ticks != 0 || aim.cell >= 2048 {
+        return false;
+    }
+    if start.known.ram.len() != 2048
+        || start.known.work.len() != 8192
+        || start.known.names.len() != 2048
+    {
+        return false;
+    }
+    if start.nes.cart.prg_ram.len() != 8192 || start.nes.reset_held {
+        return false;
+    }
+    if !is_mmc1(&start.nes.cart) || !is_hush(&start.nes.apu) {
+        return false;
+    }
+    if !is_beam_valid(&start.nes.ppu) || !check_vblanks(&start.nes) {
+        return false;
+    }
+    supported(&start.nes.cpu)
+}
+
+/// Checks in O(1) whether an MMC1 cartridge keeps PRG RAM enabled regardless of PPU A12.
+/// https://www.nesdev.org/wiki/MMC1#SNROM
+fn work_write_enabled(c: &Cart) -> bool
+    ensures sem { result ≡ true → specs.explore.WorkWriteAlways c.now }
+{
+    match &c.board {
+        Board::Mmc1(m) => {
+            if c.prg_ram.len() == 0 {
+                return false;
+            }
+            let mmc1a = c.rom.header.mapper == 155;
+            if !mmc1a && (m.prg_bank & 0x10) != 0 {
+                return false;
+            }
+            let snrom = c.rom.chr.len() == 0
+                && c.chr_ram.len() <= 8192
+                && c.rom.prg.len() <= 262144
+                && c.prg_ram.len() <= 8192;
+            if snrom {
+                (m.chr_bank0 & 0x10) == 0
+                    && ((m.control & 0x10) == 0 || (m.chr_bank1 & 0x10) == 0)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Checks the mask-independent preconditions of `allowed_work`: address outside `$4000-$401F`,
+/// DMA idle, and reset not held.
+/// https://www.nesdev.org/wiki/CPU_memory_map
+fn check_base_ok(nes: &Nes, pins: Pins) -> bool
+    requires pins_eq { pins ≡ specs.explore.cpu_pins_fn nes.now.cpu }
+    ensures sem { result ≡ true → specs.explore.BaseOk nes.now }
+{
+    (pins.addr < 0x4000 || pins.addr >= 0x4020) && is_dma_idle(&nes.dma) && !nes.reset_held
+}
+
+/// Exact decision procedure for `allowed_work`.
+/// https://www.nesdev.org/wiki/CPU_memory_map
+/// https://www.nesdev.org/wiki/MMC1
+fn check_allowed_work(nes: &Nes, known: &Known, pins: Pins) -> bool
+    requires pins_eq { pins ≡ specs.explore.cpu_pins_fn nes.now.cpu }
+    requires ram_len { length known.now.ram ≡ 2048 }
+    requires work_len { length known.now.work ≡ 8192 }
+    ensures sem {
+        result ≡ specs.explore.allowed_work
+            (specs.explore.mask_fn known.now.ram)
+            (specs.explore.mask_fn known.now.work)
+            nes.now
+    }
+{
+    let off_io = pins.addr < 0x4000 || pins.addr >= 0x4020;
+    let ram_ok = if !pins.write && pins.addr < 0x2000 {
+        known.ram[(pins.addr % 2048) as usize] == 0xFF
+    } else {
+        true
+    };
+    let work_ok = if !pins.write && pins.addr >= 0x6000 && pins.addr < 0x8000 {
+        known.work[(pins.addr - 0x6000) as usize] == 0xFF
+    } else {
+        true
+    };
+    off_io && ram_ok && is_dma_idle(&nes.dma) && !nes.reset_held && work_ok
+}
+
+/// Checks whether the cartridge uses four-screen VRAM (never touching console `ciram`).
+/// https://www.nesdev.org/wiki/Mirroring#Four-screen
+fn is_four_screen(c: &Cart) -> bool
+    ensures sem { result ≡ true → specs.explore.FourScreenCart c.now }
+{
+    match c.rom.header.mirroring {
+        Mirroring::FourScreen => c.vram.len() >= 4096,
+        _ => false,
+    }
+}
+
+/// Predicts the MMC1 `control` register after a CPU write to `addr` with `byte`.
+/// https://www.nesdev.org/wiki/MMC1#Registers
+fn mmc1_next_control(b: &Mmc1, addr: u16, byte: u8) -> u8
+    ensures sem { result ≡ (specs.explore.mmc1_cpu_write_board b.now addr byte).control }
+{
+    if addr < 0x8000 {
+        return b.control;
+    }
+    if (byte & 0x80) != 0 {
+        return b.control | 0x0C;
+    }
+    if b.write_cooldown > 0 {
+        return b.control;
+    }
+    if b.count == 4 && ((addr >> 13) & 3) == 0 {
+        let next = (b.shift >> 1) | ((byte & 1) << 4);
+        return next & 0x1F;
+    }
+    b.control
+}
+
+/// True when an MMC1 `control` register selects a single-screen bank that is fully known.
+fn control_safe(ctrl: u8, info: NamesInfo) -> bool
+    ensures sem { result ≡ true → specs.explore.ControlSafe ctrl info.lo_known info.hi_known }
+{
+    ((ctrl & 3) == 0 && info.lo_known) || ((ctrl & 3) == 1 && info.hi_known)
+}
+
+/// True when MMC1 single-screen mirroring keeps every PPU read in a fully known `ciram` bank
+/// both before and after any CPU register write in this cycle.
+/// https://www.nesdev.org/wiki/MMC1#Control_(internal,_$8000-$9FFF)
+fn single_screen_safe(c: &Cart, info: NamesInfo, pins: Pins) -> bool
+    ensures sem {
+        result ≡ true → specs.explore.SingleScreenSafe c.now info.lo_known info.hi_known pins
+    }
+{
+    match c.rom.header.mirroring {
+        Mirroring::FourScreen => return false,
+        _ => {}
+    }
+    match &c.board {
+        Board::Mmc1(b) => {
+            if !control_safe(b.control, info) {
+                return false;
+            }
+            if pins.write && pins.addr >= 0x8000 {
+                control_safe(mmc1_next_control(b, pins.addr, pins.data), info)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// True when PPU rendering is off with no pending mask switch or `$2007` transfer, and this
+/// cycle neither writes `$2001` nor accesses `$2007`.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+fn rendering_off_safe(p: &Ppu, pins: Pins) -> bool
+    ensures sem { result ≡ true → specs.explore.RenderingOffSafe p.now pins }
+{
+    if p.rendering_active || p.mask_delay != 0 || p.ppudata_read_pending != 0 {
+        return false;
+    }
+    if pins.addr >= 0x2000 && pins.addr < 0x4000 {
+        let reg = pins.addr & 7;
+        if reg == 7 || (pins.write && reg == 1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when the PPU is safely inside vertical blank (at least 15 dots before the pre-render
+/// scanline) with no pending `$2007` transfer and no `$2007` access in this cycle.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Vertical_Blank
+fn vblank_safe(p: &Ppu, pins: Pins) -> bool
+    ensures sem { result ≡ true → specs.explore.VBlankSafe p.now pins }
+{
+    if p.ppudata_read_pending != 0 || p.scanline < 241 || p.dot >= 341 {
+        return false;
+    }
+    let last_vblank: u16 = match p.region {
+        Region::Ntsc => 260,
+        Region::Pal => 310,
+        Region::Dendy => 310,
+    };
+    if p.scanline > last_vblank || (p.scanline == last_vblank && p.dot >= 326) {
+        return false;
+    }
+    if pins.addr >= 0x2000 && pins.addr < 0x4000 && (pins.addr & 7) == 7 {
+        return false;
+    }
+    true
+}
+
+/// Constant-time, zero-copy, zero-allocation sufficient check for `clear_cycle`.
+/// https://www.nesdev.org/wiki/PPU_rendering
+fn check_clear_cycle(nes: &Nes, names: &[bool], info: NamesInfo, pins: Pins) -> bool
+    requires mmc1 { specs.explore.Mmc1Cart nes.now.cart }
+    requires pins_eq { pins ≡ specs.explore.cpu_pins_fn nes.now.cpu }
+    requires summary {
+        specs.explore.NamesSummary names.now info.all_known info.lo_known info.hi_known
+    }
+    ensures clear {
+        result ≡ true → specs.explore.clear_cycle (specs.explore.unk_fn names.now) nes.now ≡ true
+    }
+{
+    if info.all_known || is_four_screen(&nes.cart) || single_screen_safe(&nes.cart, info, pins) {
+        return true;
+    }
+    if rendering_off_safe(&nes.ppu, pins) || vblank_safe(&nes.ppu, pins) {
+        return true;
+    }
+    false
+}
+
+/// Exact clone of a `Rom` image (only called when splitting a `Way`).
+fn clone_rom(r: &Rom) -> Rom
+    ensures exact { result ≡ r.now }
+{
+    Rom {
+        header: r.header,
+        trainer: r.trainer.clone(),
+        prg: r.prg.clone(),
+        chr: r.chr.clone(),
+        misc: r.misc.clone(),
+    }
+}
+
+/// Exact clone of an MMC1 `Cart` (avoids expanding non-MMC1 `Board` variants).
+fn clone_cart_mmc1(c: &Cart) -> Cart
+    requires mmc1 { specs.explore.Mmc1Cart c.now }
+    ensures exact { result ≡ c.now }
+{
+    let board = match &c.board {
+        Board::Mmc1(m) => Board::Mmc1(*m),
+        _ => Board::Nrom,
+    };
+    Cart {
+        rom: clone_rom(&c.rom),
+        board,
+        prg_ram: c.prg_ram.clone(),
+        chr_ram: c.chr_ram.clone(),
+        vram: c.vram.clone(),
+    }
+}
+
+/// Exact clone of `Known` (only called when splitting a `Way`).
+fn clone_known(k: &Known) -> Known
+    ensures exact { result ≡ k.now }
+{
+    Known {
+        ram: k.ram.clone(),
+        work: k.work.clone(),
+        names: k.names.clone(),
+    }
+}
+
+/// Exact clone of an MMC1 `Nes` (only called when splitting a `Way`).
+fn clone_nes_mmc1(n: &Nes) -> Nes
+    requires mmc1 { specs.explore.Mmc1Cart n.now.cart }
+    ensures exact { result ≡ n.now }
+{
+    Nes {
+        region: n.region,
+        clock: n.clock,
+        counters: n.counters,
+        cpu: n.cpu,
+        ppu: n.ppu.clone(),
+        apu: n.apu,
+        cart: clone_cart_mmc1(&n.cart),
+        ram: n.ram,
+        bus: n.bus,
+        internal_bus: n.internal_bus,
+        ports: n.ports,
+        dma: n.dma,
+        reset_held: n.reset_held,
+    }
+}
+
+/// Exact clone of a `Way` (only called at a bit split).
+fn clone_way(w: &Way) -> Way
+    requires mmc1 { specs.explore.Mmc1Cart w.now.nes.cart }
+    ensures exact { result ≡ w.now }
+{
+    Way {
+        nes: clone_nes_mmc1(&w.nes),
+        known: clone_known(&w.known),
+        ticks: w.ticks,
+    }
+}
+
+/// Splits `cur` on bit `bit` of internal RAM byte `idx`: clears `bit` in `cur`, marks `bit`
+/// known in both, and returns a cloned `Way` with `bit` set.
+/// https://www.nesdev.org/wiki/CPU_memory_map
+fn split_ram_way(cur: &mut Way, idx: usize, bit: u8) -> Way
+    requires ok {
+        specs.explore.WayOk
+            cur.old.nes cur.old.known.ram cur.old.known.work cur.old.known.names
+    }
+    requires idx_lt { idx < 2048 }
+    requires is_bit { specs.explore.IsBit bit }
+    ensures cleared {
+        (cur.new.nes ≡ specs.explore.with_ram_clear cur.old.nes idx bit)
+        × (cur.new.known.ram ≡ specs.explore.set_mask cur.old.known.ram idx bit)
+        × (cur.new.known.work ≡ cur.old.known.work)
+        × (cur.new.known.names ≡ cur.old.known.names)
+        × (cur.new.ticks ≡ cur.old.ticks)
+    }
+    ensures set_way {
+        (result.nes ≡ specs.explore.with_ram_set cur.old.nes idx bit)
+        × (result.known.ram ≡ specs.explore.set_mask cur.old.known.ram idx bit)
+        × (result.known.work ≡ cur.old.known.work)
+        × (result.known.names ≡ cur.old.known.names)
+        × (result.ticks ≡ cur.old.ticks)
+    }
+{
+    let mut copy = clone_way(cur);
+    let m = cur.known.ram[idx] | bit;
+    cur.known.ram[idx] = m;
+    copy.known.ram[idx] = m;
+    cur.nes.ram[idx] = cur.nes.ram[idx] & (0xFF - bit);
+    copy.nes.ram[idx] = copy.nes.ram[idx] | bit;
+    copy
+}
+
+/// Splits `cur` on bit `bit` of MMC1 work RAM byte `idx`: clears `bit` in `cur`, marks `bit`
+/// known in both, and returns a cloned `Way` with `bit` set.
+/// https://www.nesdev.org/wiki/MMC1
+fn split_work_way(cur: &mut Way, idx: usize, bit: u8) -> Way
+    requires ok {
+        specs.explore.WayOk
+            cur.old.nes cur.old.known.ram cur.old.known.work cur.old.known.names
+    }
+    requires idx_lt { idx < 8192 }
+    requires is_bit { specs.explore.IsBit bit }
+    ensures cleared {
+        (cur.new.nes ≡ specs.explore.with_work_clear cur.old.nes idx bit)
+        × (cur.new.known.ram ≡ cur.old.known.ram)
+        × (cur.new.known.work ≡ specs.explore.set_mask cur.old.known.work idx bit)
+        × (cur.new.known.names ≡ cur.old.known.names)
+        × (cur.new.ticks ≡ cur.old.ticks)
+    }
+    ensures set_way {
+        (result.nes ≡ specs.explore.with_work_set cur.old.nes idx bit)
+        × (result.known.ram ≡ cur.old.known.ram)
+        × (result.known.work ≡ specs.explore.set_mask cur.old.known.work idx bit)
+        × (result.known.names ≡ cur.old.known.names)
+        × (result.ticks ≡ cur.old.ticks)
+    }
+{
+    let mut copy = clone_way(cur);
+    let m = cur.known.work[idx] | bit;
+    cur.known.work[idx] = m;
+    copy.known.work[idx] = m;
+    cur.nes.cart.prg_ram[idx] = cur.nes.cart.prg_ram[idx] & (0xFF - bit);
+    copy.nes.cart.prg_ram[idx] = copy.nes.cart.prg_ram[idx] | bit;
+    copy
+}
+
+/// Outcome of attempting one CPU cycle on the current `Way`.
+#[derive(Clone, Copy)]
+enum Step {
+    Done,
+    Tick,
+    Split,
+    Fail,
+}
+
+/// Attempts one CPU cycle on `cur`. Splits on the lowest unknown bit of any internal RAM or
+/// MMC1 work-RAM byte about to be read (pushing the set-bit copy onto `stack`); otherwise
+/// runs `Nes::cycle` with a quiet input, checks opcode and CPU support, updates masks, and
+/// reports whether a frame ended (`Step::Tick`) or not (`Step::Done`).
+fn step_way(cur: &mut Way, info: NamesInfo, out: &mut Output, stack: &mut Vec<Way>) -> Step
+    requires ok {
+        specs.explore.WayOk
+            cur.old.nes cur.old.known.ram cur.old.known.work cur.old.known.names
+    }
+    requires summary {
+        specs.explore.NamesSummary cur.old.known.names info.all_known info.lo_known info.hi_known
+    }
+    ensures done_ok {
+        result ≡ types.explore-Step.Done →
+        specs.explore.WayOk
+            cur.new.nes cur.new.known.ram cur.new.known.work cur.new.known.names
+        × (cur.new.known.names ≡ cur.old.known.names)
+        × (cur.new.ticks ≡ cur.old.ticks)
+        × (stack.new ≡ stack.old)
+        × (specs.explore.changed cur.old.nes cur.new.nes ≡ false)
+        × specs.explore.StepSound cur.old.nes cur.new.nes
+            cur.old.known.ram cur.old.known.work
+            cur.new.known.ram cur.new.known.work cur.old.known.names
+    }
+    ensures tick_ok {
+        result ≡ types.explore-Step.Tick →
+        specs.explore.WayOk
+            cur.new.nes cur.new.known.ram cur.new.known.work cur.new.known.names
+        × (cur.new.known.names ≡ cur.old.known.names)
+        × (cur.new.ticks ≡ cur.old.ticks)
+        × (stack.new ≡ stack.old)
+        × (specs.explore.changed cur.old.nes cur.new.nes ≡ true)
+        × specs.explore.StepSound cur.old.nes cur.new.nes
+            cur.old.known.ram cur.old.known.work
+            cur.new.known.ram cur.new.known.work cur.old.known.names
+    }
+    ensures split_ok {
+        result ≡ types.explore-Step.Split →
+        (copy : types.explore-Way)
+        × (stack.new ≡ stack.old ++ (copy ∷ []))
+        × specs.explore.WayOk
+            cur.new.nes cur.new.known.ram cur.new.known.work cur.new.known.names
+        × specs.explore.WayOk copy.nes copy.known.ram copy.known.work copy.known.names
+        × (cur.new.known.names ≡ cur.old.known.names)
+        × (copy.known.names ≡ cur.old.known.names)
+        × (cur.new.ticks ≡ cur.old.ticks)
+        × (copy.ticks ≡ cur.old.ticks)
+        × (specs.explore.read_unk cur.new.nes cur.new.known.ram cur.new.known.work + 1
+            ≡ specs.explore.read_unk cur.old.nes cur.old.known.ram cur.old.known.work)
+        × (specs.explore.read_unk copy.nes copy.known.ram copy.known.work + 1
+            ≡ specs.explore.read_unk cur.old.nes cur.old.known.ram cur.old.known.work)
+        × specs.explore.SplitSound cur.old.nes cur.new.nes copy.nes
+            cur.old.known.ram cur.old.known.work
+            cur.new.known.ram cur.new.known.work cur.old.known.names
+        × (copy.known.ram ≡ cur.new.known.ram)
+        × (copy.known.work ≡ cur.new.known.work)
+    }
+{
+    let pins = cpu_pins(&cur.nes.cpu);
+    if !check_base_ok(&cur.nes, pins) {
+        return Step::Fail;
+    }
+    if !check_clear_cycle(&cur.nes, &cur.known.names, info, pins) {
+        return Step::Fail;
+    }
+    if !pins.write && pins.addr < 0x2000 {
+        let idx = (pins.addr % 2048) as usize;
+        let m = cur.known.ram[idx];
+        if m != 0xFF {
+            let bit = lowest_bit(0xFF - m);
+            let copy = split_ram_way(cur, idx, bit);
+            stack.push(copy);
+            return Step::Split;
+        }
+    } else if !pins.write && pins.addr >= 0x6000 && pins.addr < 0x8000 {
+        let idx = (pins.addr - 0x6000) as usize;
+        let m = cur.known.work[idx];
+        if m != 0xFF {
+            let bit = lowest_bit(0xFF - m);
+            let copy = split_work_way(cur, idx, bit);
+            stack.push(copy);
+            return Step::Split;
+        }
+    }
+    let was_fetch = cur.nes.cpu.sync();
+    let old_vbl = cur.nes.counters.vblanks;
+    let write_work = pins.write && pins.addr >= 0x6000 && pins.addr < 0x8000
+        && work_write_enabled(&cur.nes.cart);
+    cur.nes.cycle(quiet_input(), out);
+    if was_fetch && !official(cur.nes.internal_bus) {
+        return Step::Fail;
+    }
+    if !supported(&cur.nes.cpu) {
+        return Step::Fail;
+    }
+    if pins.write && pins.addr < 0x2000 {
+        cur.known.ram[(pins.addr % 2048) as usize] = 0xFF;
+    } else if write_work {
+        cur.known.work[(pins.addr - 0x6000) as usize] = 0xFF;
+    }
+    if old_vbl != cur.nes.counters.vblanks {
+        Step::Tick
+    } else {
+        Step::Done
+    }
+}
+
+/// A known bit must disagree at this frame end. If the known bits match,
+/// the result is inconclusive. Splitting any unknown bits here would still
+/// leave one matching branch, so we can stop without copying its siblings.
+/// https://www.nesdev.org/wiki/CPU_memory_map
+fn check_frame_end(cur: &mut Way, aim: &Aim, stack: &mut Vec<Way>) -> bool
+    requires ok {
+        specs.explore.WayOk
+            cur.old.nes cur.old.known.ram cur.old.known.work cur.old.known.names
+    }
+    requires cell_lt { aim.now.cell < 2048 }
+    requires ticks_lt { cur.old.ticks < 4294967295 }
+    ensures ok_true {
+        result ≡ true →
+        (cur.new ≡ cur.old)
+        × (stack.new ≡ stack.old)
+        × specs.explore.CellDiffers
+            cur.old.nes.ram cur.old.known.ram aim.now.cell aim.now.value
+    }
+{
+    let cell = aim.cell as usize;
+    let val = aim.value;
+    let m0 = cur.known.ram[cell];
+    if (cur.nes.ram[cell] & m0) != (val & m0) {
+        return true;
+    }
+    false
+}
+
+/// Runs `cur` cycle by cycle until `cur.ticks == aim.ticks` (returns `true`) or an obstacle or
+/// fuel exhaustion occurs (returns `false`). On a bit split, keeps the cleared branch in `cur`
+/// and pushes the set branch onto `stack`.
+fn run_way(
+    cur: &mut Way,
+    aim: &Aim,
+    info: NamesInfo,
+    out: &mut Output,
+    stack: &mut Vec<Way>,
+    fuel: &mut u64,
+) -> bool
+    requires ok {
+        specs.explore.WayOk
+            cur.old.nes cur.old.known.ram cur.old.known.work cur.old.known.names
+    }
+    requires summary {
+        specs.explore.NamesSummary
+            cur.old.known.names info.all_known info.lo_known info.hi_known
+    }
+    requires cell_lt { aim.now.cell < 2048 }
+    requires ticks_le { cur.old.ticks ≤ aim.now.ticks }
+    ensures done {
+        result ≡ true →
+        (extra : List types.explore-Way)
+        × (stack.new ≡ stack.old ++ extra)
+        × specs.explore.StackInv extra cur.old.known.names aim.now.ticks
+        × (specs.explore.AllSafe extra aim.now.cell aim.now.value aim.now.ticks
+           → specs.explore.SafeWay cur.old.nes cur.old.known.ram cur.old.known.work
+               cur.old.known.names cur.old.ticks aim.now.cell aim.now.value aim.now.ticks)
+        × (fuel.new * 10000 + specs.explore.stack_weight extra
+           < fuel.old * 10000
+             + specs.explore.way_weight cur.old.nes cur.old.known.ram cur.old.known.work)
+    }
+{
+    while cur.ticks < aim.ticks {
+        if *fuel == 0 {
+            return false;
+        }
+        match step_way(cur, info, out, stack) {
+            Step::Done => {
+                *fuel -= 1;
+            }
+            Step::Tick => {
+                *fuel -= 1;
+                if !check_frame_end(cur, aim, stack) {
+                    return false;
+                }
+                cur.ticks += 1;
+            }
+            Step::Split => {}
+            Step::Fail => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Explores all consoles that are `TwinNear` of `start.nes` under `start.known` using a LIFO
+/// stack of `Way`s, running at most `fuel` CPU cycles across all ways. Returns `true` only when
+/// every twin console is proved to avoid `aim.cell == aim.value` at the first `aim.ticks` frame
+/// ends (`Explored`, proved to imply `FlatBound.CallsFrom` in
+/// `crates/lift/proofs/ExploreCalls.antt`).
+pub fn explore(start: Way, aim: &Aim, fuel: u64) -> bool
+    ensures explored {
+        result ≡ true →
+        specs.explore.Explored
+            start.nes start.known.ram start.known.work start.known.names
+            aim.now.cell aim.now.value aim.now.ticks
+    }
+{
+    if !check_start(&start, aim) {
+        return false;
+    }
+    let info = summarize_names(&start.known.names);
+    let mut out = Output::new();
+    out.video.blind = true;
+    let mut left = fuel;
+    let mut stack: Vec<Way> = Vec::new();
+    stack.push(start);
+    while !stack.is_empty() {
+        let Some(mut cur) = stack.pop() else {
+            return true;
+        };
+        if !run_way(&mut cur, aim, info, &mut out, &mut stack, &mut left) {
+            return false;
+        }
+    }
+    true
+}

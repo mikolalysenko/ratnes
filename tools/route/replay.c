@@ -24,11 +24,9 @@
 #endif
 #include "machine.h"
 
-#include <pthread.h>
+#include "host.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
-#include <unistd.h>
 
 static RtRom rom;
 static u32 cover[4u * RT_PRG]; /* by the 8 KiB slot it was seen in, then by place */
@@ -136,14 +134,14 @@ static void *play_some(void *arg) {
 #endif
         }
     }
-    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&one);
+    static RtMutex one = RT_MUTEX_INIT;
+    rt_lock(&one);
     for (size_t i = 0; i < 4u * RT_PRG; i++) cover[i] += cover_[i];
     for (size_t i = 0; i < 0x8000; i++) carried[i] |= carried_[i];
 #ifdef COVER
     for (size_t i = 0; i < 4u * RT_PRG; i++) for (u32 j = 0; j < 3u; j++) once[i][j] += once_[i][j];
 #endif
-    pthread_mutex_unlock(&one);
+    rt_unlock(&one);
 #ifdef COVER
     free(once_); free(path); free(times);
 #endif
@@ -170,17 +168,17 @@ static int play_ways(const char *path, const char *then, const RtState *from, co
     fclose(f);
     way_at[ways_n] = n;
     ways_from = from;
-    pthread_t t[THREADS];
-    long k = sysconf(_SC_NPROCESSORS_ONLN);
+    RtThread t[THREADS];
+    long k = rt_processors();
     if (k < 1) k = 1;
     if (k > THREADS) k = THREADS;
-    for (long i = 0; i < k; i++) if (pthread_create(&t[i], 0, play_some, 0)) exit(2);
-    for (long i = 0; i < k; i++) pthread_join(t[i], 0);
+    for (long i = 0; i < k; i++) if (rt_start(&t[i], play_some, 0)) exit(2);
+    for (long i = 0; i < k; i++) rt_join(t[i]);
     if (unmodelled) printf("a way ends at %04X, which the machine leaves out\n", unmodelled & 0xFFFFu);
     return save_cover(cov, 0);
 }
 
-static double now(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+static double now(void) { return rt_cpu_seconds(); }
 
 int main(int argc, char **argv) {
     const char *trace = 0, *compare = 0, *cov = 0, *then = 0, *hand = 0;
