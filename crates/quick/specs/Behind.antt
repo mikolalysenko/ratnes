@@ -21,7 +21,8 @@ from Rattle.cpu.specs.Block use Env, World, env, left, plain, start, steps
 from Rattle.cpu.types use Cpu, Pins, block-Map as Map, block-Ran as Ran
 from Rattle.nes.specs.Beam use Far, blank_in, calm_by, far_blank, picture_drops, picture_far
 from Rattle.nes.specs.Blocks use
-    Begins, Calm, blocked, blocked_later, block_behind, block_behind_wired, fits-as, later,
+    AlongWired, Begins, Calm, Repeats, Sizes, blocked, blocked_later, block_behind, block_behind_wired, fits-as, later,
+    repeated-behind-wired,
     level_next, louder_more, louder_none, stirs, work-is
 from Rattle.nes.specs.Clock use cpu_div, moment, ppu_div, timing_spec
 from Rattle.nes.specs.Dma use NoStore, dma_record_bus
@@ -415,7 +416,7 @@ BlockTail n polled q q1 =
     map = record q.map { status_until = q.map.status_until - n };
   }
 
--- What `run_block` of `src/lib.rt` does: `n` cycles of the processor on plain memory (possibly answering
+-- What `run_instructions` of `src/lib.rt` does: `n` cycles of the processor on plain memory (possibly answering
 -- reads of `$2002` before `status_until`), and what the rest of the console does meanwhile, recording
 -- the last `$2002` read in `quick.polled` without catching up the picture chip.
 abbrev pub Blocked : Nes → Quick → Input → Nes → Quick → Type 0
@@ -425,6 +426,24 @@ Blocked nes q input nes1 q1 =
   × (n ≤ q.left)
   × (steps (env nes.cart.rom.prg q.map) (ppu_nmi nes.ppu) 0 n
       (start nes.cpu nes.ram nes.cart.prg_ram nes.bus) ≡ Some w)
+  × (nes1 ≡ record (later n (settled q.behind nes) w input) {
+       apu = nes.apu;
+       reset_held = nes.reset_held;
+     })
+  × BlockTail n w.polled q q1
+
+-- In addition to instruction blocks a stable read may last until the next
+-- event. Do this only outside a polling interval with no read outstanding.
+abbrev pub BlockSpan : Nes → Quick → Input → Nes → Quick → Type 0
+BlockSpan nes q input nes1 q1 =
+  let w0 = start nes.cpu nes.ram nes.cart.prg_ram nes.bus in
+  let nmi = ppu_nmi nes.ppu in
+  (n : ℕ) × (w : World)
+  × (0 < n)
+  × (n ≤ q.left)
+  × ((steps (env nes.cart.rom.prg q.map) nmi 0 n w0 ≡ Some w)
+     ⊎ ((q.polled ≡ 0) × (q.map.status_until ≡ 0) × (w.polled ≡ 0)
+        × Repeats (env nes.cart.rom.prg (record q.map { status_until = 0 })) nmi w0 w))
   × (nes1 ≡ record (later n (settled q.behind nes) w input) {
        apu = nes.apu;
        reset_held = nes.reset_held;
@@ -973,13 +992,13 @@ frame_unheard_wired w old new out out1 heard input quiet (k, some, path) =
   )
 
 -- A block leads on from the console that the fast one stands for, with console wiring `w`.
-pub block_goes_wired :
+pub span_goes_wired :
   (w : Wiring) (q q1 : Quick) (nes nes1 : Nes) (out : Output) (input : Input)
   → AheadWired w q nes input
-  → Blocked nes q input nes1 q1
+  → BlockSpan nes q input nes1 q1
   → GoesWired w q nes out input q1 nes1
 unfolding picture
-block_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), hwired) (n, world, h0, hn, hs, hnes1, htail) =
+span_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), hwired) (n, world, h0, hn, hs, hnes1, htail) =
   let e : Env = env nes.cart.rom.prg q.map in
   let e0 : Env = env nes.cart.rom.prg (record q.map { status_until = 0 }) in
   let s : Nes = settled q.behind nes in
@@ -1013,7 +1032,13 @@ block_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), h
   let sound : louder (levels_each n s.apu) o ≡ louder (levels_each (q.behind + n) nes.apu) mine =
     louder_more before (levels_each n s.apu) mine
     ∙ ap (λ (ls : List Levels). louder ls mine) (sym (levels-add q.behind n nes.apu)) in
-  let bound = steps_polled_bound e (ppu_nmi nes.ppu) 0 n (start nes.cpu nes.ram nes.cart.prg_ram nes.bus) world hs omega in
+  let w0 = start nes.cpu nes.ram nes.cart.prg_ram nes.bus in
+  let bound : (world.polled ≤ 0 + n)
+      × ((p : ℕ) → world.polled ≡ suc p → 0 ≤ p → p < q.map.status_until) =
+    elim hs [
+      inl r ↦ steps_polled_bound e (ppu_nmi nes.ppu) 0 n w0 world r omega
+      | inr r ↦ (omega (r.2), λ p ep _. absurd (omega (ep, r.2)))
+    ] in
   let q1_un : Quick = record q {
       owed = q.owed + n;
       behind = q.behind + n;
@@ -1099,9 +1124,6 @@ block_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), h
       let hpol0 : q.polled ≡ 0 = grind (hboth) in
       let hsu0 : q.map.status_until ≡ 0 = grind (hboth) in
       let hmap0 : q.map ≡ record q.map { status_until = 0 } = λ i. record q.map { status_until = hsu0 i } in
-      let hs0 : steps e0 (ppu_nmi nes.ppu) 0 n (start nes.cpu nes.ram nes.cart.prg_ram nes.bus) ≡ Some world =
-        subst (λ (m : Map). steps (env nes.cart.rom.prg m) (ppu_nmi nes.ppu) 0 n
-            (start nes.cpu nes.ram nes.cart.prg_ram nes.bus) ≡ Some world) hmap0 hs in
       let hwp0 : world.polled ≡ 0 =
         elim world.polled as (λ wp. world.polled ≡ wp → wp ≡ 0) [
           zero ↦ λ _. refl
@@ -1109,9 +1131,19 @@ block_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), h
         ] refl in
       let x0 : Nes × Output = picture q.owed (s, o) in
       let hx_eq : x ≡ x0 = ap (λ pl. shown q.owed pl (s, o)) hpol0 in
-      let r = block_behind_wired (wire_at w) e0 n total line s o input (ppu_nmi nes.ppu) nes.counters.vblanks
-        x0.0 x0.1 0 q.owed world (λ _. down) (begins-less e0 n q.left total line s input hn hb) calm refl
-        (omega (hn)) hs0 rf_base in
+      let can = begins-less e0 n q.left total line s input hn hb in
+      let r : AlongWired (wire_at w) input nes.counters.vblanks
+          x0.0 x0.1 0 q.owed s o n world × Sizes s world =
+        elim hs [
+          inl run ↦
+            let hs0 = subst (λ (m : Map). steps (env nes.cart.rom.prg m) (ppu_nmi nes.ppu) 0 n
+                w0 ≡ Some world) hmap0 run in
+            block_behind_wired (wire_at w) e0 n total line s o input (ppu_nmi nes.ppu) nes.counters.vblanks
+              x0.0 x0.1 0 q.owed world (λ _. down) can calm refl (omega hn) hs0 rf_base
+          | inr repeat ↦
+            repeated-behind-wired (wire_at w) e0 n total n line s o input (ppu_nmi nes.ppu) nes.counters.vblanks
+              x0.0 x0.1 0 q.owed world (λ _. down) can calm refl h0 omega (omega hn) repeat.3 rf_base
+        ] in
       let hc0 : combined_poll q.polled q.owed world.polled ≡ 0 =
         (λ i. combined_poll (hpol0 i) q.owed (hwp0 i)) in
       let ends : picture (n + q.owed) (blocked n s world input, louder (levels_each n s.apu) o) ≡ real q1_un after out =
@@ -1127,6 +1159,10 @@ block_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), h
           (sym count) path) in
       finish r.1 went)
     (λ hsome.
+      let run : steps e (ppu_nmi nes.ppu) 0 n w0 ≡ Some world = elim hs [
+        inl proof ↦ proof
+        | inr r ↦ absurd (grind only (hsome, r.0, r.1))
+      ] in
       let start_ok : LowNesEq (shown q.owed q.polled (s, o)) (picture q.owed (s, o))
           × (idle (shown q.owed q.polled (s, o)).0.ppu ≡ true) =
         elim q.polled as (λ pl. q.polled ≡ pl →
@@ -1146,7 +1182,7 @@ block_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), h
         x.0 x.1 0 q.owed q.polled world (λ _. down) (λ hp _. hppu_if hp)
         (begins-less e0 n q.left total line s input hn hb)
         (λ hp. let st = hst hp in (st.1, st.2, st.3, st.4, st.5, st.6, st.7))
-        calm refl refl (omega (hn)) hple start_ok.0 start_ok.1 hs rf_base in
+        calm refl refl (omega (hn)) hple start_ok.0 start_ok.1 run rf_base in
       let ends : AfterPollFrom q.polled q.owed n s o world input ≡ real q1_un after out =
         λ i. shown (turned i) (combined_poll q.polled q.owed world.polled) (same i, sound i) in
       let path : (let y = real q1_un after out in
@@ -1159,6 +1195,14 @@ block_goes_wired w q q1 nes nes1 out input ((r0, r1, hv, hfar, hleft, hpwell), h
             RunFramePrefix (nes_cycle_wired_step (wire_at w)) v input (n + 0) x.0 x.1 y.0 y.1)
           (sym count) path) in
       finish r.1 went)
+
+pub block_goes_wired :
+  (w : Wiring) (q q1 : Quick) (nes nes1 : Nes) (out : Output) (input : Input)
+  → AheadWired w q nes input
+  → Blocked nes q input nes1 q1
+  → GoesWired w q nes out input q1 nes1
+block_goes_wired w q q1 nes nes1 out input ready (n, y, hn, hl, hs, after, tail) =
+  span_goes_wired w q q1 nes nes1 out input ready (n, y, hn, hl, inl hs, after, tail)
 
 -- A block leads on from the console that the fast one stands for (standard wiring).
 pub block_goes :

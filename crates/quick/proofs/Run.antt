@@ -8,10 +8,13 @@ from Rattle.apu.specs use apu_irq
 from Rattle.cart.specs.Cart use cart_irq
 from Rattle.cart.types use Cart
 from Rattle.cpu.specs.Block use
-    Runs, World, env, hold, left, may_start_calm, runs_elim, start, steps
+    Env, Halted, Runs, World, env, halted_pins, halted_same, halted_stays, held_lines, hold,
+    jammed, left, may_start_calm, nowhere, plain, runs_elim, start, steps
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.cpu.specs.Plain use in_pages, left_plain, page_at, plain_program
 from Rattle.cpu.types use Cpu, block-Map as Map
 from Rattle.nes.specs.Beam use Far
-from Rattle.nes.specs.Blocks use later
+from Rattle.nes.specs.Blocks use BusRead, Repeats, later
 from Rattle.nes.specs.Clock use timing_spec
 from Rattle.nes.specs.Lines use nes_cycle_lines_post, nes_cycle_wired_step
 from Rattle.apu.specs.Held use levels_each
@@ -33,8 +36,9 @@ from Rattle.quick.crate.needs use
     look_ahead-returns-clause-ahead-goal, look_ahead-returns-clause-no_status-goal,
     look_ahead_irq-returns-clause-ahead-goal, look_from-returns-clause-ahead-goal,
     polled_read-returns-clause-some-goal,
-    run_block-finish_block-requires-clause-fits-goal,
-    run_block-returns-clause-some-goal, run_block-run-ran-requires-goal,
+    run_block-returns-clause-some-goal, run_halted-returns-clause-some-goal,
+    run_instructions-finish_block-requires-clause-fits-goal,
+    run_instructions-returns-clause-some-goal, run_instructions-run-ran-requires-goal,
     run_frame-returns-clause-exec_sem-goal, run_frame-returns-then-not-covers-clause-exec_sem-goal,
     run_frame_lines-returns-clause-exec_sem-goal,
     run_frame_wired-returns-then-not-covers-clause-exec_sem-goal,
@@ -77,8 +81,8 @@ from Rattle.quick.crate.needs use
     step_wired-try_copy-requires-clause-ahead-goal, try_copy-returns-clause-ahead-goal,
     try_copy-returns-clause-went-goal, try_copy-run_copy-requires-clause-ahead-goal
 from Rattle.quick.specs.Behind use
-    Ahead, AheadIrq, AheadWired, BlockTail, Blocked, GoesWired, PolledReadGoes, PolledWell,
-    ReachedWired, StatusSteady, WentWired, block_goes_wired, caught_up_shown, cycle_nearer,
+    Ahead, AheadIrq, AheadWired, BlockSpan, BlockTail, Blocked, GoesWired, PolledReadGoes, PolledWell,
+    ReachedWired, StatusSteady, WentWired, span_goes_wired, caught_up_shown, cycle_nearer,
     fixed_frame_post, frame_unheard, frame_unheard_wired, looked, moved_empty, moved_last,
     polled_le_owed, polled_read_goes_wired, reached_wired_on, real, real_near, real_none,
     run_frame_wired_post, settled, standard_frame_post, to_blank, to_go, told, went_heard_wired,
@@ -88,9 +92,9 @@ from Rattle.quick.specs.StatusBlock use asked, asked_on, combined_poll, shown, s
 from Rattle.quick.specs.Turns use
     caught_shown_near, caught_shown_stands, turned_shown, turned_shown_near, turned_shown_stands
 from Rattle.quick.types use Quick, Wiring
-from RattleGenerated.Prelude use Bool, List, Some, cond, eqb, false, length, refl, true, ◌≡◌, ◌⊎◌, ◌||◌
+from RattleGenerated.Prelude use Bool, List, Some, cond, eqb, false, length, ltb, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.Bits use bit_and-two-pow-sub-one
-from native.List use take
+from native.List use get_elem?, take
 from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -436,13 +440,102 @@ finish_block-returns-clause-sem known =
     map = record q.map { status_until = known.saturating_sub-su.ensures.value i };
   })
 
-pub run_block-run-ran-requires {𝓁} : run_block-run-ran-requires-goal {𝓁}
-run_block-run-ran-requires known =
+pub run_block-returns-clause-some {𝓁} : run_block-returns-clause-some-goal {𝓁}
+run_block-returns-clause-some known h =
+  let (n, w, hn, hl, hs, after, tail) = known.run_instructions.ensures.some h in
+  (n, w, hn, hl, inl hs, after, tail)
+
+-- The CPU has reached the last read of its JAM. With constant lines one
+-- further clock gives exactly the same processor, including the NMI latch.
+jam-read : (e : Env) (nmi : Bool) (w : World) (d : ℕ) (next : Cpu)
+  → Halted w.cpu
+  → plain e w.ram w.wram 65535 ≡ Some d
+  → CpuClockOf w.cpu d (held_lines e nmi) next
+  → BusRead e nmi w (record w { cpu = next; bus = d; last = 65535; wrote = false; polled = 0 })
+unfolding nowhere
+jam-read e nmi w d next h hd hc =
+  let pins = halted_pins w.cpu h in
+  let addr = ap (λ p. p.addr) pins in
+  let off : nowhere e.map 65535 ≡ false = grind in
+  ( d, ap (λ p. p.write) pins
+  , rw (addr, off) hd
+  , hc
+  , λ i. record w { cpu = next; bus = d; last = sym addr i; wrote = false; polled = 0 }
+  )
+
+jam-repeats : (e : Env) (nmi : Bool) (w : World) (d : ℕ) (one two : Cpu)
+  → Halted w.cpu
+  → plain e w.ram w.wram 65535 ≡ Some d
+  → CpuClockOf w.cpu d (held_lines e nmi) one
+  → CpuClockOf one d (held_lines e nmi) two
+  → Repeats e nmi w (record w { cpu = two; bus = d; last = 65535; wrote = false; polled = 0 })
+jam-repeats e nmi w d one two h hd h1 h2 =
+  let first : one ≡ jammed w.cpu nmi e.map.irq = h1.12 h.0 refl refl in
+  let next : Halted one = subst Halted (sym first) (halted_stays w.cpu nmi e.map.irq h) in
+  let same : two ≡ one = h2.12 next.0 refl refl
+    ∙ ap (λ c. jammed c nmi e.map.irq) first
+    ∙ halted_same 2 1 w.cpu nmi e.map.irq h omega omega
+    ∙ sym first in
+  let z : World = record w { cpu = two; bus = d; last = 65535; wrote = false; polled = 0 } in
+  ( jam-read e nmi w d two h hd (subst (CpuClockOf w.cpu d (held_lines e nmi)) (sym same) h1)
+  , jam-read e nmi z d two (subst Halted (sym same) next) hd
+      (subst (λ c. CpuClockOf c d (held_lines e nmi) two) (sym same) h2)
+  )
+
+pub run_halted-returns-clause-some {𝓁} : run_halted-returns-clause-some-goal {𝓁}
+run_halted-returns-clause-some known _ =
+  let nes = known.args.nes.old in
+  let q = known.args.quick.old in
+  let e : Env = env nes.cart.rom.prg q.map in
+  let e0 : Env = env nes.cart.rom.prg (record q.map { status_until = 0 }) in
+  let nmi = known.nmi-nmi.result in
+  let byte = known.element-value.value in
+  let page = known.element-quick-map-prg.value in
+  let at : known.at.result ≡ page + 4095 = omega (known.at.is) in
+  let bytes : known.deref.result.now ≡ nes.cart.rom.prg = grind only (known.deref.ensures.value) in
+  let found : get_elem? nes.cart.rom.prg (page + 4095) ≡ Some byte =
+    (λ i. get_elem? (sym bytes i) (sym at i)) ∙ known.element-value.is in
+  let read : plain e nes.ram nes.cart.prg_ram 65535 ≡ Some byte =
+    plain_program e nes.ram nes.cart.prg_ram 65535 refl (grind (known.if-top-le65535.is))
+    ∙ ap (in_pages nes.cart.rom.prg) (page_at q.map.prg 7 65535 page known.element-quick-map-prg.is)
+    ∙ found in
+  let one = known.borrow-clock.new in
+  let two = known.borrow-clock-2.new in
+  let c = known.clock.ensures in
+  let h1 : CpuClockOf nes.cpu byte (held_lines e nmi) one =
+    ( c.value.0, c.value.1, c.value.2, c.rdy_write, c.hijack, c.poll_i, c.rel_no_poll
+    , c.live, c.held, c.extra, c.unoff, c.batch3, c.jammed
+    ) in
+  let b = known.clock-2.ensures in
+  let h2 : CpuClockOf one byte (held_lines e nmi) two =
+    ( b.value.0, b.value.1, b.value.2, b.rdy_write, b.hijack, b.poll_i, b.rel_no_poll
+    , b.live, b.held, b.extra, b.unoff, b.batch3, b.jammed
+    ) in
+  let w0 = start nes.cpu nes.ram nes.cart.prg_ram nes.bus in
+  let w : World = record w0 { cpu = two; bus = byte; last = 65535; wrote = false; polled = 0 } in
+  let repeats : Repeats e nmi w0 w =
+    jam-repeats e nmi w0 byte one two (known.halted.ensures.value known.if-not-halted.is) read h1 h2 in
+  let eq : q.map ≡ record q.map { status_until = 0 } =
+    λ i. record q.map { status_until = known.if-status_until-ne0.is i } in
+  let again : Repeats e0 (ppu_nmi nes.ppu) w0 w =
+    subst (λ (x : Map × Bool). Repeats (env nes.cart.rom.prg x.0) x.1 w0 w)
+      (λ i. (eq i, known.nmi-nmi.ensures.sem i)) repeats in
+  let after : ℕ → Nes = λ v. record (later q.left (settled q.behind nes) w known.args.input) {
+      apu = nes.apu; reset_held = nes.reset_held; bus = v; internal_bus = v;
+    } in
+  ( q.left, w, omega (known.if-left-lt2.is), omega
+  , inr (known.if-polled-ne0.is, known.if-status_until-ne0.is, refl, again)
+  , known.follow.ensures.sem ∙ ap after (ap byte_or_zero (left_plain e nes.ram nes.cart.prg_ram 65535 refl ∙ read))
+  , known.finish_block.ensures.sem
+  )
+
+pub run_instructions-run-ran-requires {𝓁} : run_instructions-run-ran-requires-goal {𝓁}
+run_instructions-run-ran-requires known =
   may_start_calm known.args.nes.old.cpu known.nmi-nmi.result known.args.quick.old.map.irq
     (known.ready.ensures.value known.if-not-ready.is)
 
-pub run_block-finish_block-requires-clause-fits {𝓁} : run_block-finish_block-requires-clause-fits-goal {𝓁}
-run_block-finish_block-requires-clause-fits known =
+pub run_instructions-finish_block-requires-clause-fits {𝓁} : run_instructions-finish_block-requires-clause-fits-goal {𝓁}
+run_instructions-finish_block-requires-clause-fits known =
   let nes = known.args.nes.old in
   let q = known.args.quick.old in
   let ran = known.run-ran.result in
@@ -480,8 +573,8 @@ run_block-finish_block-requires-clause-fits known =
   , no_poll
   )
 
-pub run_block-returns-clause-some {𝓁} : run_block-returns-clause-some-goal {𝓁}
-run_block-returns-clause-some known = λ _.
+pub run_instructions-returns-clause-some {𝓁} : run_instructions-returns-clause-some-goal {𝓁}
+run_instructions-returns-clause-some known = λ _.
   let nes = known.args.nes.old in
   let q = known.args.quick.old in
   let ran = known.run-ran.result in
@@ -600,9 +693,9 @@ unmoved a b = (b.0 ∙ a.0, b.1 ∙ a.1)
 from-block-wired :
   {n1 : Nes} {q1 : Quick} (w : Wiring) (q : Quick) (nes : Nes) (out : Output) (input : Input)
   → AheadWired w q nes input
-  → Blocked nes q input n1 q1
+  → BlockSpan nes q input n1 q1
   → GoesWired w q nes out input q1 n1
-from-block-wired {n1} {q1} w q nes out input ha hb = block_goes_wired w q q1 nes n1 out input ha hb
+from-block-wired {n1} {q1} w q nes out input ha hb = span_goes_wired w q q1 nes n1 out input ha hb
 
 pub step_wired-run_block-requires-clause-room {𝓁} : step_wired-run_block-requires-clause-room-goal {𝓁}
 step_wired-run_block-requires-clause-room known = (known.requires.ahead.0.0, known.requires.ahead.0.1)
