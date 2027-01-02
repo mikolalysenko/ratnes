@@ -16,7 +16,7 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 2 | 0, 1 (none), 2 (AND) | UxROM | 16 KiB `$8000` + fixed last `$C000` | 8 KiB fixed | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [UxROM](https://www.nesdev.org/wiki/UxROM) |
 | 3 | 0, 1 (none), 2 (AND) | CNROM | 16 or 32 KiB fixed | 8 KiB switchable | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [CNROM](https://www.nesdev.org/wiki/CNROM) |
 | 4 | 0 (SharpB), 1 (MMC6), 3 (MC-ACC), 4 (Alt); 5 is a clone of the MMC3, below | MMC3 / MMC6 / MC-ACC | Two 8 KiB switchable + two fixed | Two 2 KiB + four 1 KiB | Dynamic (H/V) | No | Yes (PPU A12 rising edge; MC-ACC: [every eighth falling edge](https://forums.nesdev.org/viewtopic.php?p=242427#p242427)) | `UNPINNED` (regs 0; MMC6 RAM disabled) | CLI `--board-revision` overrides iNES 1.0; [MMC3](https://www.nesdev.org/wiki/MMC3), [MMC6](https://www.nesdev.org/wiki/MMC6) |
-| 5 | — | MMC5 (ExROM) | 32 / 16+16 / 16+8+8 / four 8 KiB (ROM & RAM) + 8 KiB RAM `$6000` | 8 / 4 / 2 / 1 KiB, 10-bit (`$5130`), separate 8x16 sprite (Set A) & BG (Set B), ExGrafix 4 KiB per-tile | Per-quadrant (`$5105`): CIRAM 0/1, ExRAM, Fill (`$5106-$5107`) | No | Yes (PPU `/RD` 3-match scanline counter, `$5203-$5204`) | PRG mode 3, `$5117 = $FF`, RAM locked, ExRAM mode 3, split and IRQ off; `UNPINNED` other regs | ExRAM modes 0–3 (incl. mode 1 ExGrafix attributes + 4 KiB banks), vertical split (`$5200-$5202`), 8x8→16 multiplier (`$5205-$5206`), PRG RAM protect (`$5102-$5103`), `$2000`/`$2001` bus snoop; [sound](#sound-chips-cratescartsrcboardsoundrt) (`$5000-$5015`); [how it follows the PPU](#the-mmc5-and-the-ppus-reads-mmc5_ppurt); [MMC5](https://www.nesdev.org/wiki/MMC5) |
+| 5 | — | MMC5 / [MMC5A](#mmc5a) (ExROM) | 32 / 16+16 / 16+8+8 / four 8 KiB (ROM & RAM) + 8 KiB RAM `$6000` | 8 / 4 / 2 / 1 KiB, 10-bit (`$5130`), separate 8x16 sprite (Set A) & BG (Set B), ExGrafix 4 KiB per-tile | Per-quadrant (`$5105`): CIRAM 0/1, ExRAM, Fill (`$5106-$5107`) | No | Yes (PPU `/RD` 3-match scanline counter, `$5203-$5204`) | PRG mode 3, `$5117 = $FF`, RAM locked, ExRAM mode 3, split and IRQ off; `UNPINNED` other regs | ExRAM modes 0–3 (incl. mode 1 ExGrafix attributes + 4 KiB banks), vertical split (`$5200-$5202`), 8x8→16 multiplier (`$5205-$5206`), PRG RAM protect (`$5102-$5103`), `$2000`/`$2001` bus snoop; [sound](#sound-chips-cratescartsrcboardsoundrt) (`$5000-$5015`); [how it follows the PPU](#the-mmc5-and-the-ppus-reads-mmc5_ppurt); [MMC5](https://www.nesdev.org/wiki/MMC5) |
 | 7 | 0, 1 (none), 2 (AND) | AxROM | 32 KiB switchable | 8 KiB fixed | Dynamic (1-screen) | Submapper 2 only | No | `UNPINNED` (`prg_bank = 0`, lower NT) | [AxROM](https://www.nesdev.org/wiki/AxROM) |
 | 9 | — | MMC2 (PxROM) | 8 KiB `$8000` + fixed last three 8 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Latch 0 triggers only on `$0FD8`/`$0FE8`; latch 1 on `$1FD8-$1FDF`/`$1FE8-$1FEF`; [MMC2](https://www.nesdev.org/wiki/MMC2) |
 | 10 | — | MMC4 (FxROM) | 16 KiB `$8000` + fixed last 16 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Both latches trigger on full 8-byte ranges (`$xFD8-$xFDF`/`$xFE8-$xFEF`); [MMC4](https://www.nesdev.org/wiki/MMC4) |
@@ -1575,7 +1575,31 @@ feeds the cartridge whole lines of reads and compares each byte with the descrip
 - `$4014` ends the frame, as reading `$FFFA` or `$FFFB` does: so the die shows it. In the same place it has reads of
   `$2002` with bit 7 set, which is not modelled, because that bit rises a whole line after the frame's last read.
 
+## MMC5A
+
+`--board-revision mmc5a` selects the [late chip](https://www.nesdev.org/wiki/MMC5#MMC5A)
+for mapper 5. The normal mapper 5 path leaves these four registers on open bus.
+For a PCB with one or both inputs high, see [the board choices](nondeterminism.md).
+The model uses sheets 8, 26 and 27 of the [traced circuit](https://github.com/benboldtumd/mmc5-decap).
+
+- `$520A` writes the high eight bits of a 16-bit down counter. `$5209` writes the
+  low eight bits and starts a nonzero count. Both writes change the live counter.
+  If the count was four, an immediate `LDA $5209` finds bit 7 set on its data cycle.
+  A read clears only this IRQ. Scanline and PCM interrupts can keep the IRQ line low.
+- Pins 97 (CL3) and 98 (SL3) have independent controls. `$5207` selects direction
+  and function. `$5208` reads the pin levels and writes output latches. In strobe
+  mode a read pulls CL3 low and a write pulls SL3 low during high M2 in
+  `$5800-$5BFF`. The range has no internal storage.
+- `cartcheck` accepts `mmc5a 40` to fit the chip with CL3 high and SL3 low.
+  `pins 5800 r 1` samples a read at high M2 without advancing the machine.
+  `tests/test_board_mmc5a.py` covers direction, strobe priority, countdown,
+  IRQ sources, clocks in three regions, reset, save and restore.
+- **UNPINNED on hardware** are a write of zero during a countdown, reloading
+  with an interrupt still pending, unused read bits, the exact IRQ sampling
+  phase, and externally driven outputs. Reset assumes that M2 stopped long
+  enough to be detected. No external memory is connected to these strobes.
+  The factory test mode and electrical contention are not modelled.
+
 ## Not yet supported
 
-- **The MMC5A's additions**: its timer (`$5209-$520A`) and its ports (`$5207-$5208`, `$5800-$5BFF`). No game is known to need them.
 - **Other sound in cartridges** ([#40](https://github.com/mikolalysenko/ratnes/issues/40)): the disk system's channel in the boards that carry its games on cartridges, some of which still write to it; the speech chips and converters of the boards that say so above.

@@ -1,0 +1,116 @@
+//! MMC5A-only registers and pins 97 (CL3) and 98 (SL3).
+//! https://www.nesdev.org/wiki/MMC5#MMC5A
+//! https://github.com/benboldtumd/mmc5-decap (sheets 8, 26, 27)
+#![dialect(Rust)]
+
+use super::mmc5::Mmc5;
+use super::mmc5_sound::mmc5_sound_read;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc5A {
+    pub base: Mmc5,
+    pub timer: u16,
+    pub running: bool,
+    pub pending: bool,
+    pub control: u8,
+    pub output: u8,
+    /// Levels supplied by the PCB when the chip releases CL3 and SL3.
+    pub inputs: u8,
+}
+
+impl Mmc5A {
+    pub fn new(base: Mmc5, inputs: u8) -> Mmc5A
+        ensures sem { result ≡ specs.mmc5a_new base inputs }
+    {
+        Mmc5A {
+            base, timer: 0, running: false, pending: false,
+            control: 0xC0, output: 0, inputs,
+        }
+    }
+
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.mmc5a_reset self.old }
+    {
+        self.base.reset();
+        self.timer = 0;
+        self.running = false;
+        self.pending = false;
+        self.control = 0xC0;
+        self.output = 0;
+    }
+
+    fn pin(&self, mask: u8, function: u8, pulse: bool) -> u8
+        ensures sem { result ≡ specs.mmc5a_pin self.now mask function pulse }
+    {
+        if self.control & function != 0 {
+            if pulse { 0 } else { mask }
+        } else if self.control & mask != 0 {
+            self.inputs & mask
+        } else {
+            self.output & mask
+        }
+    }
+
+    /// The strobe has priority over direction. No on-chip memory answers
+    /// the $5800-$5BFF reads. A PCB may use the pulse to select a device.
+    pub fn pins(&self, addr: u16, write: bool, m2: bool) -> u8
+        ensures sem { result ≡ specs.mmc5a_pins self.now addr write m2 }
+    {
+        let select = m2 && addr >= 0x5800 && addr < 0x5C00;
+        self.pin(0x40, 1, select && !write) | self.pin(0x80, 2, select && write)
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc5a_read self.now prg.now ram.now vram.now addr }
+    {
+        if addr == 0x5208 {
+            Some(self.pins(addr, false, true))
+        } else if addr == 0x5209 {
+            Some(if self.pending { 0x80 } else { 0 })
+        } else {
+            match mmc5_sound_read(vram, addr) {
+                Some(byte) => Some(byte),
+                None => self.base.cpu_read(prg, ram, vram, addr),
+            }
+        }
+    }
+
+    pub fn ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc5a_ack self.old addr }
+    {
+        if addr == 0x5209 {
+            self.pending = false;
+        }
+    }
+
+    /// Each byte replaces its own half of the live count. Only a write
+    /// of the low byte starts an idle timer. Neither acknowledges an IRQ.
+    pub fn write(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc5a_write self.old addr «data» }
+    {
+        if addr == 0x5207 {
+            self.control = data & 0xC3;
+        } else if addr == 0x5208 {
+            self.output = data & 0xC0;
+        } else if addr == 0x5209 {
+            self.timer = (self.timer & 0xFF00) | (data as u16);
+            self.running = self.timer != 0;
+        } else if addr == 0x520A {
+            self.timer = (self.timer & 0xFF) | ((data as u16) * 256);
+        }
+    }
+
+    /// Advance to the rising M2 of the next bus cycle. The CPU sees the
+    /// result during that cycle, including on a read of $5209 itself.
+    pub fn clock(&mut self)
+        ensures sem { self.new ≡ specs.mmc5a_clock self.old }
+    {
+        if self.running {
+            self.timer = self.timer.wrapping_sub(1);
+            if self.timer == 0 {
+                self.running = false;
+                self.pending = true;
+            }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+-- The MMC5A timer and GPIO. Board and sound operations on the original
+-- registers stay the same. The timer has its own interrupt latch.
+-- https://www.nesdev.org/wiki/MMC5#MMC5A
+-- https://github.com/benboldtumd/mmc5-decap (sheets 8, 26, 27)
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Iterate use if_true, iterate, iterate_none, iterate_step
+from std.Path use ap, refl, ◌∙◌
+from Rattle.cart.specs.Mmc5 use mmc5_cpu_read, mmc5_reset
+from Rattle.cart.specs.Sound use mmc5_sound_read
+from Rattle.cart.types use board-mmc5-Mmc5 as Mmc5, board-mmc5a-Mmc5A as Mmc5A
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌
+
+abbrev pub mmc5a_new : Mmc5 → ℕ → Mmc5A
+mmc5a_new b inputs = record {
+    base = b; inputs = inputs; timer = 0; running = false;
+    pending = false; control = 192; output = 0
+}
+
+abbrev pub mmc5a_reset : Mmc5A → Mmc5A
+mmc5a_reset b = mmc5a_new (mmc5_reset b.base) b.inputs
+
+abbrev pub mmc5a_pin : Mmc5A → ℕ → ℕ → Bool → ℕ
+mmc5a_pin b mask function pulse =
+    cond (not (eqb (bit_and b.control function) 0)) (cond pulse 0 mask)
+        (cond (not (eqb (bit_and b.control mask) 0))
+            (bit_and b.inputs mask) (bit_and b.output mask))
+
+abbrev pub mmc5a_pins : Mmc5A → ℕ → Bool → Bool → ℕ
+mmc5a_pins b addr write m2 =
+    let select = m2 && leb 22528 addr && ltb addr 23552 in
+    bit_or (mmc5a_pin b 64 1 (select && not write)) (mmc5a_pin b 128 2 (select && write))
+
+abbrev pub mmc5a_read : Mmc5A → List ℕ → List ℕ → List ℕ → ℕ → Option ℕ
+mmc5a_read b prg ram vram addr =
+    cond (eqb addr 21000) (Some (mmc5a_pins b addr false true))
+    (cond (eqb addr 21001) (Some (cond b.pending 128 0))
+    (elim (mmc5_sound_read vram addr) [
+        Some byte ↦ Some byte
+        | None ↦ mmc5_cpu_read b.base prg ram vram addr
+    ]))
+
+abbrev pub mmc5a_ack : Mmc5A → ℕ → Mmc5A
+mmc5a_ack b addr = cond (eqb addr 21001) (record b { pending = false }) b
+
+abbrev pub mmc5a_write : Mmc5A → ℕ → ℕ → Mmc5A
+mmc5a_write b addr byte =
+    let count = bit_or (bit_and b.timer 65280) byte in
+    cond (eqb addr 20999) (record b { control = bit_and byte 195 })
+    (cond (eqb addr 21000) (record b { output = bit_and byte 192 })
+    (cond (eqb addr 21001) (record b { timer = count; running = not (eqb count 0) })
+    (cond (eqb addr 21002) (record b { timer = bit_or (bit_and b.timer 255) (byte * 256) }) b)))
+
+abbrev pub mmc5a_clock : Mmc5A → Mmc5A
+mmc5a_clock b =
+    let count = (b.timer + 65535) % 65536 in
+    cond b.running
+        (cond (eqb count 0)
+            (record b { timer = count; running = false; pending = true })
+            (record b { timer = count })) b
+
+-- For every live 16-bit count and every shorter interval without a write
+-- or acknowledgement, only the count changes. This includes a previously
+-- pending IRQ. The other interrupt sources are part of the base chip.
+pub before-expiry : (n : ℕ) (b : Mmc5A) → b.running ≡ true → b.timer < 65536 → n < b.timer →
+    iterate mmc5a_clock n b ≡ record b { timer = b.timer - n }
+before-expiry zero b _ _ _ =
+    let all : b.timer ≡ b.timer - 0 = omega in
+    iterate_none mmc5a_clock b ∙ (λ i. record b { timer = all i })
+before-expiry (suc n) b run fits early =
+    let less : (b.timer - n + 65535) % 65536 ≡ b.timer - suc n = omega only (early, fits) in
+    let live : eqb (b.timer - suc n) 0 ≡ false = grind only early in
+    iterate_step mmc5a_clock n b
+    ∙ ap mmc5a_clock (before-expiry n b run fits (omega only (early)))
+    ∙ if_true _ _ run
+    ∙ rw (less, live) refl
+
+-- The first edge after the count reaches one stops the counter and sets
+-- its IRQ latch. A later read acknowledges that latch alone.
+pub expiry : (n : ℕ) (b : Mmc5A) → b.running ≡ true → b.timer < 65536 → b.timer ≡ suc n →
+    iterate mmc5a_clock (suc n) b ≡ record b { timer = 0; running = false; pending = true }
+expiry n b run fits last =
+    let one : b.timer - n ≡ 1 = omega only (last) in
+    iterate_step mmc5a_clock n b
+    ∙ ap mmc5a_clock (before-expiry n b run fits (omega only (last)))
+    ∙ if_true _ _ run
+    ∙ rw one refl
+
+pub acknowledged : (b : Mmc5A) → mmc5a_ack b 21001 ≡ record b { pending = false }
+acknowledged _ = refl
