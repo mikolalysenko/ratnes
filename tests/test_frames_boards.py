@@ -777,6 +777,26 @@ class Boards(Compared):
                 with self.subTest(mapper=mapper, sub=sub, prg=prg, switch=switch, region=region):
                     self.both(rom, "--region", region, headless=True)
 
+    def test_ppu_slot_lines(self):
+        """Span whole scanlines, then read the board between runs with changing scroll and banks."""
+        # The fast path lends the IRQ counter to the scanline code. A long DEX/BNE without
+        # cartridge writes or IRQs gives it several complete lines before CPU execution resumes.
+        # https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+        # https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+        delay = store(0, 0xE000) + [0xA2, 0] + again(BNE, [0xCA])
+        regs = [(0x8000, 0, 0x87, 0), (0x8001, 0, 0xFF, 0), (0xA000, 0, 1, 0)]
+        for mapper, first, ram in (
+            (176, [], 7), (523, [], 7), (268, [], 7), (333, [], 7), (516, [], 7),
+            (176, store(0x20, 0x5010), 7),  # CHR RAM
+            (268, store(0x03, 0x6004), 7),  # Mixed ROM and RAM
+            (176, store(0x60, 0x5010), 0),  # No RAM, despite the board's RAM select
+            (268, store(0x03, 0x6004), 0),
+        ):
+            rom = board_rom(mapper, 0, 256, 256, regs, first=first, chr_ram=ram, more=delay)
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(mapper=mapper, first=first, ram=ram, region=region):
+                    self.both(rom, "--region", region, headless=True)
+
     def test_mmc3x(self):
         """Board::Mmc3x: TQROM (119, mixed CHR ROM/RAM), mappers 37/47, and PRG/WRAM/port variants."""
         for name, (mapper, sub, prg, chr_, regs, ends, ram, first, chr_ram) in MMC3X_BOARDS.items():

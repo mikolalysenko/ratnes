@@ -6,6 +6,8 @@ use cart::board::latch::{Latch, LatchKind};
 use cart::board::mmc1::Mmc1;
 use cart::board::mmc3x::{Mmc3x, Mmc3xKind};
 use cart::board::mmc3vram::{Mmc3Vram, Mmc3VramKind};
+use cart::board::mmc3ext::{Mmc3Ext, Mmc3ExtKind};
+use cart::board::mmc3port::{Mmc3Port, Mmc3PortKind};
 use cart::board::ntbank::{ciram_at, Ntbank, NtbankKind};
 use cart::board::paged::{Paged, PagedKind};
 use cart::board::{bank_offset, ciram_index, Arrangement};
@@ -74,6 +76,10 @@ fn ram_ok(cart: &Cart) -> bool
             let len = cart.chr_ram.len();
             !mmc3x_uses_chr_ram(b) || (len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF)
         }
+        Board::Mmc3Ext(_) => {
+            let len = cart.chr_ram.len();
+            len % 1024 == 0 && len <= 0xFFFF_FFFF
+        }
         Board::Mmc3Vram(b) => {
             let len = cart.chr_ram.len();
             !vram_may_use(b) || (len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF)
@@ -110,6 +116,8 @@ fn tabled(board: &Board) -> bool
         Board::MultiChip(b) => crate::pages::multichip_paged(b),
         Board::Counted(b) => counted_tabled(b),
         Board::Mmc3Vram(b) => vram_tabled(b),
+        Board::Mmc3Port(b) => port_tabled(b),
+        Board::Mmc3Ext(_) => true,
         _ => false,
     }
 }
@@ -351,12 +359,13 @@ pub(crate) fn m96_find(cart: &Cart) -> Look
 /// https://www.nesdev.org/wiki/INES_Mapper_194
 /// https://www.nesdev.org/wiki/INES_Mapper_245
 /// https://www.nesdev.org/wiki/NES_2.0_Mapper_262
-fn chr_in_ram(board: &Board, addr: u16) -> bool
-    ensures sem { result ≡ specs.chr_in_ram board.now addr }
+fn chr_in_ram(cart: &Cart, addr: u16) -> bool
+    ensures sem { result ≡ specs.chr_in_ram cart.now addr }
 {
-    match board {
+    match &cart.board {
         Board::Mmc3x(b) => b.in_chr_ram(b.mmc3.chr_bank(b.wired_ppu(addr))),
         Board::Mmc3Vram(b) => vram_ram(b, addr),
+        Board::Mmc3Ext(b) => !cart.chr_ram.is_empty() && ext_ram(b, ext_page(b, addr)),
         Board::Latch(b) => match b.kind {
             LatchKind::M77 => addr >= 0x0800,
             _ => false,
@@ -369,7 +378,7 @@ fn chr_in_ram(board: &Board, addr: u16) -> bool
 fn chr_uses_ram(cart: &Cart, addr: u16) -> bool
     ensures sem { result ≡ specs.chr_uses_ram cart.now addr }
 {
-    chr_in_ram(&cart.board, addr) || cart.rom.chr.is_empty()
+    chr_in_ram(cart, addr) || cart.rom.chr.is_empty()
 }
 
 /// Whether any pattern slot reads CHR RAM while CHR ROM is present.
@@ -377,10 +386,10 @@ fn chr_mixed(cart: &Cart) -> bool
     ensures sem { result ≡ specs.chr_mixed cart.now }
 {
     !cart.rom.chr.is_empty()
-        && (chr_in_ram(&cart.board, 0x0000) || chr_in_ram(&cart.board, 0x0400)
-            || chr_in_ram(&cart.board, 0x0800) || chr_in_ram(&cart.board, 0x0C00)
-            || chr_in_ram(&cart.board, 0x1000) || chr_in_ram(&cart.board, 0x1400)
-            || chr_in_ram(&cart.board, 0x1800) || chr_in_ram(&cart.board, 0x1C00))
+        && (chr_in_ram(cart, 0x0000) || chr_in_ram(cart, 0x0400)
+            || chr_in_ram(cart, 0x0800) || chr_in_ram(cart, 0x0C00)
+            || chr_in_ram(cart, 0x1000) || chr_in_ram(cart, 0x1400)
+            || chr_in_ram(cart, 0x1800) || chr_in_ram(cart, 0x1C00))
 }
 
 /// Where the console's 2 KiB have the page of the nametables at `addr`, or the cartridge's 4 KiB (`vram`),
@@ -406,6 +415,7 @@ fn name_page(cart: &Cart, way: Arrangement, vram: bool, addr: u16) -> u32
         Board::Paged(b) => b.ciram_index(cart.rom.header.mirroring, addr),
         Board::Txsrom(b) => b.ciram_index(addr),
         Board::Mmc3Vram(b) => ciram_index(b.arrangement(), addr),
+        Board::Mmc3Port(b) => ciram_index(b.arrangement(), addr),
         Board::Lone(b) => b.ciram_index(addr),
         _ => ciram_index(way, addr),
     };
@@ -441,6 +451,13 @@ fn slot_length(cart: &Cart, addr: u16) -> usize
     match &cart.board {
         Board::Mmc3x(b) => {
             if b.in_chr_ram(b.mmc3.chr_bank(b.wired_ppu(addr))) {
+                cart.chr_ram.len()
+            } else {
+                pattern_length(cart)
+            }
+        }
+        Board::Mmc3Ext(b) => {
+            if !cart.chr_ram.is_empty() && ext_ram(b, ext_page(b, addr)) {
                 cart.chr_ram.len()
             } else {
                 pattern_length(cart)
@@ -519,6 +536,7 @@ fn bank_size(board: &Board) -> usize
         Board::Mmc3x(b) => if b.plain_chr_ram() && b.in_chr_ram(0) { 0x2000 } else { 0x400 },
         Board::MultiChip(_) => 0x400,
         Board::Counted(_) => 0x400,
+        Board::Mmc3Ext(_) | Board::Mmc3Port(_) => 0x400,
         Board::Mmc3Vram(b) => if vram_plain(b) { 0x2000 } else { 0x400 },
         Board::Latch(b) => latch_unit(b),
         Board::Outer(_) => 0x0800,
@@ -578,6 +596,8 @@ fn bank(board: &Board, addr: u16) -> usize
         Board::MultiChip(b) => b.chr_page(addr),
         Board::Counted(b) => counted_bank(b, addr),
         Board::Mmc3Vram(b) => vram_bank(b, addr),
+        Board::Mmc3Port(b) => port_bank(b, addr),
+        Board::Mmc3Ext(b) => ext_page(b, addr),
         Board::Lone(b) => b.chr_page(((addr as usize) >> 12) & 0x01),
         _ => 0,
     }
@@ -816,5 +836,126 @@ fn vram_bank(b: &Mmc3Vram, addr: u16) -> usize
         Mmc3VramKind::M356 => (page & lines) | outer | ((b.reg(2) & 0x10) * 16),
         Mmc3VramKind::M512 => page,
         Mmc3VramKind::M555 => b.chr_555(page),
+    }
+}
+
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_333
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_516
+fn port_tabled(b: &Mmc3Port) -> bool
+    ensures sem { result ≡ specs.port_tabled b.now }
+{
+    match b.kind {
+        Mmc3PortKind::M333 | Mmc3PortKind::M516 => true,
+        _ => false,
+    }
+}
+
+fn port_bank(b: &Mmc3Port, addr: u16) -> usize
+    ensures sem { result ≡ specs.port_table_bank b.now addr }
+{
+    (b.mmc3.chr_bank(addr) & 0x7F) + ((b.reg(0) & 0x0C) << 5)
+}
+
+// Same bank decoder as the cartridge's byte reads. Here it fills one whole
+// page at a time. Both are checked against mmc3ext_chr_page.
+// https://www.nesdev.org/wiki/INES_Mapper_176
+// https://www.nesdev.org/wiki/NES_2.0_Mapper_268
+// https://www.nesdev.org/wiki/NES_2.0_Mapper_523
+fn ext_weird(b: &Mmc3Ext) -> bool
+    ensures sem { result ≡ specs.mmc3ext_weird b.now }
+{
+    b.is_aa6023() && b.has(3, 0x40)
+}
+
+fn ext_inner(b: &Mmc3Ext, low: usize) -> usize
+    requires inside { low < 8 }
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.mmc3ext_chr_inner b.now low }
+{
+    let slot = if (b.mmc3.bank_select & 0x80) != 0 { low ^ 0x04 } else { low };
+    let second = (slot & 0x01) != 0;
+    let pair = (slot >> 1) & 0x01;
+    if (slot & 0x04) != 0 {
+        b.bank_byte(2 + (slot & 0x03)) as usize
+    } else if b.extended() {
+        if second { b.bank_byte(10 + pair) as usize } else { b.bank_byte(pair) as usize }
+    } else if ext_weird(b) {
+        if second { 0 } else { b.bank_byte(pair) as usize }
+    } else {
+        (b.bank_byte(pair) as usize & 0xFE) + (slot & 0x01)
+    }
+}
+
+fn ext_8025(b: &Mmc3Ext, low: usize) -> usize
+    requires inside { low < 8 }
+    ensures sem { result ≡ specs.mmc3ext_chr_8025 b.now low }
+{
+    let own = ext_inner(b, low);
+    let base = b.reg(2) << 3;
+    let high = if b.byte(15) == 3 { (b.reg(5) & 0x0F) << 11 } else { 0 };
+    let half = b.has(0, 0x10);
+    let latch = b.reg(6);
+    let page = if !b.has(0, 0x40) {
+        if half { (own & 0x7F) + (base & 0x780) } else { own + (base & 0x700) }
+    } else if b.byte(15) == 1 && !b.has(0, 0x20) {
+        if half {
+            (low & 0x07) + ((latch & 0x01) << 3) + (base & 0x7F0)
+        } else {
+            (low & 0x07) + ((latch & 0x03) << 3) + (base & 0x7E0)
+        }
+    } else {
+        (low & 0x07) + (base & 0x7F8)
+    };
+    page + high
+}
+
+fn ext_aa6023(b: &Mmc3Ext, low: usize) -> usize
+    requires inside { low < 8 }
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.mmc3ext_chr_aa6023 b.now low }
+{
+    let own = ext_inner(b, low);
+    // Bits 6 to 4 turn CHR A16 to A14 off.
+    let on = (b.reg(2) & 0x0F) & (0x0F ^ ((b.reg(2) >> 3) & 0x0E));
+    let inner = if b.small_game() { (low & 0x07) + ((on & 0x0F) << 3) } else { own & 0x7F };
+    let a17 = if b.has(0, 0x80) { (b.reg(0) & 0x08) << 4 } else { own & 0x80 };
+    inner + a17
+}
+
+fn ext_high(b: &Mmc3Ext) -> usize
+    ensures small { result < 4096 }
+    ensures sem { result ≡ specs.mmc3ext_chr_high_aa6023 b.now }
+{
+    let first = b.reg(0);
+    match b.byte(15) {
+        0 | 1 | 2 | 3 | 6 | 7 => (first & 0x30) << 4,
+        4 | 5 => ((first & 0x30) << 4) + ((first & 0x06) << 9),
+        _ => 0,
+    }
+}
+
+fn ext_page(b: &Mmc3Ext, addr: u16) -> usize
+    ensures sem { result ≡ specs.mmc3ext_chr_page b.now addr }
+{
+    let low = ((addr as usize) >> 10) & 0x07;
+    match b.kind {
+        Mmc3ExtKind::M176 => ext_8025(b, low),
+        Mmc3ExtKind::M268 => ext_aa6023(b, low) + ext_high(b),
+        // CHR A10 is the PPU's, and the chip's lines are those above it.
+        Mmc3ExtKind::M523 => ((ext_8025(b, low & 0x06) & 0xFFFF) << 1) + (low & 0x01),
+    }
+}
+
+fn ext_ram(b: &Mmc3Ext, page: usize) -> bool
+    ensures sem { result ≡ specs.mmc3ext_picks_ram b.now page }
+{
+    if b.is_aa6023() {
+        b.has(4, 0x01) && (page & 0xFE) == (b.reg(4) & 0xFE)
+    } else {
+        match b.byte(15) {
+            0 | 1 => b.has(0, 0x20),
+            2 => (b.byte(8) & 0x24) == 0x24 && page < 8,
+            _ => false,
+        }
     }
 }

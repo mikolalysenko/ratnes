@@ -1,0 +1,296 @@
+-- Boards recording both A12 and the last 1 KiB slot. The interrupt
+-- counter and the bus latch run in parallel. The latter does not feed
+-- back into reads by the PPU, even on boards where it affects PRG.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_268
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_516
+-- https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+
+from Prim.Native.Nat use suc, ℕ, ◌/◌, ◌<◌, ◌-◌
+from Rattle.cart.specs.Boards use mmc3_is_mcacc, mmc3_ppu_addr
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.ManyCounters use mmc3_clocks
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.Sides use board_mmc3
+from Rattle.cart.types use Board, Cart, board-mmc3-Mmc3 as Mmc3
+from Rattle.ppu.specs.Carts use SameBanks, counted_banks
+from Rattle.ppu.specs.Columns use latched, on_bus
+from Rattle.ppu.specs.Background use nt_addr
+from Rattle.ppu.specs.Board use asked, columns_board, line_board, sprites_board
+from Rattle.ppu.specs.Evaluation use evaluated
+from Rattle.ppu.specs.Levels use bus_level
+from Rattle.ppu.specs.Whole use drawn_line, loads_at, plain_rest
+from Rattle.ppu.specs.Units use chip
+from Rattle.ppu.specs.LineCounters use Mmc3Counts, clocks-keep, mmc3_counts, mmc3_watches
+from Rattle.ppu.specs.Plain use OnBus, PlainPicture, plain_columns, plain_sprites
+from Rattle.ppu.specs.Watch use Watches, a12, see
+from Rattle.ppu.specs.Weave use Coupled
+from Rattle.ppu.specs.Woven use clocked
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, false, refl, true
+from std.Bool use true≢false
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub has_slot : Board → Bool
+has_slot b = elim b [
+  Board.Mmc3Port _ ↦ true
+  | Board.Mmc3Ext _ ↦ true
+  | _ ↦ false
+]
+
+abbrev pub slot_chip : Board → Mmc3
+slot_chip b = elim b [
+  Board.Mmc3Port u ↦ u.mmc3
+  | Board.Mmc3Ext u ↦ u.mmc3
+  | other ↦ board_mmc3 other
+]
+
+abbrev pub slot_of : Board → ℕ
+slot_of b = elim b [
+  Board.Mmc3Port u ↦ u.place
+  | Board.Mmc3Ext u ↦ u.place
+  | _ ↦ 0
+]
+
+abbrev pub slot_at : ℕ → ℕ
+slot_at a = bit_and (a / 1024) 7
+
+abbrev pub set_slot : Board → Mmc3 → ℕ → Board
+set_slot b m s = elim b [
+  Board.Mmc3Port u ↦ Board.Mmc3Port (record u { mmc3 = m; place = s })
+  | Board.Mmc3Ext u ↦ Board.Mmc3Ext (record u { mmc3 = m; place = s })
+  | other ↦ other
+]
+
+abbrev pub placed : Cart → Mmc3 → ℕ → Cart
+placed c m s = record c { board = set_slot c.board m s }
+
+-- A copy of the chip in the simpler MMC3 board, for the A12 calculation.
+abbrev pub chip_cart : Cart → Mmc3 → Cart
+chip_cart c m = record c { board = Board.Mmc3 m }
+
+abbrev pub attached : Cart → Cart → Cart
+attached c d = placed c (board_mmc3 d.board) (slot_of c.board)
+
+-- The counter and the slot may change. The banks and mirroring stay fixed.
+abbrev pub SlotHere : Cart → Mmc3 → Cart → Type 0
+SlotHere c b k =
+  (m : Mmc3) × (s : ℕ) × (k ≡ placed c m s)
+  × (m.bank_select ≡ b.bank_select) × (m.regs ≡ b.regs)
+  × (m.mirror_horizontal ≡ b.mirror_horizontal)
+
+pub slot_self : (b : Board) → has_slot b ≡ true → set_slot b (slot_chip b) (slot_of b) ≡ b
+slot_self b h = elim b as (λ k. has_slot k ≡ true → set_slot k (slot_chip k) (slot_of k) ≡ k) [
+  Board.Mmc3Port _ ↦ λ _. refl
+  | Board.Mmc3Ext _ ↦ λ _. refl
+  | _ ↦ λ bad. absurd (true≢false (sym bad))
+] h
+
+pub slot_here : (c : Cart) → has_slot c.board ≡ true → SlotHere c (slot_chip c.board) c
+slot_here c h =
+  (slot_chip c.board, slot_of c.board, (λ i. record c { board = sym (slot_self c.board h) i }), refl, refl, refl)
+
+slot-addr : (c : Cart) (m : Mmc3) (s a : ℕ) → has_slot c.board ≡ true →
+  cart_ppu_addr (placed c m s) a ≡ placed c (mmc3_ppu_addr m a) (slot_at a)
+slot-addr c m s a h =
+  elim c.board as (λ k. let u = record c { board = k } in has_slot k ≡ true →
+      cart_ppu_addr (placed u m s) a ≡ placed u (mmc3_ppu_addr m a) (slot_at a)) [
+    Board.Mmc3Port _ ↦ λ _. refl
+    | Board.Mmc3Ext _ ↦ λ _. refl
+    | _ ↦ λ bad. absurd (true≢false (sym bad))
+  ] h
+
+slot-read : (c : Cart) (m : Mmc3) (s a : ℕ) → has_slot c.board ≡ true →
+  cart_ppu_read_state (placed c m s) a ≡ placed c (mmc3_ppu_addr m a) (slot_at a)
+slot-read c m s a h =
+  elim c.board as (λ k. let u = record c { board = k } in has_slot k ≡ true →
+      cart_ppu_read_state (placed u m s) a ≡ placed u (mmc3_ppu_addr m a) (slot_at a)) [
+    Board.Mmc3Port _ ↦ λ _. refl
+    | Board.Mmc3Ext _ ↦ λ _. refl
+    | _ ↦ λ bad. absurd (true≢false (sym bad))
+  ] h
+
+pub slot_beside : (c : Cart) (m : Mmc3) (s n : ℕ) → has_slot c.board ≡ true →
+  cart_beside n (placed c m s) ≡ placed c (mmc3_clocks n m) s
+slot_beside c m s n h =
+  elim c.board as (λ k. let u = record c { board = k } in has_slot k ≡ true →
+      cart_beside n (placed u m s) ≡ placed u (mmc3_clocks n m) s) [
+    Board.Mmc3Port _ ↦ λ _. refl
+    | Board.Mmc3Ext _ ↦ λ _. refl
+    | _ ↦ λ bad. absurd (true≢false (sym bad))
+  ] h
+
+slot-val : (c : Cart) (m b : Mmc3) (s a : ℕ) (ciram : List ℕ) → has_slot c.board ≡ true →
+  m.bank_select ≡ b.bank_select → m.regs ≡ b.regs → m.mirror_horizontal ≡ b.mirror_horizontal →
+  cart_ppu_read_val (placed c m s) a ciram ≡ cart_ppu_read_val (placed c b 0) a ciram
+slot-val c m b s a ciram h hs hr hm =
+  let z : (u : Cart) → cart_ppu_read_val (placed u b s) a ciram ≡ cart_ppu_read_val (placed u b 0) a ciram =
+    λ u. elim u.board as (λ k. let t = record u { board = k } in
+       cart_ppu_read_val (placed t b s) a ciram ≡ cart_ppu_read_val (placed t b 0) a ciram) [
+      Board.Mmc3Ext _ ↦ refl
+      | _ ↦ refl
+    ] in
+  let chosen : Mmc3 → Mmc3 = λ x. record b {
+    bank_select = x.bank_select; regs = x.regs; mirror_horizontal = x.mirror_horizontal;
+  } in
+  let first : cart_ppu_read_val (placed c m s) a ciram ≡ cart_ppu_read_val (placed c (chosen m) s) a ciram =
+    elim c.board as (λ k. let u = record c { board = k } in has_slot k ≡ true →
+        cart_ppu_read_val (placed u m s) a ciram ≡ cart_ppu_read_val (placed u (chosen m) s) a ciram) [
+      Board.Mmc3Port _ ↦ λ _. refl
+      | Board.Mmc3Ext _ ↦ λ _. refl
+      | _ ↦ λ bad. absurd (true≢false (sym bad))
+    ] h in
+  first ∙ (λ i. cart_ppu_read_val (placed c (record b {
+    bank_select = hs i; regs = hr i; mirror_horizontal = hm i;
+  }) s) a ciram) ∙ z c
+
+slot-goes : (c : Cart) (b : Mmc3) (k d : Cart) (h : SlotHere c b k) (x : Mmc3) (s : ℕ)
+  → d ≡ placed c x s → SameBanks h.0 x → SlotHere c b d
+slot-goes c b k d h x s e n = (x, s, e, n.0 ∙ h.3, n.1 ∙ h.4, n.2 ∙ h.5)
+
+pub slot_plain : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true → PlainPicture OnBus (SlotHere c b)
+slot_plain c b host =
+  ((λ k a _ h.
+      slot-goes c b k (cart_ppu_addr k a) h (mmc3_ppu_addr h.0 a) (slot_at a)
+        (ap (λ y. cart_ppu_addr y a) h.2 ∙ slot-addr c h.0 h.1 a host) (counted_banks h.0 a)),
+   (λ k a _ h.
+      slot-goes c b k (cart_ppu_read_state k a) h (mmc3_ppu_addr h.0 a) (slot_at a)
+        (ap (λ y. cart_ppu_read_state y a) h.2 ∙ slot-read c h.0 h.1 a host) (counted_banks h.0 a)),
+   (λ x y a ciram _ h g.
+      ap (λ d. cart_ppu_read_val d a ciram) h.2 ∙ slot-val c h.0 b h.1 a ciram host h.3 h.4 h.5
+      ∙ sym (slot-val c g.0 b g.1 a ciram host g.3 g.4 g.5) ∙ sym (ap (λ d. cart_ppu_read_val d a ciram) g.2)))
+
+pub slot_clocks : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true →
+  (k : Cart) (j : ℕ) → SlotHere c b k → SlotHere c b (cart_beside j k)
+slot_clocks c b host k j h =
+  slot-goes c b k (cart_beside j k) h (mmc3_clocks j h.0) h.1
+    (ap (cart_beside j) h.2 ∙ slot_beside c h.0 h.1 j host) (clocks-keep j h.0).0
+
+-- The bus part fixes the slot, and the counter part fixes the final chip.
+pub slot_join : (c : Cart) (x y : Mmc3) (s : ℕ) → has_slot c.board ≡ true →
+  attached (placed c x s) (chip_cart c y) ≡ placed c y s
+slot_join c x y s h =
+  elim c.board as (λ k. let u = record c { board = k } in has_slot k ≡ true →
+      attached (placed u x s) (chip_cart u y) ≡ placed u y s) [
+    Board.Mmc3Port _ ↦ λ _. refl
+    | Board.Mmc3Ext _ ↦ λ _. refl
+    | _ ↦ λ bad. absurd (true≢false (sym bad))
+  ] h
+
+abbrev pub SlotCount : Cart → Mmc3 → Cart → Type 0
+SlotCount c b = Mmc3Counts (chip_cart c b) b
+
+slot-set : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true → (k d : Cart) →
+  SlotHere c b k → SlotCount c b d → SlotHere c b (attached k d)
+slot-set c b host k d h g =
+  (g.0, h.1, (λ i. attached (h.2 i) (g.1 i)) ∙ slot_join c h.0 g.0 h.1 host, g.2, g.3, g.4)
+
+slot-tick : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true → (k d : Cart) (n : ℕ) →
+  SlotHere c b k → SlotCount c b d → cart_beside n (attached k d) ≡ attached k (cart_beside n d)
+slot-tick c b host k d n h g =
+  ap (cart_beside n) ((λ i. attached (h.2 i) (g.1 i)) ∙ slot_join c h.0 g.0 h.1 host)
+  ∙ slot_beside c g.0 h.1 n host
+  ∙ sym (slot_join c h.0 (mmc3_clocks n g.0) h.1 host)
+  ∙ (λ i. attached (sym h.2 i) (cart_beside n (sym g.1 i)))
+
+pub slot_show : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true → (k d : Cart) (a : ℕ) →
+  SlotHere c b k → SlotCount c b d → cart_ppu_addr (attached k d) a ≡ attached (cart_ppu_addr k a) (cart_ppu_addr d a)
+slot_show c b host k d a h g =
+  ap (λ y. cart_ppu_addr y a) ((λ i. attached (h.2 i) (g.1 i)) ∙ slot_join c h.0 g.0 h.1 host)
+  ∙ slot-addr c g.0 h.1 a host
+  ∙ sym (slot_join c (mmc3_ppu_addr h.0 a) (mmc3_ppu_addr g.0 a) (slot_at a) host)
+  ∙ (λ i. attached (sym (ap (λ y. cart_ppu_addr y a) h.2 ∙ slot-addr c h.0 h.1 a host) i)
+      (cart_ppu_addr (sym g.1 i) a))
+
+slot-fetch : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true → (k d : Cart) (a : ℕ) →
+  SlotHere c b k → SlotCount c b d →
+  cart_ppu_read_state (attached k d) a ≡ attached (cart_ppu_read_state k a) (cart_ppu_read_state d a)
+slot-fetch c b host k d a h g =
+  ap (λ y. cart_ppu_read_state y a) ((λ i. attached (h.2 i) (g.1 i)) ∙ slot_join c h.0 g.0 h.1 host)
+  ∙ slot-read c g.0 h.1 a host
+  ∙ sym (slot_join c (mmc3_ppu_addr h.0 a) (mmc3_ppu_addr g.0 a) (slot_at a) host)
+  ∙ (λ i. attached (sym (ap (λ y. cart_ppu_read_state y a) h.2 ∙ slot-read c h.0 h.1 a host) i)
+      (cart_ppu_read_state (sym g.1 i) a))
+
+slot-bus : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true → (asks : Bool) (a : ℕ) (q : Ppu) (k d : Cart) →
+  SlotHere c b k → SlotCount c b d →
+  on_bus asks a q (attached k d) ≡ attached (on_bus asks a q k) (on_bus asks a q d)
+slot-bus c b h true a q k d hk hd = slot_show c b h k d (bit_and a 16383) hk hd
+slot-bus c b h false a q k d hk hd = slot-fetch c b h k d (bit_and (latched a q) 16383) hk hd
+
+pub slot_wires : (c : Cart) (b : Mmc3) (m : ℕ → ℕ) → has_slot c.board ≡ true →
+  Coupled (SlotHere c b) (SlotCount c b) (clocked m) attached
+slot_wires c b m host =
+  let ok = mmc3_watches (chip_cart c b) b m refl in
+  (slot_plain c b host, ok, slot-set c b host,
+   (λ k d x. slot-tick c b host k d (m (suc x) - m x)),
+   (λ asks a q k d hk hd held. slot-bus c b host asks a q k d hk hd
+     ∙ ap (attached (on_bus asks a q k)) (bus_level (SlotCount c b) (clocked m) ok asks a q d hd held)))
+
+-- The last address shown by a complete scanline is that of the unused
+-- nametable read, regardless of what preceded it.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_337_and_339
+slot-last : (k : Cart) (a : ℕ) → has_slot (cart_ppu_read_state k a).board ≡ true →
+  slot_of (cart_ppu_read_state k a).board ≡ slot_at a
+slot-last k a h =
+  elim k.board as (λ u. let x = cart_ppu_read_state (record k { board = u }) a in
+      has_slot x.board ≡ true → slot_of x.board ≡ slot_at a) [
+    Board.Mmc3Port _ ↦ λ _. refl
+    | Board.Mmc3Ext _ ↦ λ _. refl
+    | _ ↦ λ bad. absurd (true≢false (sym bad))
+  ] h
+
+pub slot_after_line : (p : Ppu) (c d : Cart) (vid : Video) → has_slot (line_board p c d).board ≡ true →
+  slot_of (line_board p c d).board ≡ slot_at (nt_addr (drawn_line p c vid).0.v)
+unfolding line_board drawn_line plain_rest plain_columns plain_sprites
+slot_after_line p c d vid h =
+  let q = chip p 257 (evaluated p) (plain_columns 32 0 p c) p in
+  let x = loads_at false q c in
+  let a = nt_addr x.1.v in
+  let k = columns_board 2 40 x.0 c (sprites_board false 8 0 q c (columns_board 32 0 p c d)) in
+  slot-last (cart_ppu_addr (asked a k) a) a h
+
+pub slot_state : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true → (k : Cart) →
+  SlotHere c b k → has_slot k.board ≡ true
+slot_state c b host k h =
+  let tag : (x : Board) → has_slot x ≡ true → has_slot (set_slot x h.0 h.1) ≡ true =
+    λ x. elim x as (λ u. has_slot u ≡ true → has_slot (set_slot u h.0 h.1) ≡ true) [
+      Board.Mmc3Port _ ↦ λ _. refl
+      | Board.Mmc3Ext _ ↦ λ _. refl
+      | _ ↦ λ bad. absurd (true≢false (sym bad))
+    ] in
+  ap (λ (y : Cart). has_slot y.board) h.2 ∙ tag c.board host
+
+pub slot_finish : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true →
+  (k d : Cart) (s : ℕ) → SlotHere c b k → slot_of k.board ≡ s →
+  attached k d ≡ placed c (board_mmc3 d.board) s
+slot_finish c b host k d s h end =
+  let m = board_mmc3 d.board in
+  let outer : (x : Board) → set_slot (set_slot x h.0 h.1) m s ≡ set_slot x m s =
+    λ x. elim x as (λ u. set_slot (set_slot u h.0 h.1) m s ≡ set_slot u m s) [
+      Board.Mmc3Port _ ↦ refl
+      | _ ↦ refl
+    ] in
+  ap (placed k m) end ∙ ap (λ y. placed y m s) h.2
+  ∙ (λ i. record c { board = outer c.board i })
+
+pub slot_after_clocks : (c : Cart) (b : Mmc3) → has_slot c.board ≡ true →
+  (d : Cart) (s n : ℕ) → SlotCount c b d →
+  cart_beside n (placed c (board_mmc3 d.board) s) ≡ placed c (board_mmc3 (cart_beside n d).board) s
+slot_after_clocks c b host d s n h =
+  let update : Cart → Cart = λ y. placed c (board_mmc3 y.board) s in
+  ap (λ y. cart_beside n (update y)) h.1 ∙ slot_beside c h.0 s n host
+  ∙ ap (λ y. update (cart_beside n y)) (sym h.1)
+
+-- The first dot overwrites the old slot, including after a partial line.
+pub slot_begin : (c : Cart) → has_slot c.board ≡ true →
+  let b = slot_chip c.board in
+  (d : Cart) (s a : ℕ) → SlotCount c b d →
+  cart_ppu_addr (placed c (board_mmc3 d.board) s) a ≡ attached (cart_ppu_addr c a) (cart_ppu_addr d a)
+slot_begin c host d s a h =
+  let b = slot_chip c.board in
+  let send : ℕ → Cart → Cart = λ t y. cart_ppu_addr (placed c (board_mmc3 y.board) t) a in
+  let slot = slot_of c.board in
+  ap (send s) h.1 ∙ slot-addr c h.0 s a host
+  ∙ sym (slot-addr c h.0 slot a host) ∙ ap (send slot) (sym h.1)
+  ∙ slot_show c b host c d a
+      (slot_here c host) h

@@ -23,6 +23,9 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.cart.specs.Addressing use bank_offset, ciram_index, read_chr
+from Rattle.cart.specs.Mmc3ext use
+    mmc3ext_chr_page, mmc3ext_picks_ram
+from Rattle.cart.specs.Mmc3port use mmc3port_arrangement, mmc3port_reg
 from Rattle.cart.specs.Mmc3vram use
     mmc3vram_arrangement, mmc3vram_chr_page, mmc3vram_in_chr_ram, mmc3vram_own_tables,
     mmc3vram_ram_555, mmc3vram_reg, mmc3vram_tables_here
@@ -48,6 +51,7 @@ from Rattle.cart.specs.Sides use latch_sided, lone_sided, paged_sided
 from Rattle.cart.types use
     board-counted-Counted as Counted, board-counted-CountedKind as CountedKind,
     board-mmc3vram-Mmc3Vram as Mmc3Vram, board-mmc3vram-Mmc3VramKind as Mmc3VramKind,
+    board-mmc3port-Mmc3Port as Mmc3Port, board-mmc3port-Mmc3PortKind as Mmc3PortKind,
     Board, Cart, Mirroring, board-Arrangement as Arrangement, board-fcg-Fcg as Fcg,
     board-latch-Latch as Latch, board-latch-LatchKind as LatchKind,
     board-lone-Lone as Lone, board-lone-LoneKind as LoneKind, board-mmc1-Mmc1 as Mmc1,
@@ -150,10 +154,6 @@ ntbank_tabled b =
 abbrev pub mmc3x_tabled : Mmc3xKind → Bool
 mmc3x_tabled _ = true
 
--- While the battery RAM on 168 is protected some pattern reads return
--- open bus. Wait for the unlock write before mapping its patterns.
--- https://www.nesdev.org/wiki/INES_Mapper_168
--- https://www.nesdev.org/wiki/NES_2.0_Mapper_526
 -- 269 permutes each byte it reads out of the program, not a direct mapping.
 abbrev pub vram_tabled : Mmc3Vram → Bool
 vram_tabled b = elim b.kind [ Mmc3VramKind.M269 ↦ false | _ ↦ true ]
@@ -173,6 +173,10 @@ vram_may_use b = elim b.kind [
 abbrev pub vram_table_bank : Mmc3Vram → (a : ℕ) → ℕ
 vram_table_bank b a = cond (mmc3vram_in_chr_ram b) 0 (mmc3vram_chr_page b a)
 
+-- While the battery RAM on 168 is protected some pattern reads return
+-- open bus. Wait for the unlock write before mapping its patterns.
+-- https://www.nesdev.org/wiki/INES_Mapper_168
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_526
 abbrev pub counted_tabled : Counted → Bool
 counted_tabled b = elim b.kind [
     CountedKind.M168 ↦ not (eqb (counted_reg b 1) 0)
@@ -195,6 +199,19 @@ counted_table_bank b a =
         CountedKind.M168 ↦ cond (ltb page 4) page (bit_and (counted_reg b 0) 15 * 4 + bit_and page 3)
         | _ ↦ counted_bank b page
     ]
+
+-- 333 and 516 have the same seven low CHR bank bits and two outer bits.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_333
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_516
+abbrev pub port_tabled : Mmc3Port → Bool
+port_tabled b = elim b.kind [
+    Mmc3PortKind.M333 ↦ true
+    | Mmc3PortKind.M516 ↦ true
+    | _ ↦ false
+]
+
+abbrev pub port_table_bank : Mmc3Port → (a : ℕ) → ℕ
+port_table_bank b a = bit_and (mmc3_chr_bank b.mmc3 a) 127 + bit_and (mmc3port_reg b 0) 12 * 32
 
 -- The boards that this is about.
 abbrev pub tabled : Board → Bool
@@ -226,6 +243,8 @@ tabled b = elim b [
     | Board.MultiChip u ↦ multichip_paged u
     | Board.Counted u ↦ counted_tabled u
     | Board.Mmc3Vram u ↦ vram_tabled u
+    | Board.Mmc3Port u ↦ port_tabled u
+    | Board.Mmc3Ext _ ↦ true
     | Board.Lone u ↦ lone_sided u.kind
     | Board.Outer _ ↦ true
     | Board.Event _ ↦ true
@@ -259,10 +278,11 @@ pattern_memory c = cond (eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr
 -- https://www.nesdev.org/wiki/INES_Mapper_194
 -- https://www.nesdev.org/wiki/INES_Mapper_245
 -- https://www.nesdev.org/wiki/NES_2.0_Mapper_262
-abbrev pub chr_in_ram : Board → (addr : ℕ) → Bool
-chr_in_ram b addr = elim b [
+abbrev chr_in_slot : Board → (size addr : ℕ) → Bool
+chr_in_slot b size addr = elim b [
     Board.Mmc3x u ↦ mmc3x_in_chr_ram u (mmc3_chr_bank u.mmc3 (mmc3x_wired_ppu u addr))
     | Board.Mmc3Vram u ↦ vram_chr_ram u addr
+    | Board.Mmc3Ext u ↦ not (eqb size 0) && mmc3ext_picks_ram u (mmc3ext_chr_page u addr)
     | Board.Latch u ↦ elim u.kind [
         LatchKind.M77 ↦ leb 2048 addr
         | _ ↦ false
@@ -270,9 +290,13 @@ chr_in_ram b addr = elim b [
     | _ ↦ false
 ]
 
+-- 176, 268 and 523 ignore RAM selections if no RAM is fitted.
+abbrev pub chr_in_ram : Cart → (addr : ℕ) → Bool
+chr_in_ram c = chr_in_slot c.board (length c.chr_ram)
+
 -- Whether the pattern slot at `addr` reads from `chr_ram` rather than `rom.chr`.
 abbrev pub chr_uses_ram : Cart → (addr : ℕ) → Bool
-chr_uses_ram c addr = chr_in_ram c.board addr || eqb (length c.rom.chr) 0
+chr_uses_ram c addr = chr_in_ram c addr || eqb (length c.rom.chr) 0
 
 -- The memory holding the pattern slot at `addr`.
 abbrev pub slot_memory : Cart → (addr : ℕ) → List ℕ
@@ -316,6 +340,8 @@ chr_ram_ok c = elim c.board [
         || (not (eqb (length c.chr_ram) 0)
             && eqb (length c.chr_ram % 1024) 0
             && leb (length c.chr_ram) 4294967295)
+    | Board.Mmc3Ext _ ↦
+        eqb (length c.chr_ram % 1024) 0 && leb (length c.chr_ram) 4294967295
     | Board.Latch u ↦ elim u.kind [
         LatchKind.M77 ↦
             not (eqb (length c.chr_ram) 0)
@@ -351,16 +377,18 @@ both_first false _ h = h
 
 pub slot_ram_fits :
     (c : Cart) (a : ℕ)
-    → chr_in_ram c.board a ≡ true
+    → chr_in_ram c a ≡ true
     → chr_ram_ok c ≡ true
     → (0 < length c.chr_ram) × (length c.chr_ram % 1024 ≡ 0) × (length c.chr_ram < 4294967296)
 slot_ram_fits c a in_ram ok =
-    elim c.board as (λ (k : Board). chr_in_ram k a ≡ true → chr_ram_ok (record c { board = k }) ≡ true
+    elim c.board as (λ (k : Board). chr_in_slot k (length c.chr_ram) a ≡ true → chr_ram_ok (record c { board = k }) ≡ true
         → (0 < length c.chr_ram) × (length c.chr_ram % 1024 ≡ 0) × (length c.chr_ram < 4294967296)) [
         Board.Mmc3x u ↦ λ in_r ok1.
             let uses : mmc3x_uses_chr_ram u ≡ true =
                 mmc3x_in_ram_uses u (mmc3_chr_bank u.mmc3 (mmc3x_wired_ppu u a)) in_r in
             (grind only (ok1, uses), grind only (ok1, uses), grind only (ok1, uses))
+        | Board.Mmc3Ext u ↦ λ in_r ok1.
+            (grind only (in_r), grind only (ok1), grind only (ok1))
         | Board.Mmc3Vram u ↦ λ in_r ok1.
             let uses : vram_may_use u ≡ true =
                 elim u.kind as (λ (k : Mmc3VramKind). let v = record u { kind = k } in
@@ -372,7 +400,7 @@ slot_ram_fits c a in_ram ok =
             (grind only (ok1, uses), grind only (ok1, uses), grind only (ok1, uses))
         | Board.Latch u ↦ λ in_r ok1.
             elim u.kind as (λ (m : LatchKind). let v = record u { kind = m } in
-                chr_in_ram (Board.Latch v) a ≡ true → chr_ram_ok (record c { board = Board.Latch v }) ≡ true
+                chr_in_slot (Board.Latch v) (length c.chr_ram) a ≡ true → chr_ram_ok (record c { board = Board.Latch v }) ≡ true
                 → (0 < length c.chr_ram) × (length c.chr_ram % 1024 ≡ 0) × (length c.chr_ram < 4294967296)) [
                 LatchKind.M77 ↦ λ _ ok2.
                     let d2k : length c.chr_ram % 2048 ≡ 0 = grind only (ok2) in
@@ -392,7 +420,7 @@ pub slot_memory_fits :
       × (length (slot_memory c a) % 1024 ≡ 0)
       × (length (slot_memory c a) < 4294967296)
 slot_memory_fits c a ok some whole small =
-    elim (either (chr_in_ram c.board a)) [
+    elim (either (chr_in_ram c a)) [
         inl in_r ↦
             let mem : slot_memory c a ≡ c.chr_ram =
                 ap (λ (t : Bool). cond (t || eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr) in_r in
@@ -442,6 +470,8 @@ chr_unit b = elim b [
     | Board.Outer _ ↦ 2048
     | Board.MultiChip _ ↦ 1024
     | Board.Counted _ ↦ 1024
+    | Board.Mmc3Port _ ↦ 1024
+    | Board.Mmc3Ext _ ↦ 1024
     | Board.Mmc3Vram u ↦ cond (mmc3vram_in_chr_ram u) 8192 1024
     | _ ↦ 8192
 ]
@@ -483,6 +513,8 @@ chr_bank b addr = elim b [
     | Board.Outer u ↦ outer_chr_page u addr
     | Board.MultiChip u ↦ multichip_chr_page u addr
     | Board.Counted u ↦ counted_table_bank u addr
+    | Board.Mmc3Port u ↦ port_table_bank u addr
+    | Board.Mmc3Ext u ↦ mmc3ext_chr_page u addr
     | Board.Mmc3Vram u ↦ vram_table_bank u addr
     | _ ↦ 0
 ]
@@ -742,7 +774,7 @@ vram_plain : (chr ram : List ℕ) (plain : Bool) (bank a : ℕ)
 vram_plain chr ram true bank a s = read-place [] ram 8192 0 a s
 vram_plain chr ram false bank a s = read-place chr ram 1024 bank a s
 
--- 555 can select RAM per bank, without changing the size of the page.
+-- Switchable ROM and RAM with a common 1 KiB page size.
 vram_mixed : (chr ram : List ℕ) (in_ram : Bool) (bank a : ℕ)
     → let m = cond (in_ram || eqb (length chr) 0) ram chr in
       0 < length m
@@ -867,6 +899,18 @@ pattern_read c a ciram hb hok ha some =
                     rw (here, low, in_rom, u) (read-place chr ram 1024 (mmc3x_rom_page b page a) a s1)
             ]
         | Board.Outer b ↦ λ _ _ s. rw (here, low) (read-place chr ram 2048 (outer_chr_page b a) a s)
+        | Board.Mmc3Ext b ↦ λ _ _ s.
+            let page = mmc3ext_chr_page b a in
+            rw (here, low) (vram_mixed chr ram (not (eqb (length ram) 0) && mmc3ext_picks_ram b page) page a s)
+        | Board.Mmc3Port b ↦
+            elim b.kind as (λ (k : Mmc3PortKind). let u = record b { kind = k } in
+                port_tabled u ≡ true → P (Board.Mmc3Port u)) [
+                Mmc3PortKind.M333 ↦ λ _ _ s.
+                    rw (here, low) (read-place chr ram 1024 (port_table_bank b a) a s)
+                | Mmc3PortKind.M516 ↦ λ _ _ s.
+                    rw (here, low) (read-place chr ram 1024 (port_table_bank b a) a s)
+                | _ ↦ λ bad. absurd (cc only (bad))
+            ]
         | Board.Mmc3Vram b ↦
             elim b.kind as (λ (k : Mmc3VramKind). let u = record b { kind = k } in
                 vram_tabled u ≡ true → P (Board.Mmc3Vram u)) [
@@ -1009,6 +1053,8 @@ units b = elim b as (λ k. Unit (chr_unit k)) [
     | Board.Outer _ ↦ inr (inl refl)
     | Board.MultiChip _ ↦ inl refl
     | Board.Counted _ ↦ inl refl
+    | Board.Mmc3Port _ ↦ inl refl
+    | Board.Mmc3Ext _ ↦ inl refl
     | Board.Mmc3Vram u ↦ elim (mmc3vram_in_chr_ram u) as (λ (e : Bool). Unit (cond e 8192 1024)) [
         true ↦ inr (inr (inr refl))
         | false ↦ inl refl
@@ -1167,21 +1213,26 @@ one-bank b a =
             rw (slot, half_page, quarter, multichip_chr_page, multichip_chr_14, multichip_chr_351,
                 multichip_asks_chr, multichip_chr_mmc1, mmc3_chr_bank, vrc24_chr_bank) refl
         | Board.Counted _ ↦ rw (slot, counted_table_bank) refl
+        | Board.Mmc3Port _ ↦ rw (slot, port_table_bank, mmc3_chr_bank) refl
+        | Board.Mmc3Ext _ ↦ rw (slot, mmc3ext_chr_page) refl
         | Board.Mmc3Vram _ ↦ rw (slot, vram_table_bank, mmc3vram_chr_page, mmc3_chr_bank) refl
         | Board.Lone u ↦ ap (λ (s : ℕ). lone_chr_page u (bit_and s 1)) half_page
         | _ ↦ refl
     ]
 
-one_ram : (b : Board) (a : ℕ) → chr_in_ram b a ≡ chr_in_ram b (table_page a)
-one_ram b a =
-    elim b as (λ k. chr_in_ram k a ≡ chr_in_ram k (table_page a)) [
+one_ram : (b : Board) (size a : ℕ) → chr_in_slot b size a ≡ chr_in_slot b size (table_page a)
+one_ram b size a =
+    elim b as (λ k. chr_in_slot k size a ≡ chr_in_slot k size (table_page a)) [
         Board.Mmc3x u ↦ ap (mmc3x_in_chr_ram u) (mmc3x_page_same u a)
+        | Board.Mmc3Ext u ↦
+            let slot : a / 1024 ≡ table_page a / 1024 = omega in
+            ap (λ (p : ℕ). not (eqb size 0) && mmc3ext_picks_ram u p) (rw (slot, mmc3ext_chr_page) refl)
         | Board.Mmc3Vram u ↦
             let slot : a / 1024 ≡ table_page a / 1024 = omega in
             rw (slot, vram_chr_ram, mmc3vram_ram_555, mmc3_chr_bank) refl
         | Board.Latch u ↦
             elim u.kind as (λ (k : LatchKind). let v = record u { kind = k } in
-                chr_in_ram (Board.Latch v) a ≡ chr_in_ram (Board.Latch v) (table_page a)) [
+                chr_in_slot (Board.Latch v) size a ≡ chr_in_slot (Board.Latch v) size (table_page a)) [
                 LatchKind.M77 ↦ same-quarter-le a
                 | _ ↦ refl
             ]
@@ -1190,7 +1241,7 @@ one_ram b a =
 
 pub slot_memory_page : (c : Cart) (a : ℕ) → slot_memory c a ≡ slot_memory c (table_page a)
 slot_memory_page c a =
-    ap (λ (t : Bool). cond (t || eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr) (one_ram c.board a)
+    ap (λ (t : Bool). cond (t || eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr) (one_ram c.board (length c.chr_ram) a)
 
 pub chr_place_page :
     (b : Board) (len a : ℕ) → 0 < len → len % 1024 ≡ 0
@@ -1349,6 +1400,7 @@ board_name_place b len header way addr = elim b [
     | Board.Txsrom u ↦ txsrom_ciram_index u addr
     | Board.Lone u ↦ lone_ciram_index u addr
     | Board.Mmc3Vram u ↦ ciram_index (mmc3vram_arrangement u) addr
+    | Board.Mmc3Port u ↦ ciram_index (mmc3port_arrangement u) addr
     | _ ↦ ciram_index way addr
 ]
 
@@ -1479,6 +1531,14 @@ names_read c a ciram hb some ha hl =
         | Board.Outer _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
         | Board.MultiChip _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
         | Board.Counted _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Mmc3Ext _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Mmc3Port b ↦
+            elim b.kind as (λ (k : Mmc3PortKind). let u = record b { kind = k } in
+                port_tabled u ≡ true → P (Board.Mmc3Port u)) [
+                Mmc3PortKind.M333 ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+                | Mmc3PortKind.M516 ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+                | _ ↦ λ bad. absurd (cc only (bad))
+            ]
         | Board.Mmc3Vram b ↦ λ _.
             elim (either (mmc3vram_tables_here b (length c.vram))) [
                 inl own ↦ rw (here, high, own) refl
@@ -1664,6 +1724,7 @@ names_page b len header way a known some whole low high =
         | Board.Txsrom u ↦ λ _. txsrom_names_page u a
         | Board.Lone u ↦ λ h. lone_names_page u a h
         | Board.Mmc3Vram u ↦ λ _. arrangement_page (mmc3vram_arrangement u) a
+        | Board.Mmc3Port u ↦ λ _. arrangement_page (mmc3port_arrangement u) a
         | _ ↦ λ _. arrangement_page way a
     ] known
 
@@ -1705,5 +1766,6 @@ names_page_inside b len header way n some whole =
                 | false ↦ arrangement_page_inside (lone_arrangement u) n
             ]
         | Board.Mmc3Vram u ↦ arrangement_page_inside (mmc3vram_arrangement u) n
+        | Board.Mmc3Port u ↦ arrangement_page_inside (mmc3port_arrangement u) n
         | _ ↦ arrangement_page_inside way n
     ]

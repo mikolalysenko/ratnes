@@ -1,6 +1,7 @@
 //! Lets the rest of the console catch up with the processor.
 #![dialect(Rust)]
 
+use cart::board::mmc3::Mmc3;
 use cart::{Board, Cart, Region};
 use cpu::block::{Map, Ran};
 use nes::clock;
@@ -723,7 +724,7 @@ fn several(nes: &mut Nes, look: &Option<Look>, left: u32, out: &mut Output) -> u
 {
     let look = match look {
         Some(look) => look,
-        None => return several_five(nes, left, out),
+        None => return several_other(nes, left, out),
     };
     let timing = clock::timing(nes.region);
     let step = timing.ppu_div;
@@ -743,6 +744,152 @@ fn several(nes: &mut Nes, look: &Option<Look>, left: u32, out: &mut Output) -> u
     let lines = more + 1;
     let over = count(nes, lines, left);
     jump::drawn(&mut nes.ppu, &nes.cart, look, &mut out.video, more);
+    let dots = 341 * lines as u32;
+    decay(&mut nes.ppu, dots);
+    over
+}
+
+// The address latch is updated at the end of a batch. These boards
+// cannot use a cached Look for an arbitrary prefix of the next line.
+fn several_other(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    if !can_use_slot(&nes.cart) {
+        return several_five(nes, left, out);
+    }
+    // Avoid filling the page table for short stretches or a partial line.
+    if nes.ppu.dot != 0 || left < 128 || !look::covers(&nes.cart) {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    several_slots(nes, &look, left, out)
+}
+
+fn can_use_slot(cart: &Cart) -> bool
+    ensures slot { result ≡ true → specs.SlotBoard cart.now }
+{
+    match &cart.board {
+        Board::Mmc3Port(b) => !b.mmc3.is_mcacc(),
+        Board::Mmc3Ext(b) => !b.mmc3.is_mcacc(),
+        _ => false,
+    }
+}
+
+// Temporarily expose the MMC3 to the same A12 counter as a plain TxROM.
+// No pattern or name reads take place until the actual board is back.
+// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn detach(cart: &mut Cart) -> Board
+    requires slot { specs.SlotBoard cart.old }
+    ensures sem { (result ≡ cart.old.board) × (cart.new ≡ specs.slot_source cart.old) }
+{
+    match &cart.board {
+        Board::Mmc3Port(b) => {
+            let old = *b;
+            cart.board = Board::Mmc3(old.mmc3);
+            Board::Mmc3Port(old)
+        }
+        Board::Mmc3Ext(b) => {
+            let old = *b;
+            cart.board = Board::Mmc3(old.mmc3);
+            Board::Mmc3Ext(old)
+        }
+        _ => Board::Nrom,
+    }
+}
+
+fn restore_slot(cart: &mut Cart, saved: Board) -> Mmc3
+    ensures sem {
+        (result ≡ specs.inner_chip cart.old.board)
+        × (cart.new ≡ record cart.old { board = saved })
+    }
+{
+    let m = match &cart.board {
+        Board::Mmc3(b) => *b,
+        _ => Mmc3::new(),
+    };
+    cart.board = saved;
+    m
+}
+
+// The last PPU access of a visible line is a dummy nametable fetch.
+// https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+fn latch(cart: &mut Cart, m: &Mmc3, v: u16)
+    ensures sem { cart.new ≡ specs.placed cart.old m.now (specs.slot_at (specs.nt_addr v)) }
+{
+    let place = ((nt_addr(v) >> 10) & 7) as u8;
+    match &mut cart.board {
+        Board::Mmc3Port(b) => {
+            b.mmc3 = *m;
+            b.place = place;
+        }
+        Board::Mmc3Ext(b) => {
+            b.mmc3 = *m;
+            b.place = place;
+        }
+        _ => {}
+    }
+}
+
+fn slot_count(nes: &mut Nes, lines: u16, left: u32) -> (u32, Mmc3)
+    requires slot { specs.SlotBoard nes.old.cart }
+    requires some { 0 < lines }
+    requires inside { nes.old.ppu.scanline + lines ≤ 240 }
+    requires wait {
+        (0 < nes.old.clock.ppu_wait)
+        × (nes.old.clock.ppu_wait ≤ (specs.timing_spec nes.old.region).cpu_div)
+    }
+    requires fits {
+        nes.old.clock.ppu_wait + lines * 341 * specs.ppu_div nes.old.region
+            ≤ left * (specs.timing_spec nes.old.region).cpu_div + specs.ppu_div nes.old.region
+    }
+    ensures sem {
+        (result.0 ≡ specs.done_at nes.old.region nes.old.clock.ppu_wait lines)
+        × (result.1 ≡ specs.slot_counter nes.old lines)
+        × (nes.new ≡ record nes.old {
+            clock = record nes.old.clock {
+                ppu_wait = specs.wait_at nes.old.region nes.old.clock.ppu_wait lines;
+            };
+        })
+    }
+{
+    let saved = detach(&mut nes.cart);
+    let over = count(nes, lines, left);
+    let m = restore_slot(&mut nes.cart, saved);
+    (over, m)
+}
+
+fn several_slots(nes: &mut Nes, look: &Look, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    requires slot { specs.SlotBoard nes.old.cart }
+    requires sees { specs.Sees look.now nes.old.cart }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::starts(&nes.ppu) || wait == 0 || wait > length {
+        return 0;
+    }
+    let owed = dots_in(left as u64 * length, wait, step);
+    if owed < 341 {
+        return 0;
+    }
+    let more = jump::room(&nes.ppu, owed);
+    if more == 0 {
+        return 0;
+    }
+    let lines = more + 1;
+    let (over, m) = slot_count(nes, lines, left);
+    jump::drawn(&mut nes.ppu, &nes.cart, look, &mut out.video, more);
+    latch(&mut nes.cart, &m, nes.ppu.v);
     let dots = 341 * lines as u32;
     decay(&mut nes.ppu, dots);
     over
