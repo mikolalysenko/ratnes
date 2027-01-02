@@ -64,7 +64,8 @@ def application():
                 yield "app/" + p.relative_to(ROOT).as_posix(), p.read_bytes()
     for rel in ("lifts/smb.json", "lifts/smb-combo.json", "examples/klmz-1080m.rnm"):
         yield "app/tools/sentar/" + rel, (ROOT / "tools" / "sentar" / rel).read_bytes()
-    for name in ("src/known.rt", "tools/kit/__init__.py", "tools/kit/cpu.py", "tools/kit/image.py",
+    for name in ("src/known.rt", "tools/bench/beam.py", "tools/bench/speed.py",
+                 "tools/kit/__init__.py", "tools/kit/cpu.py", "tools/kit/image.py",
                  "tools/kit/pads.py", "tools/movie/bk2_to_rnm.py"):
         yield "app/" + name, (ROOT / name).read_bytes()
     for p in sorted((ROOT / "tools/route").iterdir()):

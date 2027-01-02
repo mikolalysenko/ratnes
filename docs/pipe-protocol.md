@@ -112,6 +112,33 @@ insensitive). Bit assignments match `crates/nes/src/lib.rt` and `crates/movie/sr
 
 ## Commands
 
+### Branching a video search
+
+These optional v1 commands let a client try many inputs from one frame.
+They are unavailable with `--record`. A pipe returning `err unknown command`
+for `snapshot 0` supports the original file-based `save`, `load` and `step` path.
+
+| Command | Effect and reply |
+|---|---|
+| `snapshot <slot>` | Save the current machine in a numbered slot. The `data` reply contains the same bytes as a state file. |
+| `recall <slot>` | Restore a slot. The reply is `ok loaded <frames> <cycles>`. |
+| `trial <slot> <pad0> <pad1>` | Restore the slot and run one frame with the two hexadecimal pad bytes. |
+| `trial <pad0> <pad1>` | Run one more trial frame from the current state. |
+
+Slots are decimal 0–255 and local to the process. The combined limit on
+serialized bytes is 16 MiB. Saving again replaces that slot. An over-budget
+request keeps the old contents and returns `err snapshot budget exceeded`.
+Unfilled slots cannot be recalled. As with `load`, recall resets the audio
+resampler and leaves the movie cursor in place. Recalling the initial
+zero-cycle state also resets the cursor and clears the partial picture.
+
+The first `trial` sends a `frame` reply with zero audio bytes. Each subsequent
+trial sends another frame, or `ok same <frames> <cycles>` if all pixels equal
+the preceding **trial** picture. Other commands do not change this reference.
+Both replies advance the machine. Identical pictures can hide different RAM
+or timing, so compare full snapshots before merging paths. To reproduce
+continuous audio, replay the selected movie with ordinary frame steps.
+
 ### `step <pad0> <pad1>`
 
 Steps one frame via `Nes::run_frame` with `Input { pads: [pad0, pad1], reset: false }` and returns

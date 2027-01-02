@@ -15,17 +15,18 @@ import tempfile
 import zipfile
 
 
-def movie(region, frames):
+def movie(region, frames, pairs=False):
     # Pause on the title screen before trying Start. No opposing directions.
     lines = ["rnm 1", "region " + region, "power-on.ram fill:00", "power-on.alignment 0",
-             "port0 gamepad", "port1 none", "port2 none"]
+             "port0 gamepad", "port1 gamepad" if pairs else "port1 none", "port2 none"]
     rng = random.Random(773)
     for i in range(frames):
         if i % 7 == 0:
             held = rng.choice(["........", "R.......", ".L......", "R.....BA",
                                "..D.....", ".......A", "......B.", "...U...A"])
         pad = "........" if i < 32 else "....T..." if i % 96 == 32 else held
-        lines.append("f . " + pad + " -")
+        second = ("....T..." if i % 96 == 42 else held) if pairs else "-"
+        lines.append("f . " + pad + " " + second)
     return "\n".join(lines) + "\n"
 
 
@@ -47,7 +48,7 @@ def check(args, row):
         info = run(args.exe, tmp, "info", "game.nes")
         h.update(info)
         fields = dict(line.split(": ", 1) for line in info.decode().splitlines())
-        (d / "start.rnm").write_bytes(movie(fields["region"], args.frames).encode())
+        (d / "start.rnm").write_bytes(movie(fields["region"], args.frames, args.pairs).encode())
         replay = ["run", "game.nes", "--movie", "start.rnm", "--time",
                   "--wav", "audio.wav", "--save-state", "state", "--save-key", "key"]
         output = run(args.exe, tmp, *replay, "--hash-every", "60")
@@ -66,8 +67,11 @@ def check(args, row):
                 raise ValueError(f"running without pictures changed {name}")
         # An impossible pair of goals forces the same amount of search in
         # every game. Two layers exercise state restoration and tie breaking.
+        buttons = "-,R,L,U,D,A,B,RA,LA,UA,DA,RB,LB,UB,DB,AB"
+        if args.pairs:
+            buttons = "-,R,L,A,B,-/R,-/L,-/A,-/B,R/R,L/R,A/R,R/A,RA/RB,-/T,T/T"
         beam = ["search", "game.nes", "--start-movie", "start.rnm", "--start-frames", "60",
-                "--buttons", "-,R,L,U,D,A,B,RA,LA,UA,DA,RB,LB,UB,DB,AB", "--beam", "8",
+                "--buttons", buttons, "--beam", "8",
                 "--score", "0011+0010", "--max-depth", "2", "--max-states", "256",
                 "--goal", "eq:0000:00", "--goal", "eq:0000:01"]
         serial = run(args.exe, tmp, *beam, "--threads", "1", expect=1)
@@ -83,6 +87,7 @@ def main():
     p.add_argument("exe", type=Path)
     p.add_argument("--games", type=Path, default=Path(os.environ.get("RATNES_GAMES", "/games")))
     p.add_argument("--frames", type=int, default=600)
+    p.add_argument("--pairs", action="store_true", help="drive both controllers in replay and search")
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--limit", type=int, help="check only this many entries")
     p.add_argument("--details", type=Path, help="write private per-row digests for comparing runs")
@@ -112,7 +117,8 @@ def main():
     if args.details:
         args.details.write_text("".join(details), encoding="ascii")
     print(len(rows) - errors, "of", len(rows), "matched,", len(set(r['mapper'] for r in rows)),
-          "indexed mappers,", args.frames, "frames each, beam with 1 and 4 threads")
+          "indexed mappers,", args.frames, "frames each, beam with 1 and 4 threads",
+          "and two controllers" if args.pairs else "and one controller")
     if errors:
         raise SystemExit(1)
     print("SHA-256 of the ordered results", total.hexdigest())

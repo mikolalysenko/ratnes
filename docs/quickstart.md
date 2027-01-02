@@ -117,6 +117,11 @@ In PowerShell use `.\ratnes.exe` for `./ratnes`. The expected answer is
 Use an existing `--start-movie` to skip setup such as a title screen. Omit
 `--threads` to use up to 16 available CPUs.
 
+For a second player, try `--buttons "-,R,-/R,R/R,RA/R,R/RA"`. Each comma
+starts a move. `RA/R` means Right and A on pad 1 with Right on pad 2.
+Use `--hold 3` to try three frames per move. The emulator still tests
+the goal after each frame and can end the last move early.
+
 On a different game, first identify the RAM bytes that track your goal.
 Compare `--peek` readings before and after making progress. For example,
 if `0011` and `0010` are the high and low bytes of a distance, use
@@ -159,6 +164,33 @@ to build and run a custom C file. Generated code contains game data. Keep
 the cache private and out of your project. Its default location is
 `~/.cache/ratnes-route` and `ROUTE_CACHE` overrides it. The planner uses
 heuristics. Replay its output on `ratnes` before relying on it.
+
+## Measure speed
+
+From the extracted folder, try the generated cartridge or replace
+`example/dots.nes` with an uncompressed game. Use the same image, inputs,
+settings and machine for comparisons.
+
+```sh
+./python/bin/python3.13 -I -B app/tools/bench/speed.py ./ratnes --rom example/dots.nes --wall --seed 17 --frames 6000
+./python/bin/python3.13 -I -B app/tools/bench/beam.py ./ratnes example/dots.nes --threads 4
+```
+
+```powershell
+.\python\python.exe -I -B app\tools\bench\speed.py .\ratnes.exe --rom example\dots.nes --wall --seed 17 --frames 6000
+.\python\python.exe -I -B app\tools\bench\beam.py .\ratnes.exe example\dots.nes --threads 4
+```
+
+The first command measures elapsed time including startup. It prints
+frames per second and a multiple of the console's normal rate. By default
+the emulator draws only the frames needed for output or attached devices.
+Add `--extra=--draw-all` to draw every frame and `--sound` to include
+audio generation. The second command runs the same beam with one and
+four workers and checks that their layer reports match before comparing
+times. It uses two mutually exclusive goals so every run goes the full
+distance. Its logical steps per second can include moves that share work.
+These are separate measurements. A recording with image matching, a wider
+beam or a different game can have very different costs.
 
 ## Use your own cartridge and recording
 

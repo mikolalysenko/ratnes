@@ -77,6 +77,8 @@ pub struct Options {
     pub hash: bool,
     /// Print frame hash line every K completed frames.
     pub hash_every: u64,
+    /// Draw even the pictures no output requests. Useful for profiling.
+    pub draw_all: bool,
     /// Print the first nametable (32x30 tiles) as ASCII text at end of run.
     pub screen: bool,
     /// Write 16-bit mono 48 kHz WAV audio of the run.
@@ -177,6 +179,7 @@ impl Options {
             png_every: 0,
             hash: false,
             hash_every: 0,
+            draw_all: false,
             screen: false,
             wav: None,
             sound_filter: None,
@@ -1765,6 +1768,35 @@ fn event_limit(events: &[CycleEvent], use_last: bool) -> Option<u64> {
     if last == u64::MAX { None } else { Some(last + 1) }
 }
 
+/// Between consecutive vertical blanks a complete picture replaces the
+/// previous one. A reset can restart the PPU partway into the first line,
+/// leaving some old pixels in place. Keep them for runs with such commands,
+/// cycle events or a final picture that might stop in the middle of a line.
+fn continuous_video(state: &RunState, options: &Options, movie: Option<&Movie>) -> bool {
+    if options.draw_all || !state.plugged.is_empty() || state.cabinet.is_some() {
+        return true;
+    }
+    if !options.hash && options.hash_every == 0 && options.png.is_none() {
+        return false;
+    }
+    if options.cycles != 0 || options.hash_every == 1 || options.png_every == 1 {
+        return true;
+    }
+    if let Some(m) = movie {
+        if !m.events.is_empty() { return true; }
+        for f in &m.frames {
+            if f.reset { return true; }
+        }
+    }
+    false
+}
+
+fn requested_picture(options: &Options, frame: u64, last: u64) -> bool {
+    (frame == last && (options.hash || (options.png.is_some() && options.png_every == 0)))
+        || (options.hash_every != 0 && frame % options.hash_every == 0)
+        || (options.png_every != 0 && frame % options.png_every == 0)
+}
+
 fn run_normal(
     nes: &mut Nes,
     out: &mut Output,
@@ -1778,10 +1810,7 @@ fn run_normal(
     intervals: Vec<crate::events::IntervalSpec>,
 ) -> ExitCode {
     let mut state = new_run_state(nes, image, options, split_specs, intervals, overrides, loaded_movie);
-    // A light gun observes pixels even without screenshots or frame hashes.
-    // Include devices selected by the movie as well as the command line.
-    out.video.blind = state.plugged.is_empty() && state.cabinet.is_none()
-        && !options.hash && options.hash_every == 0 && options.png.is_none();
+    let continuous = continuous_video(&state, options, loaded_movie);
     let movie_len = match loaded_movie {
         Some(m) => Some(m.frames.len() as u64),
         None => None,
@@ -1791,6 +1820,7 @@ fn run_normal(
         None => &[],
     };
     let pure_event_movie = movie_len == Some(0) && !events.is_empty();
+    let last = if options.frames == 0 { movie_len.unwrap_or(0) } else { options.frames };
     state.record_flat = options.record.is_some() && options.cycles != 0 && !pure_event_movie;
     let no_explicit_limit = options.frames == 0 && options.cycles == 0;
     let stop_after_cycle = event_limit(events, pure_event_movie && no_explicit_limit);
@@ -1808,6 +1838,7 @@ fn run_normal(
             break;
         }
         if !in_frame {
+            out.video.blind = !continuous && !requested_picture(options, state.completed_frames.wrapping_add(1), last);
             pending_power = false;
             if !pure_event_movie {
                 if state.completed_frames > 0 && cur_frame.power {

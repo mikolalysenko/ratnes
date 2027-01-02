@@ -65,6 +65,36 @@ fn main() -> ExitCode {
 
 
 class VideoOutput(unittest.TestCase):
+    def test_sparse_hashes_and_pictures_match_continuous_drawing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rom = folder / "program.nes"
+            movie = folder / "movie.rnm"
+            frame = "f . R.....BA -\n"
+            for region in ("ntsc", "pal", "dendy"):
+                rom.write_bytes(prerender_rom(3, region))
+                header = ("rnm 1\nregion " + region + "\npower-on.ram fill:00\npower-on.alignment 0\n"
+                          "port0 gamepad\nport1 none\nport2 none\n")
+                for flag, extra in ((".", []), ("p", ["--frames", 19]), ("r", ["--frames", 12]),
+                                    (".", ["--cycles", 185123]), (".", ["--frames", 7])):
+                    with self.subTest(region=region, command=flag, extra=extra):
+                        movie.write_text(header + frame * 6 + f"f {flag} ....T... -\n" + frame * 9)
+                        for series in ([], ["--png-every", 5]):
+                            name = "image%d.png" if series else "image.png"
+                            args = ["run", rom, "--movie", movie, "--region", region,
+                                    "--hash-every", 3, "--hash", "--png", folder / name, *series, *extra]
+                            outputs = []
+                            for mode in ([], ["--draw-all"]):
+                                p = harness.ratnes(*args, *mode)
+                                self.assertEqual(p.returncode, 0, p.stderr)
+                                pictures = {f.name: f.read_bytes() for f in folder.glob("image*.png")}
+                                self.assertTrue(pictures)
+                                self.assertIn(b"sha256=", p.stdout)
+                                outputs.append((p.stdout, pictures))
+                                for f in pictures:
+                                    (folder / f).unlink()
+                            self.assertEqual(outputs[0], outputs[1])
+
     def test_resume_and_keep_pixels(self):
         exe, libs = find_rattle_toolchain()
         if exe is None:

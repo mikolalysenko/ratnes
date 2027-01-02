@@ -142,6 +142,7 @@ and should stay local.
 
 ```sh
 python3 -B tools/bench/library.py /path/to/ratnes --jobs 2 --frames 600
+python3 -B tools/bench/library.py /path/to/ratnes --jobs 2 --frames 600 --pairs
 python3 -B tools/bench/speed.py /path/to/ratnes --against /path/to/previous \
   --list play.txt --frames 6000 --repeat 3 --seed 17
 ```
@@ -149,6 +150,7 @@ python3 -B tools/bench/speed.py /path/to/ratnes --against /path/to/previous \
 The library run samples a picture every 60 frames and compares replays
 with and without video. It also compares one and four CPU workers on a
 two-layer beam with an unreachable goal. Compare the printed aggregate
-hash across machines. It tests determinism on those inputs, with no claim
+hash across machines using the same controller setting. `--pairs` drives
+both gamepads in the input movie and the beam. It tests determinism on those inputs, with no claim
 that each game is completable. The speed test uses process CPU time on
 Unix. Repeat it with `--sound` to include audio capture.

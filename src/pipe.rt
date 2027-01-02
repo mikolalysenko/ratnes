@@ -21,6 +21,8 @@ const PALETTE_BYTES: usize = PALETTE_ENTRIES * 3;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_SUBFRAME_PAIRS: usize = 1000;
 const RAM_SIZE: usize = 2048;
+const TRIAL_SLOTS: usize = 256;
+const TRIAL_BUDGET: usize = 16 * 1024 * 1024;
 
 struct Options {
     rom: String,
@@ -65,6 +67,8 @@ struct Session {
     resampler: crate::wav::Resampler,
     /// The reply in the making.
     bytes: Vec<u8>,
+    /// Optional, bounded scratch space for branches of a video search.
+    trials: Trials,
     /// The last `step_subframe` ended on a vertical blank that also ended
     /// the record after its last one, after zero cycles: the next
     /// `step_subframe` consumes its first record for that. Every other
@@ -87,6 +91,12 @@ struct Saved {
     path: String,
     state: Vec<u8>,
     recorded: Vec<Frame>,
+}
+
+struct Trials {
+    slots: Vec<Vec<u8>>,
+    used: usize,
+    previous: Vec<u16>,
 }
 
 /// `args` is what follows `pipe` on the command line.
@@ -268,6 +278,7 @@ fn init_session(options: &Options) -> Option<Session> {
         save_ram_path: options.save_ram.clone(),
         resampler,
         bytes: Vec::with_capacity(VIDEO_BYTES + 4096),
+        trials: Trials { slots: Vec::new(), used: 0, previous: Vec::new() },
         owed_vblank_record: false,
         quit: false,
         exit_ok: true,
@@ -478,6 +489,8 @@ fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()
     let cmd = parts[0];
     if cmd == "step" {
         cmd_step(s, &parts, out)
+    } else if cmd == "snapshot" || cmd == "recall" || cmd == "trial" {
+        trial_command(s, &parts, out)
     } else if cmd == "step_n" {
         cmd_step_n(s, &parts, out)
     } else if cmd == "step_cycles" {
@@ -549,6 +562,111 @@ fn cmd_step<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Resul
     reply_frame(s, out)
 }
 
+/// No file names or client-supplied binary data. Only the states of this
+/// process can be recalled. Recordings require their own input history.
+fn trial_command<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if s.record_path.is_some() {
+        return write_err(out, "trial commands cannot record");
+    }
+    if parts[0] == "trial" {
+        return cmd_trial(s, parts, out);
+    }
+    if parts.len() != 2 {
+        return write_err(out, "expected one slot number");
+    }
+    let slot = match trial_slot(parts[1]) {
+        Some(i) => i,
+        None => return write_err(out, "invalid slot"),
+    };
+    if parts[0] == "snapshot" {
+        return snapshot(s, slot, out);
+    }
+    if !recall(s, slot) {
+        return write_err(out, "cannot recall slot");
+    }
+    write_ok(out, &format!("loaded {} {}", s.nes.frames(), s.nes.counters.cycles))
+}
+
+fn trial_slot(text: &str) -> Option<usize> {
+    let n = crate::number(text, 10)?;
+    if n < TRIAL_SLOTS as u64 { Some(n as usize) } else { None }
+}
+
+/// Return the same bytes as save. Keep a copy here for the next branches.
+fn snapshot<W: Write>(s: &mut Session, i: usize, out: &mut W) -> io::Result<()> {
+    let mut state = Vec::new();
+    s.nes.save(&mut state);
+    let trials = &mut s.trials;
+    while trials.slots.len() <= i {
+        trials.slots.push(Vec::new());
+    }
+    let kept = trials.used - trials.slots[i].len();
+    if state.len() > TRIAL_BUDGET - kept {
+        return write_err(out, "snapshot budget exceeded");
+    }
+    trials.used = kept + state.len();
+    trials.slots[i] = state;
+    let bytes = &trials.slots[i];
+    out.write_all(format!("data {}\n", bytes.len()).as_bytes())?;
+    out.write_all(bytes)?;
+    out.write_all(b"end\n")?;
+    out.flush()
+}
+
+fn recall(s: &mut Session, i: usize) -> bool {
+    let slots = &s.trials.slots;
+    if i >= slots.len() || slots[i].is_empty() || s.nes.restore(&slots[i]).is_err() {
+        return false;
+    }
+    // A partial power-on picture leaves some pixels untouched. A branch
+    // from boot must start with the clean output of a new session.
+    if s.nes.counters.cycles == 0 {
+        s.out = Output::new();
+        s.place = Place { frame: 0, event: 0, cycles: 0, held: Input::none() };
+        if s.fast.keyboard.is_some() {
+            s.fast.keyboard = Some(crate::keyboard::Keyboard::untouched());
+        }
+    }
+    s.resampler = resampler_for(&s.nes, crate::console::circuit(s.reset.pads));
+    s.owed_vblank_record = false;
+    true
+}
+
+/// Run one video-only frame from the current machine or a saved parent.
+/// The short reply is valid only after comparing every pixel.
+fn cmd_trial<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 3 && parts.len() != 4 {
+        return write_err(out, "usage: trial [slot] <pad0> <pad1>");
+    }
+    let pad0 = match parse_hex_byte(parts[parts.len() - 2]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad0 byte"),
+    };
+    let pad1 = match parse_hex_byte(parts[parts.len() - 1]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad1 byte"),
+    };
+    if parts.len() == 4 {
+        let slot = match trial_slot(parts[1]) {
+            Some(i) => i,
+            None => return write_err(out, "invalid slot"),
+        };
+        if !recall(s, slot) { return write_err(out, "cannot recall slot"); }
+    }
+    s.owed_vblank_record = false;
+    s.out.want_audio = false;
+    s.out.audio.clear();
+    s.resampler.samples.clear();
+    let input = Input { pads: [pad0, pad1], reset: false };
+    crate::vt::run_frame(&mut s.nes, &mut s.fast, input, &mut s.out);
+    if s.trials.previous[..] == s.out.video.pixels[..] {
+        return write_ok(out, &format!("same {} {}", s.nes.frames(), s.nes.counters.cycles));
+    }
+    s.trials.previous.clear();
+    s.trials.previous.extend_from_slice(&s.out.video.pixels);
+    reply_frame(s, out)
+}
+
 fn cmd_step_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
     if parts.len() != 1 {
         return write_err(out, "usage: step_movie");
@@ -557,6 +675,24 @@ fn cmd_step_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io:
         Ok(()) => reply_frame(s, out),
         Err(text) => write_err(out, text),
     }
+}
+
+/// A later hash or partial frame can still observe the final picture.
+/// Across a reset or a timed event keep the complete drawing history.
+fn hidden_prefix(s: &Session, count: u64) -> u64 {
+    let movie = match &s.loaded_movie {
+        Some(m) => m,
+        None => return 0,
+    };
+    if !movie.events.is_empty() || s.place.frame >= movie.frames.len() { return 0; }
+    let n = count.min((movie.frames.len() - s.place.frame) as u64);
+    if n < 2 { return 0; }
+    let mut i = s.place.frame;
+    while i < s.place.frame + n as usize {
+        if movie.frames[i].reset { return 0; }
+        i += 1;
+    }
+    n - 1
 }
 
 /// Many `step_movie` whose pictures and sound nobody wants.
@@ -568,12 +704,16 @@ fn cmd_skip_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io:
         Some(v) => v,
         None => return write_err(out, "invalid frame count"),
     };
+    let hidden = hidden_prefix(s, count);
     let mut done: u64 = 0;
     while done < count {
         if done > 0 && next_frame(s).is_err() {
             break;
         }
-        if let Err(text) = movie_frame(s) {
+        s.out.video.blind = done < hidden;
+        let result = movie_frame(s);
+        s.out.video.blind = false;
+        if let Err(text) = result {
             return write_err(out, text);
         }
         done += 1;
@@ -726,6 +866,7 @@ fn cmd_step_n<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Res
     s.out.audio.clear();
     let mut i: u64 = 0;
     while i < count {
+        s.out.video.blind = i + 1 < count;
         crate::vt::run_frame(&mut s.nes, &mut s.fast, input, &mut s.out);
         if s.record_path.is_some() {
             s.recorded.push(frame);

@@ -125,9 +125,12 @@ border. [The output tests](../tests/test_video_output.py) set every old pixel
 to a sentinel, alternate between both settings and compare the machine and
 the next visible frame against single-cycle execution.
 
-`ratnes run` makes the choice automatically. A PNG, picture hashes, plugged
-devices such as a Zapper, or a Vs. cabinet keep drawing enabled. Beam search
-can discard pictures because it checks RAM conditions with standard pads.
+`ratnes run` draws the frames requested for PNGs or hashes. It keeps drawing
+throughout a run with a Zapper or other plugged devices, a Vs. cabinet or
+`--draw-all`. If picture output is requested with a cycle limit, a movie with
+cycle events or a reset, it keeps all frames because a partial picture can
+still show pixels from the previous one. Beam search can discard pictures
+because it checks RAM conditions with standard pads.
 
 ## Lines at once
 

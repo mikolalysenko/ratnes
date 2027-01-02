@@ -14,10 +14,26 @@ the game in its staff credits, `$0D` in the byte `$0018`? Both frames count. The
 |---|---:|---|
 | The run in [`runs/castlevania3-13758.rnm`](../../runs/castlevania3-13758.rnm) | 13,758 | a jump from the Clock Tower to the staff credits; replayed on `ratnes`; it works in 1 of 24 power-on phases |
 | The run in [`runs/castlevania3-15889.rnm`](../../runs/castlevania3-15889.rnm) | 15,889 | the same jump, with the clock instead of hearts; it works in 4 of 24 power-on phases |
-| Lower bound | none yet | |
+| Intro model | 289 updates | first play or ending admitted by the model below |
+| Short menu replay | 292 frames | from the first Start to play on ratnes, both frames included |
 
 **Nothing here is proved.** The run is a replay, and it can be shorter: most of it is a climb through rooms that the
 game never made, and 1,700 frames are a wait for the music.
+
+## How soon can play begin?
+
+The `title` check taps Select at frame 4 and Start at frames 10, 175 and 300. All other input is
+neutral. Frames count from zero. The first frame ending with `$04` at `$0018` is 301.
+
+The [intro search](prefix.py) allows an arbitrary wait before Start on either pad. It joins
+possible states of the same menu step and discards states already covered at an earlier step.
+It first admits play or an ending after 289 completed updates (46,422 states). The replay has
+three extra frames during screen draws when the game stays busy.
+
+The [rules](rules.py) assume that the idle loop, nested interrupts, sound, sprite construction
+and menu validation have only the effects described there. They abstract input reads and
+ignore time spent between completed updates. The result depends on those assumptions.
+It gives no certificate of a fastest replay or of a lower bound on the complete game.
 
 ## What the run uses
 
@@ -54,7 +70,10 @@ buttons so far.
 
 ```sh
 python3 -m tools.kit check games/castlevania3                     # lists the checks
+python3 -m tools.kit check games/castlevania3 castlevania3.nes title
+python3 -m tools.kit check games/castlevania3 castlevania3.nes prefix
 python3 -m tools.kit check games/castlevania3 castlevania3.nes credits
 ```
 
-`credits` and `phases` need `ratnes`, which [`tools/builder.sh`](../../tools/builder.sh) has.
+`title`, `credits` and `phases` use `ratnes`. Set `RATNES` to its path or use
+[`tools/builder.sh`](../../tools/builder.sh). The slower `prefix` check uses the kit's C engine.

@@ -42,6 +42,7 @@ TEST_TOOLS = {
 ATTRIBUTE = re.compile(r'^\s*#(!?\[total\]|!\[dialect\(Rust\)\]|!\[targets\("x86_64-linux"\)\])\s*$')
 PROOF = re.compile(r"^\s*(?:(?:ensures|requires)(?:\s+\w+)?|(?:pub\s+)?ghost(?:\s+\w+:)?|prove!)\s*\{")
 ADAPT = {
+    "use std::lang::rust::native::PartialEq as CheckedEq;": "use std::cmp::PartialEq as CheckedEq;",
     "use core::simd::prelude::*;": "use lanes::*;",
     "use std::simd::prelude::*;": "use lanes::*;",
     "use std::simd::{f64x8, i32x8, StdFloat};": "",

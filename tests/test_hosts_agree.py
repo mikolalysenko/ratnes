@@ -216,6 +216,7 @@ class Skipping(Case):
             for _ in range(count):
                 a.step_movie()
             self.assertEqual(b.cmd(f"skip_movie {count}").split()[2:4], [str(count)] * 2)
+            self.assertEqual(a.cmd("hash"), b.cmd("hash"), count)
             self.assertEqual(a.step_movie(), b.step_movie(), count)
             self.assertEqual(a.cmd("movie"), b.cmd("movie"))
 
@@ -226,6 +227,10 @@ class Skipping(Case):
         s = self.pipe(rom, "--movie", movie)
         self.assertEqual(s.cmd("skip_movie 0").split()[:4], ["ok", "skipped", "0", "0"])
         self.assertEqual(s.cmd("skip_movie 99").split()[:5], ["ok", "skipped", "5", "5", "5"])
+        stepped = self.pipe(rom, "--movie", movie)
+        for _ in range(5):
+            stepped.step_movie()
+        self.assertEqual(s.cmd("hash"), stepped.cmd("hash"))
         self.assertEqual(s.cmd("skip_movie 1"), "err end of movie")
         self.assertEqual(s.cmd("skip_movie x"), "err invalid frame count")
         self.assertEqual(self.pipe(rom).cmd("skip_movie 1"), "err no movie loaded")

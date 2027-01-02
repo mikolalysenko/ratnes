@@ -22,7 +22,7 @@ What it makes from a game (its translated code) stays in a private folder, `~/.c
 For a game outside [the supported NTSC boards](#which-games), use
 [`ratnes search`](search.md#beam-and-longer-holds) in the release archive.
 It expands a beam on the full emulator for supported cartridge images, including
-PAL and Dendy. It takes controller 1 buttons, RAM conditions and a score made
+PAL and Dendy. It takes one or two gamepads, RAM conditions and a score made
 from RAM bytes. The two tools have different input formats. There is a
 [worked example](quickstart.md#search-for-a-button-press) with a generated cartridge.
 The `sentar route` command fits a recording of Super Mario Bros. to a route.

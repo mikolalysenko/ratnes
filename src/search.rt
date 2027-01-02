@@ -1,6 +1,6 @@
 //! `ratnes search`: breadth-first exhaustive search and heuristic beam search
-//! over per-frame controller 1 inputs from a start state produced by a movie
-//! prefix.
+//! over per-frame inputs from power-on or a movie prefix. The beam can
+//! choose both pads together.
 //!
 //! See `docs/search.md` for the exact semantics, output format, and limits.
 #![dialect(Rust)]
@@ -243,12 +243,12 @@ struct Played {
 
 fn play(
     nes: &mut Nes, fast: &mut Fast, out: &mut Output, parent: &[u8],
-    pad: u8, limit: u64, opts: &Options,
+    pads: [u8; 2], limit: u64, opts: &Options,
 ) -> Played {
     if nes.restore(parent).is_err() {
         return Played { end: End::Broken, frames: 0 };
     }
-    let input = Input { pads: [pad, 0], reset: false };
+    let input = Input { pads, reset: false };
     let mut h = 0;
     while h < limit {
         vt::run_frame(nes, fast, input, out);
@@ -320,7 +320,10 @@ fn common(
         return Played { end: End::Broken, frames: 0 };
     }
     let original = Played { end: End::Live, frames: 0 };
-    if nes.ports.strobe || nes.ports.out_strobe || nes.cart.one_bus() { return original; }
+    // A wired second pad can put its microphone on the bus before a strobe.
+    if (opts.dual && fast.pads.wired) || nes.ports.strobe || nes.ports.out_strobe || nes.cart.one_bus() {
+        return original;
+    }
     let mut frames = 0;
     while frames < limit {
         if !shared_frame(nes, fast, out) {
@@ -390,7 +393,7 @@ fn candidates(root: &Nes, cur: &Layer, opts: &Options, first: usize, end: usize,
             if !fork.is_empty() { start = &fork[..]; }
         }
         while i < stop {
-            let pad = opts.moves[i % moves].bits;
+            let pad = opts.moves[i % moves].pads;
             let mut played = play(&mut nes, &mut fast, &mut out, start, pad, limit - done, opts);
             played.frames += done;
             let row = record(&nes, played, &mut data, &rows, opts);
@@ -429,6 +432,30 @@ fn batches(
     })
 }
 
+// Paths store pad bytes, so even a move beyond index 255 round-trips.
+// The byte tree needs two links per choice only in a two-controller beam.
+fn push_move(tree: &mut SearchTree, parent: usize, pads: [u8; 2], dual: bool) -> usize {
+    let child = tree.push(parent, pads[0]);
+    if dual { tree.push(child, pads[1]) } else { child }
+}
+
+fn inputs(bytes: &[u8], dual: bool) -> Vec<[u8; 2]> {
+    if dual && bytes.len() % 2 != 0 { return Vec::new(); }
+    let mut path = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let first = bytes[i];
+        i += 1;
+        let mut second = 0;
+        if dual {
+            second = bytes[i];
+            i += 1;
+        }
+        path.push([first, second]);
+    }
+    path
+}
+
 fn add_batch(
     batch: &Batch, cur: &Layer, next: &mut Layer, seen: &mut SeenTable, tree: &mut SearchTree,
     opts: &Options, stats: &mut LayerStats,
@@ -437,7 +464,7 @@ fn add_batch(
     let mut prior = None;
     for row in &batch.rows {
         let parent = cur.node_ids[i / opts.moves.len()];
-        let pad = opts.moves[i % opts.moves.len()].bits;
+        let pad = opts.moves[i % opts.moves.len()].pads;
         i += 1;
         // A preceding candidate may already have won partway through a
         // hold. Count only the frames a serial search would have needed.
@@ -452,7 +479,7 @@ fn add_batch(
                 return false;
             }
             End::Goal => {
-                stats.found_node = Some(tree.push(parent, pad));
+                stats.found_node = Some(push_move(tree, parent, pad, opts.dual));
                 stats.found_hold = row.played.frames;
                 if stats.found_hold == 1 { return false; }
             }
@@ -471,7 +498,7 @@ fn add_batch(
                     stats.stopped = true;
                     return false;
                 }
-                next.push(&batch.data[row.state..row.end], tree.push(parent, pad), row.score);
+                next.push(&batch.data[row.state..row.end], push_move(tree, parent, pad, opts.dual), row.score);
             }
         }
     }
@@ -533,7 +560,7 @@ fn step_transition(
     key_buf: &mut Vec<u8>,
     stats: &mut LayerStats,
 ) -> StepOutcome {
-    let pad = opts.moves[move_idx].bits;
+    let pad = opts.moves[move_idx].pads;
     let played = play(nes, fast, out, parent_bytes, pad, limit_h, opts);
     stats.expanded += played.frames as usize;
     match played.end {
@@ -545,7 +572,7 @@ fn step_transition(
             stats.avoided += 1;
             return StepOutcome::Done;
         }
-        End::Goal => return StepOutcome::Goal(tree.push(parent_node, pad), played.frames),
+        End::Goal => return StepOutcome::Goal(push_move(tree, parent_node, pad, opts.dual), played.frames),
         End::Live => {}
     }
     if already_found {
@@ -563,7 +590,7 @@ fn step_transition(
     }
     save_buf.clear();
     nes.save(save_buf);
-    let child_node = tree.push(parent_node, pad);
+    let child_node = push_move(tree, parent_node, pad, opts.dual);
     let score = if opts.beam.is_some() {
         eval_addrs(&nes.ram, &opts.score_addrs)
     } else {
@@ -675,7 +702,7 @@ fn write_solution_movie(
     start_movie: &Movie,
     start_frames: usize,
     opts: &Options,
-    path_moves: &[u8],
+    path_moves: &[[u8; 2]],
     last_hold: u64,
 ) -> bool {
     let mut m = Movie::new();
@@ -692,9 +719,9 @@ fn write_solution_movie(
             m.header.ports[1] = PortDevice::None;
         }
     }
-    // Controller 2 is released during search. It can still have moved the
-    // machine during the prefix, so preserve its device and every input.
+    // A single-pad search can still have two active pads in its prefix.
     m.header.ports[0] = PortDevice::Gamepad;
+    if opts.dual { m.header.ports[1] = PortDevice::Gamepad; }
     if m.header.rom_sha256.is_none() {
         m.header.rom_sha256 = Some(hash::sha256::sha256(image));
     }
@@ -714,7 +741,7 @@ fn write_solution_movie(
     while j < path_moves.len() {
         let repeat = if j + 1 == path_moves.len() { last_hold } else { opts.hold };
         let frame = Frame {
-            pads: [path_moves[j], 0],
+            pads: path_moves[j],
             reset: false,
             power: false,
             extra_commands: 0,
@@ -834,7 +861,7 @@ fn print_not_found(depth: u64, opts: &Options, avoided: bool) -> ExitCode {
 fn finish_found(
     depth: u64,
     last_hold: u64,
-    path_moves: &[u8],
+    path_moves: &[[u8; 2]],
     image: &[u8],
     nes: &Nes,
     start_movie: &Movie,
@@ -1044,7 +1071,7 @@ fn print_clock(prefix_ok: bool, edges_ok: bool) {
 fn hint(opts: &Options) -> Vec<u8> {
     let mut pads = Vec::new();
     for mv in &opts.hint {
-        pads.push(mv.bits);
+        pads.push(mv.pads[0]);
     }
     pads
 }
@@ -1052,7 +1079,7 @@ fn hint(opts: &Options) -> Vec<u8> {
 fn query(opts: &Options) -> Query {
     let mut moves = Vec::new();
     for mv in &opts.moves {
-        moves.push(mv.bits);
+        moves.push(mv.pads[0]);
     }
     Query {
         moves, goals: opts.goals.clone(), avoids: opts.avoids.clone(),
@@ -1106,7 +1133,7 @@ fn emit_exact(
     }
     match report.verdict {
         Verdict::Found(path) => finish_found(
-            path.len() as u64, 1, &path, image, nes, start_movie, start_frames, opts,
+            path.len() as u64, 1, &inputs(&path, false), image, nes, start_movie, start_frames, opts,
         ),
         Verdict::Exhausted => print_not_found(
             opts.max_depth.unwrap_or(0), opts, is_avoided(&nes.ram, &opts.avoids),
@@ -1128,7 +1155,7 @@ fn emit_exact(
 
 // The host modes use snapshots, a predecessor tree and possibly pruning.
 // Recheck the chosen path without any of those, including a partial hold.
-fn replay_held(mut n: Nes, opts: &Options, path: &[u8], last: u64) -> bool {
+fn replay_held(mut n: Nes, opts: &Options, path: &[[u8; 2]], last: u64) -> bool {
     if path.is_empty() || last == 0 || last > opts.hold || is_avoided(&n.ram, &opts.avoids)
         || is_goal(&n.ram, &opts.goals) {
         return false;
@@ -1139,14 +1166,14 @@ fn replay_held(mut n: Nes, opts: &Options, path: &[u8], last: u64) -> bool {
     while j < path.len() {
         let mut allowed = false;
         for mv in &opts.moves {
-            if mv.bits == path[j] {
+            if mv.pads == path[j] {
                 allowed = true;
             }
         }
         if !allowed {
             return false;
         }
-        let input = Input { pads: [path[j], 0], reset: false };
+        let input = Input { pads: path[j], reset: false };
         j += 1;
         let mut left = if j == path.len() { last } else { opts.hold };
         while left > 0 {
@@ -1214,7 +1241,7 @@ fn run_bfs(
         prune_layer(&mut next, &mut scratch, opts, &mut stats);
         print_layer_stats(depth, &stats, opts);
         if let Some(goal_node) = stats.found_node {
-            let path_moves = tree.path(goal_node);
+            let path_moves = inputs(&tree.path(goal_node), opts.dual);
             if path_moves.len() as u64 != depth || !replay_held(root, opts, &path_moves, stats.found_hold) {
                 crate::say("ratnes: search: winning path failed replay, no verdict\n");
                 return ExitCode::from(3);

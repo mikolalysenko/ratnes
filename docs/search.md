@@ -1,7 +1,7 @@
 # Find a route with `ratnes search`
 
 `ratnes search` starts from a fixed console state and looks for a sequence
-of controller-1 inputs that satisfies a RAM test. Its default mode checks
+of inputs that satisfies a RAM test. Its default mode checks
 a graph of all shorter admissible paths and replays a proposed winner from
 the original start. Its [theorem and assumptions](semantics-search.md) cover
 one frame per move. A beam search can supply a candidate movie. It gives
@@ -26,7 +26,7 @@ ratnes search ROM [--start-movie FILE] [--start-frames N] \
 | `--power-on-palette NAME` | Use `zero` (default) or `blargg-nes` for initial PPU palette RAM, overriding the start movie's `power-on.palette` header; written to `--write-movie`. |
 | `--start-frames N` | Number of frames to play before starting the search. Defaults to the whole movie, or zero without a movie. Missing frames have both pads released. |
 | `--region ntsc\|pal\|dendy` | Same rule as `run`. This option overrides the movie and ROM. Otherwise the movie selects the region and a conflicting explicit ROM region is an error. |
-| `--buttons SET[,SET...]` | Allowed controller-1 button sets, one held for each frame. Each `SET` is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). Controller 2 is released. |
+| `--buttons SET[,SET...]` | Allowed inputs. Each set is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). A single set controls pad 1 and releases pad 2. With `--beam`, use `SET/SET` to control both together. |
 | `--goal COND` | Repeatable. A state is a goal when **every** `--goal` condition holds (and no `--avoid` condition holds). |
 | `--avoid COND` | Repeatable. A state where **any** `--avoid` condition holds is discarded and never expanded. |
 | `--max-depth D` | Maximum number of moves. A move normally lasts one frame. |
@@ -62,8 +62,9 @@ It also refuses a whole movie with cycle events. With an explicit prefix it
 can ignore events from the first unplayed cycle onward unless a power command
 in the prefix makes the cycle numbering ambiguous. Explicit `--start-frames 0`
 uses power-on parameters alone and strips unused extensions from the
-output. A written witness retains all played pad
-bytes including pad 2, then releases pad 2 during the search suffix.
+output. A written witness retains both pads throughout the prefix. Each
+move in the suffix supplies pad 1 and, in a two-controller beam, pad 2.
+Omitting the second pad from a move releases it for that move.
 
 ### Condition syntax
 
@@ -199,6 +200,15 @@ prefix sharing works with one thread. If two adjacent candidates have
 identical key bytes, the second reuses the first record and counts as a
 duplicate. Layers with fewer than 16 edges and holds longer than 64 frames
 stay serial. Long holds play the inputs independently.
+
+For two players, give just the combinations worth trying. For example,
+`--buttons "-,R,-/R,R/R,RA/R,R/RA"` tries six moves, including a jump by
+either player while both run right. The slash separates the two pads. A
+comma starts a new move. The saved movie includes both inputs in each
+frame, including a final partial hold. On a wired Famicom, the second pad's
+`T` operates the microphone and `S` has no effect. These searches run the
+two-pad moves independently since the game can hear the microphone before
+it latches buttons. Exhaustive search and `--hint` accept single sets only.
 
 For the [generated example](quickstart.md), this also works with the installed
 commands in PowerShell after replacing `./ratnes` with `.\ratnes.exe`.

@@ -75,6 +75,14 @@ def example(folder, ratnes, sentar, env, lifted=False, video=False):
     require(serial == idle, "starting from power-on changed the search")
     verify = run([ratnes, "run", "dots.nes", "--movie", "idle.rnm", "--peek", "0000"], dest, env)
     require("peek 0000=01" in verify, "the movie from power-on did not replay")
+    pair = beam.copy()
+    pair[pair.index("--buttons") + 1] = "-,-/A,R/B,U/R,D/L,B/B,RB,LB,UB,DB,RA,LA,UA,DA,AB,A/R"
+    result = run([*pair, "--threads", "2", "--write-movie", "both.rnm"], dest, env)
+    require("found depth 1 frames 1 moves A/R" in result, "unexpected two-pad witness")
+    again = [ratnes, "run", "dots.nes", "--movie", "both.rnm", "--peek", "0000", "--hash-every", "3", "--hash"]
+    visible = run(again, dest, env)
+    require("peek 0000=01" in visible and visible == run([*again, "--draw-all"], dest, env),
+            "two-pad replay or frame selection differs")
 
 
 def verify_files(root):
@@ -126,6 +134,14 @@ def check_bundle(root, folder, video, translate=False):
     for cmd in ("demo", "sync", "splits", "time", "scan", "compare", "tally", "verify", "inputs", "route", "continuity"):
         run([sentar, cmd, "--help"], folder, env)
     example(folder, ratnes, [sentar], env, lifted=True, video=video)
+    demo = folder / "my example" / "dots.nes"
+    bench = root / "app/tools/bench"
+    elapsed = run([python, "-I", "-B", bench / "speed.py", ratnes, "--rom", demo, "--wall",
+                   "--seed", "17", "--frames", "90", "--repeat", "1", "--sound"], folder, env)
+    require("fps" in elapsed, "the playback benchmark failed")
+    layers = run([python, "-I", "-B", bench / "beam.py", ratnes, demo, "--threads", "2",
+                  "--layers", "3", "--repeat", "1"], folder, env)
+    require("3 layers" in layers and "Speedup" in layers, "the beam benchmark failed")
     planner = root / ("ratnes-route" + suffix)
     run([planner, "--help"], folder, env)
     if translate:

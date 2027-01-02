@@ -91,7 +91,7 @@ def observed_search(tmp_dir):
     file = host / "search.rt"
     code = file.read_text(encoding="utf-8")
     start = "    for s in &report.layers {"
-    candidate = "let path_moves = tree.path(goal_node);"
+    candidate = "let path_moves = inputs(&tree.path(goal_node), opts.dual);"
     if code.count(start) != 1 or code.count(candidate) != 1:
         raise AssertionError("search root or held-path handoff moved")
     code = code.replace(start, """
@@ -112,9 +112,9 @@ def observed_search(tmp_dir):
     }
 """ + beam)
     code = code.replace(candidate, """
-            let mut path_moves = tree.path(goal_node);
+            let mut path_moves = inputs(&tree.path(goal_node), opts.dual);
             if !path_moves.is_empty() {
-                path_moves[0] = 0;
+                path_moves[0] = [0, 0];
             }""")
     file.write_text(code, encoding="utf-8")
     out = Path(tmp_dir) / "observed"
@@ -217,6 +217,26 @@ fn collision_indices() -> bool {
         }
     }
     t.len() == 40
+}
+
+fn long_collisions() -> bool {
+    let mut t = SeenTable::new();
+    let mut data = [7u8; 16386];
+    let hash = (9, 17);
+    // Exercise both sides of block boundaries, equal bytes at different
+    // addresses, unequal lengths, and a difference at the very last byte.
+    for n in [1usize, 15, 16, 17, 255, 256, 257, 16384, 16385] {
+        if !t.insert_with_hash(&data[1..n + 1], hash) { return false; }
+        let slot = t.len() - 1;
+        let (fresh, found) = t.intern_with_hash(&data[..n], hash);
+        if fresh || found != slot { return false; }
+        data[n] = 8;
+        if t.contains_with_hash(&data[1..n + 1], hash) { return false; }
+        if !t.insert_with_hash(&data[1..n + 1], hash) { return false; }
+        data[n] = 7;
+        if !t.contains_with_hash(&data[1..n + 1], hash) { return false; }
+    }
+    t.len() == 18
 }
 
 // These graphs are structurally convincing, so each lie must make
@@ -698,6 +718,7 @@ fn main() -> ExitCode {
         return profile(&args.next().unwrap(), &args.next().unwrap());
     }
     let mut ok = inspect("hash collisions", collision_indices());
+    ok &= inspect("long key collisions", long_collisions());
     ok &= inspect("graph checker", certificate_checks());
     ok &= inspect("replay checker", replay_checks());
     ok &= inspect("input alphabet", alphabet_checks());
@@ -1161,6 +1182,73 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertIn(b"peek 0010=02\n", replay.stdout)
 
+    def test_beam_chooses_both_pads_and_replays_partial_hold(self):
+        # The grid only watches pad 2. The witness must retain pad 1 too.
+        rom = Path(self.tmp.name) / "second.nes"
+        rom.write_bytes(build_grid_game(port=1))
+        for hold, depth in ((1, 2), (3, 1)):
+            traces = []
+            for workers in (1, 4):
+                path = Path(self.tmp.name) / f"both-{hold}-{workers}.rnm"
+                proc = harness.ratnes(
+                    "search", rom, "--start-movie", self.start_movie,
+                    "--buttons", "-,R,-/L,-/U,B/D,A/B,BA/A,-/B,U,U/LB,L,LA,LB,D,D/A,B",
+                    "--buttons", "BA/R,AB/R", "--goal", "eq:0010:03", "--max-depth", 2,
+                    "--hold", hold, "--beam", 24, "--score", "0010", "--threads", workers,
+                    "--write-movie", path)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn(f"depth {depth} frames 2 moves ".encode(), proc.stdout)
+                data = path.read_text()
+                self.assertIn("port1 gamepad\n", data)
+                self.assertEqual([s for s in data.splitlines() if s.startswith("f ")],
+                                 ["f . ........ ........"] * 3 + ["f . ......BA R......."] * 2)
+                replay = harness.ratnes("run", rom, "--movie", path, "--peek", "0010",
+                                        "--coverage", str(path) + ".txt")
+                self.assertEqual(replay.returncode, 0, replay.stderr)
+                self.assertIn(b"peek 0010=03", replay.stdout)
+                traces.append((proc.stdout, data))
+            self.assertEqual(traces[0], traces[1])
+
+    def test_beam_second_pad_past_byte_index(self):
+        rom = Path(self.tmp.name) / "many-second.nes"
+        rom.write_bytes(build_grid_game(port=1))
+        moves = ["".join(ch for i, ch in enumerate("ABSTUDLR") if n >> i & 1) or "-" for n in range(256)]
+        proc = harness.ratnes(
+            "search", rom, "--start-frames", 3, "--buttons", ",".join(moves),
+            "--buttons", "BA/R,AB/R", "--goal", "eq:0010:02", "--max-depth", 1,
+            "--beam", 2, "--score", "0010")
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn(b"moves BA/R\n", proc.stdout)
+
+    def test_beam_microphone_needs_no_strobe(self):
+        # The wired second controller can affect $4016 without a write.
+        # https://www.nesdev.org/wiki/Standard_controller#Famicom
+        rom = Path(self.tmp.name) / "listen.nes"
+        rom.write_bytes(make_rom(bytes.fromhex("78 AD 16 40 29 04 05 10 85 10 4C 01 80")))
+        start = Path(self.tmp.name) / "wired.rnm"
+        start.write_text(Path(self.start_movie).read_text().replace("port1 none", "port1 gamepad\nmicrophone 1")
+                         .replace("........ -", "........ ........"))
+        path = Path(self.tmp.name) / "blow.rnm"
+        proc = harness.ratnes(
+            "search", rom, "--start-movie", start, "--buttons", "-,-/A,-/T",
+            "--goal", "eq:0010:04", "--max-depth", 1, "--beam", 2, "--score", "0010",
+            "--write-movie", path)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn(b"moves -/T\n", proc.stdout)
+        replay = harness.ratnes("run", rom, "--movie", path, "--peek", "0010")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertIn(b"peek 0010=04", replay.stdout)
+
+    def test_two_pad_moves_require_beam_and_two_complete_sets(self):
+        args = ("search", self.rom, "--start-movie", self.start_movie,
+                "--goal", "eq:0010:02", "--max-depth", 1)
+        for more in (("--buttons", "R/A"), ("--buttons", "-/-", "--hold", 3),
+                     ("--buttons", "R", "--hint", "R/-")):
+            self.assertNotEqual(harness.ratnes(*args, *more).returncode, 0)
+        for bad in ("-/", "/-", "A/B/R", "A//B", "A/Q"):
+            proc = harness.ratnes(*args, "--buttons", bad, "--beam", 2, "--score", "0010")
+            self.assertNotEqual(proc.returncode, 0)
+
     def test_witness_power_before_flagged_frame(self):
         start = os.path.join(self.tmp.name, "power.rnm")
         write_empty_rnm(start)
@@ -1286,11 +1374,15 @@ class SearchTests(unittest.TestCase):
                     root.unlink()
                     state.unlink()
             out = folder / "must-not-exist.rnm"
-            for mode in (["--hold", "2"], ["--beam", "1", "--score", "0010"]):
-                with self.subTest(mode=mode):
+            second = folder / "second.nes"
+            second.write_bytes(build_grid_game(port=1))
+            beam = ["--beam", "1", "--score", "0010"]
+            for rom, moves, mode in ((self.rom, "-,R", ["--hold", "2"]),
+                                     (self.rom, "-,R", beam), (second, "-,-/R", beam)):
+                with self.subTest(mode=mode, moves=moves):
                     result = subprocess.run(
-                        [search, "search", self.rom, "--start-movie", self.start_movie,
-                         "--buttons", "-,R", "--goal", "eq:0010:02", "--max-depth", "1",
+                        [search, "search", rom, "--start-movie", self.start_movie,
+                         "--buttons", moves, "--goal", "eq:0010:02", "--max-depth", "1",
                          "--write-movie", out, *mode],
                         cwd=tmp, capture_output=True, timeout=60)
                     self.assertEqual(result.returncode, 3, result.stderr + result.stdout)

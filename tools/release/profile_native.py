@@ -62,7 +62,7 @@ def train(exe, folder):
         if count % 2:
             args.extend(("--wav", folder / "sound.wav"))
         if count % 5 == 1:
-            args.extend(("--hash-every", "10"))
+            args.extend(("--draw-all", "--hash-every", "10"))
         subprocess.run(args, check=True, stdout=subprocess.DEVNULL, timeout=60)
         count += 1
         frames += n

@@ -170,6 +170,14 @@ the normal build directory. The ROM can also be a ZIP containing a single
 `.nes` file. sentar records both hashes and binds the movie to the cartridge.
 Use a checked executable for untrusted inputs.
 
+Recent builds keep the initial console and a ring of recent branch points
+in the emulator. The [pipe](../../docs/pipe-protocol.md) accepts `snapshot`,
+`recall` and `trial`. It sends a repeat marker only after comparing every
+pixel with the preceding trial. The cache holds at most 256 snapshots and
+16 MiB of state data. A cache miss loads the full saved bytes. With an
+older ratnes, sentar detects the missing command and uses temporary files
+automatically. The recovered movie still has to replay from power-on.
+
 For a complete example without a commercial game, try the
 [12-frame test cartridge](experiments.md#when-the-buttons-are-visible).
 
