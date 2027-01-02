@@ -1794,18 +1794,18 @@ class ReachTests(unittest.TestCase):
     movie = bytes(10) + bytes((8, 0)) * 2
     goals = "0000&03=02,0001&FF=01,0002&01=01"
 
-    def replay(self, goals, pads=movie, fail=None):
+    def replay(self, goals, pads=movie, fail=None, *, extra=(), image=None):
         import hashlib
         import subprocess
         import tempfile
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as tmp:
-            image = gated_game()
+            image = gated_game() if image is None else image
             rom, movie = Path(tmp) / "game.nes", Path(tmp) / "pads"
             rom.write_bytes(image)
             movie.write_bytes(pads)
-            p = subprocess.run([lift.LIFTCHECK, "reach", rom, movie, goals],
+            p = subprocess.run([lift.LIFTCHECK, "reach", rom, movie, goals, *extra],
                                text=True, capture_output=True, timeout=10)
         if fail is not None:
             self.assertEqual((p.returncode, p.stdout), (1, ""), p)
@@ -1837,6 +1837,36 @@ class ReachTests(unittest.TestCase):
         self.assertEqual((r["frames"], r["start"], r["billed"]), ("1", "none", "0"))
         r = self.replay(self.goals, bytes((0, 8)) + self.movie[2:])
         self.assertEqual((r["frames"], r["start"], r["billed"]), ("7", "0", "7"))
+
+    def test_whole_preserves_first_hit_and_billing(self):
+        opt = ("--whole",)
+        for goals, pads in ((self.goals, self.movie + bytes(8)),
+                            (self.goals, bytes((0, 8)) + self.movie[2:]),
+                            ("0001&FF=00", self.movie)):
+            expected = self.replay(goals, pads)
+            self.assertNotIn("replay", expected)
+            self.assertEqual(self.replay(goals, pads, extra=opt), dict(expected, replay="whole"))
+        self.replay(self.goals, self.movie[:-2], "NoMatch", extra=opt)
+        self.replay(self.goals, self.movie + b"!", "OddLength", extra=opt)
+        self.replay("0000&FF=01,0001&FF=01", fail="NoMatch", extra=opt)
+        self.replay("0100&FF=00", fail="rejected:", extra=opt)
+        for options in (("--other",), opt * 2):
+            self.replay(self.goals, fail="usage:", extra=options)
+
+    def test_whole_accepts_unofficial_fetch(self):
+        from harness import ines
+        from test_witness import program
+
+        # SLO $0010 shifts $03 to $06 and ORs the result into A.
+        # https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+        image = ines(program("a903 8510 0f1000 8511 4c0980"))
+        goals = "0010&FF=06,0011&FF=07"
+        pads = bytes((0, 8))
+        self.replay(goals, pads, "Unchecked", image=image)
+        r = self.replay(goals, pads, extra=("--whole",), image=image)
+        self.assertEqual([r[k] for k in ("frames", "last", "start", "billed", "replay")],
+                         ["1", "0", "0", "1", "whole"])
+        self.replay("0010&FF=03", pads, "NoMatch", extra=("--whole",), image=image)
 
     def test_bad_checkpoint(self):
         for goals in ("", "0001&00=00", "0001&01=02", "0800&FF=00", "0100&FF=00",
