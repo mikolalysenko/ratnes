@@ -210,6 +210,32 @@ class FlashBoardTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(b"147a28", done.stdout.lower())
 
+    def test_gtrom_dirty_bank_edges(self):
+        """Read both ends of all four CPU banks in the last 32 KiB, up through flash byte $7FFFF."""
+        # https://www.nesdev.org/wiki/GTROM
+        prg = bytearray([0xFF]) * 0x80000
+        code = bytearray([0x78, 0xA9, 15, 0x8D, 0x00, 0x50])  # SEI, bank 15
+        offsets = [base + limit for base in range(0, 0x8000, 0x2000) for limit in (0, 0x1FFF)]
+        for i, offset in enumerate(offsets):
+            code += bytes([0xAD, offset & 255, 0x80 + (offset >> 8), 0x85, i])
+        code += bytes([0x4C, len(code), 0xE1])
+        for bank in (0, 15):
+            start = bank * 0x8000 + 0x6100
+            prg[start:start + len(code)] = code
+        prg[0x7FFC:0x7FFE] = b"\x00\xE1"
+        path = self.rom(ines(prg, mapper=111, flags6=2))
+        save = os.path.join(self.dir.name, "edge.sav")
+        for i, offset in enumerate(offsets):
+            with self.subTest(offset=offset):
+                chip = prg.copy()
+                value = 0xFF ^ (1 << i)
+                chip[0x78000 + offset] = value
+                with open(save, "wb") as f:
+                    f.write(chip)
+                done = ratnes("run", path, "--frames", 1, "--save-ram", save, "--peek", f"{i:04X}")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"peek {i:04X}={value:02X}".encode(), done.stdout)
+
     def test_gtrom_flash(self):
         image = ines(self.prg, mapper=111)
         write = ["w 5000 07"] + unlock111("A0") + ["w F123 5A", "r F123", "r F123", "clk 40", "r F123", "r B123"]
