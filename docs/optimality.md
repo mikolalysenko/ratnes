@@ -82,8 +82,42 @@ ratnes run smb.nes --movie "$MOVIE" --frames 5100 \
   --interval start..end --time
 ```
 
-This upper bound relies on these replays. The separate
-reachability check returned `Unchecked`. The [downloadable 3,416-frame
+On 2 January 2027 the [proved checker](https://github.com/mikolalysenko/ratnes/actions/runs/53344249791)
+accepted the 3,389-frame witness with [whole-machine replay](semantics-lift.md#a-first-hit-upper-bound-for-a-masked-checkpoint).
+The checker SHA-256 was
+`e1d498a1345afa49c6cca5471478c8e22c080e979c812908a385ff06b02e1d3e`.
+Its first match was at console cycle 102,114,972, including the pictures before Start.
+The same movie cut one picture shorter gave `NoMatch`. Requiring the text marker
+`$0772=04` as well gave picture 4,219, or 4,180 billed frames. The default
+official-opcode monitor still reports `Unchecked` on this movie.
+
+To repeat the first-hit check, run the following from the repository root with
+the original FM2. The movie reader drops the empty power-on row. The digest
+identifies the exact two-pad witness the checker reads.
+
+```sh
+python3 -B - "$MOVIE" <<'PYTHON'
+import hashlib
+import sys
+from tools.video.movie_util import inspect_movie
+
+movie = inspect_movie(sys.argv[1])
+assert (movie.fmt, movie.region, movie.resets, movie.power_cycles) == ("fm2", "ntsc", 0, 0)
+assert movie.first_start_frame == 40
+prefix = bytes(c for pair in movie.pads[:3429] for c in pair)
+assert hashlib.sha256(prefix).hexdigest() == "6cd62f94ea7e711efa15160de7edc2d4270bf73055c9c0ee6cc9c86bd08e8640"
+with open("win.pads", "xb") as out:
+    out.write(prefix)
+PYTHON
+liftcheck reach smb.nes win.pads '075F&FF=07,0770&FF=02' --whole
+```
+
+The witness uses the default boot parameters and empty shift registers.
+[`R1Shifted.span`](../crates/lift/proofs/R1Shifted.antt) compares it with the
+lower bound on the same cartridge, goal and clock. The lower bound still covers
+all initial shift-register pairs and changes of the controllers on any cycle.
+
+The [downloadable 3,416-frame
 movie](../runs/README.md) finishes 27 frames later. Its comparison with Mesen
 applies to that recording alone.
 

@@ -2120,6 +2120,16 @@ The books, the gate that they serve and every gate that they lead to must have t
 Each file may still count its prices from another zero, since the rows of a gate have
 numbers `g` of their own.
 
+**Whole frames.** For a row `r` with no price terms and `d > 0`, write
+`U = claim - r.g`. If `U > 0`, the greatest request this row answers is
+`floor((U - 1) / d)` frames. It answers exactly the same requests with the
+smaller claim `claim - ((U - 1) mod d)`. The checker may use that smaller
+claim on the source side of both exit tests above. Incoming transfers may
+still use the advertised claim. For example, at three units per frame,
+a row with nine units left promises two whole frames. Seven units suffice
+on every exit. A tenth unit would promise three frames and needs a new check.
+See [`effective` and `serves`](../crates/lift/src/typed_serve.rt).
+
 **One row in another.** The tables of the two sides know nothing of each other, and their
 sets, relations and sums have other numbers. So a row `r` of table `t` is compared with a
 row `e` of table `u` by what they say. For a byte, `r` and `t` leave the values that the
