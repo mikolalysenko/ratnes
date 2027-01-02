@@ -1592,7 +1592,7 @@ What 44 and 254 do no source says (`UNPINNED`: they keep them). These do, in `Ca
 | 483, 498, 499, 546, 613, 637, 638, the [experimental](#an-mmc1-with-a-register-beside-it-exp_mmc1rt) boards with an MMC1 | Any reset | 483 and 613 go to the next game, and the others' register is 0 again; the MMC1 and the MMC3 keep theirs (`UNPINNED`) |
 | 563, 570, 571, 617, 635, the [experimental](#a-vrc4-or-vrc2-with-something-beside-it-exp_vrcrt) boards with a VRC | Any reset | The register beside the chip is 0 again, and 563's interrupts are off; the chip keeps what it has (`UNPINNED`) |
 | 446, 468, the [experimental](#multicarts-that-imitate-other-boards-exp_hostrt-guisert) multicarts that imitate other boards | Any reset | As at power-on: 446 shows its menu; 468's serial chip keeps its bytes (`UNPINNED`) |
-| 256, 270, 408, 436, the [experimental](#consoles-whose-cpu-and-ppu-share-one-address-space-exp_onebusrt-exp_onebus_writert) consoles on one chip | Any reset | As at power-on (`UNPINNED`) |
+| 256, 270, 408, 419, 436, the [experimental](#consoles-whose-cpu-and-ppu-share-one-address-space-exp_onebusrt-exp_onebus_writert) consoles on one chip | Any reset | As at power-on (`UNPINNED`) |
 | [342](https://www.nesdev.org/wiki/NES_2.0_Mapper_342) | Never | The chip has no reset line; its registers, and the lock, stay |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |

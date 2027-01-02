@@ -340,7 +340,7 @@ class ExpLatchTests(BoardCase):
             facts = dict(parse_info(done.stdout))
             return facts["experimental"], facts["board"] != "unknown"
 
-        for mapper, submapper in KINDS + [(m, 0) for m in (53, 170, 175, 204, 238, 258, 259, 377, 420, 421, 428, 500, 501, 502)]:
+        for mapper, submapper in KINDS + [(m, 0) for m in (53, 127, 170, 175, 204, 238, 258, 259, 377, 419, 420, 421, 428, 500, 501, 502, 636)]:
             with self.subTest(mapper=mapper):
                 self.assertEqual(said(mapper, submapper), ("yes", True))
         for mapper in (0, 1, 4, 5, 20, 99, 268, 355, 458, 460, 461):
