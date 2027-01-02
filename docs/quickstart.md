@@ -65,6 +65,10 @@ point. Each raw frame is 256 × 240 RGB pixels. `--pads all` considers all 256
 button combinations, including opposite directions. `--exhaustive 0` allows
 zero mismatched pixels per picture.
 
+Sentar can try many buttons at once. Add `--threads 4` to the search to
+use up to four CPUs, or `--threads 1` to run one trial at a time. The
+default uses up to eight CPUs for wide input sets.
+
 Look for **12/12 exact pictures**, **1 matching history** and **19 movie
 rows** including the idle opening. The replay ends after **563,442 CPU
 cycles**. The last picture hash starts with `3cb2a35583219764`. Open

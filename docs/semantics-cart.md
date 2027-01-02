@@ -436,7 +436,7 @@ cart_new rom =
 
 ### Exported theorems (`crates/cart/specs/Theorems.antt`, proved in `crates/cart/specs/Facts.antt`)
 
-- `CartNewNrom` (`cart_new_nrom`): mapper 0 always succeeds with `Board.Nrom`, preserves `rom`,
+- `CartNewNrom` (`cart_new_nrom`): parsed mapper 0 always succeeds with `Board.Nrom`, preserves `rom`,
   and yields the three RAM lengths (used to prove `CartNewNromSpec` from outside `crates/cart`).
 - `CartNewNromOk` (`cart_new_nrom_ok`): same postconditions framed on `cart_new rom ≡ Ok c`.
 - `CartNewNromNoTrainer` (`cart_new_nrom_no_trainer`): when `rom.trainer ≡ []`, all three RAM
@@ -622,6 +622,15 @@ The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-
   renders" ([MMC1](https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM)). `mmc1_rom_settled` and `mmc1_ram_settled` say
   when it makes no difference where the PPU is. Only then does the fast core run a block on a map of the program's memory
   (`crates/quick/src/pages.rt`), or the program apart from the picture (`crates/cart/src/apart.rt`).
+- **Padded NROM-368.** After resolving the header format, `wired_header`
+  selects mapper 474 submapper 1 for a mapper-0 image with 49,152 PRG
+  bytes, no battery or trainer and no explicit NES 2.0 PRG RAM. This is
+  the wiring shown by `ratnes info`. The first 2,048 bytes are padding.
+  Reads in `$4800–$FFFF` address PRG at `address - $4000`. The original
+  lengths survive, including the implicit iNES RAM size. ROM occupies
+  that address range and writes cannot change it. See
+  [NROM-368](https://www.nesdev.org/wiki/NROM-368) and the
+  [cartridge tests](../tests/test_board_nrom368.py).
 - **Item 10a — NES 2.0 image-size fallback** (`ines.rt`, `specs/Ines.antt`,
   `specs/Theorems.antt`, `specs/Facts.antt`):
   `parse_rom` and `declared_sizes` check `nes2_fits` and fall back to `parse_ines_header`

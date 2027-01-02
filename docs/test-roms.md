@@ -33,12 +33,12 @@ where ratnes currently stands. The ratcheted expectation files under
 
 | Source | Total | Pass | Fail | Unsupported / Unreadable | Unjudged (with reason) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `tests/expected/blargg.txt` (`$6000` RAM protocol) | 115 | 114 | 0 | 1 | 0 |
-| `tests/expected/onscreen.txt` (`--screen` text) | 72 | 72 | 0 | 0 | 0 |
+| `tests/expected/blargg.txt` (`$6000` RAM protocol) | 115 | 112 | 2 | 1 | 0 |
+| `tests/expected/onscreen.txt` (`--screen` text) | 73 | 73 | 0 | 0 | 0 |
 | `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 15 | 15 | 0 | 0 | 0 |
 | `tests/expected/audio.txt` (`--wav` rule) | 5 | 5 | 0 | 0 | 0 |
-| `tests/expected/screen.txt` (unjudged entries) | 83 | 0 | 0 | 0 | 83 |
-| **nes-test-roms total** | **290** | **206** | **0** | **1** | **83** |
+| `tests/expected/screen.txt` (unjudged entries) | 82 | 0 | 0 | 0 | 82 |
+| **nes-test-roms total** | **290** | **205** | **2** | **1** | **82** |
 | `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 147 | 0 | 0 | 0 |
 | `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 40 | 0 | 0 | 0 |
 | `tests/expected/famicom_tests.txt` (`Famicom-Tests/saxtest`) | 1 | 1 | 0 | 0 | 0 |
@@ -56,22 +56,17 @@ frame is not seen. A program that has ended leaves its result there, and one tha
 for it.
 
 Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 175 of them.
-The 92 that `onscreen.txt`, `pictures.txt` or `audio.txt` judges are bare paths there; the 83 that nothing
+The 93 that `onscreen.txt`, `pictures.txt` or `audio.txt` judges are bare paths there; the 82 that nothing
 judges each carry a reason after a tab. `tools/matrix.sh` rewrites the file and keeps the
 reasons.
 
 ## Findings from previously unjudged ROMs
 
-Of the 104 ROMs that previously had no verdict recorded:
-
-- **13** moved to `tests/expected/onscreen.txt` (all 13 now pass).
-- **15** moved to `tests/expected/pictures.txt` and **5** to `tests/expected/audio.txt` (all 20 now pass).
-- **83** remain in `tests/expected/screen.txt` with a comment explaining why
-  they are not automatically judged (unsupported board variant, peripheral
-  required, audio waveform/ear test, interactive utility/game, undocumented
-  visual demo, or awaiting a `tests/screen_pictures.py` check).
-
-### Emulator findings
+Of the 175 ROMs without a RAM verdict, 73 have text checks, 15 have picture
+checks and 5 have audio checks. The remaining 82 entries in
+`tests/expected/screen.txt` each give a reason why they have no automated
+verdict yet. The two RAM results marked as failures are
+[also reported on physical consoles](#two-tests-that-consoles-fail).
 
 1. **`nmi_sync/demo_pal.nes`** (`pictures.txt`; **now passes** — fixed in `crates/nes/src/clock.rt`):
    - `demo_pal.nes` carries an untagged iNES 1.0 header (region bit 0 / NTSC)
@@ -292,7 +287,7 @@ What was wrong in ratnes and came to light with these ROMs is listed in [pinning
 | `nes15-1.0.0` | Fifteen Puzzle (NTSC & PAL) | Interactive game; PAL header claims NTSC | 2 | 0 | 0 | 0 | 2 |
 | `nes_instr_test` | 6502 instruction suite | `$6000` RAM protocol | 11 | 11 | 0 | 0 | 0 |
 | `nmi_sync` | Cycle-exact NMI sync (NTSC & PAL) | `--png` line edge (`demo_pal` with `--region pal`) | 2 | 2 | 0 | 0 | 0 |
-| `nrom368` | NROM-368 (48 KiB PRG) & NROM-256 control | `--png`/`--screen` for `fail368`; `test1` unsupported | 2 | 1 | 0 | 0 | 1 |
+| `nrom368` | NROM-368 (48 KiB PRG) & NROM-256 control | Image and text for `fail368`, shifted ASCII for `test1` | 2 | 2 | 0 | 0 | 0 |
 | `ny2011` | New Year 2011 demo | Visual/music demo | 1 | 0 | 0 | 0 | 1 |
 | `oam_read` | OAM `$2004` reads | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `oam_stress` | OAM read/write stress | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
@@ -346,11 +341,12 @@ What was wrong in ratnes and came to light with these ROMs is listed in [pinning
     DC/gain-invariant peak-to-peak ratios against
     `https://www.nesdev.org/wiki/APU_Mixer` (skipping the first frame of each
     square/noise block where `sound.s` clears bit 4 of `$4004`/`$400C`).
-- **Unjudged ROMs with documented output not yet runnable:**
-  - `nrom368/test1.nes`: `nrom368/test1.c` expects shifted-ASCII (`ASCII - $20`)
-    text starting with `HELLO, WORLD!` in nametable 0, but the 48 KiB PRG image
-    uses NROM-368 (`$4800-$FFFF`), which `crates/cart/src/board/nrom.rt` does
-    not yet support (renders a blank screen).
+- **`nrom368/test1.nes`** runs the fixed 46 KiB mapping from
+  [NROM-368](https://www.nesdev.org/wiki/NROM-368). The text check compares
+  all 30 rows of `--screen` with the seven strings and positions from
+  `test1.c`. It applies the cartridge's ASCII minus $20 encoding, then
+  the host's dot substitution for nonprintable tiles.
+- **Unjudged duplicate**
   - `other/blargg_litewall-9.nes`: verified identical SHA-256 (`d6ef2a72c283`)
     to `blargg_litewall/blargg_litewall-9.nes`.
 - **`blargg_matrix.py` / `tools/matrix.sh`:** `tests/blargg_matrix.py` preserves

@@ -5,6 +5,7 @@ import argparse
 from fractions import Fraction
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -179,6 +180,9 @@ def search_options(search):
     search.add_argument("--pads2", type=pads, default=".",
                         help="player two choices, tried in combination with every --pads choice")
     search.add_argument("--beam", type=int, default=8, help="surviving branches per step")
+    cores = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    search.add_argument("--threads", type=int, default=min(8, cores), metavar="N",
+                        help="use up to N workers for wide beam or exhaustive input sets (1 to 16)")
     search.add_argument("--metric", choices=("rgb", "edges", "luma"), default="rgb",
                         help="compare color, nearby edges or brightness (luma)")
     search.add_argument("--lookahead", type=int, default=2, help="future held-input frames for ranking")
@@ -310,6 +314,8 @@ def check_recording(parser, opts):
 def validate(parser, opts):
     check_recording(parser, opts)
     check_opening(parser, opts)
+    if not 1 <= opts.threads <= 16:
+        parser.error("--threads must be between 1 and 16")
     if opts.send_candidate and not (opts.builder and opts.candidate):
         parser.error("--send-candidate requires --builder and a candidate file")
     if opts.candidate and (opts.exhaustive is not None or opts.backtrack is not None or opts.rescue or opts.lookback or

@@ -57,8 +57,12 @@ def phases(im):
             movie = os.path.join(folder, "phase.rnm")
             with open(movie, "w") as f:
                 f.write(changed)
-            at = splits(checks.ratnes("run", rom, "--movie", movie, "--frames", "13800", *SPLITS[:4]))
-            if "credits" in at:
-                ends.append("%d/%d/%d" % (dots, get, alignment))
-                frames.add(at["credits"])
+            out = checks.ratnes("run", rom, "--movie", movie, "--frames", "13800", *SPLITS[:4],
+                                optional_split="credits")
+            if out is None:
+                continue
+            at = splits(out)
+            require("start" in at and "credits" in at, "unexpected phase replay output: " + out[-200:])
+            ends.append("%d/%d/%d" % (dots, get, alignment))
+            frames.add(at["credits"])
     return {"tried": 24, "ends": ends, "frames": sorted(frames)}

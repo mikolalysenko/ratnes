@@ -347,18 +347,57 @@ class PipeTests(unittest.TestCase):
         fresh = self.open_pipe(rom)
         self.assertEqual(branch.step(), fresh.step())
 
+    def test_parallel_video_children_are_independent_and_ordered(self):
+        rom = self.rom(pad_color_rom())
+        pipe = self.open_pipe(rom)
+        reference = self.open_pipe(rom)
+        pads = [(b, 255 - b) for b in (0, 1, 2, 4, 8, 16, 0, 0)] * 8
+        pairs = "".join(f"{a:02x}{b:02x}" for a, b in pads)
+        for delay in (0, 7):
+            if delay:
+                pipe.cmd(f"step_n {delay} 00 00")
+                reference.cmd(f"step_n {delay} 00 00")
+            parent = pipe.binary("snapshot 2")
+            self.assertEqual(reference.binary("snapshot 2"), parent)
+            expected = []
+            for a, b in pads:
+                reference.cmd("recall 2")
+                video = reference.step(a, b)[2]
+                expected.append((reference.binary("snapshot 1"), video))
+            reference.cmd("recall 2")
+            for workers in (1, 3, 16):
+                command = f"branches 2 {workers} {pairs}"
+                self.assertEqual(pipe.cmd(command), f"branches {len(pads)}")
+                picture = None
+                for want in expected:
+                    token, byte_count, offset, pixels = pipe.readline().split()
+                    self.assertEqual(token, "child")
+                    state = pipe.read_exact(int(byte_count))
+                    start, size = int(offset), int(pixels)
+                    if picture is None:
+                        self.assertEqual((start, size), (0, 256 * 240 * 2))
+                        picture = b""
+                    picture = picture[:start] + pipe.read_exact(size) + picture[start + size:]
+                    self.assertEqual(pipe.readline(), "end")
+                    self.assertEqual((state, picture), want)
+                self.assertEqual(pipe.binary("snapshot 3"), parent)
+                self.assertEqual(pipe.cmd("recall 2"), reference.cmd("recall 2"))
+        self.assertEqual(pipe.step(), reference.step())
+
     def test_video_trial_errors_preserve_machine_and_recording(self):
         rom = self.rom(pad_color_rom())
         s = self.open_pipe(rom)
         s.step()
         state = s.binary("snapshot 255")
         for bad in ("snapshot", "snapshot 256", "snapshot 0 1", "recall 256", "recall 254",
-                    "trial 0 00 00", "trial 255 00 GG", "trial", "trial 255 XX 00", "trial 1 2 3 4"):
+                    "trial 0 00 00", "trial 255 00 GG", "trial", "trial 255 XX 00", "trial 1 2 3 4",
+                    "branches", "branches 0 1 0000", "branches 255 0 0000", "branches 255 17 0000",
+                    "branches 255 1 000g", "branches 255 1 000", "branches 255 1 " + "0000" * 65):
             with self.subTest(command=bad):
                 self.assertTrue(s.cmd(bad).startswith("err "))
                 self.assertEqual(s.binary("snapshot 1"), state)
         recording = self.open_pipe(rom, ["--record", os.path.join(self.dir.name, "record.rnm")])
-        for command in ("snapshot 0", "recall 0", "trial 00 00"):
+        for command in ("snapshot 0", "recall 0", "trial 00 00", "branches 0 1 0000"):
             self.assertTrue(recording.cmd(command).startswith("err "))
         self.assertEqual(recording.step()[0], 1)
 

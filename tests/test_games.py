@@ -56,6 +56,22 @@ class Games(unittest.TestCase):
                 f.write(self.find(folder).data)
             self.assertEqual(folder.game.image(rom).sha256, folder.game.sha256)
 
+    @unittest.skipUnless(os.path.isfile(RATNES), "needs ratnes")
+    def test_only_one_optional_split_may_be_missing(self):
+        folder = checks.load(os.path.join(GAMES, "example"))
+        with checks.files(self.find(folder)) as (_, rom):
+            args = ("run", rom, "--frames", "3", "--split", "credits=press-any:T")
+            self.assertIsNone(checks.ratnes(*args, optional_split="credits"))
+            with self.assertRaises(checks.Rejected):
+                checks.ratnes(*args)
+            with self.assertRaises(checks.Rejected):
+                checks.ratnes(*args, optional_split="another")
+            with self.assertRaises(checks.Rejected):
+                checks.ratnes(*args, "--split", "start=press-any:A", optional_split="credits")
+            out = checks.ratnes("run", rom, "--frames", "3", "--split", "credits=ram:eq:0000:00",
+                                optional_split="credits")
+            self.assertIn("split credits ", out)
+
 
 def _add(name):
     def test(self):

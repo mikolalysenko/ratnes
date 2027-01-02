@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 import test_far_looks as looks
 import test_frames_boards as boards
 import test_frames_mmc5 as mmc5
+from test_board_nrom368 import padded_program
 from test_frames_sound import restless_rom
 from test_frames_copies import copying_rom
 
@@ -31,6 +32,7 @@ def programs():
     yield "mmc5", mmc5.image(mmc5.MODES + mmc5.BANKS + mmc5.NAMES), []
     yield "sound", restless_rom(), []
     yield "copies", copying_rom(), []
+    yield "padded nrom", padded_program(), []
 
 
 def replay(exe, image, opts, folder):

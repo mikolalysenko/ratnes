@@ -7,6 +7,9 @@ lower bound on the remaining cost. The generator is unverified. Use the
 checked Linux `liftcheck` to assess each candidate, with the clock,
 controller assumptions, goals and bound you expect.
 
+To check a proposed movement rule against concrete inputs or inspect its
+RAM writes, try the [sym2 example](../sym2/README.md).
+
 ## Try a generated game
 
 From the repository root, set `LIFTCHECK` to the extracted Linux executable.

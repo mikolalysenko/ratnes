@@ -71,15 +71,15 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 |---|---|---:|---:|
 | `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 182 | 0 |
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 153 | 0 |
-| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 2803 | 0 |
+| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 2804 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; base64; the time arithmetic | 94 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 297 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 298 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 169 | 0 |
-| `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 582 | 0 |
+| `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 586 | 0 |
 | `crates/hash` | SHA-256, MD5 and MurmurHash3 | 15 | 0 |
 | `crates/search` | The table of seen states, the search tree, the beam's heap | 26 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 93 | 0 |
-| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1338 | 0 |
+| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1370 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -194,15 +194,15 @@ except the last, which says so.
 | blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | **all 18 pass** (three alternate-revision ROMs run with `--board-revision alt`) |
 | blargg `pal_apu_tests` | The APU on a PAL console | **all 10 pass** (run with `--region pal`) |
 | `dmc_tests` & `volume_tests` (`audio.txt`) | DMC waveform/status and nonlinear APU mixer ratios | **all 5 pass** (`tests/expected/audio.txt`) |
-| Other ROMs that report only on screen or by sound (83 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
+| Other ROMs that report only on screen or by sound (82 of them) | Much else | Awaiting verdicts in `tests/expected/screen.txt` |
 | AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **147 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) |
 | `holy-mapperel` v0.02, `Famicom-Tests/saxtest`, `full_nes_palette`, Tengen RAMBO-1 | Banking/WRAM/mirroring across 16 mappers, `SAX` addressing modes, 448-patch composite palette, mapper 64 | **40 of 40**, **1 of 1**, **1 of 1**, and **6 RAMBO-1 ROMs pass** ([`holy_mapperel.txt`](../tests/expected/holy_mapperel.txt), [`famicom_tests.txt`](../tests/expected/famicom_tests.txt), [`demos.txt`](../tests/expected/demos.txt), `tests/test_board_rambo.py`) |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)
 (verdicts that a ROM leaves in memory: 112 of 115 pass, 0 unsupported, 1 unreadable),
-[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 72
-of 72 pass, including `dmc_dma_during_read4/double_2007_read.nes`), and
+[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 73
+of 73 pass, including `dmc_dma_during_read4/double_2007_read.nes` and `nrom368/test1.nes`), and
 [`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 15 of 15 pass,
 including `nmi_sync/demo_ntsc.nes` and `exram/mmc5exram.nes`), which record what every ROM of
 [the collection](../tools/fetch-test-roms.sh) does, pass or not. `tests/test_blargg.py` and

@@ -38,7 +38,10 @@ def example(folder, ratnes, sentar, env, lifted=False, video=False):
     run([*sentar, "demo", name], folder, env, expected=2)
     require("board: NROM" in run([ratnes, "info", "dots.nes"], dest, env), "wrong demo cartridge")
     solve = [*sentar, "dots.nes", "clip.rgb", "--raw", "--start", "7", "--pads", "all", "--exhaustive", "0"]
-    run([*solve, "-o", "guess.rnm", "--review", "review.html"], dest, env)
+    run([*solve, "--threads", "4", "-o", "guess.rnm", "--review", "review.html"], dest, env)
+    run([*solve, "--threads", "1", "-o", "serial.rnm"], dest, env)
+    require((dest / "guess.rnm").read_bytes() == (dest / "serial.rnm").read_bytes(),
+            "parallel sentar produced different controller inputs")
     report = json.loads((dest / "guess.json").read_bytes())
     require(report["summary"]["exact_pictures"] == 12 and report["histories"] == "1", "unexpected search result")
     rows = [line.split()[2] for line in (dest / "guess.rnm").read_text().splitlines() if line.startswith("f ")]

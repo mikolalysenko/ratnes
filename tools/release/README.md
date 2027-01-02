@@ -125,7 +125,7 @@ states, sound, screenshot, exact search, parallel beam and winning movie.
 To repeat this after extraction, run the self-test in the quick start.
 Append `--video` to also test a lossless FFV1 recording with FFmpeg.
 
-[parity.py](parity.py) compares every picture from 118 generated programs
+[parity.py](parity.py) compares every picture from 119 generated programs
 over 24 frames each, plus audio, final states and search keys. Each
 target also replays them without drawing and checks the same state, key
 and audio. Compare the JSON files from the four builds with Linux first.

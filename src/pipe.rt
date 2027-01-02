@@ -489,7 +489,7 @@ fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()
     let cmd = parts[0];
     if cmd == "step" {
         cmd_step(s, &parts, out)
-    } else if cmd == "snapshot" || cmd == "recall" || cmd == "trial" {
+    } else if cmd == "snapshot" || cmd == "recall" || cmd == "trial" || cmd == "branches" {
         trial_command(s, &parts, out)
     } else if cmd == "step_n" {
         cmd_step_n(s, &parts, out)
@@ -570,6 +570,9 @@ fn trial_command<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::
     }
     if parts[0] == "trial" {
         return cmd_trial(s, parts, out);
+    }
+    if parts[0] == "branches" {
+        return branches(s, parts, out);
     }
     if parts.len() != 2 {
         return write_err(out, "expected one slot number");
@@ -665,6 +668,122 @@ fn cmd_trial<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Resu
     s.trials.previous.clear();
     s.trials.previous.extend_from_slice(&s.out.video.pixels);
     reply_frame(s, out)
+}
+
+/// Evaluate a bounded group of independent inputs. The live session and
+/// all its snapshots stay unchanged. Each child starts with a clean video
+/// buffer, even when the parent is a partial frame at power-on.
+fn branches<W: Write>(s: &Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 4 {
+        return write_err(out, "usage: branches <slot> <workers> <pairs>");
+    }
+    let slot = match trial_slot(parts[1]) {
+        Some(i) => i,
+        None => return write_err(out, "invalid slot"),
+    };
+    let workers = match trial_slot(parts[2]) {
+        Some(n) => n,
+        None => 0,
+    };
+    if workers == 0 || workers > 16 { return write_err(out, "invalid worker count"); }
+    let moves = match parse_hex_pairs(parts[3]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pairs"),
+    };
+    if moves.len() > 64 { return write_err(out, "too many inputs"); }
+    if slot >= s.trials.slots.len() || s.trials.slots[slot].is_empty() {
+        return write_err(out, "cannot recall slot");
+    }
+    let parent = &s.trials.slots[slot];
+    let rom = &s.nes.cart.rom;
+    let size = rom.prg.len() + rom.chr.len() + rom.misc.len() + rom.trainer.len();
+    if s.fast.keyboard.is_some() || parent.len() > 131072 || size > TRIAL_BUDGET {
+        return write_err(out, "branches unavailable");
+    }
+    let count = workers.min(moves.len()).min(32 * 1024 * 1024 / size.max(1));
+    let chunks = branch_chunks(&s.nes, s.fast.pads, parent, &moves, count);
+    for chunk in &chunks {
+        if chunk.is_empty() { return write_err(out, "cannot restore branch"); }
+    }
+    out.write_all(format!("branches {}\n", moves.len()).as_bytes())?;
+    for chunk in &chunks {
+        out.write_all(chunk)?;
+    }
+    out.flush()
+}
+
+/// Split in input order. A failed spawn leaves the rest for this thread.
+fn branch_chunks(
+    root: &Nes, pads: crate::console::Pads, parent: &[u8], moves: &[[u8; 2]], workers: usize,
+) -> Vec<Vec<u8>> {
+    std::thread::scope(move |scope| {
+        let mut tasks = Vec::new();
+        let mut first = 0;
+        for k in 1..workers {
+            let end = moves.len() * k / workers;
+            let part = &moves[first..end];
+            let builder = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+            match builder.spawn_scoped(scope, move || { branch_chunk(root, pads, parent, part) }) {
+                Ok(task) => tasks.push(task),
+                Err(_) => break,
+            }
+            first = end;
+        }
+        let last = branch_chunk(root, pads, parent, &moves[first..]);
+        let mut chunks = Vec::new();
+        for task in tasks {
+            chunks.push(task.join().unwrap());
+        }
+        chunks.push(last);
+        chunks
+    })
+}
+
+/// Screen changes on adjacent inputs often involve just a few sprites.
+/// Send the span of changed rows. Compare the complete top and bottom
+/// margins before omitting them, with a full picture at each chunk start.
+fn picture_span(previous: &[u16], pixels: &[u16]) -> (usize, usize) {
+    let mut end = pixels.len();
+    if previous.len() != end { return (0, end); }
+    let step = FRAME_WIDTH as usize;
+    let mut first = 0;
+    while first < end && previous[first..first + step] == pixels[first..first + step] {
+        first += step;
+    }
+    while first < end && previous[end - step..end] == pixels[end - step..end] {
+        end -= step;
+    }
+    (first, end)
+}
+
+/// Every child includes its full savestate, even on a repeated picture.
+fn branch_chunk(
+    root: &Nes, pads: crate::console::Pads, parent: &[u8], moves: &[[u8; 2]],
+) -> Vec<u8> {
+    let mut n = root.clone();
+    let mut fast = crate::vt::Fast::new(pads);
+    let mut previous = Vec::new();
+    let mut state = Vec::new();
+    let mut bytes = Vec::new();
+    for &pair in moves {
+        if n.restore(parent).is_err() { return Vec::new(); }
+        let mut out = Output::new();
+        crate::vt::run_frame(&mut n, &mut fast, Input { pads: pair, reset: false }, &mut out);
+        state.clear();
+        n.save(&mut state);
+        let pixels = &out.video.pixels[..];
+        let (first, end) = picture_span(&previous, pixels);
+        let header = format!("child {} {} {}\n", state.len(), first * 2, (end - first) * 2);
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&state);
+        if first != end {
+            crate::wire::put_pixels(&pixels[first..end], &mut bytes);
+            previous.truncate(first);
+            previous.extend_from_slice(&pixels[first..]);
+        }
+        bytes.extend_from_slice(b"end\n");
+    }
+    bytes
 }
 
 fn cmd_step_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {

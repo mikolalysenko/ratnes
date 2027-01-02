@@ -178,6 +178,15 @@ pixel with the preceding trial. The cache holds at most 256 snapshots and
 older ratnes, sentar detects the missing command and uses temporary files
 automatically. The recovered movie still has to replay from power-on.
 
+For beam or exhaustive searches, sentar tries sets of 16 or more inputs
+in parallel on up to eight available CPUs. Set `--threads 4` to cap that
+work at four CPUs, or `--threads 1` to run one trial at a time. Valid
+values are 1–16. Each [`branches` reply](../../docs/pipe-protocol.md#branching-a-video-search)
+contains complete child states in the original order. Unchanged rows can
+be omitted from the picture. Steps that allow timing jitter, small input
+sets and older pipes use individual trials. The separate lift, tracking
+and backtracking algorithms have their own schedules.
+
 For a complete example without a commercial game, try the
 [12-frame test cartridge](experiments.md#when-the-buttons-are-visible).
 

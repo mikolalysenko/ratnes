@@ -110,6 +110,7 @@ class Machine(PipeSession):
         self.opening = (command, rom, str(movie))
         super().__init__(command, rom, movie=str(movie))
         self._trials = True
+        self._batches = True
         self._slots = {}
         self._states = {}
         self._next = 0
@@ -195,6 +196,59 @@ class Machine(PipeSession):
             return self._trial(pad, slot)
         self.restore(state)
         return self.play(pad)
+
+    def branches(self, state, pads, workers):
+        """A completed batch can be consumed even if pruning moves the live machine."""
+        slot = self._slots.get(state)
+        if slot is None and self._batches and self._trials:
+            self.restore(state)
+            if self.save() != state:
+                raise PipeClientError("restored parent changed during snapshot")
+            slot = self._slots.get(state)
+        for start in range(0, len(pads), 64):
+            group = pads[start:start + 64]
+            if self._batches and slot is not None and self._slots.get(state) == slot:
+                values = self._branch_group(slot, group, workers)
+                if values is not None:
+                    yield from values
+                    continue
+                self._batches = False
+            for pad in group:
+                yield pad, self.branch(state, pad), None
+
+    def _branch_group(self, slot, pads, workers):
+        pairs = "".join(f"{pad & 255:02x}{pad >> 8 & 255:02x}" for pad in pads)
+        self._send(f"branches {slot} {workers} {pairs}")
+        reply = self._readline()
+        if reply in ("err unknown command", "err branches unavailable"):
+            return None
+        if reply != f"branches {len(pads)}":
+            raise PipeClientError(f"branches failed: {reply}")
+        # Always drain this group before yielding. An early state limit or
+        # a forecast may start another request before the next child.
+        children = []
+        video = None
+        for pad in pads:
+            fields = self._readline().split()
+            if len(fields) != 4 or fields[0] != "child" or not all(f.isdigit() for f in fields[1:]):
+                raise PipeClientError(f"invalid branch header: {fields}")
+            length, offset, picture = map(int, fields[1:])
+            row = self.width * 2
+            size = row * self.height
+            if (not 0 < length <= 16 << 20 or offset + picture > size or
+                    offset % row or picture % row):
+                raise PipeClientError(f"invalid branch length: {fields}")
+            state = self._read_exact(length)
+            if picture == size:
+                video = self._read_exact(picture)
+            elif video is None:
+                raise PipeClientError("missing first branch picture")
+            elif picture:
+                strip = self._read_exact(picture)
+                video = b"".join((video[:offset], strip, video[offset + picture:]))
+            self._read_trailer()
+            children.append((pad, video, state))
+        return children
 
     def play(self, pad):
         if self._trials:

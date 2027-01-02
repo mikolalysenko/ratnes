@@ -230,13 +230,16 @@ identical to that page's figures (full breakdown and core memory-API notes in
 [compare-libretro.md](compare-libretro.md)). All four cores were run with
 `tools/compare/libretro/host.c` using the suite's own verdict parsers:
 
-| Emulator (measured build) | Version on TASVideos | `blargg.txt` (114) | `onscreen.txt` (72) | `AccuracyCoin` (147) |
+| Emulator (measured build) | Version on TASVideos | `blargg.txt` (114) | `onscreen.txt` | `AccuracyCoin` (147) |
 | --- | --- | ---: | ---: | ---: |
 | **Nestopia** (`2.0.0 d071ee0`) | `1.53.1` (156/156, 100%) | **97/114** (0 fail, 17 unr) | **65/72** (7 fail: PAL APU in NTSC) | **147/147** |
 | **FCEUmm** (`fb919fb`) | FCEUX `r2085` (75–84/156) | **60/114** (53 fail, 1 unr) | **32/72** (40 fail) | unfinished (`$0037=0`) |
 | **QuickNES** (`26bb785`) | unknown (108/156, 69.23%) | **5/114** (3 fail, 1 to, 105 unr) | 0/72 (72 unr) | unfinished (`$0037=0`) |
 | **Mesen** (`0.9.9 db07fcf`) | unknown (156/156, 100%) | **102/114** (0 fail, 12 unr) | 0/72 (72 unr) | **109/147** (38 fail) |
-| **ratnes** (`tests/expected/`) | — | **112/114** (0 fail) | **72/72** (0 fail) | **147/147** |
+| **ratnes** (`tests/expected/`) | — | **112/114** (2 fail) | **73/73** (0 fail) | **147/147** |
+
+The older comparison runs predate the new screen check for NROM-368.
+The two blargg failures match [reported console results](test-roms.md#two-tests-that-consoles-fail).
 
 Where our measurement differs from (or cannot check) the TASVideos claims:
 - **Nestopia (`2.0.0 d071ee0` vs `1.53.1`):** passes **every** readable NTSC

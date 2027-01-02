@@ -124,6 +124,7 @@ for `snapshot 0` supports the original file-based `save`, `load` and `step` path
 | `recall <slot>` | Restore a slot. The reply is `ok loaded <frames> <cycles>`. |
 | `trial <slot> <pad0> <pad1>` | Restore the slot and run one frame with the two hexadecimal pad bytes. |
 | `trial <pad0> <pad1>` | Run one more trial frame from the current state. |
+| `branches <slot> <workers> <pairs>` | Evaluate 1–64 inputs independently from the slot, using 1–16 workers. |
 
 Slots are decimal 0–255 and local to the process. The combined limit on
 serialized bytes is 16 MiB. Saving again replaces that slot. An over-budget
@@ -138,6 +139,31 @@ the preceding **trial** picture. Other commands do not change this reference.
 Both replies advance the machine. Identical pictures can hide different RAM
 or timing, so compare full snapshots before merging paths. To reproduce
 continuous audio, replay the selected movie with ordinary frame steps.
+
+For example, `branches 2 4 000001000080` tries idle, A on the first pad,
+then Right on the second. Each group of four hex digits is a pair of
+controller bytes, player one first. Every branch runs one frame from slot
+2 with a clean output buffer. This command leaves the live machine, movie
+cursor, snapshots and previous trial picture unchanged. At a mid-frame
+snapshot the part of the picture before that point therefore stays blank.
+
+The reply starts with `branches 3\n` in this example, followed by three
+records in input order. Each record has this layout.
+
+```text
+child <state_bytes> <offset> <picture_bytes>\n<state><picture>end\n
+```
+
+Read exactly the two indicated lengths before the four-byte trailer.
+The first child has a complete 122,880-byte picture. Each later child can
+replace a span of that **previous child's** picture, starting at byte
+`offset`. Copy whole rows (512 bytes per row). Zero picture bytes means
+an identical picture. A full state is always present. There is no audio.
+Read the whole reply before issuing another command.
+
+For keyboard cartridges, images over 16 MiB or snapshots over 128 KiB,
+the pipe returns `err branches unavailable`. Use individual `trial` commands
+in that case or if an older pipe returns `err unknown command`.
 
 ### `step <pad0> <pad1>`
 

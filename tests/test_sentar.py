@@ -135,6 +135,30 @@ class SentarReplay(unittest.TestCase):
         self.assertEqual(set(flips), {"P1.A", "P1.B", "P2.A", "P2.B"})
         self.assertEqual(flips["P2.B"]["first_sampled_change"], 7)
 
+    def test_parallel_inputs_reproduce_serial_folds_forecasts_and_movie(self):
+        movie = self.folder / "out.rnm"
+        pictures = frames(self.rom, [0x11, 0x22, 0x33])
+        self.rom.write_bytes(sprite_rom(two_players=True))
+        for args in (("--exhaustive", 0, "--fold-final"),
+                     ("--beam", 3, "--max-states", 8, "--lookahead", 2)):
+            records = []
+            for count in (1, 4):
+                report = self.run_clip(pictures, "--pads", ".,A,B,BA", "--pads2", ".,A,B,BA",
+                                       "--threads", count, *args)
+                records.append((movie.read_bytes(), report["inputs"], report["summary"],
+                                report.get("histories"), report["search"]))
+                movie.unlink()
+                movie.with_suffix(".json").unlink()
+            self.assertEqual(records[0], records[1])
+
+    def test_parallel_inputs_keep_ambiguous_cold_histories(self):
+        self.rom.write_bytes(solid_color_rom(0x22))
+        cold = frames(self.rom, [0], start=0)
+        report = self.run_clip(cold, "--pads", "all", "--threads", 3, "--exhaustive", 0,
+                               "--fold-final", start=0)
+        self.assertEqual(report["histories"], "256")
+        self.assertEqual(len(report["inputs"][0]["possible"]), 256)
+
     def test_review_contains_aligned_capture_and_replay(self):
         output = self.folder / "review.html"
         pictures = frames(self.rom, [1, 2])
