@@ -1,0 +1,211 @@
+"""Compare prices with all assignments on small cyclic graphs and with liftcheck."""
+import io
+import itertools
+import json
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from tests import test_lift_gate as gate
+from tests.compact_book import compact
+from tools.liftcheck import gateprices as search, pricegraph
+
+A, B, C = [gate.name(i) for i in range(3)]
+SCRIPT = Path(search.__file__)
+
+
+class PriceTests(unittest.TestCase):
+    def test_rounding(self):
+        for d in range(1, 10):
+            for price in range(-12, 45):
+                exact = search.effective(price, d)
+                self.assertLessEqual(exact, price)
+                for h in range(50):
+                    self.assertEqual(d * h < exact, d * h < price)
+                for offer in range(-5, 28):
+                    self.assertEqual(exact <= offer, price <= search.available(offer, d))
+
+    def test_all_small_assignments(self):
+        randomizer = random.Random(79)
+        for _ in range(100):
+            graph = search.Prices()
+            rows = [A, B, C]
+            arcs = {}
+            for i in rows:
+                arcs[i] = [(randomizer.choice([*rows, 3, 5]), randomizer.randrange(4))
+                           for _ in range(randomizer.randrange(6))]
+                graph.row(i, randomizer.randrange(-2, 6), randomizer.randrange(1, 6), arcs[i])
+            fixed = {x: randomizer.randrange(3) for x in graph.back if x < A}
+            limit = 5
+            requests = {i: randomizer.randrange(6) for i in rows}
+            best, least = {}, {}
+            feasible = False
+            for amounts in itertools.product(range(limit + 1), repeat=3):
+                extra = dict(zip(rows, amounts))
+                required = {i: 0 for i in fixed}
+                for i in rows:
+                    u, d = graph.units[i], graph.step[i]
+                    after = u + extra[i]
+                    due = after if after <= 0 else ((after - 1) // d) * d + 1
+                    for dest, slack in arcs[i]:
+                        if dest < A:
+                            required[dest] = max(required[dest], due - u - slack)
+                        elif due > u + slack + extra[dest]:
+                            break
+                    else:
+                        continue
+                    break
+                else:
+                    if all(fixed[x] >= y for x, y in required.items()):
+                        for i, x in extra.items():
+                            best[i] = max(best.get(i, 0), x)
+                    if all(extra[x] >= y for x, y in requests.items()):
+                        feasible = True
+                        for i, x in {**extra, **required}.items():
+                            least[i] = min(least.get(i, limit), x)
+            self.assertTrue(feasible)
+            solution = graph.solve(limit, fixed)
+            self.assertEqual(best, solution.extra)
+            self.assertEqual({k: v for k, v in least.items() if v}, graph.demands(requests))
+            for i in rows:
+                self.assertLessEqual(len(list(solution.path(i))), len(rows))
+
+    def test_bottleneck_and_duplicate_exits(self):
+        graph = search.Prices()
+        graph.row(A, 5, 3, [(B, 8), (B, 1), (B, 1)])
+        graph.row(B, 2, 1, [(5, 2), (A, 0)])
+        self.assertEqual(graph.exits, 5)
+        self.assertEqual(graph.back[B], [(A, 1, 1)])
+        result = graph.solve(20)
+        self.assertEqual(result.extra, {A: 4, B: 2})
+        self.assertEqual(list(result.path(A)), [(A, 1, 1, 4, B), (B, 0, 2, 2, 5)])
+        self.assertEqual(graph.demands({A: 4}), {A: 4, B: 1})
+        self.assertEqual(graph.demands({A: 5}), {A: 5, B: 4, 5: 2})
+        self.assertEqual(graph.solve(20, {5: 2}).extra[A], 7)
+        graph.row(C, 9, 1, [(B, 0)])
+        self.assertEqual(graph.demands({C: 5})[5], 3)
+
+    def test_unserved_or_infeasible(self):
+        g = search.Prices()
+        with self.assertRaises(ValueError):
+            g.row(A, 2, 1, [(4, 0), (5, -1)])
+        self.assertEqual(g.exits, 0)
+        g.row(A, 2, 1, [(B, 0)])
+        with self.assertRaises(ValueError):
+            g.solve(100)
+        with self.assertRaises(ValueError):
+            g.demands({A: 5})
+        with self.assertRaises(ValueError):
+            g.row(A, 2, 1, [])
+        g.row(B, 5, 3, [(A, 0)])
+        self.assertEqual(g.solve(100).extra, {A: 100, B: 100})
+        self.assertEqual(g.demands({A: 7}), {A: 7, B: 7})
+        for invalid in ({A: 0}, {0: 2}):
+            with self.assertRaises(ValueError):
+                g.solve(100, invalid)
+
+    def test_index(self):
+        g = search.Prices()
+        g.row(A, 8, 1, [(B, 2), (B, 1)])
+        g.row(B, 1, 4, [(C, 0), (0, 1)])
+        g.row(C, -1, 1, [(A, 0)])
+        f = io.BytesIO()
+        search.save(g, f)
+        data = f.getvalue()
+        restored = search.load(io.BytesIO(data))
+        self.assertEqual(restored.exits, 5)
+        self.assertEqual(restored.solve(50), g.solve(50))
+        self.assertEqual(restored.demands({A: 5}), g.demands({A: 5}))
+        for bad in [b"oops" + data[4:], data[:-1], data + b"?"]:
+            with self.assertRaises(ValueError):
+                search.load(io.BytesIO(bad))
+
+
+class PriceBookTests(gate.ThreeBooks):
+    def setUp(self):
+        super().setUp()
+        self.table = gate.table(gate.member(1, 3), gate.goal_member())
+        self.bounds = pricegraph.members(self.table)
+        self.assertEqual(self.bounds, [0, 3, 0])
+
+    def prepare(self):
+        # Claims 10, 7 and 4, in units of 1/3 frame. Each can grow by 2.
+        gate.ChainTests.scaled(self, 3)
+        for g in self.gates:
+            g.claim -= 2
+        self.books[2].sides[0].contracts[0].exits[0].g -= 2
+
+    def test_layouts(self):
+        self.prepare()
+        gates = pricegraph.Gates(gate.pack_gates(self.gates))
+        self.assertEqual(gates.units, {A: 10, B: 7, C: 4})
+        for summed in (True, False):
+            if not summed:
+                for book in self.books:
+                    book.weights = book.sums = None
+            for transform in (bytes, compact):
+                g = search.Prices()
+                for b in reversed(self.books):
+                    pricegraph.add_book(g, gates, self.bounds, transform(gate.pack_joint(b)))
+                self.assertEqual(g.solve(9).extra, {A: 2, B: 2, C: 2})
+                self.assertEqual(g.demands({A: 3})[gate.END], 3)
+                self.assertEqual(gates.change({A: 0, B: 0, C: 0}), gates.data)
+
+    def test_differences(self):
+        # Two opposite tables of the same cell add to a constant.
+        terms = [(1, tuple(range(256))), (1, tuple(reversed(range(256))))]
+        ((c, score),) = pricegraph.differences((), terms)
+        self.assertEqual(c, 1)
+        self.assertEqual(score(1 | 1 << 255), 255)
+        self.assertEqual(pricegraph.differences(terms, list(reversed(terms))), ())
+
+    def test_bad_files(self):
+        raw = gate.pack_gates(self.gates)
+        for bad in (b"", raw + b"?", raw[:-1]):
+            with self.assertRaises(ValueError):
+                pricegraph.Gates(bad)
+        gates = pricegraph.Gates(raw)
+        for data in (gate.pack_joint(self.books[0]), compact(gate.pack_joint(self.books[0]))):
+            for bad in (data[:-1], data + b"?", b"bad!" + data[4:]):
+                with self.assertRaises(ValueError):
+                    pricegraph.add_book(search.Prices(), gates, self.bounds, bad)
+        for bad in ({}, {A: 2, B: 1, C: -1}, {A: 1 << 48, B: 0, C: 0}):
+            with self.assertRaises(ValueError):
+                gates.change(bad)
+
+    def test_replay_candidate(self):
+        self.prepare()
+        books = [compact(gate.pack_joint(b)) for b in self.books]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "g").write_bytes(gate.pack_gates(self.gates))
+            (root / "t").write_bytes(self.table)
+            for i, book in enumerate(books):
+                (root / str(i)).write_bytes(book)
+
+            def cli(*args, ok=True):
+                cmd = [sys.executable, "-B", str(SCRIPT), "--limit", "12", "--request", "0:0=3", *args]
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0 if ok else 2, p.stderr)
+                if ok:
+                    return json.loads(p.stdout)
+
+            files = ["--members", "t", "--gates", "g", "2", "0", "1"]
+            fresh = cli(*files, "--write-gates", "new", "--save", "index")
+            self.assertEqual(fresh["requests"]["0:0"]["available"], 2)
+            self.assertEqual(cli("--index", "index"), fresh)
+            self.assertEqual(cli("--index", "index", "--gain", "2=3")["requests"]["0:0"]["available"], 5)
+            cli("--index", "index", "--write-gates", "fake", ok=False)
+            cli(*files, "--gain", "2=3", "--write-gates", "fake", ok=False)
+            cli(*files[:-1], ok=False)
+            cli(*files, "2", ok=False)
+            cli(*files, "--write-gates", "g", ok=False)
+            self.assertFalse((root / "fake").exists())
+            candidate = (root / "new").read_bytes()
+        self.accepts(self.run_gates(candidate, books))
+        gates = pricegraph.Gates(candidate)
+        high = gates.change({A: 1, B: 0, C: 0})
+        self.rejects(self.run_gates(bytes(high), books), f"gate=0 row=0 exit=0: {gate.PRICE} [b0]")
