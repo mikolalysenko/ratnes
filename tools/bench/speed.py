@@ -2,19 +2,19 @@
 
     python3 -B tools/bench/speed.py EXE [--sound] [--seed N] [--frames N] [--list slow.txt]
     python3 -B tools/bench/speed.py EXE --against OLD ..
+    python3 -B tools/bench/speed.py EXE --rom game.nes --wall
 
 Each game of the list runs N frames from power-on, with random buttons if a seed is given and with its
-sound written if asked for. The figure is processor time, not wall time, so other work on a shared machine
+sound written if asked for. The default on Unix is processor time, so other work on a shared machine
 disturbs it less, and the median of the repeats counts. With --against, another build runs the same game
 between any two runs, and the last column is how many times as fast EXE is. On a busy machine that is far
 steadier than either time, because whatever slows the one slows the other.
 
-The games are not part of the repository: RATNES_GAMES names the folder that has nes-zips/.
+Windows and --wall use elapsed time. For lists, RATNES_GAMES names the folder that has nes-zips/.
 """
 import argparse
 import os
 import random
-import resource
 import statistics
 import subprocess
 import sys
@@ -22,6 +22,9 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+
+if os.name != "nt":
+    import resource
 
 HERE = Path(__file__).resolve().parent
 NTSC = 39375000 / 655171
@@ -40,8 +43,12 @@ def is_pal(name):
     return any(country in name for country in PAL_COUNTRIES)
 
 
-def cpu_seconds(command):
-    """Processor time of one run, and how it ended."""
+def seconds(command, wall):
+    """Time of one run and how it ended."""
+    if wall:
+        start = time.perf_counter()
+        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return time.perf_counter() - start, done
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -116,7 +123,9 @@ def command(exe, rom, movie, args):
     words = [exe, "run", str(rom), "--frames", str(args.frames)]
     if args.seed:
         words += ["--movie", str(movie), "--force"]
-    return words + (["--wav", "/dev/null"] if args.sound else []) + args.extra.split()
+    if args.rom and args.region == "dendy" and args.seed:
+        words += ["--region", "dendy"]
+    return words + (["--wav", os.devnull] if args.sound else []) + args.extra.split()
 
 
 def measure(args, rom, movie):
@@ -125,17 +134,35 @@ def measure(args, rom, movie):
     for _ in range(args.repeat):
         for exe, times in ((args.exe, own), (args.against, other)):
             if exe:
-                spent, done = cpu_seconds(command(exe, rom, movie, args))
+                spent, done = seconds(command(exe, rom, movie, args), args.wall)
                 if done.returncode != 0:
                     return None, None, (done.stderr + done.stdout).decode(errors="replace").strip()[:200]
+                if spent <= 0:
+                    return None, None, "run too short for the timer, use --wall or more frames"
                 times.append(spent)
     return statistics.median(own), statistics.median(other) if other else None, ""
+
+
+def cartridges(args, rom):
+    if args.rom:
+        info = subprocess.check_output([args.exe, "info", args.rom])
+        args.region = dict(s.split(": ", 1) for s in info.decode().splitlines())["region"]
+        yield args.rom.name, args.rom, args.region in ("pal", "dendy")
+        return
+    folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
+    for name in games(args.filter, args.list):
+        if not (folder / (name + ".zip")).exists():
+            name = title(name)
+        rom.write_bytes(image(folder / (name + ".zip")))
+        yield name, rom, is_pal(name)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("exe")
     parser.add_argument("--against", default="", help="another build to compare with")
+    parser.add_argument("--rom", type=Path, help="one uncompressed cartridge image instead of a game list")
+    parser.add_argument("--wall", action="store_true", help="use elapsed time (always on Windows)")
     parser.add_argument("--frames", type=int, default=1200)
     parser.add_argument("--filter", default="")
     parser.add_argument("--list", default="games.txt")
@@ -144,29 +171,34 @@ def main():
     parser.add_argument("--sound", action="store_true")
     parser.add_argument("--extra", default="", help="more arguments for `run`")
     args = parser.parse_args()
-    folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
+    if args.frames < 1 or args.repeat < 1:
+        parser.error("--frames and --repeat must be positive")
+    args.wall = args.wall or os.name == "nt"
+    print("Elapsed time" if args.wall else "CPU time", f"for {args.frames} frames, {args.repeat} runs per build")
     rows, gains = [], []
     with tempfile.TemporaryDirectory() as temp:
-        pin()
-        rom, movie = Path(temp) / "game.nes", Path(temp) / "game.fm2"
-        for name in games(args.filter, args.list):
-            if not (folder / (name + ".zip")).exists():
-                name = title(name)
-            rom.write_bytes(image(folder / (name + ".zip")))
-            movie.write_text(buttons(args.frames, args.seed, is_pal(name)), encoding="utf-8")
+        if not args.wall:
+            pin()
+        movie = Path(temp) / "game.fm2"
+        for name, rom, pal in cartridges(args, Path(temp) / "game.nes"):
+            movie.write_bytes(buttons(args.frames, args.seed, pal).encode())
             own, other, wrong = measure(args, rom, movie)
             if own is None:
                 print(f"{'-':>8}  {name}: {wrong}")
                 continue
-            times = args.frames / own / (PAL if is_pal(name) else NTSC)
+            times = args.frames / own / (PAL if pal else NTSC)
             rows.append((times, name))
             gain = f"  {other / own:5.2f}" if other else ""
             if other:
                 gains.append(other / own)
+                if args.rom:
+                    gain = f"  {other / own:.2f}x as fast as {args.against}"
             print(f"{times:8.2f}x {args.frames / own:9.1f} fps{gain}  {name}", flush=True)
     if not rows:
         sys.exit("no game ran")
     rows.sort()
+    if args.rom:
+        return
     print(f"slowest {rows[0][0]:.2f}x  {rows[0][1]}")
     print(f"median  {statistics.median(r[0] for r in rows):.2f}x of {len(rows)} games")
     if gains:

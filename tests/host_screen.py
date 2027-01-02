@@ -45,6 +45,7 @@ SUITES = (
 )
 
 EXTRA_ROMS = (
+    "nrom368/test1.nes",
     "other/nestest.nes",
 )
 
@@ -60,6 +61,7 @@ SUITE_FRAMES = {
     "cpu_timing_test6": 2120,
     "dmc_dma_during_read4": 600,
     "mmc3_irq_tests": 300,
+    "nrom368": 120,
     "pal_apu_tests": 360,
     "read_joy3": 1800,
     "sprite_hit_tests_2005.10.05": 300,
@@ -273,6 +275,24 @@ def classify_holy_mapperel(returncode, stdout, stderr=b""):
     return "fail " + " ".join(parts)
 
 
+def nrom368_screen():
+    """test1.c writes seven strings at NTADR(2,y), using ASCII minus $20.
+    The --screen host displays non-printable tile numbers as dots."""
+    expected = ["." * 32 for _ in range(30)]
+    for y, message in (
+        (2, "HELLO, WORLD!"),
+        (4, "THIS CODE PRINTS SOME TEXT"),
+        (5, "USING ASCII-ENCODED CHARACTER"),
+        (6, "SET WITH CAPITAL LETTERS ONLY"),
+        (8, "TO USE CHR MORE EFFICIENTLY"),
+        (9, "YOU'D NEED A CUSTOM ENCODING"),
+        (10, "AND A CONVERSION TABLE"),
+    ):
+        tiles = "".join(chr(ord(c) - 32) if ord(c) >= 64 else "." for c in message)
+        expected[y] = (".." + tiles).ljust(32, ".")
+    return expected
+
+
 def classify_screen(returncode, stdout, stderr=b"", rel=None):
     """Classify `ratnes run --screen` output into an outcome string."""
     if returncode is not None and returncode < 0:
@@ -280,6 +300,8 @@ def classify_screen(returncode, stdout, stderr=b"", rel=None):
     if returncode != 0:
         return f"error rc={returncode}"
     text = stdout.decode("utf-8", errors="replace")
+    if rel == "nrom368/test1.nes":
+        return "pass" if text.splitlines() == nrom368_screen() else "fail NROM-368 nametable"
     lines = clean_screen_lines(text)
     if not lines:
         return "error empty-screen"
