@@ -309,6 +309,31 @@ covers one power-on phase at a time, so run it for each phase that your claim
 includes: on NTSC, dot offsets 0 to 2 with either value of `--power-on-get-first`.
 Rejected settings exit with `3`, other errors with `1`.
 
+### The next frame after a fixed prefix
+
+```sh
+ratnes opening ROM --after-pairs prefix.raw --silent HINT --cycles LIMIT \
+    --goal COND [--goal COND ...]
+```
+
+Supply two bytes per complete frame, one per port in order. Bit 0
+is A, followed by B, Select, Start, Up, Down, Left and Right. Each
+pair is held throughout its frame. An empty file starts at power-on.
+The console starts with zero-filled RAM and never receives Reset.
+
+After the prefix, both bytes may change on every CPU cycle. The
+[checkpoint checker](semantics-search.md#checking-a-single-closing-frame)
+uses `HINT` silent cycles before its one branch point and allows at most
+`LIMIT` further cycles per branch. It can finish early if vblank comes
+first. To obtain a useful hint, count the cycles from this checkpoint
+before the first non-silent sample with both pads released.
+
+On exit 0 the command prints `excluded`, the zero-based frame under
+test, the cycle count modulo 2⁶⁴ at its start and the search settings.
+No continuation from that checkpoint meets all goals at this frame's
+end. Exit 3 is inconclusive and exit 1 reports an input error. The
+goal must also have been absent at every frame end of the fixed prefix.
+
 ## Worked example
 
 [`test_avoid_trap_finds_longer_path_and_deduplicates`](../tests/test_search.py)
