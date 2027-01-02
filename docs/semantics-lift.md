@@ -2546,6 +2546,47 @@ the actual intervals, any necessary entry or exit argument, and separate
 coverage of partial observations. Neither a mandatory route nor a price
 for an unfinished instruction follows from a table.
 
+#### Exact continuations at a paid frame
+
+[`R1Switch.extend`](../crates/lift/proofs/R1Switch.antt) uses a proved
+from-Start bound `R1Shifted.Least` of `d + 1`, for positive `d`. Use
+the theorem for each allowed initial shift pair. Every win has a
+strictly earlier completed frame with exactly `d` charged frames. To
+obtain `d + h`, supply a lower bound of `h` further charged frames from
+every such reachable endpoint. For instance a proof of 2,275 would
+allow a cut at 2,274. A bound of 1,115 on all its continuations would
+then give 3,389. The cut and the win belong to the same execution. A
+single replay or a set of sampled states cannot establish this premise.
+
+The conclusion covers sequences of calls satisfying both the ordinary
+and `whole` postconditions of `Nes::cycle`, with legal controller bytes
+chosen anew on every call and no reset. The ordinary condition lets the
+existing R1 theorem exclude an early win. The `whole` condition fixes the
+CPU and console step even outside the instruction lift's domain.
+The theorem makes no claim about arbitrary sequences satisfying only
+the ordinary postcondition.
+
+[`R1Keyed.table`](../crates/lift/proofs/R1Keyed.antt) is one way to
+prove the continuation premise. `R1Switch.covered` requires every cut
+to match a row worth at least `h`. Each representative has a number of
+charged frames still required. At a cycle closing a winning frame its
+charge must pay the full requirement. On every legal input, including
+one that wins, either the charge suffices or a covering successor's
+requirement plus the charge must suffice. Induction on the remaining
+calls handles loops, including waits before Start.
+
+A representative covers a console with the same `NesKeyEq` fields and
+in-range vblank counts on both sides. If Start has already occurred
+on the representative it must also have occurred on the covered
+history. The reverse implication is unnecessary. Output buffers and
+absolute bills need no comparison.
+[`EqualFrames.equal_tick`](../crates/nes/specs/EqualFrames.antt) proves
+that equal keys preserve the next cycle's vblank event across counter
+wrap. This keeps both the RAM sample and the inclusive Start charge
+correct. These theorems supply a rule for joining histories. An
+application still has to prove coverage of every cut state and the
+successor obligations of every table row.
+
 ## 8. Ruling out a RAM value on a family of MMC1 consoles
 
 [`lift::explore`](../crates/lift/src/explore.rt) answers a small question

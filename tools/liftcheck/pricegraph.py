@@ -1,0 +1,352 @@
+"""Read the price inequalities of gate books with explicit terms.
+
+Only the declarations, transfers and fixed member charges matter here. The
+instruction listings and the validity of all predicates are left to liftcheck.
+"""
+from bisect import bisect_left
+from dataclasses import dataclass
+from functools import lru_cache
+import mmap
+from pathlib import Path
+import struct
+
+if __package__:
+    from . import bookstats, fold
+    from .gateprices import GATE, Prices
+else:
+    import bookstats
+    import fold
+    from gateprices import GATE, Prices
+
+
+def terms(reader):
+    count = reader.short()
+    if count > 16:
+        raise ValueError("too many price terms")
+    cells = []
+    for _ in range(count):
+        cell = reader.short()
+        if cell > 2050:
+            raise ValueError("price cell out of range")
+        cells.append((cell, struct.unpack_from("<256I", reader.data, reader.skip(1024))))
+    return tuple(cells)
+
+
+@dataclass
+class Gate:
+    terms: tuple
+    step: int
+    claim: int
+    position: int
+    charges: list
+
+
+def read_gate(reader):
+    weights = terms(reader)
+    step = reader.word()
+    pos = reader.skip(8)
+    claim = struct.unpack_from("<Q", reader.data, pos)[0]
+    if not step or claim >= 1 << 48:
+        raise ValueError("invalid gate price")
+    reader.skip(32 * reader.word())
+    reader.skip(8192 * reader.word() + 8192)
+    reader.skip(8 * reader.short())
+    reader.skip(1024 * reader.word())
+    for _ in range(reader.word()):
+        reader.skip(6 * reader.short())
+    count = reader.word()
+    if count > 65536:
+        raise ValueError("too many rows in gate")
+    charges = []
+    for _ in range(count):
+        reader.skip(27)
+        reader.skip(4 * reader.short())
+        charges.append((reader.pos, reader.word()))
+        for width in (6, 8, 8):
+            reader.skip(width * reader.short())
+    return Gate(weights, step, claim, pos, charges)
+
+
+class Gates:
+    def __init__(self, data):
+        r = bookstats.Reader(data)
+        if data[:8] != b"RLTG\x01\0\0\0":
+            raise ValueError("expected RLTG v1")
+        r.skip(8)
+        n = r.word()
+        if not 0 < n <= 32768:
+            raise ValueError("invalid gate count")
+        self.gates = [read_gate(r) for _ in range(n)]
+        self.units = {GATE + (k << 16) + i: g.claim - charge
+                      for k, g in enumerate(self.gates)
+                      for i, (_, charge) in enumerate(g.charges)}
+        self.entrances = [(r.word(), r.word()) for _ in range(r.word())]
+        if r.pos != len(data) or any(x not in self.units for _, x in self.entrances):
+            raise ValueError("invalid gate admissions")
+        self.data = data
+
+    def change(self, increases):
+        """Return gate bytes with the specified increases, preserving all other fields."""
+        if set(self.units) != set(increases) or min(increases.values(), default=0) < 0:
+            raise ValueError("expected one nonnegative increase per row")
+        result = bytearray(self.data)
+        for k, gate in enumerate(self.gates):
+            ids = [GATE + (k << 16) + i for i in range(len(gate.charges))]
+            values = [self.units[i] + increases[i] for i in ids]
+            claim = max(gate.claim, max(values, default=0))
+            if claim >= 1 << 48 or any(claim - u > 0xffffffff for u in values):
+                raise ValueError("new prices do not fit gate %d" % k)
+            struct.pack_into("<Q", result, gate.position, claim)
+            for (offset, _), value in zip(gate.charges, values):
+                struct.pack_into("<I", result, offset, claim - value)
+        return result
+
+
+def members(data):
+    if data[:6] != b"RLFT\x03\0":
+        raise ValueError("expected RLFT v3")
+    r = bookstats.Reader(data)
+    r.skip(24)
+    goals, count = r.word(), r.word()
+    r.skip(32 + 4 * goals)
+    at = r.skip(count * 56)
+    return [struct.unpack_from("<I", data, at + i * 56)[0] for i in range(count)]
+
+
+@lru_cache(maxsize=8192)
+def cube(value, mask):
+    if mask == 255:
+        return 1 << value
+    return sum(1 << v for v in range(256) if v & mask == value)
+
+
+def values(bits):
+    while bits:
+        low = bits & -bits
+        yield low.bit_length() - 1
+        bits -= low
+
+
+class Domains:
+    def __init__(self, reader):
+        self.sets = [int.from_bytes(reader.data[i:i + 32], "little")
+                     for i in range(reader.sets_at, reader.sets_at + reader.set_count * 32, 32)]
+        self.kinds = struct.unpack_from("<2048I", reader.data, reader.kinds_at)
+
+    def domain(self, r, c, table):
+        if c < 2048:
+            value, mask = r.ram.get(c, (0, 0))
+        else:
+            at = 2 * (c - 2048)
+            value, mask = r.state[at:at + 2]
+        bits = cube(value, mask)
+        if table and c < 2048 and mask != 255:
+            bits &= self.sets[self.kinds[c]]
+        i = bisect_left(r.sets, (c,))
+        while i < len(r.sets) and r.sets[i][0] == c:
+            bits &= self.sets[r.sets[i][1]]
+            i += 1
+        return bits
+
+
+def extrema(weights, smallest):
+    @lru_cache(maxsize=1024)
+    def evaluate(mask):
+        costs = (weights[v] for v in values(mask))
+        return min(costs, default=0xffffffff) if smallest else max(costs, default=-(1 << 48))
+    return evaluate
+
+
+def differences(old, new):
+    """Combine repeated occurrences of a cell before maximizing the change."""
+    if old == new:
+        return ()
+    delta = {}
+    for sign, group in ((-1, old), (1, new)):
+        for c, table in group:
+            sums = delta.setdefault(c, [0] * 256)
+            for v, w in enumerate(table):
+                sums[v] += sign * w
+    return tuple((c, extrema(row, False)) for c, row in delta.items() if any(row))
+
+
+def bonds(reader, counts, exits):
+    roots = {}
+    for _ in range(reader.word()):
+        label = reader.word()
+        current = [reader.word() for _ in counts]
+        if any(i >= n for i, (n, _) in zip(current, counts)):
+            raise ValueError("absent contract")
+        n = reader.short()
+        if n != exits[current[0]]:
+            raise ValueError("exit count mismatch")
+        dest = struct.unpack_from("<%dI" % n, reader.data, reader.skip(4 * n))
+        if label >= GATE:
+            roots.setdefault(current[0], []).append((label, dest))
+    return roots
+
+
+def plain_row(r, before, summed):
+    """In formats 2 and 3 only RAM is relative to a previous row."""
+    at = r.skip(27)
+    ram = before.ram.copy()
+    for _ in range(r.short()):
+        c, val, mask = struct.unpack_from("<HBB", r.data, r.skip(4))
+        if c >= 2048:
+            raise ValueError("invalid RAM address")
+        if mask:
+            ram[c] = val, mask
+        else:
+            ram.pop(c, None)
+    price = r.word()
+    ones = tuple(sorted(struct.unpack_from("<HI", r.data, r.skip(6)) for _ in range(r.short())))
+    r.skip(8 * r.short())
+    if summed:
+        r.skip(8 * r.short())
+    return fold.Row(r.data[at:at + 27], ram, price, ones, (), ())
+
+
+def plain_transfers(r, pairs, sides, summed):
+    first = []
+    counts = []
+    for side in range(sides):
+        n = r.book(pairs)
+        counts.append((n, None))
+        entry = fold.START
+        for _ in range(n):
+            entry = plain_row(r, entry, summed)
+            r.skip(2 * r.short())
+            r.skip(6 * r.short())
+            exits = [plain_row(r, entry, summed) for _ in range(r.short())]
+            if side == 0:
+                first.append((entry.price, exits))
+    roots = bonds(r, counts, [len(xs) for _, xs in first])
+    for i, offers in roots.items():
+        price, exits = first[i]
+        for label, dest in offers:
+            yield label, price, dest, exits
+    for n, _ in counts:
+        for _ in range(n):
+            last = fold.START
+            for _ in range(r.word()):
+                last = plain_row(r, last, summed)
+                r.skip(4)
+                r.skip(2 * r.byte())
+    if r.pos != len(r.data):
+        raise ValueError("trailing bytes after listings")
+
+
+def header(reader):
+    if reader.data[:4] != b"RLTJ":
+        raise ValueError("expected RLTJ")
+    reader.skip(4)
+    version = reader.word()
+    if version not in (2, 3, 6, 7):
+        raise ValueError("expected a book with explicit price terms")
+    old = terms(reader)
+    step = reader.word()
+    reader.set_count = reader.word()
+    reader.sets_at = reader.skip(32 * reader.set_count)
+    reader.skip(8192 * reader.word())
+    reader.kinds_at = reader.skip(8192)
+    pairs = reader.short()
+    reader.skip(8 * pairs)
+    summed = version in (3, 7)
+    if summed:
+        reader.skip(1024 * reader.word())
+        for _ in range(reader.word()):
+            reader.skip(6 * reader.short())
+    sides = reader.short()
+    if not sides:
+        raise ValueError("no leading book")
+    decode = transfers if version >= 6 else plain_transfers
+    return old, step, decode(reader, pairs, sides, summed)
+
+
+def declarations(reader, pairs, summed):
+    """Remember offsets. Most contracts are never named at a gate."""
+    starts = []
+    total = 0
+    for _ in range(reader.book(pairs)):
+        start = reader.pos
+        reader.row(summed)
+        reader.writes()
+        count = reader.number()
+        starts.append((start, count, reader.pos))
+        total += count
+        for _ in range(count):
+            reader.row(summed)
+    return starts, (len(starts), total)
+
+
+def transfers(reader, pairs, sides, summed):
+    if not sides:
+        raise ValueError("no leading book")
+    starts, count = declarations(reader, pairs, summed)
+    counts = [count] + [reader.contracts(summed, pairs) for _ in range(sides - 1)]
+    roots = bonds(reader, counts, [n for _, n, _ in starts])
+    for _ in reader.listings(counts):
+        pass
+    # Compact entries are deltas from the previous entry. The exit list
+    # starts again at this entry and does not affect the next one.
+    entry = fold.START
+    for i in range(max(roots, default=-1) + 1):
+        reader.pos, count, start = starts[i]
+        entry = fold.decode(reader, entry, summed)
+        if i in roots:
+            reader.pos = start
+            row = entry
+            exits = []
+            for _ in range(count):
+                row = fold.decode(reader, row, summed)
+                exits.append(row)
+            for label, dest in roots[i]:
+                yield label, entry.price, dest, exits
+
+
+def add_book(graph, gates, bounds, data):
+    reader = bookstats.Reader(data)
+    old, step, rows = header(reader)
+    domains = Domains(reader)
+    low = [(c, extrema(row, True)) for c, row in old]
+    spans = {}
+
+    def offer(target, row):
+        if target < GATE:
+            # typed_price::low does not assume the whole table at a home exit.
+            return (bounds[target] + 1) * step + sum(
+                f(domains.domain(row, c, False)) for c, f in low)
+        k = (target - GATE) >> 16
+        if k not in spans:
+            if gates.gates[k].step != step:
+                raise ValueError("different step at destination")
+            spans[k] = differences(old, gates.gates[k].terms)
+        return gates.units[target] - sum(
+            f(domains.domain(row, c, True)) for c, f in spans[k])
+
+    aligned = set()
+    for label, price, dest, exits in rows:
+        k = (label - GATE) >> 16
+        if k not in aligned:
+            if gates.gates[k].terms != old or gates.gates[k].step != step:
+                raise ValueError("source gate must have its book's step and terms")
+            aligned.add(k)
+        u = gates.units[label]
+        charges = ((t, offer(t, x) + x.price - price - u) for t, x in zip(dest, exits))
+        graph.row(label, u, step if not old else 1, charges)
+
+
+def read(gate_file, member_file, book_files):
+    gates = Gates(Path(gate_file).read_bytes())
+    with Path(member_file).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as raw:
+        bounds = members(raw)
+    graph = Prices()
+    for path in book_files:
+        try:
+            with Path(path).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as raw:
+                add_book(graph, gates, bounds, raw)
+        except (IndexError, KeyError, ValueError, struct.error) as exc:
+            raise ValueError("%s: invalid price transfer (%s)" % (path, exc)) from exc
+    if graph.units != gates.units:
+        raise ValueError("books do not cover every gate row")
+    return gates, graph
