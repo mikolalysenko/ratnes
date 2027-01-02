@@ -300,6 +300,39 @@ Finishing a run during a write saves the completed operation. Power
 loss, warm-up, pin delays, wear and invalid instructions have no
 physical measurements here.
 
+## Miracle Piano
+
+The [Miracle cable](https://www.nesdev.org/wiki/Miracle_Piano) occupies
+controller port one. Plug a normal pad into port two. This example queues
+a middle C at velocity 100 and releases it at frame 60.
+
+```sh
+ratnes run piano.nes --frames 120 --device miracle:903C64,60=903C00 --miracle-out game.bin
+```
+
+Each change appends raw MIDI bytes in hexadecimal to the piano's queue.
+`--miracle-out` optionally writes the bytes the game sent back, in order,
+including System Exclusive messages. These files have no timestamps or MIDI
+file header. The queue also answers the [firmware query](https://problemkaputt.de/everynes.htm#controllerspianomiraclepianomidicommands).
+A [real-time MIDI byte](https://midi.org/about-midi-part-3midi-messages)
+does not interrupt a query. Audio synthesis in the external keyboard is
+outside the cable model.
+
+The default is `miracle@1/0/40/0`. The numbers select major and minor
+firmware version, minimum high time for a send in CPU cycles, and D0
+after the last bit. The last two may be omitted, or just the last.
+A short pulse on OUT0 asks for an availability bit followed by eight
+inverted bits, MSB first. A long pulse starts a transfer to the keyboard.
+The first bit may leave OUT0 high. Reads of the other controller never
+clock the cable.
+
+[CPU tests](../tests/test_miracle.py) cover every byte in both directions,
+12-cycle polls, 66- and 79-cycle sends, an interrupted query, and a second
+controller. **UNPINNED** are the cutoff between short and long pulses,
+the trailing level, the firmware version, reply latency, the effect of
+aborting a poll (the queue here retains the byte), and the real buffer size.
+The queue has no fixed size. See the [cable specification](../crates/nes/specs/Miracle.antt).
+
 ## What is checked
 
 The [device code](../crates/nes/src/devices.rt) has a [digital specification](../crates/nes/specs/Devices.antt).

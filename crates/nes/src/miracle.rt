@@ -1,0 +1,129 @@
+//! The Miracle Piano controller cable, on port 1. A short strobe
+//! asks the keyboard for one byte. A long one sends a byte to it.
+//! https://www.nesdev.org/wiki/Miracle_Piano
+//! https://problemkaputt.de/everynes.htm#controllerspianomiraclepianocontrollerport
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Cable {
+    pub threshold: u16,
+    pub tail: bool,
+    pub gated: bool,
+    pub selected: bool,
+    pub high: u16,
+    pub sending: bool,
+    pub empty: bool,
+    pub left: u8,
+    pub shift: u8,
+    /// One-cycle indications for the two ends of the cable.
+    pub received: bool,
+    pub sent: bool,
+}
+
+impl Cable {
+    pub fn new(threshold: u16, tail: bool, gated: bool) -> Cable
+        ensures sem { result ≡ specs.miracle_new threshold tail gated }
+    {
+        Cable {
+            threshold, tail, gated, selected: false, high: 0, sending: false,
+            empty: true, left: 0, shift: 0, received: false, sent: false,
+        }
+    }
+
+    /// The first bit says whether the byte is present. The next eight
+    /// are inverted at D0, most significant bit first.
+    pub fn line(&self) -> bool
+        ensures sem { result ≡ specs.miracle_line self.now }
+    {
+        if self.sending || self.left == 0 {
+            self.tail
+        } else if self.left == 9 {
+            !self.empty
+        } else {
+            self.shift & 0x80 == 0
+        }
+    }
+
+    fn send(&mut self, pin: u8)
+        ensures sem { self.new ≡ specs.miracle_send self.old pin }
+    {
+        self.shift = (self.shift << 1) | (pin & 1);
+        self.left = self.left.wrapping_sub(1);
+        if self.left == 0 {
+            self.sending = false;
+            self.sent = true;
+        }
+    }
+
+    fn receive(&mut self)
+        ensures sem { self.new ≡ specs.miracle_receive self.old }
+    {
+        if self.empty {
+            self.left = 0;
+        } else if self.left == 9 {
+            self.left = 8;
+        } else if self.left != 0 {
+            self.shift <<= 1;
+            self.left -= 1;
+            self.received = self.left == 0;
+        }
+    }
+
+    /// After a long high level the first bit can be one, so the
+    /// decision cannot wait for a falling edge. During a send, data
+    /// transitions on OUT0 are not new strobes.
+    fn advance(&mut self, before: u8, after: u8, ended: bool, available: bool, byte: u8)
+        ensures sem { self.new ≡ specs.miracle_advance self.old before after ended available byte }
+    {
+        if self.sending {
+            if ended { self.send(before); }
+        } else if self.high != 0 && after & 1 == 0 {
+            self.high = 0;
+            self.left = 9;
+            self.shift = byte;
+            self.empty = !available;
+        } else if after & 1 != 0 && (before & 1 == 0 || self.high != 0) {
+            self.high = self.high.wrapping_add(1);
+            self.left = 0;
+            if self.high >= self.threshold {
+                self.high = 0;
+                self.sending = true;
+                self.left = 8;
+                self.shift = 0;
+            }
+        } else if ended {
+            self.receive();
+        }
+    }
+
+    /// Only a completed /OE1 pulse advances the shift register. The
+    /// caller retains the front byte until the ninth pulse completes.
+    pub fn clock(&mut self, before: u8, after: u8, reads: u8, available: bool, byte: u8)
+        ensures sem { self.new ≡ specs.miracle_clock self.old before after reads available byte }
+    {
+        let selected = reads & 1 != 0;
+        let ended = if self.gated { selected } else { self.selected && !selected };
+        self.selected = selected;
+        self.received = false;
+        self.sent = false;
+        self.advance(before, after, ended, available, byte);
+    }
+}
+
+/// Prefix length of the manufacturer's firmware query. MIDI real-time
+/// bytes may interrupt a System Exclusive packet without ending it.
+/// https://midi.org/about-midi-part-3midi-messages
+/// https://problemkaputt.de/everynes.htm#controllerspianomiraclepianomidicommands
+pub fn query(prefix: u8, byte: u8) -> u8
+    ensures sem { result ≡ specs.miracle_query prefix byte }
+{
+    if byte >= 0xF8 { return prefix; }
+    if byte == 0xF0 { return 1; }
+    if prefix == 1 && byte == 0 { return 2; }
+    if prefix == 2 && byte == 0 { return 3; }
+    if prefix == 3 && byte == 0x42 { return 4; }
+    if prefix == 4 && byte == 1 { return 5; }
+    if prefix == 5 && byte == 4 { return 6; }
+    if prefix == 6 && byte == 0xF7 { return 7; }
+    0
+}
