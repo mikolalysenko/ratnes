@@ -260,8 +260,11 @@ requests an interrupt when it holds 0.
 - `UNPINNED`: a byte is stored when it has been received, not in the write cycle of about 5 ms after a
   stop, during which a real chip answers nobody; the contents of a new chip, here 0; what the registers
   hold at power-on, here 0.
-- Not modelled: the Datach's barcode reader, whose line reads as 0; mapper 153 taking its 256 KiB of PRG
-  from one of `$8000` to `$8003` by the PPU's address, where the game writes the same value to all four.
+- The [Datach scanner](controllers.md#barcode-readers) drives D3. In the
+  EEPROM window the remaining undriven pins retain the [actual CPU bus
+  value](../tests/test_cart_pins.py), including on indexed loads that cross a page.
+- Mapper 153 still assumes that its four outer-bank registers agree.
+  The PPU address selects one on hardware.
 - `tests/test_board_fcg.py` checks the registers against the wiki and drives the EEPROMs as the data
   sheets' figures do; no test from hardware covers these boards.
 - *Famicom Jump II* shows a black screen from RAM that holds zeros, here and in Mesen.

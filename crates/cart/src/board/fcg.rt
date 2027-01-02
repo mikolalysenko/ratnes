@@ -14,8 +14,7 @@
 //! The EEPROMs are in `fcg_serial.rt`. `Cart::vram` holds the contents of the first at 0 and of the
 //! Datach game cartridge's at 256, then the state of each.
 //!
-//! Not modelled: the Datach's barcode reader, whose line reads as 0; the 512 KiB board choosing
-//! between $8000 and $8003 by the PPU's address, where games write the same value to all four.
+//! The 512 KiB board still assumes that all four outer-bank registers agree.
 #![dialect(Rust)]
 
 use crate::Mirroring;
@@ -55,7 +54,8 @@ pub enum FcgKind {
 }
 
 /// `regs` by the lower four bits of the address: 0 to 7 CHR, 8 PRG, 9 nametables, 10 the
-/// counter's control, 13 the EEPROM's lines or the RAM's enable.
+/// counter's control, 13 the EEPROM's lines or the RAM's enable. On the
+/// Datach, spare byte 15 holds the sensor input, outside the CPU register map.
 /// UNPINNED: registers are undefined at power-on on hardware; here they start at 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fcg {
@@ -145,6 +145,26 @@ impl Fcg {
         }
     }
 
+    fn scanner(&self) -> bool
+        ensures sem { result ≡ specs.fcg_scanner self.now }
+    {
+        match self.kind {
+            FcgKind::Datach | FcgKind::DatachTwo => true,
+            _ => false,
+        }
+    }
+
+    /// Light on the Datach reader drives D3 independently of the
+    /// open-drain EEPROM outputs. The board is dark with no card.
+    /// https://www.nesdev.org/wiki/INES_Mapper_157#Read_Serial_EEPROM/Barcode_($6000-$7FFF_read)
+    pub fn sensor(&mut self, light: bool)
+        ensures sem { self.new ≡ specs.fcg_sensor self.old light }
+    {
+        if self.scanner() {
+            self.regs[15] = if light { 8 } else { 0 };
+        }
+    }
+
     /// The 16 KiB page of PRG ROM in $8000-$BFFF (`slot` 0) or $C000-$FFFF (1).
     pub fn prg_page(&self, len: usize, slot: usize) -> usize
         ensures sem { result ≡ specs.fcg_prg_page self.now len slot }
@@ -192,8 +212,10 @@ impl Fcg {
             FcgKind::M636 => Some(if serial_high(vram, FIRST_STATE) { 0x01 } else { 0x00 }),
             _ => match self.eeprom_bit(vram) {
                 Some(high) => {
-                    let undriven = if self.plain_chr() { open & 0xE7 } else { open & 0xEF };
-                    Some(undriven | (if high { 0x10 } else { 0 }))
+                    let pins = if self.scanner() {
+                        (open & 0xE7) | (self.byte(15) & 8)
+                    } else { open & 0xEF };
+                    Some(pins | (if high { 0x10 } else { 0 }))
                 }
                 None => None,
             },
@@ -272,8 +294,10 @@ impl Fcg {
         let latched = self.hits_lz(addr);
         if latched || self.hits_fcg(addr) {
             let which = addr & 0x0F;
-            self.regs[which as usize] = data;
-            self.write_irq(latched, which, data);
+            if which != 15 || !self.scanner() {
+                self.regs[which as usize] = data;
+                self.write_irq(latched, which, data);
+            }
         }
     }
 

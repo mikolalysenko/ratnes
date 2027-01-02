@@ -25,7 +25,7 @@ def cartridge(mapper, body, battery=True, submapper=0):
                 chr_data=b"" if mapper == 157 else bytes(8192), chr_ram_shift=7 if mapper == 157 else 0)
 
 
-class PartialBus(unittest.TestCase):
+class BusProbe(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -39,6 +39,8 @@ class PartialBus(unittest.TestCase):
         got = {int(a, 16): int(v, 16) for a, v in re.findall(rb"peek ([0-9A-F]{4})=([0-9A-F]{2})", r.stdout)}
         return [got[i] for i in range(count)]
 
+
+class PartialBus(BusProbe):
     def test_wrong_page_drives_next_read(self):
         # The dummy cycle of LDA $5FFF,X reads $5F00. Nothing drives
         # the data lines, so they still hold $5F. The final read is

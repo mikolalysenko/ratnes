@@ -9,7 +9,7 @@ next two on frame 50.
 ratnes run game.nes --frames 90 --device power-pad2:1+4,30=none,50=5+6
 ```
 
-Use `--device NAME` for a connected device with all switches up. Add a colon
+Use `--device NAME` for a connected pad with all switches up. Add a colon
 and a list of changes to play it. A change takes effect at the start of the
 given frame and replaces the whole set of held switches. Frames start at zero
 and strictly increase. Only the initial change can omit `0=`. Names are case
@@ -34,7 +34,7 @@ sensitive. Quote arguments containing shell metacharacters such as `*`.
 
 Repeat `--device` for different sockets. For example, `--device snes1:L --device
 snes2:R` connects two pads. On `--console famicom` the built-in pads stay
-attached, and only the expansion socket is available. A connected expansion
+attached. The expansion and cartridge sockets are still available. A connected expansion
 device can share a register with a standard pad. For example, the Network
 Controller reports on $4016 D1 while the first pad reports on D0. Plugging
 in a Power Pad replaces the pad in that port, leaving D0 low.
@@ -212,6 +212,47 @@ KPDIV KPMUL KPMINUS KPPLUS KPDOT KPENTER
 the Subor matrix. The [counter and contacts](../crates/nes/src/keys.rt)
 follow the [digital specification](../crates/nes/specs/Keys.antt).
 The host does not model key bounce, analogue settling or audio synthesis.
+
+## Barcode readers
+
+```sh
+ratnes run datach.nes --frames 240 --device datach:60=96385074,180=4006381333931
+ratnes run world.nes --frames 240 --device barcode-battler:60=1234,180=ERROR
+```
+
+Each entry starts a new swipe or transmission at the beginning of the
+named frame. It replaces any unfinished scan. Both readers advance every
+CPU cycle, even during DMA, and return to zero at the end.
+
+The [Datach](https://www.nesdev.org/wiki/INES_Mapper_157) reader is
+part of a mapper 157 cartridge. It leaves the expansion socket free.
+Enter 8 or 13 digits including the check digit, or 7 or 12 digits to have
+the reader calculate it. Keep leading zeros. The emulator draws the
+[EAN symbol](https://ref.gs1.org/standards/genspecs/24.0.0/#page=259)
+as light and dark stripes. Light raises D3 at $6000–$7FFF. The EEPROMs
+continue to drive D4 independently.
+
+Use `datach@1000/128` to specify the CPU cycles per narrow stripe and the
+number of light stripes on **each** side. These defaults follow the
+[RustyNES model](https://github.com/doublegate/RustyNES/blob/main/crates/rustynes-mappers/src/datach_barcode.rs).
+For arbitrary sensor levels, `datach@64/0:bits-11010` supplies five
+intervals of 64 cycles with no added margins or checksum. UNPINNED on
+hardware are polarity, swipe speed, margins, and the delay to the first edge.
+
+The [Barcode Battler II](https://www.nesdev.org/wiki/Barcode_Battler)
+uses the expansion socket. It sends 20 ASCII characters as inverted
+1200-baud serial on $4017 D2. Up to 8 digits are padded to 8 with zeros,
+then to 13 with spaces. Longer codes are padded to 13 with zeros. No
+checksum is added. `ERROR` gives the error message with trailing spaces.
+The ID defaults to `EPOCH` and CRLF. `barcode-battler@sunsoft` supplies
+the alternate ID the game accepts. The uninterrupted stream and oscillator
+tolerance are UNPINNED on hardware.
+
+The [stream clock and serial framing](../crates/nes/src/barcode.rt)
+have a [specification](../crates/nes/specs/Barcode.antt). The host
+prepares the cards and text. [CPU probes](../tests/test_barcode.py)
+sample complete packets on both sides of bit boundaries, every EAN-13
+parity row, and light during acknowledgements by each EEPROM.
 
 ## What is checked
 
