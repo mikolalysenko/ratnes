@@ -1787,6 +1787,33 @@ What is known about the values that differ, and what is not modelled:
   (93 ns) some bytes read under a raised ALE are different ones, and so is sometimes the byte that
   the second of two reads in neighbouring cycles returns.
 
+## Sprite-zero identity when rendering resumes
+
+The [2C02G netlist](https://www.nesdev.org/wiki/Visual_2C02) has a
+transmission gate controlled by node 1107. During
+[sprite fetches](https://www.nesdev.org/wiki/PPU_sprite_evaluation)
+it connects the complement of the next-line flag (5907) to the latch
+at 5868, which controls the current-line flag (5834). This gate opens
+throughout the fetch interval. If rendering is off at dot 257, a later
+write to $2001 can still arm the detector. It can flag an overlap even
+when the pattern in slot zero is left over from a previous line.
+
+Two random programs exposed missed hits in position 3. In one of them,
+node 5934 went high on line 2 at dot 66, rendering stopped at dot 87,
+and rendering resumed at dot 285. The current-line flag rose at dot 286,
+then the [hit](https://www.nesdev.org/wiki/PPU_OAM#Sprite_0_hits)
+at dot 4 of line 3. In the other, the transfer happened at dot 262 and
+the hit on line 4 at dot 13. There is no new delay in the model. The
+first dot of a restart that advances the sprite fetch address also
+copies the flag, before the next visible pixel.
+
+[Two sweeps](../tests/test_ppu_hit_gate.py) read the flag 18 times per
+program across all four positions. The 200 runs include the last write
+that arms the flag and the first that misses. The previous model missed
+19 of the 148 runs in the second sweep. The observations are from the
+switch simulation. Real-console behaviour, including on PAL and Dendy,
+is UNPINNED.
+
 ## Rendering turned off in the middle of sprite evaluation
 
 A write to `$2001` that clears both enable bits during dots 65 to 256 of a visible line stops
