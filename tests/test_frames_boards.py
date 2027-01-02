@@ -884,6 +884,24 @@ class Boards(Compared):
                     self.both(board_rom(mapper, sub, prg, chr_, regs, ends, ram=ram, first=first, chr_ram=chr_ram),
                               *region)
 
+    def test_oeka_quarters(self):
+        """Leave rendering on across every bank transition and the short final quarter."""
+        # https://www.nesdev.org/wiki/INES_Mapper_096
+        # https://www.nesdev.org/wiki/PPU_scrolling
+        def spin(loop, tables, indirect):
+            # Wait in RAM reads until the NMI handler increments $14. Change
+            # the scroll once per frame and leave each visible run intact.
+            return (
+                [0xA6, 0x14, 0xE4, 0x14, 0xF0, 0xFC]  # LDX $14, CPX $14, BEQ back
+                + [0x8E, 0x05, 0x20, 0x8E, 0x05, 0x20]
+                + [0x4C, loop & 0xFF, loop >> 8]
+            )
+
+        rom = board_rom(96, 0, 128, 0, anywhere(), ram=7, chr_ram=9, program=spin)
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region=region):
+                self.both(rom, "--region", region, headless=True)
+
     def test_karaoke_and_oeka(self):
         """Mapper 188 (Karaoke Studio, 128/256 KiB) and mapper 96 (Oeka Kids, 32 KiB CHR RAM)."""
         images = {
