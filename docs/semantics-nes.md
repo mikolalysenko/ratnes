@@ -187,6 +187,21 @@ References: https://www.nesdev.org/wiki/DMA, https://www.nesdev.org/wiki/APU_DMC
 
 ### CPU memory map (`lib.rt`, https://www.nesdev.org/wiki/CPU_memory_map)
 
+The [CPU bus](https://www.nesdev.org/wiki/Open_bus_behavior#CPU_open_bus)
+can retain part of a byte. The Bandai serial EEPROM drives D4 and
+[Datach](https://www.nesdev.org/wiki/INES_Mapper_157) also drives D3
+for reads at $6000–$7FFF. `cart_float` selects the lines to retain
+from the preceding cycle. For example, `LDA $5FFF,X` with X = 1
+first reads $5F00. With no expansion device there, that leaves $5F
+on the bus. With SDA high and the barcode line low, $6000 then
+returns $57 on Datach. A direct `LDA $6000` gives $70.
+
+The [tests](../tests/test_cart_pins.py) exercise both absolute and
+indirect indexed reads. The page proof for accelerated execution now
+also requires evidence that a cached result drives the entire byte.
+Undriven physical levels on clone boards and the charge held between
+reads remain UNPINNED.
+
 Only `$2000-$3FFF` (the PPU registers) remains parameterized (`PpuBusHooks`):
 
 - `read_external`: `map_ram`, `map_open_bus`, `map_cart`, `keeps_pos`, `keeps_rom`.
