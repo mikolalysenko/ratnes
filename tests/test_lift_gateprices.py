@@ -1,4 +1,5 @@
 """Compare prices with all assignments on small cyclic graphs and with liftcheck."""
+import copy
 import io
 import itertools
 import json
@@ -72,6 +73,76 @@ class PriceTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in least.items() if v}, graph.demands(requests))
             for i in rows:
                 self.assertLessEqual(len(list(solution.path(i))), len(rows))
+
+    def test_tight_cycles_with_rounding(self):
+        # The ceilings are 3*floor(x/3) and 2*floor(x/2). The largest
+        # feasible common increase is the cap rounded down to six.
+        graph = search.Prices()
+        graph.row(A, 3, 3, [(B, -2)])
+        graph.row(B, 2, 2, [(A, -1)])
+        for limit in range(25):
+            best = limit - limit % 6
+            solution = graph.solve(limit)
+            self.assertEqual(solution.extra, {A: best, B: best})
+            self.assertLessEqual(len(list(solution.path(A))), 2)
+            need = limit + (-limit) % 6
+            self.assertEqual(graph.demands({A: limit}), {A: need, B: need} if need else {})
+        buffer = io.BytesIO()
+        search.save(graph, buffer)
+        self.assertEqual(search.load(io.BytesIO(buffer.getvalue())).solve(11), graph.solve(11))
+        with self.assertRaises(ValueError):
+            graph.row(C, 6, 3, [(A, -3)])
+
+    def test_all_rounded_assignments(self):
+        rng = random.Random(127)
+        for _ in range(100):
+            graph = search.Prices()
+            rows = [A, B, C]
+            choices = {}
+            for i in rows:
+                u = rng.randrange(-2, 12)
+                d = rng.choice((1, 2, 3, 6))
+                minimum = search.effective(u, d) - u
+                choices[i] = [(rng.choice(rows + [5]), rng.randrange(minimum, 3))
+                              for _ in range(rng.randrange(5))]
+                graph.row(i, u, d, choices[i])
+            request = {i: rng.randrange(7) for i in rows}
+            best = {i: 0 for i in rows}
+            least = {i: 6 for i in rows + [5]}
+            cap = rng.randrange(7)
+            gain = rng.randrange(7)
+            for values in itertools.product(range(7), repeat=3):
+                extra = dict(zip(rows, values))
+                required = 0
+                for i in rows:
+                    u, d = graph.units[i], graph.step[i]
+                    price = u + extra[i]
+                    due = (1 + (price - 1) // d * d if price > 0 else price) - u
+                    for j, s in choices[i]:
+                        if j == 5:
+                            required = max(required, due - s)
+                        elif due > s + extra[j]:
+                            break
+                    else:
+                        continue
+                    break
+                else:
+                    if max(values) <= cap and required <= gain:
+                        for i in rows:
+                            best[i] = max(best[i], extra[i])
+                    if all(extra[i] >= request[i] for i in rows):
+                        for i in rows:
+                            least[i] = min(least[i], extra[i])
+                        least[5] = min(least[5], required)
+            self.assertEqual(graph.solve(cap, {5: gain} if 5 in graph.back else {}).extra, best)
+            self.assertEqual(graph.demands(request), {i: x for i, x in least.items() if x})
+
+    def test_original_index(self):
+        data = (search.HEADER.pack(b"RGP1", 1, 1) + search.ROW.pack(A, 6, 3, 1)
+                + search.EDGE.pack(0, 1, 0))
+        graph = search.load(io.BytesIO(data))
+        self.assertEqual(graph.solve(10).extra[A], 3)
+        self.assertEqual(graph.demands({A: 4}), {A: 4, 0: 3})
 
     def test_bottleneck_and_duplicate_exits(self):
         graph = search.Prices()
@@ -153,6 +224,47 @@ class PriceBookTests(gate.ThreeBooks):
                 self.assertEqual(g.solve(9).extra, {A: 2, B: 2, C: 2})
                 self.assertEqual(g.demands({A: 3})[gate.END], 3)
                 self.assertEqual(gates.change({A: 0, B: 0, C: 0}), gates.data)
+
+    def test_reuse_exit_prices(self):
+        self.prepare()
+        book = self.books[0]
+        first = book.sides[0].contracts[0].exits[0]
+        exits = [copy.deepcopy(first) for _ in range(5)]
+        for price, row in zip((700, 0, 1, 0xffff, 44), exits):
+            row.g = price
+        book.sides[0].contracts[0].exits = exits
+        # Bond A cancels every price term. Bond C needs the first two exits
+        # and the second is relative to the first. Reuse the final three.
+        book.bonds = [(A, [0], [B] * 5), (C, [0], [B, C, B, B, B])]
+        packed = compact(gate.pack_joint(book))
+        gates = pricegraph.Gates(gate.pack_gates(self.gates))
+        gates.gates[1].terms = pricegraph.header(pricegraph.bookstats.Reader(packed))[0]
+        gates.gates[2].terms = ((17, tuple(range(256))),)
+
+        def read(tables):
+            return list(pricegraph.header(pricegraph.bookstats.Reader(packed), tables)[2])
+        full = read(None)
+        quick = read(gates)
+        self.assertEqual(len(full), 2)
+        for original, fast in zip(full, quick):
+            self.assertEqual(original[:3], fast[:3])
+            self.assertEqual(original[3][:2], fast[3][:2])
+            self.assertEqual([r.price for r in original[3]], [r.price for r in fast[3]])
+            self.assertTrue(all(isinstance(x, pricegraph.Price) for x in fast[3][2:]))
+
+    def test_previously_rounded_gate(self):
+        # Already admitted by the whole-frame rule in the gate checker.
+        gate.ChainTests.scaled(self, 3)
+        self.gates[2].claim -= 2
+        gates = pricegraph.Gates(gate.pack_gates(self.gates))
+        graph = search.Prices()
+        for b in self.books:
+            pricegraph.add_book(graph, gates, self.bounds, compact(gate.pack_joint(b)))
+        self.assertEqual(graph.solve(10).extra, {A: 0, B: 0, C: 2})
+        self.gates[2].claim -= 1
+        with self.assertRaises(ValueError):
+            pricegraph.add_book(search.Prices(), pricegraph.Gates(gate.pack_gates(self.gates)),
+                                self.bounds, compact(gate.pack_joint(self.books[1])))
 
     def test_differences(self):
         # Two opposite tables of the same cell add to a constant.

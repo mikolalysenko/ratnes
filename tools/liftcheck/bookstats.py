@@ -80,7 +80,10 @@ class Reader:
         self.skip(pos - self.pos)
 
     def row(self, summed):
+        """Skip a compact row, returning its signed price change."""
         flags = self.byte()
+        if flags & (128 if summed else 192) or flags & 12 == 12:
+            raise ValueError("invalid compact row flags")
         if flags & 1:
             fields = self.byte()
             self.skip(2 * bin(fields & 63).count("1") + (11 if fields & 64 else 0))
@@ -88,16 +91,16 @@ class Reader:
                 self.number()
         if flags & 2:
             self.skip(4 * self.number())
-        if flags & 4:
-            self.number()
-        if flags & 8:
-            self.number()
+        change = 0
+        if flags & 12:
+            change = self.number() * (1 if flags & 4 else -1)
         if flags & 16:
             self.changes(1)
         if flags & 32:
             self.changes(2)
         if summed and flags & 64:
             self.changes(1)
+        return change
 
     def book(self, pairs):
         self.skip(256 + (pairs + 7) // 8)

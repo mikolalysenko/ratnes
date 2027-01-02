@@ -3,6 +3,7 @@
 Only the declarations, transfers and fixed member charges matter here. The
 instruction listings and the validity of all predicates are left to liftcheck.
 """
+from collections import namedtuple
 from dataclasses import dataclass
 from functools import lru_cache
 import mmap
@@ -262,7 +263,7 @@ def plain_transfers(r, pairs, sides, summed):
         raise ValueError("trailing bytes after listings")
 
 
-def header(reader):
+def header(reader, gates=None):
     if reader.data[:4] != b"RLTJ":
         raise ValueError("expected RLTJ")
     reader.skip(4)
@@ -285,54 +286,85 @@ def header(reader):
     sides = reader.short()
     if not sides:
         raise ValueError("no leading book")
-    decode = transfers if version >= 6 else plain_transfers
-    return old, step, decode(reader, pairs, sides, summed)
+    if version < 6:
+        return old, step, plain_transfers(reader, pairs, sides, summed)
+
+    @lru_cache(maxsize=None)
+    def needs_table(k):
+        # Price tables cancel exactly. Do this comparison once per book pair.
+        return gates is None or gates.gates[k].terms != old
+
+    def needs_row(target):
+        if target < GATE:
+            return gates is None or bool(old)
+        return needs_table((target - GATE) >> 16)
+
+    return old, step, transfers(reader, pairs, sides, summed, needs_row)
+
+
+Price = namedtuple("Price", "price")
 
 
 def declarations(reader, pairs, summed):
-    """Remember offsets. Most contracts are never named at a gate."""
+    """Remember offsets and prices while locating the binding table."""
     starts = []
-    total = 0
+    total = price = 0
     for _ in range(reader.book(pairs)):
         start = reader.pos
-        reader.row(summed)
+        price += reader.row(summed)
+        if not 0 <= price <= fold.U32:
+            raise ValueError("invalid entry price")
         reader.writes()
         count = reader.number()
-        starts.append((start, count, reader.pos))
+        prices = []
+        starts.append((start, prices, reader.pos))
         total += count
+        value = price
         for _ in range(count):
-            reader.row(summed)
+            value += reader.row(summed)
+            if not 0 <= value <= fold.U32:
+                raise ValueError("invalid exit price")
+            prices.append(value)
     return starts, (len(starts), total)
 
 
-def transfers(reader, pairs, sides, summed):
+def transfers(reader, pairs, sides, summed, needs_row):
     if not sides:
         raise ValueError("no leading book")
     starts, count = declarations(reader, pairs, summed)
     counts = [count] + [reader.contracts(summed, pairs) for _ in range(sides - 1)]
-    roots = bonds(reader, counts, [n for _, n, _ in starts])
+    roots = bonds(reader, counts, [len(prices) for _, prices, _ in starts])
     for _ in reader.listings(counts):
         pass
-    # Compact entries are deltas from the previous entry. The exit list
-    # starts again at this entry and does not affect the next one.
+    # Every entry depends on the previous entry. Exits depend on the
+    # preceding exits of this contract only. Decode through the last exit
+    # whose domain matters for any binding and reuse the remaining prices.
     entry = fold.START
     for i in range(max(roots, default=-1) + 1):
-        reader.pos, count, start = starts[i]
+        reader.pos, prices, start = starts[i]
         entry = fold.decode(reader, entry, summed)
-        if i in roots:
-            reader.pos = start
-            row = entry
-            exits = []
-            for _ in range(count):
-                row = fold.decode(reader, row, summed)
-                exits.append(row)
-            for label, dest in roots[i]:
-                yield label, entry.price, dest, exits
+        if i not in roots:
+            continue
+        needed = 0
+        for _, dest in roots[i]:
+            for j in range(len(dest) - 1, needed - 1, -1):
+                if needs_row(dest[j]):
+                    needed = j + 1
+                    break
+        reader.pos = start
+        row = entry
+        exits = []
+        for _ in range(needed):
+            row = fold.decode(reader, row, summed)
+            exits.append(row)
+        exits.extend(Price(value) for value in prices[needed:])
+        for label, dest in roots[i]:
+            yield label, entry.price, dest, exits
 
 
 def add_book(graph, gates, bounds, data):
     reader = bookstats.Reader(data)
-    old, step, rows = header(reader)
+    old, step, rows = header(reader, gates)
     domains = Domains(reader)
     low = [(c, extrema(row, True)) for c, row in old]
     spans = {}

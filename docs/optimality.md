@@ -862,7 +862,7 @@ nor an index can be used with `--write-gates`.
 
 The reader accepts RLTG v1, RLFT v3 and RLTJ versions 2, 3, 6 and 7.
 Supply one table's books, with one bond per gate row and starting prices
-that work before whole-frame rounding. The index freezes the inequalities
+that satisfy the whole-frame test. The index freezes the inequalities
 from the declarations and exits. Regenerate it on any change. For 2,319,
 1,697,688 exits give 965,710 distinct constraints on 54,246 rows.
 For the same source and destination only the smallest spare amount can
@@ -875,15 +875,27 @@ of the step, leaving exact multiples unchanged. This is the inverse
 of the [whole-frame test](semantics-lift.md#gates). Otherwise keep the offer.
 Subtracting `U` gives a ceiling on the increase at the source.
 
-This ceiling is monotone in `x` and at least `x`. This is the
-[FIFO condition for time-dependent shortest paths](https://people.csail.mit.edu/bdean/tdsp.pdf).
+The ceiling is monotone in `x`. With nonnegative spare it is at least `x`,
+the [FIFO condition for time-dependent shortest paths](https://people.csail.mit.edu/bdean/tdsp.pdf).
 Start at the fixed members and propagate ceilings backward in increasing
-order. A later, larger label cannot tighten a settled one. Every feasible
-increase is bounded by the cap and by every propagated ceiling. At termination
-the labels meet every inequality, so they give the greatest solution.
-A cycle with no tighter bound keeps the cap. In the forward direction the
-solver sends only the unpaid part of a request to each destination and
-takes the largest request at a shared row.
+order. A later, larger label cannot tighten a settled one.
+
+If a termless gate already uses the whole-frame rule, its spare may be
+negative by up to `(U − 1) mod step` units for positive `U`. Even a capped
+destination can then constrain the source. The solver queues each such
+destination at the cap, and allows revisits. Every feasible increase is
+bounded by the cap and by every propagated ceiling. The labels decrease
+over nonnegative integers until all constraints hold, giving the greatest
+solution. A trace stops at a member, the cap or the first repeated row.
+For example, a pair of tight inequalities rounding down increases to
+multiples of 2 and 3 can force both to the next lower multiple of 6.
+
+The forward calculation sends only the unpaid part of a request to each
+destination and takes the largest request at a shared row. For any finite
+request, a common multiple of all the steps above the largest request
+bounds this iteration. Raising every price by that multiple increases
+each effective price by at most that amount. Version 2 of the index stores
+spare relative to the effective price. Version 1 is still readable.
 
 The program writes **candidate** gate prices. It keeps the books, member
 bounds and routes fixed. It does not check machine steps. Rebuild the

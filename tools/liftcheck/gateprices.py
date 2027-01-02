@@ -31,8 +31,10 @@ class Solution:
     parent: dict
 
     def path(self, label):
-        """One limiting chain, in the forward direction."""
-        while label in self.parent:
+        """A tight walk up to a member, a capped row or a repeated row."""
+        seen = set()
+        while label in self.parent and label not in seen:
+            seen.add(label)
             other, way, slack = self.parent[label]
             yield label, way, slack, self.extra[label], other
             label = other
@@ -52,6 +54,7 @@ class Prices:
         self.step = {}
         self.back = defaultdict(list)
         self.exits = 0
+        self.seeds = set()
         self._front = None
 
     def row(self, label, units, step, offers):
@@ -60,9 +63,10 @@ class Prices:
             raise ValueError("invalid or repeated gate row %d" % label)
         least = {}
         count = 0
+        minimum = effective(units, step) - units
         for way, (other, spare) in enumerate(offers):
-            if not 0 <= other < 2 * GATE or spare < 0:
-                raise ValueError("need a feasible unrounded price at row %d exit %d" % (label, way))
+            if not 0 <= other < 2 * GATE or spare < minimum:
+                raise ValueError("infeasible price at row %d exit %d" % (label, way))
             if other not in least or spare < least[other][0]:
                 least[other] = spare, way
             count += 1
@@ -71,7 +75,12 @@ class Prices:
         self.units[label] = units
         self.step[label] = step
         for other, (spare, way) in least.items():
-            self.back[other].append((label, spare, way))
+            self.edge(label, other, spare, way)
+
+    def edge(self, label, other, spare, way):
+        self.back[other].append((label, spare, way))
+        if spare < 0 and other >= GATE:
+            self.seeds.add(other)
 
     def solve(self, limit, gains=None):
         """Greatest simultaneous increases up to limit, with fixed destinations.
@@ -91,9 +100,12 @@ class Prices:
                 heappush(queue, (extra[i], i))
             elif i not in self.units:
                 raise ValueError("unserved gate row %d" % i)
-        # Label setting is possible even though edge lengths depend on the
-        # arriving price. Each relaxation is monotone and cannot go back in
-        # time, since the original slack and the rounding gain are nonnegative.
+        # Nonnegative spare makes each relaxation at least its argument.
+        # A negative spare can tighten even a capped predecessor. Seed the
+        # corresponding targets and allow a popped row to improve again.
+        for i in self.seeds:
+            extra[i] = limit
+            heappush(queue, (limit, i))
         while queue:
             value, other = heappop(queue)
             if value != extra[other]:
@@ -159,17 +171,20 @@ EDGE = struct.Struct("<IQI")
 
 def save(graph, f):
     front = graph.outgoing()
-    f.write(HEADER.pack(b"RGP1", len(graph.units), graph.exits))
+    # Version 2 stores spare above the effective (rounded) price. Version
+    # 1 stored spare above the original price and required it nonnegative.
+    f.write(HEADER.pack(b"RGP2", len(graph.units), graph.exits))
     for i, u in graph.units.items():
         edges = front[i]
         f.write(ROW.pack(i, u, graph.step[i], len(edges)))
-        f.write(b"".join(EDGE.pack(*edge) for edge in edges))
+        rebate = u - effective(u, graph.step[i])
+        f.write(b"".join(EDGE.pack(j, s + rebate, w) for j, s, w in edges))
 
 
 def load(f):
     graph = Prices()
     magic, rows, exits = HEADER.unpack(f.read(HEADER.size))
-    if magic != b"RGP1":
+    if magic not in (b"RGP1", b"RGP2"):
         raise ValueError("unknown price index")
     count = 0
     for _ in range(rows):
@@ -181,8 +196,9 @@ def load(f):
         data = f.read(n * EDGE.size)
         if len(data) != n * EDGE.size:
             raise ValueError("truncated transfers in price index")
+        rebate = units - effective(units, step) if magic == b"RGP2" else 0
         for other, spare, way in EDGE.iter_unpack(data):
-            graph.back[other].append((label, spare, way))
+            graph.edge(label, other, spare - rebate, way)
         count += n
     if count > exits or f.read(1):
         raise ValueError("inconsistent price index")
