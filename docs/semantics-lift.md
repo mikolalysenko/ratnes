@@ -2385,7 +2385,7 @@ of independent lower bounds is involved.
 #### A first-hit upper bound for a masked checkpoint
 
 ```
-liftcheck reach ROM PADS '0000&03=02,0001&FF=01,0002&01=01'
+liftcheck reach ROM PADS '0000&03=02,0001&FF=01,0002&01=01' [--whole]
 ```
 
 The goal language is the same conjunction as `--expect-goals`. Use
@@ -2405,9 +2405,22 @@ A match before Start has `start=none billed=0`. The movie digest covers
 the entire file, including any unused suffix. `cycles_mod64` is the
 64-bit console cycle counter at the match.
 
+By default the official-opcode monitor must pass on every consumed
+frame. Use `--whole` to replay a movie that uses unofficial opcodes.
+This prints `replay=whole` and uses `Nes::run_frame` with its deterministic
+[full-opcode specification](../crates/nes/specs/EqualFrames.antt).
+The result concerns this model at the printed parameters. It does not
+assert that every physical CPU implements an unstable opcode identically.
+Both modes also supply the ordinary cycle trace used by the lower-bound
+comparison, with the same input, clock and sampling rules.
+
 [`Reach.First`](../crates/lift/specs/Reach.antt) records each supplied
 input, frame execution and earlier failed conjunction. `witness::reach`
-returns a receipt only after this execution. The parser, printed fields
+returns a receipt only after this execution. `witness::reach_with` proves
+the corresponding `CertifiedBy` proposition for the chosen mode.
+[`R1CheckpointRange.replay`](../crates/lift/proofs/R1CheckpointRange.antt)
+turns either certificate into a legal run at the billed cost, without
+requiring a lower-bound certificate. The parser, printed fields
 and file hashes belong to the CLI. Replay supplies an independent upper
 bound and never discharges a lower-bound coverage condition.
 
