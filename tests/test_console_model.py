@@ -183,6 +183,7 @@ class ConsoleModelTests(unittest.TestCase):
         record = ("--record", os.path.join(self.dir.name, "x.rnm"))
         both = (("--ppu-warmup", "off"), ("--ppu", "2c02e"), ("--oam-addr-copies", "on"), ("--slow-rise", "on"),
                 ("--oam-carry", "ideal"), ("--attribute-feedback", "on"),
+                ("--ppudata-latch", "and"), ("--ppudata-latch", "data"),
                 ("--reset-wiring", "ignored"), ("--reset-dot-offset", "1"), ("--console", "nes-101"), ("--console", "av-famicom"),
                 ("--console", "famicom", "--reset-wiring", "front-loader"), ("--console", "famicom", "--ppu-warmup", "on"))
         cases = [(("run", path, "--frames", "1"), options) for options in (*both, ("--reset-hold", "9"), ("--board-revision", "alt"),
