@@ -824,6 +824,7 @@ class RouteTests(unittest.TestCase):
         build("plain", "-DCOVER")
         out = subprocess.run([at("plain"), at("rom.bin"), at("g.pads"), "--compare", at("g.ram"), "--cover", at("cover")], capture_output=True, text=True, timeout=300)
         self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d" % seed)
+        self.assertIn(" 0.0 % of them translated", out.stdout)
         t = translate.Translator(g, translate.seen_in(at("cover"), len(g.prg)))
         t.run()
         t.write(at("blocks.inc"))
@@ -832,7 +833,9 @@ class RouteTests(unittest.TestCase):
         build("fast", "-DRT_LIFTED")
         out = subprocess.run([at("fast"), at("lifted.bin"), at("g.pads"), "--compare", at("g.ram"), "--forks", "3"], capture_output=True, text=True, timeout=300)
         self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d, translated" % seed)
-        self.assertGreater(float(re.search(r"([\d.]+) % of them", out.stdout).group(1)), 5.0)
+        share = float(re.search(r"([\d.]+) % of them", out.stdout).group(1))
+        self.assertGreater(share, 5.0)
+        self.assertLessEqual(share, 100.0)
         # the form for a graphics card, whose lanes wait for each other at some places
         subprocess.run([at("plain"), at("rom.bin"), at("one"), "--ways", at("way"), "--cover", at("cover"), "--once", at("once")], check=True, capture_output=True, timeout=300)
         t = translate.Translator(g, translate.seen_in(at("cover"), len(g.prg)), 200, once=True)
@@ -845,6 +848,7 @@ class RouteTests(unittest.TestCase):
         build("card", "-DRT_LIFTED", "-DRT_CARD=1", "-DRT_MEETS=%d" % t.meets, "-DRT_STORE=%d" % (len(t.text) + 1))
         out = subprocess.run([at("card"), at("card.bin"), at("g.pads"), "--compare", at("g.ram"), "--forks", "3"], capture_output=True, text=True, timeout=300)
         self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d, translated for a card" % seed)
+        self.assertLessEqual(float(re.search(r"([\d.]+) % of them", out.stdout).group(1)), 100.0)
         self.meets.append(t.meets)
         return g
 
