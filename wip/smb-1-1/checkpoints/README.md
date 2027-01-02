@@ -3,8 +3,8 @@
 Each JSON file records a completed check of a lower bound **in frames from Start**.
 The [proof notes](../../../docs/optimality.md) describe the machine model, the
 goal and the limits of this result. The bound applies to the full game.
-The records for 2,275, 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020, 1,965, 1,803, 1,421 and 769 are
-new certificates. The ones for 2,275, 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 cover
+The records for 2,319, 2,275, 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020, 1,965, 1,803, 1,421 and 769 are
+new certificates. The ones for 2,319, 2,275, 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 cover
 all of World 1-1 and the beginning of 1-2. The ones for
 1,803 and 1,421 end where the player controls Mario in 1-2, and the one for 769 at
 the flagpole of 1-1.
@@ -13,6 +13,7 @@ together. The records from 424 to 435 belong to an older series of certificates.
 
 | Frames | Split | Inputs including controls | Bytes | Claim time |
 | ---: | ---: | ---: | ---: | ---: |
+| [2,319](2319.json) | 152 + 2,167 | 118 | 6,387,569,816 | 3,875.3 s |
 | [2,275](2275.json) | 152 + 2,123 | 114 | 5,718,670,236 | 2,124.1 s |
 | [2,251](2251.json) | 152 + 2,099 | 113 | 5,605,957,558 | 2,498.2 s |
 | [2,239](2239.json) | 152 + 2,087 | 112 | 5,549,802,978 | 2,777.8 s |
@@ -39,6 +40,17 @@ together. The records from 424 to 435 belong to an older series of certificates.
 | [425](425.json) | 152 + 273 | 67 | 5,307,945,465 | 2,078.54 s |
 | [424](424.json) | 152 + 272 | 65 | 5,184,871,380 | 2,022.58 s |
 
+The 2,319-frame packet extends the 1-2 calculation to x = 623. It uses
+111 books with 54,246 gate rows. The [proved checker](https://github.com/mikolalysenko/ratnes/actions/runs/53190747243)
+accepted the full chain from the first Start on either controller with
+all 65,536 initial shift pairs. A second replay with 12 threads matched
+all 118 digests, the accepted claim, the rejection one frame higher and
+the rejection of a false world number in 26 min 53 s. Neither check used
+receipts. The higher claim failing on these files says nothing about
+what a stronger certificate could prove.
+
+The 2,319 inputs are archived privately. Compared with 2,275, 94 files
+can be reused by digest and 24 inputs (3,172,816,537 bytes) are new.
 The certificate inputs for 2,275, 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 are in the releases
 [smb-proof-2275](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2275),
 [smb-proof-2251](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2251),
