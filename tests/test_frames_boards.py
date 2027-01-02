@@ -876,6 +876,20 @@ class Boards(Compared):
                 with self.subTest(mapper=mapper, first=first, ram=ram, region=region):
                     self.both(rom, "--region", region, headless=True)
 
+    def test_slot_irq_boundaries(self):
+        """A late or missing MMC3 IRQ changes subsequent writes and the saved state."""
+        from test_frames_mmc3 import counting_rom
+
+        # The handler uses the interrupted PC and X as random input. Keep the
+        # background in the low half, then vary the sprite half and height.
+        # https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+        for mapper in (268, 516):
+            for region, keep, fixed in (("ntsc", 0x80, 8), ("pal", 0x88, 0), ("dendy", 0xB8, 0)):
+                with self.subTest(mapper=mapper, region=region):
+                    rom = bytearray(counting_rom(keep, fixed))
+                    rom[6:9] = bytes([(mapper & 15) << 4, (mapper & 0xF0) | 8, mapper >> 8])
+                    self.both(rom, "--region", region, headless=True)
+
     def test_mmc3x(self):
         """Board::Mmc3x: TQROM (119, mixed CHR ROM/RAM), mappers 37/47, and PRG/WRAM/port variants."""
         for name, (mapper, sub, prg, chr_, regs, ends, ram, first, chr_ram) in MMC3X_BOARDS.items():
