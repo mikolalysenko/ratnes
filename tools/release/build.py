@@ -31,7 +31,9 @@ def build(target, folder, rustc):
               "--planner", folder / ("ratnes-route" + suffix)]
     flags = ["--rustflag=--remap-path-prefix=" + str(Path.cwd()) + "=ratnes"]
     if windows:
-        flags.append("--rustflag=-Clink-arg=/STACK:16777216")
+        # The launchers, ratnes and app/probe.exe must start on a system
+        # without Visual Studio. Python has its own app-local runtime DLLs.
+        flags.extend(["--rustflag=-Clink-arg=/STACK:16777216", "--rustflag=-Ctarget-feature=+crt-static"])
     elif not linux:
         os.environ["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
         flags.append("--rustflag=-Clink-arg=-Wl,-stack_size,0x1000000")

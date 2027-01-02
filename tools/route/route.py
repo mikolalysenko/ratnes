@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Finds the inputs that reach a goal in a game in the fewest frames: docs/route.md.
 
+  route.py probe GAME [--buttons A,B,R]         find RAM bytes that respond to input
+  route.py check GAME [--movie INPUT] [--frames N]   compare RAM with ratnes before searching
   route.py search QUESTION [-o OUT.fm2] [--gpu] [--width N] [--frames N] ...
   route.py improve QUESTION MOVIE [-o OUT.fm2]    makes a run shorter that is there already
 
@@ -371,6 +373,15 @@ def inlined(path, dirs, done=None):
     return ''.join(out)
 
 
+def compiler():
+    requested = os.environ.get('CC')
+    candidates = [requested] if requested else ['clang', 'cc', 'gcc']
+    cc = next(filter(None, map(shutil.which, candidates)), None)
+    if not cc:
+        raise Mistake('the translated planner needs Clang or GCC. Set CC to the compiler or use ratnes search')
+    return os.path.abspath(cc)
+
+
 class Build:
     """The programs for one question. A reduced one is made of another, by `reduced`."""
     def __init__(self, q, translated=True, **more):
@@ -393,9 +404,7 @@ class Build:
                 if n == 'bin' or not os.path.exists(last) or time.time() - os.path.getmtime(last) < 30 * 86400: continue
                 if d == home: shutil.rmtree(f, ignore_errors=True)
                 else: os.remove(f)
-        self.cc = os.environ.get('CC') or next((c for c in ('clang', 'cc', 'gcc') if shutil.which(c)), '')
-        if not self.cc or not shutil.which(self.cc):
-            raise Mistake('the translated planner needs Clang or GCC. Set CC to the compiler or use ratnes search')
+        self.cc = compiler()
         self.write('spec.h', self.game.spec())
         self.image = os.path.join(self.dir, 'rom.bin')
         with open(self.image, 'wb') as f: f.write(self.game.image())
@@ -1114,10 +1123,29 @@ def search(a):
 
 
 def main():
+    from tools.sentar import __version__
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--version', action='version', version='ratnes-route ' + __version__)
     sub = p.add_subparsers(dest='what', required=True)
+    b = sub.add_parser('probe', help='find RAM changes from controller inputs using ratnes')
+    b.add_argument('game', help='cartridge image, ZIP or ZIP:member')
+    b.add_argument('--start-movie', help='replay this movie before trying inputs')
+    b.add_argument('--start-frames', type=int, help='movie frames or idle frames before testing (default: entire movie or 60 idle)')
+    b.add_argument('--buttons', default='A,B,R,L,U,D,T,S', help='moves like A,B,R,RA,R/R to compare with idle')
+    b.add_argument('--hold', type=int, default=1, help='how many frames to press each button set')
+    b.add_argument('--after', type=int, default=0, help='additional idle frames before reading RAM')
+    b.add_argument('--scan', type=int, default=0, help='try later windows with up to N extra idle frames')
+    b.add_argument('--limit', type=int, default=32, help='maximum rows to show (default: 32)')
+    b.add_argument('--ratnes', help='path to the ratnes executable')
+    b.add_argument('--json', action='store_true', help='output JSON with hexadecimal addresses and numeric values')
+    c = sub.add_parser('check', help='compare per-frame RAM with ratnes before searching')
+    c.add_argument('game', help='cartridge image, ZIP or ZIP:member')
+    c.add_argument('--movie', help='use this input sequence instead of a deterministic sample')
+    c.add_argument('--frames', type=int, help='frames from power-on (default: whole movie or 1200)')
+    c.add_argument('--ratnes', help='path to the ratnes executable (default: RATNES or the bundled program)')
+    c.add_argument('--interpret', action='store_true', help='only check the interpreter')
     for what in 'search', 'improve':
-        s = sub.add_parser(what)
+        s = sub.add_parser(what, help='search for a route' if what == 'search' else 'shorten a movie')
         s.add_argument('question')
         if what == 'improve': s.add_argument('movie')
         s.add_argument('-o', '--out')
@@ -1127,7 +1155,17 @@ def main():
         s.add_argument('--every', type=int)
         for k in NUMBERS: s.add_argument('--' + k, type=int)
     a = p.parse_args()
-    try: return dict(search=search, improve=better)[a.what](a)
+    try:
+        if a.what == 'probe':
+            import routeprobe
+            return routeprobe.probe(a)
+        if a.what == 'check':
+            import routecheck
+            movie = read_movie(a.movie) if a.movie else None
+            try: start = phase(movie, a.movie) if movie else (0, 0)
+            except ValueError as e: raise Mistake('bad movie phase: %s' % e)
+            return routecheck.check(a, movie, start, compiler)
+        return dict(search=search, improve=better)[a.what](a)
     except (Mistake, lift.Refused) as e: print('route: %s' % e, file=sys.stderr); return 2
 
 

@@ -12,6 +12,11 @@ a private Python 3.13 runtime, NumPy and the sentar search helpers. Extract the 
 archive. Keep `app` and `python` next to the executables. There are no
 cartridge images in the download.
 
+Open **guide.html** in the extracted folder for an offline walkthrough.
+Choose your shell, inspect each demo input and build commands for your
+own game. The guide runs locally. It leaves your files untouched until
+you save a question or run a command.
+
 | Computer | Archive suffix | Run from the extracted folder |
 |---|---|---|
 | Linux on x86-64 | `linux-x86_64.tar.gz` | `./ratnes --version` and `./sentar --version` |
@@ -35,7 +40,7 @@ Add `--planner` to test C compilation and translated search.
 
 ## Reconstruct twelve pictures
 
-Run these commands in a writable directory containing the two executables.
+Run these commands in a writable directory containing the executables.
 No game download, network access or video decoder is needed for this example.
 
 ### Linux and macOS
@@ -91,15 +96,19 @@ protects existing results from accidental replacement.
 
 ## Search for a button press
 
-The example stores the latest controller reading in RAM at address
-`0000`. Starting after the first seven rows, ask ratnes to find the
-shortest way to store `01` using just idle, A or B.
+Find a goal by comparing the same frame with different inputs. This first
+command works without a compiler. In PowerShell, use `.\ratnes-route.exe`
+and `.\ratnes.exe` in place of `./ratnes-route` and `./ratnes`.
 
 ```sh
+./ratnes-route probe example/dots.nes --start-frames 7 --buttons "A,B"
 ./ratnes search example/dots.nes --start-movie example/guess.rnm --start-frames 7 --buttons "-,A,B" --goal eq:0000:01 --max-depth 2 --write-movie example/press.rnm
 ./ratnes run example/dots.nes --movie example/press.rnm --peek 0000
 ```
 
+The probe shows `0000  00  01  02`. At address `0000`, the example stores
+`00` for idle, `01` for A and `02` for B. The search starts after the
+first seven rows and asks for the shortest way to store `01`.
 The search reports `found depth 1 moves A`. Replay prints `peek 0000=01`.
 The result is about this start, allowed moves and RAM test. See the
 [search guide](https://github.com/mikolalysenko/ratnes/blob/main/docs/search.md)
@@ -126,8 +135,11 @@ starts a move. `RA/R` means Right and A on pad 1 with Right on pad 2.
 Use `--hold 3` to try three frames per move. The emulator still tests
 the goal after each frame and can end the last move early.
 
-On a different game, first identify the RAM bytes that track your goal.
-Compare `--peek` readings before and after making progress. For example,
+On another game, [probe inputs](https://github.com/mikolalysenko/ratnes/blob/main/docs/route.md#find-a-goal)
+from a movie with `--start-movie`. If the intro ignores input, try
+`--buttons "T,A" --hold 4 --scan 600`. Try `--hold 10 --after 5` to find
+effects that last after you release the buttons. Compare `--peek` readings
+before and after making progress. For example,
 if `0011` and `0010` are the high and low bytes of a distance, use
 `--score 0011+0010 --goal ge:0011+0010:0100` to seek a distance of at
 least 256. Addresses and values are hexadecimal. Try a small button set,
@@ -143,19 +155,27 @@ on macOS, or x64 Clang with Visual Studio C++ build tools and the Windows SDK
 on Windows. Set `CC` to a compiler path if it is outside your usual search
 path. The built-in `ratnes search` needs no compiler.
 
-Try this from the same directory where you ran `sentar demo example`.
+From the directory where you ran `sentar demo example`, compare both
+planner CPUs against the emulator, then search for a button press.
 
 ```sh
+./ratnes-route check example/dots.nes --movie example/guess.rnm
 ./ratnes-route search example/press.txt -o example/translated.fm2
 ./ratnes run example/dots.nes --movie example/translated.fm2 --peek 0000
 ```
 
 ```powershell
+.\ratnes-route.exe check example\dots.nes --movie example\guess.rnm
 .\ratnes-route.exe search example\press.txt -o example\translated.fm2
 .\ratnes.exe run example\dots.nes --movie example\translated.fm2 --peek 0000
 ```
 
-Expect a goal at frame 8 and `peek 0000=01`. Open `press.txt` to see the
+Expect `19 frames equal` twice, a goal at frame 8 and `peek 0000=01`.
+For your own game, start with `ratnes-route check GAME.nes`. Without a
+movie this compares 1,200 frames of sample inputs. If the planner stops or
+RAM differs, use `ratnes search`. A match covers only that input sequence.
+
+Open `press.txt` to see the
 starting movie, allowed inputs, score and goal. Use paths relative to
 that file. The planner can also try to shorten a movie with
 `ratnes-route improve QUESTION MOVIE -o shorter.fm2`. For wide searches
