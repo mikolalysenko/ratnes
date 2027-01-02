@@ -328,6 +328,63 @@ class PriceBookTests(gate.ThreeBooks):
         self.assertEqual(score(1 | 1 << 255), 255)
         self.assertEqual(pricegraph.differences(terms, list(reversed(terms))), ())
 
+    def test_reprice_cached_books(self):
+        self.prepare()
+        raw = gate.pack_gates(self.gates)
+        sources = [compact(gate.pack_joint(b)) for b in self.books]
+
+        with tempfile.TemporaryDirectory() as folder:
+            def pair(data, bounds):
+                gates = pricegraph.Gates(data)
+                saved = pricegraph.pricecache.Books(folder, gates, bounds)
+                warm, direct = search.Prices(), search.Prices()
+                for source in sources:
+                    saved.add(warm, source, pricegraph.add_book)
+                    pricegraph.add_book(direct, gates, bounds, source)
+                self.assertEqual(saved.hits + saved.misses, len(sources))
+                a, b = io.BytesIO(), io.BytesIO()
+                search.save(warm, a)
+                search.save(direct, b)
+                self.assertEqual(a.getvalue(), b.getvalue())
+                return saved.hits, warm.solve(9).extra[A]
+
+            self.assertEqual(pair(raw, self.bounds), (0, 2))
+            updated = pricegraph.Gates(raw).change({A: 2, B: 2, C: 2})
+            self.assertEqual(pair(updated, self.bounds), (3, 0))
+            # A higher fixed member contributes its step times the difference.
+            higher = list(self.bounds)
+            higher[gate.END] += 1
+            self.assertEqual(pair(updated, higher), (3, 3))
+            # Change the charges independently of the advertised claims.
+            for g in self.gates:
+                g.rows[0].g += 1
+            self.assertEqual(pair(gate.pack_gates(self.gates), self.bounds), (3, 3))
+            # Endpoints of the changed gate must miss. A remains reusable.
+            self.gates[2].rows[0].caps = []
+            self.assertEqual(pair(gate.pack_gates(self.gates), self.bounds), (1, 3))
+
+    def test_cache_damage_and_price_refusal(self):
+        self.prepare()
+        data = [gate.pack_joint(b) for b in self.books]
+        raw = gate.pack_gates(self.gates)
+        gates = pricegraph.Gates(raw)
+        with tempfile.TemporaryDirectory() as folder:
+            saved = pricegraph.pricecache.Books(folder, gates, self.bounds)
+            saved.add(search.Prices(), data[0], pricegraph.add_book)
+            path, = Path(folder).glob("*.rbc")
+            for bad in [b"", path.read_bytes()[:-1], b"?" + path.read_bytes()[1:]]:
+                path.write_bytes(bad)
+                saved.add(search.Prices(), data[0], pricegraph.add_book)
+            self.assertEqual((saved.hits, saved.misses), (0, 4))
+            with self.assertRaises(ValueError):
+                saved.add(search.Prices(), data[0][:-1], pricegraph.add_book)
+            saved.add(search.Prices(), data[0], pricegraph.add_book)
+            self.assertEqual(saved.hits, 1)
+            price = gates.change({A: 3, B: 0, C: 0})
+            updated = pricegraph.pricecache.Books(folder, pricegraph.Gates(price), self.bounds)
+            with self.assertRaisesRegex(ValueError, "infeasible price"):
+                updated.add(search.Prices(), data[0], self.fail)
+
     def test_bad_files(self):
         raw = gate.pack_gates(self.gates)
         for bad in (b"", raw + b"?", raw[:-1]):
@@ -362,6 +419,11 @@ class PriceBookTests(gate.ThreeBooks):
             files = ["--members", "t", "--gates", "g", "2", "0", "1"]
             fresh = cli(*files, "--write-gates", "new", "--save", "index")
             self.assertEqual(fresh["requests"]["0:0"]["available"], 2)
+            for hits in (0, 3):
+                cached = cli(*files, "--cache", "cache")
+                self.assertEqual(cached.pop("cache"), {"hits": hits, "misses": 3 - hits})
+                self.assertEqual(cached, fresh)
+            cli("--index", "index", "--cache", "cache", ok=False)
             self.assertEqual(cli("--index", "index"), fresh)
             self.assertEqual(cli("--index", "index", "--gain", "2=3")["requests"]["0:0"]["available"], 5)
             cli("--index", "index", "--write-gates", "fake", ok=False)

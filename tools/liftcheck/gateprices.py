@@ -59,17 +59,23 @@ class Prices:
 
     def row(self, label, units, step, offers):
         """offers yields (destination, spare units) in exit order."""
-        if not GATE <= label < 2 * GATE or label in self.units or not 1 <= step < 1 << 32:
-            raise ValueError("invalid or repeated gate row %d" % label)
         least = {}
         count = 0
-        minimum = effective(units, step) - units
         for way, (other, spare) in enumerate(offers):
-            if not 0 <= other < 2 * GATE or spare < minimum:
-                raise ValueError("infeasible price at row %d exit %d" % (label, way))
             if other not in least or spare < least[other][0]:
                 least[other] = spare, way
             count += 1
+        self.install(label, units, step, count, least)
+        return least
+
+    def install(self, label, units, step, count, least):
+        """Install the tightest offer per target after checking the new prices."""
+        if not GATE <= label < 2 * GATE or label in self.units or not 1 <= step < 1 << 32:
+            raise ValueError("invalid or repeated gate row %d" % label)
+        minimum = effective(units, step) - units
+        for other, (spare, way) in least.items():
+            if not 0 <= other < 2 * GATE or spare < minimum or not 0 <= way < count:
+                raise ValueError("infeasible price at row %d exit %d" % (label, way))
         self.exits += count
         self._front = None
         self.units[label] = units
@@ -232,7 +238,7 @@ def amounts(args, parse):
 
 def inputs(args):
     if args.index:
-        if args.gates or args.members or args.books or args.save or args.write_gates:
+        if args.gates or args.members or args.books or args.save or args.write_gates or args.cache:
             raise ValueError("an index can only be used to analyze prices")
         with args.index.open("rb") as f:
             return None, load(f)
@@ -242,7 +248,7 @@ def inputs(args):
         from .pricegraph import read
     else:
         from pricegraph import read
-    return read(args.gates, args.members, args.books)
+    return read(args.gates, args.members, args.books, args.cache)
 
 
 def run(args):
@@ -264,6 +270,8 @@ def run(args):
         "limit": args.limit,
         "assumed_member_gains": {show(i): x for i, x in gains.items()},
     }
+    if args.cache:
+        report["cache"] = graph.cache
     if args.trace is not None:
         if args.trace not in graph.units:
             raise ValueError("unknown trace start")
@@ -284,6 +292,7 @@ def main():
     parser.add_argument("--gates", type=Path, help="RLTG v1 gate file")
     parser.add_argument("--members", type=Path, help="RLFT v3 segment")
     parser.add_argument("books", nargs="*", type=Path, help="RLTJ v2, v3, v6 or v7 files")
+    parser.add_argument("--cache", type=Path, help="reuse transfer costs for unchanged books and gate domains")
     parser.add_argument("--save", type=Path, help="save arithmetic index for later requests")
     parser.add_argument("--index", type=Path, help="read a previously saved index")
     parser.add_argument("--limit", type=int, required=True, help="cap on each row increase, in price units")

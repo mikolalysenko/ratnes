@@ -11,11 +11,12 @@ from pathlib import Path
 import struct
 
 if __package__:
-    from . import bookstats, fold
+    from . import bookstats, fold, pricecache
     from .gateprices import GATE, Prices
 else:
     import bookstats
     import fold
+    import pricecache
     from gateprices import GATE, Prices
 
 
@@ -468,17 +469,23 @@ def add_book(graph, gates, bounds, data):
         graph.row(label, u, step if not gates.gates[k].terms else 1, charges)
 
 
-def read(gate_file, member_file, book_files):
+def read(gate_file, member_file, book_files, cache=None):
     gates = Gates(Path(gate_file).read_bytes())
     with Path(member_file).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as raw:
         bounds = members(raw)
     graph = Prices()
+    saved = None if cache is None else pricecache.Books(cache, gates, bounds)
     for path in book_files:
         try:
             with Path(path).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as raw:
-                add_book(graph, gates, bounds, raw)
+                if saved is None:
+                    add_book(graph, gates, bounds, raw)
+                else:
+                    saved.add(graph, raw, add_book)
         except (IndexError, KeyError, ValueError, struct.error) as exc:
             raise ValueError("%s: invalid price transfer (%s)" % (path, exc)) from exc
     if graph.units != gates.units:
         raise ValueError("books do not cover every gate row")
+    if saved is not None:
+        graph.cache = {"hits": saved.hits, "misses": saved.misses}
     return gates, graph
