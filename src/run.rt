@@ -161,6 +161,11 @@ pub struct Options {
     pub save_disk: Option<String>,
     /// What happens at the control panel of a Vs. System (`src/vs.rt`).
     pub panel: Option<String>,
+    /// Which Vs. DualSystem CPU to follow and what to do with the other one.
+    pub vs_side: Option<String>,
+    pub peer_panel: Option<String>,
+    pub peer_pads: Option<String>,
+    pub peer_png: Option<String>,
     /// Which disk side is in the drive from which frame on.
     pub disk: Option<String>,
     /// Decode `--png` pictures from the composite signal (`src/ntsc.rt`), for a console whose
@@ -221,6 +226,10 @@ impl Options {
             fds_bios: None,
             save_disk: None,
             panel: None,
+            vs_side: None,
+            peer_panel: None,
+            peer_pads: None,
+            peer_png: None,
             disk: None,
             ntsc: None,
         }
@@ -251,6 +260,7 @@ struct RunState {
     intervals: Vec<crate::events::IntervalSpec>,
     plugged: crate::plugged::Plugged,
     cabinet: Option<crate::vs::Cabinet>,
+    partner: Option<crate::dual::Partner>,
     /// Whether the picture has the colours of a PlayChoice-10 (`vs::is_playchoice`).
     playchoice: bool,
     disks: crate::fds::Changes,
@@ -328,14 +338,7 @@ struct HardwareOverrides {
     circuit: crate::wav::Circuit,
 }
 
-/// Apply what the options change in the console after power-on, in this order: the board
-/// revision, the power-on palette, the PPU's warm-up lock, chip, copies of OAM rows and slow bits, the
-/// reset wiring, then `--save-ram`.
-fn apply_power_on_options(
-    nes: &mut Nes,
-    options: &Options,
-    overrides: HardwareOverrides,
-) -> bool {
+fn configure(nes: &mut Nes, overrides: HardwareOverrides) {
     apply_board_revision(nes, overrides.revision);
     apply_power_on_palette(nes, overrides.palette);
     apply_ppu_warmup(nes, overrides.ppu_warmup);
@@ -343,12 +346,27 @@ fn apply_power_on_options(
     apply_oam_addr_copies(nes, overrides.oam_addr_copies);
     apply_slow_rise(nes, overrides.slow_rise);
     apply_reset_overrides(nes, overrides.reset);
+}
+
+/// Apply what the options change in the console after power-on, in this order: the board
+/// revision, the power-on palette, the PPU's warm-up lock, chip, copies of OAM rows and slow bits, the
+/// reset wiring, then `--save-ram`.
+fn apply_power_on_options(
+    nes: &mut Nes,
+    partner: &mut Option<crate::dual::Partner>,
+    options: &Options,
+    overrides: HardwareOverrides,
+) -> bool {
+    configure(nes, overrides);
+    if let Some(ref mut peer) = *partner {
+        configure(&mut peer.nes, overrides);
+    }
     if let Some(ref path) = options.save_ram {
         if options.blargg {
             crate::say("ratnes: --save-ram cannot be used with --blargg\n");
             return false;
         }
-        if load_save_ram(path, nes).is_err() {
+        if load_save_ram(path, crate::dual::owner_mut(nes, partner)).is_err() {
             return false;
         }
     }
@@ -404,6 +422,7 @@ fn resolve_overrides(options: &Options, image: &[u8], loaded_movie: Option<&Movi
     if !devices_fit(options, loaded_movie, reset.pads.wired)
         || !ports_can_be_empty(options, loaded_movie, reset.pads.wired)
         || !fits_a_cabinet(options, image, loaded_movie)
+        || !crate::dual::valid(options, image)
         || !crate::devices::fit(options, loaded_movie, reset.pads.wired, adapter_for(options, reset.pads.wired))
     {
         return Err(());
@@ -487,7 +506,7 @@ pub fn run(options: &Options) -> ExitCode {
     let mut rom = rom;
     rom.header.region = effective_region;
 
-    let mut nes = match crate::vs::power_on(&image, rom, power_on) {
+    let (mut nes, mut partner) = match crate::dual::power_on(&image, rom, power_on, options) {
         Ok(nes) => nes,
         Err(CartError::UnsupportedMapper(_)) => {
             if options.blargg {
@@ -498,7 +517,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !apply_power_on_options(&mut nes, options, overrides) {
+    if !apply_power_on_options(&mut nes, &mut partner, options, overrides) {
         return ExitCode::FAILURE;
     }
 
@@ -518,6 +537,7 @@ pub fn run(options: &Options) -> ExitCode {
         options,
         split_specs,
         interval_specs,
+        partner,
     )
 }
 
@@ -1569,7 +1589,7 @@ fn apply_cycle_events(
     while *event_idx < events.len() && events[*event_idx].cycle == movie_cycle(state) {
         let ev = events[*event_idx];
         if ev.power {
-            if !power_cycle(nes, out, image, power_on, region, overrides, options.wav.is_some(), options.save_ram.is_some()) {
+            if !power_cycle(nes, out, image, power_on, region, overrides, options, &mut state.partner) {
                 return false;
             }
             state.held_at_fetch = false;
@@ -1691,6 +1711,7 @@ fn new_run_state(
         intervals,
         plugged,
         cabinet,
+        partner: None,
         playchoice: crate::vs::is_playchoice(image, nes.cart.rom.header.nes2),
         disks: match options.disk {
             Some(ref text) => crate::fds::Changes::parse(text).unwrap_or(crate::fds::Changes::none()),
@@ -1712,7 +1733,11 @@ fn frame_commands(nes: &mut Nes, state: &mut RunState, bits: u8) {
 fn clock_console(nes: &mut Nes, out: &mut Output, state: &mut RunState, input: Input) {
     if let Some(ref mut cabinet) = state.cabinet {
         let from = (nes.ppu.scanline, nes.ppu.dot);
-        cabinet.cycle(nes, input, state.plugged.report(), state.completed_frames, out);
+        if let Some(ref mut peer) = state.partner {
+            peer.cycle(nes, out, cabinet, input, state.plugged.report(), state.completed_frames);
+        } else {
+            cabinet.cycle(nes, input, state.plugged.report(), state.completed_frames, out);
+        }
         state.plugged.clock_guns(nes, from, state.completed_frames, out);
     } else if !state.plugged.is_empty() {
         state.plugged.cycle(nes, &mut state.fast, input, state.completed_frames, out);
@@ -1817,8 +1842,10 @@ fn run_normal(
     options: &Options,
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
+    partner: Option<crate::dual::Partner>,
 ) -> ExitCode {
     let mut state = new_run_state(nes, image, options, split_specs, intervals, overrides, loaded_movie);
+    state.partner = partner;
     let continuous = continuous_video(&state, options, loaded_movie);
     let movie_len = match loaded_movie {
         Some(m) => Some(m.frames.len() as u64),
@@ -1851,7 +1878,7 @@ fn run_normal(
             pending_power = false;
             if !pure_event_movie {
                 if state.completed_frames > 0 && cur_frame.power {
-                    if !power_cycle(nes, out, image, power_on, region, overrides, options.wav.is_some(), options.save_ram.is_some()) {
+                    if !power_cycle(nes, out, image, power_on, region, overrides, options, &mut state.partner) {
                         return ExitCode::FAILURE;
                     }
                     state.held_at_fetch = false;
@@ -1912,6 +1939,9 @@ fn hold_button(nes: &mut Nes, out: &mut Output, state: &mut RunState, input: Inp
             crate::cartsound::hear(nes, out, r);
         }
         nes.hold_reset(out);
+        if let Some(ref mut peer) = state.partner {
+            peer.nes.hold_reset(&mut peer.out);
+        }
         i += 1;
     }
     if let Some(ref mut r) = state.resampler {
@@ -2147,10 +2177,11 @@ fn power_cycle(
     power_on: PowerOn,
     region: Region,
     overrides: HardwareOverrides,
-    want_audio: bool,
-    keep_nvram: bool,
+    options: &Options,
+    partner: &mut Option<crate::dual::Partner>,
 ) -> bool {
-    let saved = if keep_nvram { snapshot_nvram(nes) } else { Vec::new() };
+    let keep_nvram = options.save_ram.is_some();
+    let saved = if keep_nvram { snapshot_nvram(crate::dual::owner(nes, partner)) } else { Vec::new() };
     let disks = crate::fds_save::keep(nes);
     let mut rom = match crate::image::parse(image) {
         Ok(r) => r,
@@ -2160,28 +2191,27 @@ fn power_cycle(
         }
     };
     rom.header.region = region;
-    *nes = match crate::vs::power_on(image, rom, power_on) {
+    let (machine, other) = match crate::dual::power_on(image, rom, power_on, options) {
         Ok(n) => n,
         Err(_) => {
             crate::say("ratnes: failed to power cycle cartridge\n");
             return false;
         }
     };
-    apply_board_revision(nes, overrides.revision);
-    apply_power_on_palette(nes, overrides.palette);
-    apply_ppu_warmup(nes, overrides.ppu_warmup);
-    apply_ppu_chip(nes, overrides.chip);
-    apply_oam_addr_copies(nes, overrides.oam_addr_copies);
-    apply_slow_rise(nes, overrides.slow_rise);
-    apply_reset_overrides(nes, overrides.reset);
+    *nes = machine;
+    *partner = other;
+    configure(nes, overrides);
+    if let Some(ref mut peer) = *partner {
+        configure(&mut peer.nes, overrides);
+    }
     if keep_nvram {
-        restore_nvram(nes, &saved);
+        restore_nvram(crate::dual::owner_mut(nes, partner), &saved);
     }
     crate::fds_save::put_back(nes, disks);
     let blind = out.video.blind;
     *out = Output::new();
     out.video.blind = blind;
-    out.want_audio = want_audio;
+    out.want_audio = options.wav.is_some();
     true
 }
 
@@ -2281,7 +2311,14 @@ fn finish_outputs(
     if !options.peek.is_empty() {
         print_peek(&nes.ram, &options.peek);
     }
-    if !write_state_files(options, nes) {
+    if let Some(ref path) = options.peer_png {
+        if let Some(ref peer) = state.partner {
+            if !peer.picture(path) {
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if !write_state_files(options, crate::dual::owner(nes, &state.partner)) {
         return ExitCode::FAILURE;
     }
     if let Some(ref path) = options.coverage {

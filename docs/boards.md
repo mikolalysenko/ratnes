@@ -763,6 +763,8 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
   [was on the same lines](https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus). `UNPINNED`: that an image with less than
   32 KiB of PRG has the sockets at the end, where the vectors are, and that a reset leaves the pin as it was. The rest of the
   Vs. System is in [docs/vs-system.md](vs-system.md). `tests/test_board_vs.py` checks the board.
+  In a [DualSystem](vs-system.md#dualsystem) the two boards share the 2 KiB RAM and each has
+  its own PRG sockets. `tests/test_dualsystem.py` checks the pair.
 - 474 is described [on the forum](https://forums.nesdev.org/viewtopic.php?p=288104#p288104).
 - 233's page doubts its own description, which its author could not test: `ratnes` follows it, `UNPINNED`.
 - `UNPINNED`: that registers start at 0 (354's page says so); that 360's switches pick a CHR bank of the same number;

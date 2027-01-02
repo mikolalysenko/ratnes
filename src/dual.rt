@@ -1,0 +1,212 @@
+//! Nintendo Vs. DualSystem. `run` follows one side for the normal monitor,
+//! movie and sound options. Its partner has a separate panel, sticks and
+//! picture. Both consoles advance even when nobody is looking at the partner.
+//! https://www.nesdev.org/wiki/Vs._System
+#![dialect(Rust)]
+
+use cart::{CartError, Rom};
+use crate::run::Options;
+use crate::vs::Cabinet;
+use nes::dual::Link;
+use nes::{Input, Nes, Output, PowerOn};
+
+struct Hands {
+    frame: u64,
+    pads: [u8; 2],
+}
+
+pub struct Partner {
+    pub nes: Nes,
+    pub out: Output,
+    panel: Cabinet,
+    hands: Vec<Hands>,
+    next: usize,
+    pads: [u8; 2],
+    link: Link,
+    /// True if the console being followed is the sub side.
+    pub watch_sub: bool,
+    biting: bool,
+}
+
+/// The second pair of stick masks. Bits are in the same order as the pipe.
+fn parse(text: &str) -> Option<Vec<Hands>> {
+    let mut hands: Vec<Hands> = Vec::new();
+    for part in text.split(',') {
+        let (frame, digits) = match part.find('=') {
+            Some(i) => (crate::number(&part[..i], 10)?, &part[i + 1..]),
+            None => (0, part),
+        };
+        if let Some(last) = hands.last() {
+            if frame <= last.frame { return None; }
+        }
+        let mid = digits.find('/')?;
+        let first = crate::number(&digits[..mid], 16)?;
+        let second = crate::number(&digits[mid + 1..], 16)?;
+        if first > 255 || second > 255 { return None; }
+        hands.push(Hands { frame, pads: [first as u8, second as u8] });
+    }
+    Some(hands)
+}
+
+fn kind(image: &[u8], nes2: bool) -> Option<u8> {
+    let board = cart::vs_board(image, nes2)?;
+    match board.hardware {
+        5 | 6 => Some(board.hardware),
+        _ => None,
+    }
+}
+
+pub fn valid(options: &Options, image: &[u8]) -> bool {
+    let nes2 = image.len() > 7 && image[7] & 0x0C == 0x08;
+    if kind(image, nes2).is_none() {
+        if options.vs_side.is_some() || options.peer_panel.is_some() || options.peer_pads.is_some() || options.peer_png.is_some() {
+            crate::say("ratnes: --vs-side and --peer-* require a Vs. DualSystem image\n");
+            return false;
+        }
+        return true;
+    }
+    match options.vs_side.as_deref() {
+        None | Some("main") | Some("sub") => {}
+        _ => {
+            crate::say("ratnes: --vs-side expects main or sub\n");
+            return false;
+        }
+    }
+    if options.blargg || options.save_state.is_some() || options.save_key.is_some() || options.record.is_some() {
+        crate::say("ratnes: a DualSystem cannot use --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
+    if let Some(ref text) = options.peer_panel {
+        if crate::vs::parse(text).is_none() {
+            crate::say("ratnes: --peer-panel takes the same switches and coins as --panel\n");
+            return false;
+        }
+    }
+    if let Some(ref text) = options.peer_pads {
+        if parse(text).is_none() {
+            crate::say("ratnes: --peer-pads expects [FRAME=]HEX/HEX[,...] in ascending order\n");
+            return false;
+        }
+    }
+    if let Some(ref path) = options.peer_png {
+        if options.png.as_ref() == Some(path) {
+            crate::say("ratnes: give the two screens different PNG paths\n");
+            return false;
+        }
+    }
+    true
+}
+
+/// The PRG halves are independent, except for Raid on Bungeling Bay's
+/// special 32 + 8 KiB layout. A 16 KiB CHR image is common to both sides.
+/// https://www.nesdev.org/wiki/NES_2.0#PRG-ROM_Area
+/// https://www.nesdev.org/wiki/NES_2.0#CHR-ROM_Area
+fn side(rom: &Rom, hardware: u8, sub: bool, config: PowerOn) -> Result<Nes, CartError> {
+    let mut header = rom.header;
+    let len = rom.prg.len();
+    let split = if hardware == 6 && len == 40960 {
+        32768
+    } else if len == 16384 || len == 32768 || len == 49152 || len == 65536 {
+        len / 2
+    } else {
+        return Err(CartError::UnsupportedMapper(header.mapper));
+    };
+    let prg = if sub { rom.prg[split..].to_vec() } else { rom.prg[..split].to_vec() };
+    let chr = match rom.chr.len() {
+        16384 => rom.chr.clone(),
+        32768 => if sub { rom.chr[16384..].to_vec() } else { rom.chr[..16384].to_vec() },
+        _ => return Err(CartError::UnsupportedMapper(header.mapper)),
+    };
+    // The sub board starts with RAM. Both headers describe the same
+    // battery so saving works whoever has the chip when the run ends.
+    header.prg_ram = if header.battery { 0 } else { 2048 };
+    header.prg_nvram = if header.battery { 2048 } else { 0 };
+    let board = Rom { header, prg, chr, trainer: Vec::new(), misc: Vec::new() };
+    let mut nes = Nes::power_on(board, config)?;
+    nes.ppu.set_chip(nes::Chip::Rgb);
+    if !sub {
+        nes.cart.prg_ram = Vec::new();
+    }
+    Ok(nes)
+}
+
+pub fn power_on(image: &[u8], rom: Rom, config: PowerOn, options: &Options) -> Result<(Nes, Option<Partner>), CartError> {
+    let hardware = match kind(image, rom.header.nes2) {
+        Some(id) => id,
+        None => return Ok((crate::vs::power_on(image, rom, config)?, None)),
+    };
+    if rom.header.mapper != 99 || !rom.trainer.is_empty() {
+        return Err(CartError::UnsupportedMapper(rom.header.mapper));
+    }
+    let watch_sub = options.vs_side.as_deref() == Some("sub");
+    let watched = side(&rom, hardware, watch_sub, config)?;
+    let nes = side(&rom, hardware, !watch_sub, config)?;
+    let mut panel = match crate::vs::cabinet(image, true, &options.peer_panel) {
+        Some(c) => c,
+        None => return Err(CartError::UnsupportedMapper(rom.header.mapper)),
+    };
+    panel.set_side(!watch_sub);
+    let hands = match options.peer_pads {
+        Some(ref text) => parse(text).unwrap_or(Vec::new()),
+        None => Vec::new(),
+    };
+    let mut out = Output::new();
+    out.video.blind = options.peer_png.is_none();
+    let partner = Partner {
+        nes, out, panel, hands, next: 0, pads: [0; 2], link: Link::power_on(), watch_sub, biting: false,
+    };
+    Ok((watched, Some(partner)))
+}
+
+impl Partner {
+    /// The watchdog on the sub side resets both processors and both PPUs.
+    /// Capture both writes and sample both IRQ inputs before the link changes.
+    /// https://www.nesdev.org/wiki/Vs._System#Registers
+    pub fn cycle(&mut self, nes: &mut Nes, out: &mut Output, panel: &mut Cabinet,
+                 input: Input, gun: Option<u8>, frame: u64) {
+        while self.next < self.hands.len() && self.hands[self.next].frame <= frame {
+            self.pads = self.hands[self.next].pads;
+            self.next += 1;
+        }
+        panel.set_side(self.watch_sub);
+        let reset = input.reset || self.biting;
+        let here = Input { pads: input.pads, reset };
+        let there = Input { pads: self.pads, reset };
+        let get = nes.apu.odd_cycle;
+        let a = crate::devices::write(nes);
+        let b = crate::devices::write(&self.nes);
+        let irq = self.link.request(self.watch_sub);
+        let other_irq = self.link.request(!self.watch_sub);
+        let first = panel.tick(nes, here, gun, frame, out, irq);
+        let second = self.panel.tick(&mut self.nes, there, None, frame, &mut self.out, other_irq);
+        self.biting = first || second;
+        if self.watch_sub {
+            self.link.clock(b, a, get, &mut self.nes.cart.prg_ram, &mut nes.cart.prg_ram);
+        } else {
+            self.link.clock(a, b, get, &mut nes.cart.prg_ram, &mut self.nes.cart.prg_ram);
+        }
+    }
+
+    pub fn picture(&self, path: &str) -> bool {
+        if std::fs::write(path, self.panel.picture(&self.out.video.pixels)).is_err() {
+            crate::say("ratnes: cannot write the other DualSystem screen\n");
+            return false;
+        }
+        true
+    }
+}
+
+/// Battery files follow the RAM even when it is connected to the other CPU.
+pub fn owner<'a>(nes: &'a Nes, partner: &'a Option<Partner>) -> &'a Nes {
+    if let Some(ref peer) = *partner {
+        if nes.cart.prg_ram.is_empty() { return &peer.nes; }
+    }
+    nes
+}
+
+pub fn owner_mut<'a>(nes: &'a mut Nes, partner: &'a mut Option<Partner>) -> &'a mut Nes {
+    if let Some(ref mut peer) = *partner {
+        if nes.cart.prg_ram.is_empty() { return &mut peer.nes; }
+    }
+    nes
+}

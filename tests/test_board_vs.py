@@ -198,7 +198,7 @@ class ProtectionConsoleTests(unittest.TestCase):
         self.assertEqual(re.findall(r"peek 001\d=(\w\w)", text), "FF FD F5 F4 B4 B4".split())
 
     def test_two_cpus_are_refused(self):
-        """A DualSystem's game would only wait for the other CPU. `info` still says what it is."""
+        """A Namco 108 cannot stand in for two mapper 99 boards. `info` still decodes the header."""
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "two.nes")
             for hardware in range(7):

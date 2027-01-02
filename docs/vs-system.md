@@ -2,7 +2,7 @@
 
 Nintendo's arcade board is close to a home console: the same CPU, an RGB PPU, and on the controller ports a panel with coin slots
 and switches. ratnes has the board's own ROM sockets as mapper 99 ([docs/boards.md](boards.md)), the panel, the RGB PPUs, and the
-protection chips. A second CPU is still missing: issue [#38](https://github.com/mikolalysenko/ratnes/issues/38).
+protection chips. `ratnes run` can also run both halves of a mapper 99 DualSystem together.
 
 ## The panel
 
@@ -31,8 +31,42 @@ It sees the RGB PPU's colours, not a 2C02's.
 It is a device beside the console, like the Arkanoid controller, so a savestate and a recording don't hold it, and `--panel` can't be used
 with them. `ratnes pipe` and `serve` have no panel yet: there the ports are a home console's. `search` refuses these images.
 
-A header that names the DualSystem (hardware types 5 and 6 of byte 13) is refused by all commands but `info`: that board has two
-CPUs and two PPUs that wait for each other, and ratnes has one of each.
+## DualSystem
+
+For a NES 2.0 Vs. image with mapper 99 and hardware type 5 or 6 in byte 13, `run` starts both boards.
+The normal controls, movie, trace, sound, RAM peeks and picture follow the main side unless
+`--vs-side sub` selects the other one.
+
+```sh
+ratnes run PAIR.nes --frames 360 --panel coin=60 --peer-panel dip=01,coin=90 \
+  --peer-pads 120=01/00,122=00/00 --png main.png --peer-png sub.png
+```
+
+- `--peer-panel` sets the other panel's switches, coins, service button and stick order.
+  The sockets fix the two panel IDs, regardless of `main` in either panel script.
+- `--peer-pads` sets both of the other panel's sticks, each a hex byte with A in bit 0 through
+  Right in bit 7. Separate them with a slash. A pair stays in effect until the next frame
+  specified. The first pair may omit `0=`. The sticks start released.
+- `--peer-png` writes the second screen. Both consoles keep running even without a second picture.
+  A movie's reset and power commands reach both. `--save-ram` follows the shared battery memory.
+
+The [NES 2.0 layout](https://www.nesdev.org/wiki/NES_2.0#PRG-ROM_Area) splits the PRG evenly, with
+the 40 KiB *Raid on Bungeling Bay* exception (32 KiB main and 8 KiB sub). With 32 KiB of CHR the
+two PPUs get 16 KiB each. With 16 KiB both see the same data, with independent bank selects.
+
+Both CPUs and both RGB PPUs [share one clock](https://www.nesdev.org/wiki/Vs._System#Synchronization).
+In each CPU cycle the two buses use the same snapshot of the two OUT1 pins. Each pin low requests
+an interrupt on the other CPU. Only the main pin steers the 2 KiB RAM at `$6000-$7FFF`. Low gives
+it to the sub CPU, high to the main CPU. The other sees open bus. The sub side's watchdog resets both.
+[`Link`](../crates/nes/src/dual.rt) and [its specification](../crates/nes/specs/Dual.antt) cover
+the requests and transfer of the RAM. The host pairs the cycles in [`src/dual.rt`](../src/dual.rt).
+
+[`tests/test_dualsystem.py`](../tests/test_dualsystem.py) runs two synthetic programs at a time,
+including a round trip through shared RAM and both interrupt handlers. UNPINNED on a cabinet are
+the initial low pin levels, the precise handoff at a simultaneous access, and the link state across a watchdog
+reset. No commercial game has been checked here. The host does not emulate a second gun, mix the two
+audio outputs or record the paired inputs. Paired games cannot use single-machine savestates,
+`--blargg`, `pipe`, `serve` or `search`. Daughterboards and trainer images are unsupported for a pair.
 
 ## PlayChoice-10
 
