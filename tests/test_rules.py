@@ -124,7 +124,8 @@ class Rules(unittest.TestCase):
                                 partial += len(re.findall(r"(?m)^\s*#\[partial\]", f.read()))
                 self.assertLessEqual(partial, allowed, "%s has more #[partial] functions than recorded" % crate)
                 self.assertTrue(os.path.isfile(os.path.join(ROOT, "crates", crate, "proofs", "Lib.antt")))
-                build = open(os.path.join(ROOT, "crates", crate, "BUILD.bazel")).read()
+                with open(os.path.join(ROOT, "crates", crate, "BUILD.bazel"), encoding="utf-8") as source:
+                    build = source.read()
                 self.assertNotIn("axioms", build, "%s uses axioms" % crate)
 
     def test_crate_roots_use_the_dialect(self):
