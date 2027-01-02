@@ -8,7 +8,8 @@ into the archives. The build generates its own test programs.
 ## What ships
 
 Each archive contains `ratnes`, `sentar`, `ratnes-route`, a private Python runtime, NumPy,
-the sentar modules, the probe and the library for the optional SMB lift.
+the sentar modules, the probe, playback and search benchmarks, and the
+shared library for picture comparisons and the optional SMB lift.
 Keep the directory together. The three commands take paths relative to your
 working directory. See `BUILD.txt` for the source revision and compiler
 information, `SHA256SUMS` for file hashes and `notices/` for licenses.
@@ -44,7 +45,7 @@ The final compile uses the merged profile. Rattle uses the separate
 [emulator profile](../profile/README.md). Neither the native translation
 nor a matching set of test results transfers the Rattle proofs.
 
-The launcher, probe, Python modules and C lift are outside the proofs on
+The launchers, probe, Python modules, C picture operations and C lift are outside the proofs on
 all platforms. The specialized CPU/OpenCL planner in
 [tools/route](../../docs/route.md) builds game-specific code from a
 source checkout. The generic `ratnes search` command is included on all

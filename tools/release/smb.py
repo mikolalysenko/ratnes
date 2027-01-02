@@ -1,4 +1,4 @@
-"""Build the optional SMB-specific sentar library with a C compiler."""
+"""Build sentar's picture kernels and optional SMB lift in one shared library."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -22,10 +22,12 @@ def main():
     if args.output.suffix != ".dll":
         cmd.append("-fPIC")
     elif args.msvc:
-        for symbol in ("state_size", "rom_size", "lift_load_rom_mem", "lift_init", "lift_step_fast"):
+        for symbol in ("state_size", "rom_size", "lift_load_rom_mem", "lift_init", "lift_step_fast",
+                       "sentar_rgb", "sentar_loss", "sentar_outliers", "sentar_luma", "sentar_delta"):
             cmd.append("-Wl,/export:" + symbol)
     subprocess.run(cmd + args.flag + ["-I", str(src), "-o", str(args.output),
-                                     str(src / "lift.c"), "-x", "c", "-"], input=SIZES, check=True)
+                                     str(src / "lift.c"), str(ROOT / "tools/video/pixels.c"),
+                                     "-x", "c", "-"], input=SIZES, check=True)
 
 
 if __name__ == "__main__":

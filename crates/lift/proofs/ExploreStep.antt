@@ -1,0 +1,1276 @@
+-- Layer 2 pure lemmas for `crates/lift/src/explore.rt`:
+-- `TwinNear` algebra and bit-splitting, `read_unk` termination progress, `cpu_cycle` line
+-- extraction, PPU beam/vblank synchronization, and one-cycle `StepSound` transfer from
+-- `Nes::cycle` (`nes_cycle_post` + `nes_cycle_lines_fn`) to every `TwinNear` console.
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+-- - https://www.nesdev.org/wiki/PPU_rendering
+-- - https://www.nesdev.org/wiki/MMC1
+-- - https://www.nesdev.org/wiki/DMA
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.apu.specs use apu_clock, apu_dmc_request
+from Rattle.apu.specs.Hush use Hush
+from Rattle.cart.specs.Range use ByteList, byte_list_set
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.cpu.specs.ClockFn use Supported, cpu_clock_fn, cpu_pins_eq_fn, cpu_pins_fn, sync
+from Rattle.cpu.specs.CycleStep use is_official_opcode
+from Rattle.cpu.specs.Whole use cpu_cycle, finished, granted_cycle, int_cycle
+from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Lines, Pins
+from Rattle.lift.crate.proofs.ExploreClear use work_write_always_at_access
+from Rattle.lift.specs.Explore use
+    BaseOk, SplitSound, StepSound, TwinValid, WayOk, WorkWriteAlways, mask_fn, read_unk, set_mask,
+    unk_bits_byte, unk_fn
+from Rattle.lift.specs.R1 use changed
+from Rattle.nes.specs.Blind use
+    IsBit, WellFormed, cycle_well_formed, twin_fork, twin_fork_work, with_known,
+    with_ram_clear, with_ram_clear_well_formed, with_ram_set, with_ram_set_well_formed,
+    with_work_clear, with_work_clear_well_formed, with_work_set, with_work_set_well_formed
+from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_spec, lines_moment, runs_on
+from Rattle.nes.specs.Dma use dma_replaced, dma_step, dmc_phase_eq
+from Rattle.nes.specs.EqualFutures use nes_cycle_lines_fn, no_counts, read-by, write-by
+from Rattle.nes.specs.Lines use nes_cycle_lines_body_zero, no_lines
+from Rattle.nes.specs.MemoryMap use
+    ApuReg, ApuStatus, CartSpace, CoreState, JoyPort, OamDma, OpenBus, PpuReg, Ram, core_of,
+    decode_cpu_read, decode_cpu_write, ppu_moment, with_counters
+from Rattle.nes.specs.NesCycle use
+    nes_cycle_body, nes_cycle_post, opt_is_none, opt_is_some, perform_bus_access_spec,
+    run_ppu_loop_spec, run_ppu_spec, sample_ppu, settle_read, takes_again,
+    update_dmc_after_apu_spec
+from Rattle.nes.specs.Picture use DmaIdle, dma-rests
+from Rattle.nes.specs.Ports use ports_tick
+from Rattle.nes.specs.Twins use
+    TwinWork, after, after_work, after_work_mask, allowed_work, cart_at_access, dma_idle,
+    mmc1_writes_work
+from Rattle.nes.specs.TwinsNear use TwinNear, clear_cycle, rest_near, twins_near
+from Rattle.nes.specs.Watch use Watch
+from Rattle.nes.specs.WatchData use owner, retain
+from Rattle.nes.specs.WatchStep use Admitted, agrees, checked, pass
+from Rattle.nes.types use
+    Input, Nes, Output, dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as DmcPhase
+from Rattle.ppu.specs.Choice use elim_bool
+from Rattle.ppu.specs.Facts use
+    PpuBeamValid, ppu_tick_preserves_beam_valid, ppu_tick_step as ppu_tick_step_proof
+from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_tick, ppu_vblank_ends_next
+from Rattle.ppu.specs.Registers use
+    refresh_age_steps, reg_locked, reg_misses_set, reg_read_after, reg_read_oam_data,
+    reg_read_status, reg_refresh_latch, reg_status_byte, reg_store_late, reg_take_back,
+    reg_unstored, reg_write_addr, reg_write_after, reg_write_ctrl, reg_write_mask,
+    reg_write_scroll, reg_write_with_bus
+from Rattle.ppu.specs.Sprites use spr_primary_byte
+from Rattle.ppu.specs.Timing use
+    dots_to_vblank, frame_dots, lines_for, ppu_is_rendering, region_timing, vblank_start_line
+from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    refl, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_and_assoc, bit_and_comm, bit_and_self, bit_not, bit_not_of_lt,
+    bit_or-lt-two-pow, bit_or-zero, eq_of_test_bit-eq, test_bit, test_bit-bit_and,
+    test_bit-bit_not, test_bit-bit_or, test_bit-two-pow, two-pow-lt-two-pow, zero-test_bit
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff,
+    ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use true≢false
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Small Boolean, bit, and DMA helpers ----
+
+and-parts : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-parts true b h = (refl, h)
+and-parts false _ h = absurd (true≢false (sym h))
+
+and-false-r : (b : Bool) → (b && false) ≡ false
+and-false-r true = refl
+and-false-r false = refl
+
+phase-idle : (p : DmcPhase) → dmc_phase_eq p DmcPhase.Idle ≡ true → p ≡ DmcPhase.Idle
+phase-idle DmcPhase.Idle _ = refl
+phase-idle DmcPhase.Delay h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Halt h = absurd (true≢false (sym h))
+phase-idle DmcPhase.HaltNow h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Dummy h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Read h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Abort h = absurd (true≢false (sym h))
+
+not-true : (b : Bool) → not b ≡ true → b ≡ false
+not-true false _ = refl
+not-true true h = absurd (true≢false (sym h))
+
+dma-idle-ok : (d : Dma) → dma_idle d ≡ true → DmaIdle d
+dma-idle-ok d h =
+  let h5 = and-parts _ _ h in
+  let h4 = and-parts _ _ h5.0 in
+  let h3 = and-parts _ _ h4.0 in
+  let h2 = and-parts _ _ h3.0 in
+  let h1 = and-parts _ _ h2.0 in
+  ( phase-idle d.dmc_phase h1.0
+  , not-true d.oam_pending h1.1
+  , not-true d.oam_active h2.1
+  , (eqb-eq-true_iff d.dmc_enable_delay 0).0 h3.1
+  , (eqb-eq-true_iff d.dmc_disable_delay 0).0 h4.1
+  , (eqb-eq-true_iff d.dmc_after_load 0).0 h5.1 )
+
+-- ---- Part 1: `TwinNear` algebra, splitting, and `WayOk` preservation ----
+
+pub twin_near_self :
+  (k kw : ℕ → ℕ) (u : ℕ → Bool) (a : Nes) → length a.ppu.ciram ≡ 2048 → TwinNear k kw u a a
+twin_near_self _ _ _ _ hlen = (refl, λ _ _. refl, λ _ _. refl, (hlen, hlen, λ _ _ _. refl))
+
+pub twin_near_back :
+  (k kw : ℕ → ℕ) (u : ℕ → Bool) (a b : Nes) → TwinNear k kw u a b → TwinNear k kw u b a
+twin_near_back _ _ _ _ _ (hr, hram, hwork, (hl1, hl2, hcir)) =
+  (sym hr, λ i hi. sym (hram i hi), λ i hi. sym (hwork i hi),
+   (hl2, hl1, λ i hi hu. sym (hcir i hi hu)))
+
+bit-and-submask :
+  (x y m k : ℕ) → bit_and m k ≡ m → bit_and x k ≡ bit_and y k → bit_and x m ≡ bit_and y m
+bit-and-submask x y m k sub eq =
+  ap (bit_and x) (sym sub)
+  ∙ ap (bit_and x) (bit_and_comm m k)
+  ∙ sym (bit_and_assoc x k m)
+  ∙ ap (λ z. bit_and z m) eq
+  ∙ bit_and_assoc y k m
+  ∙ ap (bit_and y) (bit_and_comm k m)
+  ∙ ap (bit_and y) sub
+
+pub twin_near_less :
+  (k kw l lw : ℕ → ℕ) (u : ℕ → Bool) (a b : Nes)
+  → ((i : ℕ) → i < 2048 → bit_and (l i) (k i) ≡ l i)
+  → ((i : ℕ) → i < 8192 → bit_and (lw i) (kw i) ≡ lw i)
+  → TwinNear k kw u a b → TwinNear l lw u a b
+twin_near_less k kw l lw _ a b hram hwork tw =
+  ( tw.0
+  , λ i hi. bit-and-submask (get_or a.ram i 0) (get_or b.ram i 0) (l i) (k i)
+      (hram i hi) (tw.1 i hi)
+  , λ i hi. bit-and-submask (get_or a.cart.prg_ram i 0) (get_or b.cart.prg_ram i 0)
+      (lw i) (kw i) (hwork i hi) (tw.2 i hi)
+  , tw.3 )
+
+twin-near-mask-ext :
+  (k1 k2 kw1 kw2 : ℕ → ℕ) (u : ℕ → Bool) (a b : Nes)
+  → ((i : ℕ) → i < 2048 → k1 i ≡ k2 i)
+  → ((i : ℕ) → i < 8192 → kw1 i ≡ kw2 i)
+  → TwinNear k1 kw1 u a b → TwinNear k2 kw2 u a b
+twin-near-mask-ext _ _ _ _ _ a b hk hkw tw =
+  ( tw.0
+  , λ i hi. ap (bit_and (get_or a.ram i 0)) (sym (hk i hi))
+      ∙ tw.1 i hi ∙ ap (bit_and (get_or b.ram i 0)) (hk i hi)
+  , λ i hi. ap (bit_and (get_or a.cart.prg_ram i 0)) (sym (hkw i hi))
+      ∙ tw.2 i hi ∙ ap (bit_and (get_or b.cart.prg_ram i 0)) (hkw i hi)
+  , tw.3 )
+
+mask-fn-set-or :
+  (bound : ℕ) (xs : List ℕ) (i w j : ℕ) → length xs ≡ bound → i < bound
+  → mask_fn (set_mask xs i w) j ≡ with_known (mask_fn xs) i w j
+mask-fn-set-or _ xs i w j hlen hi =
+  let hi' : i < length xs = subst (λ n. i < n) (sym hlen) hi in
+  elim_bool (eqb j i)
+    (λ same.
+      let e : j ≡ i = (eqb-eq-true_iff j i).0 same in
+      rw same (ap (λ k. get_or (set_mask xs i w) k 0) e
+        ∙ get_or-set_same xs i (bit_or (get_or xs i 0) w) 0 hi'
+        ∙ ap (λ k. bit_or (get_or xs k 0) w) (sym e)))
+    (λ diff.
+      let ne : i ≢ j = λ e. (eqb-eq-false_iff j i).0 diff (sym e) in
+      rw diff (get_or-set-ne xs i j (bit_or (get_or xs i 0) w) 0 ne))
+
+pub twin_near_ram_fork :
+  (k kw : ℕ → ℕ) (u : ℕ → Bool) (n m : Nes) (i w : ℕ)
+  → i < 2048 → IsBit w → length m.ram ≡ 2048 → ByteList n.ram → ByteList m.ram
+  → TwinNear k kw u n m
+  → TwinNear (with_known k i w) kw u n (with_ram_clear m i w)
+    ⊎ TwinNear (with_known k i w) kw u n (with_ram_set m i w)
+twin_near_ram_fork k kw _ n m i w hi hw hlm hbn hbm tw =
+  let n' : Nes = record m { ram = n.ram; cart = record m.cart { prg_ram = n.cart.prg_ram } } in
+  let tw' : TwinWork k kw n' m = (refl, tw.1, tw.2) in
+  elim (twin_fork k kw n' m i w hi hw hlm hbn hbm tw') [
+    inl hc ↦ inl (tw.0, hc.1, tw.2, tw.3)
+  | inr hs ↦ inr (tw.0, hs.1, tw.2, tw.3)
+  ]
+
+pub twin_near_work_fork :
+  (k kw : ℕ → ℕ) (u : ℕ → Bool) (n m : Nes) (i w : ℕ)
+  → i < 8192 → IsBit w → length m.cart.prg_ram ≡ 8192
+  → ByteList n.cart.prg_ram → ByteList m.cart.prg_ram
+  → TwinNear k kw u n m
+  → TwinNear k (with_known kw i w) u n (with_work_clear m i w)
+    ⊎ TwinNear k (with_known kw i w) u n (with_work_set m i w)
+twin_near_work_fork k kw _ n m i w hi hw hlm hbn hbm tw =
+  let n' : Nes = record m { ram = n.ram; cart = record m.cart { prg_ram = n.cart.prg_ram } } in
+  let tw' : TwinWork k kw n' m = (refl, tw.1, tw.2) in
+  elim (twin_fork_work k kw n' m i w hi hw hlm hbn hbm tw') [
+    inl hc ↦ inl (tw.0, tw.1, hc.2, tw.3)
+  | inr hs ↦ inr (tw.0, tw.1, hs.2, tw.3)
+  ]
+
+pub split_ram_sound :
+  (m : Nes) (rm wm : List ℕ) (names : List Bool) (i w : ℕ)
+  → i < 2048 → IsBit w → WayOk m rm wm names
+  → SplitSound m (with_ram_clear m i w) (with_ram_set m i w) rm wm (set_mask rm i w) wm names
+split_ram_sound m rm wm names i w hi hw hok n htv tw =
+  let fk = twin_near_ram_fork (mask_fn rm) (mask_fn wm) (unk_fn names) n m i w hi hw
+    hok.0.0 htv.0.1 hok.0.1 tw in
+  let ext : (j : ℕ) → j < 2048 → with_known (mask_fn rm) i w j ≡ mask_fn (set_mask rm i w) j =
+    λ j _. sym (mask-fn-set-or 2048 rm i w j hok.8 hi) in
+  elim fk [
+    inl hc ↦ inl (twin-near-mask-ext _ _ _ _ (unk_fn names) n (with_ram_clear m i w)
+      ext (λ _ _. refl) hc)
+  | inr hs ↦ inr (twin-near-mask-ext _ _ _ _ (unk_fn names) n (with_ram_set m i w)
+      ext (λ _ _. refl) hs)
+  ]
+
+pub split_work_sound :
+  (m : Nes) (rm wm : List ℕ) (names : List Bool) (i w : ℕ)
+  → i < 8192 → IsBit w → WayOk m rm wm names
+  → SplitSound m (with_work_clear m i w) (with_work_set m i w) rm wm rm (set_mask wm i w) names
+split_work_sound m rm wm names i w hi hw hok n htv tw =
+  let fk = twin_near_work_fork (mask_fn rm) (mask_fn wm) (unk_fn names) n m i w hi hw
+    hok.0.2 htv.0.3 hok.0.3 tw in
+  let ext : (j : ℕ) → j < 8192 → with_known (mask_fn wm) i w j ≡ mask_fn (set_mask wm i w) j =
+    λ j _. sym (mask-fn-set-or 8192 wm i w j hok.9 hi) in
+  elim fk [
+    inl hc ↦ inl (twin-near-mask-ext _ _ _ _ (unk_fn names) n (with_work_clear m i w)
+      (λ _ _. refl) ext hc)
+  | inr hs ↦ inr (twin-near-mask-ext _ _ _ _ (unk_fn names) n (with_work_set m i w)
+      (λ _ _. refl) ext hs)
+  ]
+
+is-bit-lt-256 : (w : ℕ) → IsBit w → w < 256
+is-bit-lt-256 _ (b, hb, hw) = subst (λ v. v < 256) (sym hw) (two-pow-lt-two-pow b 8 hb)
+
+pub split_ram_way_ok :
+  (m : Nes) (rm wm : List ℕ) (names : List Bool) (i w : ℕ)
+  → IsBit w → WayOk m rm wm names
+  → WayOk (with_ram_clear m i w) (set_mask rm i w) wm names
+    × WayOk (with_ram_set m i w) (set_mask rm i w) wm names
+split_ram_way_ok m rm wm names i w hw hok =
+  let hlen : length (set_mask rm i w) ≡ 2048 = length-set rm i _ ∙ hok.8 in
+  let hbl : ByteList (set_mask rm i w) =
+    byte_list_set rm i _ hok.11 (bit_or-lt-two-pow 8 (get_or rm i 0) w (hok.11 i) (is-bit-lt-256 w hw)) in
+  ( (with_ram_clear_well_formed m i w hok.0, hok.1, hok.2, hok.3, hok.4, hok.5, hok.6, hok.7,
+     hlen, hok.9, hok.10, hbl, hok.12)
+  , (with_ram_set_well_formed m i w hw hok.0, hok.1, hok.2, hok.3, hok.4, hok.5, hok.6, hok.7,
+     hlen, hok.9, hok.10, hbl, hok.12) )
+
+pub split_work_way_ok :
+  (m : Nes) (rm wm : List ℕ) (names : List Bool) (i w : ℕ)
+  → IsBit w → WayOk m rm wm names
+  → WayOk (with_work_clear m i w) rm (set_mask wm i w) names
+    × WayOk (with_work_set m i w) rm (set_mask wm i w) names
+split_work_way_ok m rm wm names i w hw hok =
+  let hlen : length (set_mask wm i w) ≡ 8192 = length-set wm i _ ∙ hok.9 in
+  let hbl : ByteList (set_mask wm i w) =
+    byte_list_set wm i _ hok.12 (bit_or-lt-two-pow 8 (get_or wm i 0) w (hok.12 i) (is-bit-lt-256 w hw)) in
+  ( (with_work_clear_well_formed m i w hok.0, hok.1, hok.2, hok.3, hok.4, hok.5, hok.6, hok.7,
+     hok.8, hlen, hok.10, hok.11, hbl)
+  , (with_work_set_well_formed m i w hw hok.0, hok.1, hok.2, hok.3, hok.4, hok.5, hok.6, hok.7,
+     hok.8, hlen, hok.10, hok.11, hbl) )
+
+-- ---- Part 2: `unk_bits_byte` and `read_unk` progress on bit split ----
+
+pub bit_and_zero_of_not :
+  (x w : ℕ) → x < 256 → IsBit w → bit_and (255 - x) w ≡ w → bit_and x w ≡ 0
+bit_and_zero_of_not x w hx (b, hb, hw) hand =
+  let hnot : bit_not 8 x ≡ 255 - x = bit_not_of_lt 8 x hx in
+  let hand' : bit_and (bit_not 8 x) (2 ^ b) ≡ 2 ^ b =
+    ap (λ v. bit_and v (2 ^ b)) hnot ∙ subst (λ u. bit_and (255 - x) u ≡ u) hw hand in
+  let rhs : test_bit (2 ^ b) b ≡ true =
+    test_bit-two-pow b b ∙ (eqb-eq-true_iff b b).1 refl in
+  let lhs : test_bit (bit_and (bit_not 8 x) (2 ^ b)) b ≡ (ltb b 8 && not (test_bit x b)) && true =
+    test_bit-bit_and (bit_not 8 x) (2 ^ b) b
+    ∙ (λ t. (test_bit-bit_not 8 x b t) && (rhs t)) in
+  let hb8 : ltb b 8 ≡ true = (ltb-eq-true_iff b 8).1 hb in
+  let htb : test_bit x b ≡ false =
+    let eq : (ltb b 8 && not (test_bit x b)) && true ≡ true =
+      sym lhs ∙ ap (λ v. test_bit v b) hand' ∙ rhs in
+    grind_qf only (hb8, eq) in
+  let hz : bit_and x (2 ^ b) ≡ 0 =
+    eq_of_test_bit-eq (bit_and x (2 ^ b)) 0 (λ j.
+      test_bit-bit_and x (2 ^ b) j
+      ∙ ap (λ c. test_bit x j && c) (test_bit-two-pow b j)
+      ∙ elim_bool (eqb j b)
+          (λ eq.
+            let ejb : j ≡ b = (eqb-eq-true_iff j b).0 eq in
+            let hxj : test_bit x j ≡ false = ap (test_bit x) ejb ∙ htb in
+            rw (eq, hxj) (sym (zero-test_bit j)))
+          (λ ne. rw ne (and-false-r (test_bit x j) ∙ sym (zero-test_bit j)))) in
+  subst (λ u. bit_and x u ≡ 0) (sym hw) hz
+
+bit-and-or-distrib : (m w v : ℕ) → bit_and (bit_or m w) v ≡ bit_or (bit_and m v) (bit_and w v)
+bit-and-or-distrib m w v =
+  eq_of_test_bit-eq _ _ (λ j.
+    test_bit-bit_and (bit_or m w) v j
+    ∙ ap (λ c. c && test_bit v j) (test_bit-bit_or m w j)
+    ∙ grind_qf
+    ∙ sym (test_bit-bit_or (bit_and m v) (bit_and w v) j
+        ∙ (λ t. (test_bit-bit_and m v j t) || (test_bit-bit_and w v j t))))
+
+bit-and-or-same : (m w : ℕ) → bit_and (bit_or m w) w ≡ w
+bit-and-or-same m w =
+  eq_of_test_bit-eq _ _ (λ j.
+    test_bit-bit_and (bit_or m w) w j
+    ∙ ap (λ c. c && test_bit w j) (test_bit-bit_or m w j)
+    ∙ grind_qf)
+
+bit-and-or-disj : (m w v : ℕ) → bit_and w v ≡ 0 → bit_and (bit_or m w) v ≡ bit_and m v
+bit-and-or-disj m w v h = bit-and-or-distrib m w v ∙ rw h (bit_or-zero (bit_and m v))
+
+unk-bits-pow :
+  (m b : ℕ) → b < 8 → bit_and m (2 ^ b) ≡ 0
+  → unk_bits_byte (bit_or m (2 ^ b)) + 1 ≡ unk_bits_byte m
+unk-bits-pow m zero _ h =
+  rw (bit-and-or-same m 1, bit-and-or-disj m 1 2 refl, bit-and-or-disj m 1 4 refl,
+      bit-and-or-disj m 1 8 refl, bit-and-or-disj m 1 16 refl, bit-and-or-disj m 1 32 refl,
+      bit-and-or-disj m 1 64 refl, bit-and-or-disj m 1 128 refl, h) omega
+unk-bits-pow m (suc zero) _ h =
+  rw (bit-and-or-disj m 2 1 refl, bit-and-or-same m 2, bit-and-or-disj m 2 4 refl,
+      bit-and-or-disj m 2 8 refl, bit-and-or-disj m 2 16 refl, bit-and-or-disj m 2 32 refl,
+      bit-and-or-disj m 2 64 refl, bit-and-or-disj m 2 128 refl, h) omega
+unk-bits-pow m (suc (suc zero)) _ h =
+  rw (bit-and-or-disj m 4 1 refl, bit-and-or-disj m 4 2 refl, bit-and-or-same m 4,
+      bit-and-or-disj m 4 8 refl, bit-and-or-disj m 4 16 refl, bit-and-or-disj m 4 32 refl,
+      bit-and-or-disj m 4 64 refl, bit-and-or-disj m 4 128 refl, h) omega
+unk-bits-pow m (suc (suc (suc zero))) _ h =
+  rw (bit-and-or-disj m 8 1 refl, bit-and-or-disj m 8 2 refl, bit-and-or-disj m 8 4 refl,
+      bit-and-or-same m 8, bit-and-or-disj m 8 16 refl, bit-and-or-disj m 8 32 refl,
+      bit-and-or-disj m 8 64 refl, bit-and-or-disj m 8 128 refl, h) omega
+unk-bits-pow m (suc (suc (suc (suc zero)))) _ h =
+  rw (bit-and-or-disj m 16 1 refl, bit-and-or-disj m 16 2 refl, bit-and-or-disj m 16 4 refl,
+      bit-and-or-disj m 16 8 refl, bit-and-or-same m 16, bit-and-or-disj m 16 32 refl,
+      bit-and-or-disj m 16 64 refl, bit-and-or-disj m 16 128 refl, h) omega
+unk-bits-pow m (suc (suc (suc (suc (suc zero))))) _ h =
+  rw (bit-and-or-disj m 32 1 refl, bit-and-or-disj m 32 2 refl, bit-and-or-disj m 32 4 refl,
+      bit-and-or-disj m 32 8 refl, bit-and-or-disj m 32 16 refl, bit-and-or-same m 32,
+      bit-and-or-disj m 32 64 refl, bit-and-or-disj m 32 128 refl, h) omega
+unk-bits-pow m (suc (suc (suc (suc (suc (suc zero)))))) _ h =
+  rw (bit-and-or-disj m 64 1 refl, bit-and-or-disj m 64 2 refl, bit-and-or-disj m 64 4 refl,
+      bit-and-or-disj m 64 8 refl, bit-and-or-disj m 64 16 refl, bit-and-or-disj m 64 32 refl,
+      bit-and-or-same m 64, bit-and-or-disj m 64 128 refl, h) omega
+unk-bits-pow m (suc (suc (suc (suc (suc (suc (suc zero))))))) _ h =
+  rw (bit-and-or-disj m 128 1 refl, bit-and-or-disj m 128 2 refl, bit-and-or-disj m 128 4 refl,
+      bit-and-or-disj m 128 8 refl, bit-and-or-disj m 128 16 refl, bit-and-or-disj m 128 32 refl,
+      bit-and-or-disj m 128 64 refl, bit-and-or-same m 128, h) omega
+unk-bits-pow _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hlt _ = absurd (omega only hlt)
+
+pub unk_bits_byte_set :
+  (m w : ℕ) → IsBit w → bit_and m w ≡ 0 → unk_bits_byte (bit_or m w) + 1 ≡ unk_bits_byte m
+unk_bits_byte_set m w (b, hb, hw) h0 =
+  subst (λ u. unk_bits_byte (bit_or m u) + 1 ≡ unk_bits_byte m) (sym hw)
+    (unk-bits-pow m b hb (subst (λ u. bit_and m u ≡ 0) hw h0))
+
+pub read_unk_ram_split :
+  (m : Nes) (rm wm : List ℕ) (w : ℕ)
+  → let pins = cpu_pins_fn m.cpu in
+    let idx = pins.addr % 2048 in
+    length rm ≡ 2048 → pins.write ≡ false → pins.addr < 8192 → IsBit w
+    → bit_and (mask_fn rm idx) w ≡ 0
+    → read_unk m (set_mask rm idx w) wm + 1 ≡ read_unk m rm wm
+read_unk_ram_split m rm wm w hlen hnw hlt hw h0 =
+  let pins = cpu_pins_fn m.cpu in
+  let idx = pins.addr % 2048 in
+  let h8 : ltb pins.addr 8192 ≡ true = (ltb-eq-true_iff pins.addr 8192).1 hlt in
+  let hidx : idx < length rm = subst (λ n. idx < n) (sym hlen) (mod-lt pins.addr {m = 2048} omega) in
+  let hget : mask_fn (set_mask rm idx w) idx ≡ bit_or (mask_fn rm idx) w =
+    get_or-set_same rm idx (bit_or (get_or rm idx 0) w) 0 hidx in
+  rw (hnw, h8, hget) (unk_bits_byte_set (mask_fn rm idx) w hw h0)
+
+pub read_unk_work_split :
+  (m : Nes) (rm wm : List ℕ) (w : ℕ)
+  → let pins = cpu_pins_fn m.cpu in
+    let idx = pins.addr - 24576 in
+    length wm ≡ 8192 → pins.write ≡ false → 24576 ≤ pins.addr → pins.addr < 32768 → IsBit w
+    → bit_and (mask_fn wm idx) w ≡ 0
+    → read_unk m rm (set_mask wm idx w) + 1 ≡ read_unk m rm wm
+read_unk_work_split m rm wm w hlen hnw hge hlt hw h0 =
+  let pins = cpu_pins_fn m.cpu in
+  let idx = pins.addr - 24576 in
+  let hn8 : ltb pins.addr 8192 ≡ false = (ltb-eq-false_iff pins.addr 8192).1 (omega only hge) in
+  let hg24 : leb 24576 pins.addr ≡ true = (leb-eq-true_iff 24576 pins.addr).1 hge in
+  let hl32 : ltb pins.addr 32768 ≡ true = (ltb-eq-true_iff pins.addr 32768).1 hlt in
+  let hidx : idx < length wm = subst (λ n. idx < n) (sym hlen) (omega only (hge, hlt)) in
+  let hget : mask_fn (set_mask wm idx w) idx ≡ bit_or (mask_fn wm idx) w =
+    get_or-set_same wm idx (bit_or (get_or wm idx 0) w) 0 hidx in
+  rw (hnw, hn8, hg24, hl32, hget) (unk_bits_byte_set (mask_fn wm idx) w hw h0)
+
+-- ---- Part 3: `cpu_cycle` line extraction and `nes_cycle_body` helpers ----
+
+-- On any granted cycle without reset, `cpu_cycle` records `lines.nmi` into `nmi_prev`
+-- and `lines.irq` into `irq_line`.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+cpu-cycle-lines :
+  (c : Cpu) (d : ℕ) (lines : Lines)
+  → lines.reset ≡ false → lines.rdy ≡ true
+  → ((cpu_cycle c d lines).nmi_prev ≡ lines.nmi) × ((cpu_cycle c d lines).irq_line ≡ lines.irq)
+unfolding cpu_cycle int_cycle finished
+cpu-cycle-lines c d lines hres hrdy =
+  let now = record c { reset_prev = false } in
+  rw (hres, hrdy)
+    (elim c.phase as (λ ph.
+        let r = granted_cycle ph d lines now in
+        (r.nmi_prev ≡ lines.nmi) × (r.irq_line ≡ lines.irq)) [
+      Fetch ↦ (refl, refl)
+    | Exec ↦ (refl, refl)
+    | Jammed ↦ (refl, refl)
+    | Interrupt ↦
+        elim_bool (eqb c.seq.step 0) (λ h. rw h (refl, refl)) (λ h0. rw h0
+        (elim_bool (eqb c.seq.step 1) (λ h. rw h (refl, refl)) (λ h1. rw h1
+        (elim_bool (eqb c.seq.step 2) (λ h. rw h (refl, refl)) (λ h2. rw h2
+        (elim_bool (eqb c.seq.step 3) (λ h. rw h (refl, refl)) (λ h3. rw h3
+        (elim_bool (eqb c.seq.step 4) (λ h. rw h (refl, refl)) (λ h4. rw h4
+        (elim_bool (eqb c.seq.step 5) (λ h. rw h (refl, refl)) (λ h5. rw h5
+          (elim_bool (eqb c.seq.step 7 && c.nmi_pending)
+            (λ h. rw h (refl, refl)) (λ h. rw h (refl, refl))))))))))))))
+    ])
+
+-- Unfold `nes_cycle_lines_fn` with `no_lines` directly in terms of `nes_cycle_body`.
+nes-cycle-lines-fn-body :
+  (n : Nes) (out : Output) (input : Input)
+  → let pins = cpu_pins_fn n.cpu in
+    let b = nes_cycle_body n pins pins.write input out in
+    (nes_cycle_lines_fn n out input no_lines).0
+    ≡ record b.0 {
+        cpu = cpu_cycle b.0.cpu b.2 b.3;
+        counters = record {
+          master = (n.counters.master + cpu_div n.region) % 2 ^ 64;
+          cycles = (n.counters.cycles + 1) % 2 ^ 64;
+          frames = (n.counters.frames + b.4) % 2 ^ 64;
+          vblanks = (n.counters.vblanks + b.5) % 2 ^ 64;
+        };
+      }
+unfolding nes_cycle_lines_fn
+nes-cycle-lines-fn-body n out input =
+  let pins = cpu_pins_fn n.cpu in
+  ap {B = Nes} (λ (b : Nes × Output × ℕ × Lines × ℕ × ℕ).
+      record b.0 {
+        cpu = cpu_cycle b.0.cpu b.2 b.3;
+        counters = record {
+          master = (n.counters.master + cpu_div n.region) % 2 ^ 64;
+          cycles = (n.counters.cycles + 1) % 2 ^ 64;
+          frames = (n.counters.frames + b.4) % 2 ^ 64;
+          vblanks = (n.counters.vblanks + b.5) % 2 ^ 64;
+        };
+      })
+    (nes_cycle_lines_body_zero n pins pins.write input out)
+
+-- When the CPU owns the bus and writes, `nes_cycle_body` passes `p.«data»` to `cpu_cycle`.
+body-write-data :
+  (m : Nes) (p : Pins) (i : Input) (o : Output)
+  → owner m p ≡ BusOwner.Cpu → p.write ≡ true
+  → (nes_cycle_body m p p.write i o).2 ≡ p.«data»
+body-write-data m p i o hown hw =
+  let d = dma_step m.dma (runs_on m p.write) m.apu.odd_cycle in
+  let hpair : d ≡ (d.0, BusOwner.Cpu) = λ t. (d.0, hown t) in
+  let body_of : (Dma × BusOwner) → Bool → ℕ = λ ds cw.
+    let t = timing_spec m.region in
+    let n0 = record m { dma = ds.0 } in
+    let at = access_at t ds.1 p.write p.addr (ppu_blank_line m.ppu) (ppu_is_rendering m.ppu) in
+    let status = is_ppu_status_read_spec ds.1 p.write p.addr in
+    let r1 = run_ppu_spec n0 at o in
+    let r2 = perform_bus_access_spec r1.0 ds.1 p.addr p.«data» cw i in
+    let r3 = sample_ppu t status at r2.0 r1.1 in
+    let again = takes_again t ds.1 p.write p.addr r2.0 in
+    (settle_read r3.0 ds.1 r2.1 status again).1 in
+  ap (λ ds. body_of ds p.write) hpair
+  ∙ ap (body_of (d.0, BusOwner.Cpu)) hw
+  ∙ (let t = timing_spec m.region in
+     let n0 = record m { dma = d.0 } in
+     let at = access_at t BusOwner.Cpu p.write p.addr (ppu_blank_line m.ppu) (ppu_is_rendering m.ppu) in
+     let r1 = run_ppu_spec n0 at o in
+     let r2 = perform_bus_access_spec r1.0 BusOwner.Cpu p.addr p.«data» true i in
+     let hs : is_ppu_status_read_spec BusOwner.Cpu p.write p.addr ≡ false = rw hw refl in
+     let ha : takes_again t BusOwner.Cpu p.write p.addr r2.0 ≡ false = rw hw refl in
+     ap (λ s.
+       let r3 = sample_ppu t s at r2.0 r1.1 in
+       (settle_read r3.0 BusOwner.Cpu r2.1 s (takes_again t BusOwner.Cpu p.write p.addr r2.0)).1) hs
+     ∙ ap (λ ag. (settle_read (sample_ppu t false at r2.0 r1.1).0 BusOwner.Cpu r2.1 false ag).1) ha)
+
+body-rdy-true :
+  (m : Nes) (p : Pins) (i : Input) (o : Output)
+  → owner m p ≡ BusOwner.Cpu
+  → (nes_cycle_body m p p.write i o).3.rdy ≡ true
+body-rdy-true m p i o hown =
+  ap (λ k. elim k [ BusOwner.Cpu ↦ true | _ ↦ false ]) hown
+
+-- ---- Part 4: PPU beam & vblank tracking across one CPU cycle ----
+
+abbrev BeamVbl : Ppu → Ppu → Type 0
+BeamVbl q p =
+  (q.region ≡ p.region) × (q.scanline ≡ p.scanline) × (q.dot ≡ p.dot) × (q.vblanks ≡ p.vblanks)
+
+beam-vbl-refl : (p : Ppu) → BeamVbl p p
+beam-vbl-refl _ = (refl, refl, refl, refl)
+
+beam-vbl-trans : (r q p : Ppu) → BeamVbl r q → BeamVbl q p → BeamVbl r p
+beam-vbl-trans _ _ _ rq qp = (rq.0 ∙ qp.0, rq.1 ∙ qp.1, rq.2 ∙ qp.2, rq.3 ∙ qp.3)
+
+refresh-age-beam-vbl : (n i mask : ℕ) (p : Ppu) → BeamVbl (refresh_age_steps n i mask p) p
+refresh-age-beam-vbl zero _ _ p = beam-vbl-refl p
+refresh-age-beam-vbl (suc n) i mask p =
+  let set_bit = not (eqb (bit_and (mask / 2 ^ i) 1) 0) in
+  let p1 = cond set_bit (record p { latch_age = set p.latch_age i 0 }) p in
+  let k1 : BeamVbl p1 p =
+    elim_bool set_bit (λ h. rw h (beam-vbl-refl p)) (λ h. rw h (beam-vbl-refl p)) in
+  beam-vbl-trans (refresh_age_steps n (i + 1) mask p1) p1 p
+    (refresh-age-beam-vbl n (i + 1) mask p1) k1
+
+refresh-latch-beam-vbl : (p : Ppu) (val mask : ℕ) → BeamVbl (reg_refresh_latch p val mask) p
+refresh-latch-beam-vbl p val mask =
+  refresh-age-beam-vbl 8 0 mask (record p {
+    io_latch = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and val mask);
+  })
+
+reg-read-beam-vbl :
+  (p : Ppu) (stored : Option ℕ) (reg : ℕ) (m : Moment) (c : Cart)
+  → BeamVbl (reg_read_after stored p reg m c).0 p
+reg-read-beam-vbl p stored reg m c =
+  let u = reg_unstored stored p m in
+  let r = bit_and reg 7 in
+  let t = region_timing u.region in
+  let sw = t.vblank_suppress_enabled && eqb u.scanline t.vblank_start_line in
+  let at1 = sw && reg_misses_set u m in
+  let at23 = sw && (eqb u.dot 2 || eqb u.dot 3) in
+  let u1 = cond at1 (record u { suppress_vbl = true; suppress_nmi = true })
+    (cond at23 (record u { suppress_nmi = true }) u) in
+  let ku1 : BeamVbl u1 p =
+    elim_bool at1 (λ h. rw h (beam-vbl-refl p)) (λ h1. rw h1
+      (elim_bool at23 (λ h. rw h (beam-vbl-refl p)) (λ h. rw h (beam-vbl-refl p)))) in
+  let u2 = record u1 { vblank = false; w = false } in
+  let hstat : BeamVbl (reg_read_status u m).0 p =
+    beam-vbl-trans (reg_refresh_latch u2 (reg_status_byte u1) 224) u1 p
+      (refresh-latch-beam-vbl u2 (reg_status_byte u1) 224) ku1 in
+  let hoam : BeamVbl (reg_read_oam_data u m).0 p =
+    let renders = ppu_is_rendering u in
+    let first = eqb u.dot 0 && eqb u.scanline (region_timing u.region).pre_render_line in
+    let val = cond (renders && not first) u.spr.oam_read_latch (spr_primary_byte u u.oam_addr) in
+    let follows = cond renders (cond m.follows 1 0) u.latch_follows in
+    refresh-latch-beam-vbl (record u { latch_follows = follows }) val 255 in
+  elim_bool (eqb r 2) (λ h. rw h hstat) (λ h2. rw h2
+    (elim_bool (eqb r 4 && u.memories_readable) (λ h. rw h hoam) (λ h4. rw h4
+      (elim_bool (eqb r 7) (λ h. rw h (beam-vbl-refl p)) (λ h7. rw h7 (beam-vbl-refl p))))))
+
+reg-write-beam-vbl :
+  (p : Ppu) (stored : Option ℕ) (reg byte before : ℕ) (m : Moment) (c : Cart)
+  → BeamVbl (reg_write_after stored p reg byte before m c).0 p
+reg-write-beam-vbl p stored reg byte before m c =
+  let q = reg_store_late stored byte (reg_take_back stored p) in
+  let p1 = reg_refresh_latch q byte 255 in
+  let k1 : BeamVbl p1 p = refresh-latch-beam-vbl q byte 255 in
+  let r = bit_and reg 7 in
+  let hctrl : BeamVbl (reg_write_ctrl p1 byte before m) p =
+    elim_bool (reg_locked p1 m) (λ h. rw h k1) (λ h. rw h k1) in
+  let hmask : BeamVbl (reg_write_mask p1 byte before m) p =
+    elim_bool (reg_locked p1 m) (λ h. rw h k1) (λ h. rw h k1) in
+  let hscr : BeamVbl (reg_write_scroll p1 byte before m) p =
+    elim_bool (reg_locked p1 m) (λ h. rw h k1) (λ h. rw h k1) in
+  let haddr : BeamVbl (reg_write_addr p1 byte before m) p =
+    elim_bool (reg_locked p1 m) (λ h. rw h k1) (λ hl. rw hl
+      (elim_bool (not p1.w) (λ h. rw h k1) (λ h. rw h k1))) in
+  elim_bool (eqb r 0) (λ h. rw h hctrl) (λ h0. rw h0
+  (elim_bool (eqb r 1) (λ h. rw h hmask) (λ h1. rw h1
+  (elim_bool (eqb r 3) (λ h. rw h k1) (λ h3. rw h3
+  (elim_bool (eqb r 4) (λ h. rw h k1) (λ h4. rw h4
+  (elim_bool (eqb r 5) (λ h. rw h hscr) (λ h5. rw h5
+  (elim_bool (eqb r 6) (λ h. rw h haddr) (λ h6. rw h6
+  (elim_bool (eqb r 7) (λ h. rw h k1) (λ h7. rw h7 k1)))))))))))))
+
+access-beam-vbl :
+  (n : Nes) (addr byte : ℕ) (w : Bool) (i : Input)
+  → BeamVbl (perform_bus_access_spec n BusOwner.Cpu addr byte w i).0.ppu n.ppu
+access-beam-vbl n addr byte w i =
+  elim_bool w
+    (λ hw. rw hw
+      (elim (decode_cpu_write addr) as (λ t. BeamVbl (write-by t n addr byte).ppu n.ppu) [
+        Ram _ ↦ beam-vbl-refl n.ppu | OamDma ↦ beam-vbl-refl n.ppu | JoyPort _ ↦ beam-vbl-refl n.ppu
+      | ApuStatus ↦ beam-vbl-refl n.ppu | ApuReg _ ↦ beam-vbl-refl n.ppu
+      | CartSpace _ ↦ beam-vbl-refl n.ppu | OpenBus ↦ beam-vbl-refl n.ppu
+      | PpuReg reg ↦ reg-write-beam-vbl n.ppu (dma_replaced n.dma) reg byte n.bus
+          (ppu_moment n.region n.clock) n.cart
+      ]))
+    (λ hr. rw hr
+      (elim (decode_cpu_read addr) as (λ t. BeamVbl (read-by t n addr i.pads).0.ppu n.ppu) [
+        Ram _ ↦ beam-vbl-refl n.ppu | OamDma ↦ beam-vbl-refl n.ppu | JoyPort _ ↦ beam-vbl-refl n.ppu
+      | ApuStatus ↦ beam-vbl-refl n.ppu | ApuReg _ ↦ beam-vbl-refl n.ppu
+      | CartSpace _ ↦ beam-vbl-refl n.ppu | OpenBus ↦ beam-vbl-refl n.ppu
+      | PpuReg reg ↦ reg-read-beam-vbl n.ppu (dma_replaced n.dma) reg
+          (ppu_moment n.region n.clock) n.cart
+      ]))
+
+settle-beam-vbl :
+  (n : Nes) (byte : ℕ) (status again : Bool)
+  → BeamVbl (settle_read n BusOwner.Cpu byte status again).0.ppu n.ppu
+settle-beam-vbl n _ true _ = beam-vbl-refl n.ppu
+settle-beam-vbl n _ false true = refresh-latch-beam-vbl n.ppu n.ppu.read_buffer 255
+settle-beam-vbl n _ false false = beam-vbl-refl n.ppu
+
+opt-cases : {A : Type 0} (v : Option A) → (v ≡ None) ⊎ ((x : A) × (v ≡ Some x))
+opt-cases None = inl refl
+opt-cases (Some x) = inr (x, refl)
+
+update-dmc-ppu :
+  (n : Nes) (before : Option ℕ) (full : Bool) (bits : ℕ)
+  → (update_dmc_after_apu_spec n before full bits).ppu ≡ n.ppu
+update-dmc-ppu n None full bits =
+  let empty = full && opt_is_none n.apu.dmc.sample_buffer in
+  elim (opt-cases (apu_dmc_request n.apu)) [
+    inl hnone ↦ rw hnone
+      (elim_bool (empty && not (eqb n.dma.dmc_disable_delay 0))
+        (λ h. rw h (elim_bool (eqb n.dma.dmc_disable_delay 1) (λ h1. rw h1 refl) (λ h1. rw h1 refl)))
+        (λ h. rw h (elim_bool empty (λ h1. rw h1 refl) (λ h1. rw h1 refl))))
+  | inr (_, hsome) ↦ rw hsome
+      (elim_bool (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+        (λ h. rw h refl) (λ h. rw h refl))
+  ]
+update-dmc-ppu n (Some _) full bits =
+  let reloaded = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+  elim_bool (reloaded && not n.dma.unexpected_dmc_reload)
+    (λ h. rw h (elim (opt-cases (apu_dmc_request n.apu)) [
+        inl hn ↦ rw hn refl | inr (_, hs) ↦ rw hs refl ]))
+    (λ h. rw h refl)
+
+-- Exact vblank and `dots_to_vblank` progress invariant over `f ≤ 15` PPU dots.
+abbrev VblStep : ℕ → Ppu → Ppu → Type 0
+VblStep f p q =
+  PpuBeamValid q
+  × (q.vblanks < 2 ^ 64)
+  × (q.region ≡ p.region)
+  × ( ((q.vblanks ≡ p.vblanks)
+       × (dots_to_vblank q.region q.scanline q.dot ≤ dots_to_vblank p.region p.scanline p.dot)
+       × (dots_to_vblank p.region p.scanline p.dot ≤ dots_to_vblank q.region q.scanline q.dot + 2 * f))
+    ⊎ ((q.vblanks ≡ (p.vblanks + 1) % 2 ^ 64)
+       × (dots_to_vblank p.region p.scanline p.dot ≤ 2 * f)
+       × (frame_dots p.region ≤ dots_to_vblank q.region q.scanline q.dot + 2 * f)) )
+
+region-dots-facts :
+  (r : Region)
+  → (dots_to_vblank r (vblank_start_line r) 1 ≡ 0)
+    × (dots_to_vblank r (vblank_start_line r) 2 + 1 ≡ frame_dots r)
+    × (89342 ≤ frame_dots r)
+region-dots-facts Ntsc = (refl, refl, omega)
+region-dots-facts Pal = (refl, refl, omega)
+region-dots-facts Dendy = (refl, refl, omega)
+
+vbl-step-beam-right : (f : ℕ) (p q r : Ppu) → BeamVbl r q → VblStep f p q → VblStep f p r
+vbl-step-beam-right f p q r bv (hbv, hlt, hreg, hdisj) =
+  let hbv' : PpuBeamValid r =
+    ( subst (λ (x : Region × ℕ). x.1 < lines_for x.0) (λ t. (sym bv.0 t, sym bv.1 t)) hbv.0
+    , subst (λ d. d < 341) (sym bv.2) hbv.1 ) in
+  let hlt' : r.vblanks < 2 ^ 64 = subst (λ v. v < 2 ^ 64) (sym bv.3) hlt in
+  let hD : dots_to_vblank r.region r.scanline r.dot ≡ dots_to_vblank q.region q.scanline q.dot =
+    λ t. dots_to_vblank (bv.0 t) (bv.1 t) (bv.2 t) in
+  ( hbv', hlt', bv.0 ∙ hreg
+  , elim hdisj [
+      inl (hv, hle1, hle2) ↦
+        inl (bv.3 ∙ hv, subst (λ d. d ≤ dots_to_vblank p.region p.scanline p.dot) (sym hD) hle1,
+          subst (λ d. dots_to_vblank p.region p.scanline p.dot ≤ d + 2 * f) (sym hD) hle2)
+    | inr (hv, hle1, hle2) ↦
+        inr (bv.3 ∙ hv, hle1, subst (λ d. frame_dots p.region ≤ d + 2 * f) (sym hD) hle2)
+    ] )
+
+vbl-step-trans :
+  (f1 f2 : ℕ) (p q r : Ppu)
+  → f1 + f2 ≤ 15 → VblStep f1 p q → VblStep f2 q r → VblStep (f1 + f2) p r
+vbl-step-trans f1 f2 p q r hsum h1 h2 =
+  let hfd : frame_dots q.region ≡ frame_dots p.region = ap frame_dots h1.2 in
+  let hmin : 89342 ≤ frame_dots p.region = (region-dots-facts p.region).2 in
+  ( h2.0, h2.1, h2.2 ∙ h1.2
+  , elim h1.3 [
+      inl (hv1, hle1, hup1) ↦
+        elim h2.3 [
+          inl (hv2, hle2, hup2) ↦
+            inl (hv2 ∙ hv1, omega only (hle1, hle2), omega only (hup1, hup2))
+        | inr (hv2, hle2, hup2) ↦
+            inr (hv2 ∙ ap (λ v. (v + 1) % 2 ^ 64) hv1, omega only (hup1, hle2),
+              omega only (hfd, hup2))
+        ]
+    | inr (hv1, hle1, hup1) ↦
+        elim h2.3 [
+          inl (hv2, _, hup2) ↦
+            inr (hv2 ∙ hv1, omega only hle1, omega only (hup1, hup2))
+        | inr (_, hle2, _) ↦ absurd (omega only (hsum, hmin, hup1, hle2))
+        ]
+    ] )
+
+tick-vbl-step :
+  (p : Ppu) (c : Cart) (v : Video) → PpuBeamValid p → p.vblanks < 2 ^ 64
+  → VblStep 1 p (ppu_tick p c v).0
+tick-vbl-step p c v hbv hvlt =
+  let p' = (ppu_tick p c v).0 in
+  let hbv' = ppu_tick_preserves_beam_valid p c v hbv in
+  let st = ppu_tick_step_proof p c v hbv.0 hbv.1 in
+  let rf = region-dots-facts p.region in
+  let hreg : p'.region ≡ p.region = st.0 in
+  let hDp' : dots_to_vblank p'.region p'.scanline p'.dot ≡ dots_to_vblank p.region p'.scanline p'.dot =
+    ap (λ r. dots_to_vblank r p'.scanline p'.dot) hreg in
+  elim st.1 [
+    inl ((hs, hd), hv', hs', hd') ↦
+      let hlt' : p'.vblanks < 2 ^ 64 =
+        subst (λ x. x < 2 ^ 64) (sym hv') (mod-lt (p.vblanks + 1) {m = 2 ^ 64} omega) in
+      let hDp : dots_to_vblank p.region p.scanline p.dot ≡ 0 =
+        (λ t. dots_to_vblank p.region (hs t) (hd t)) ∙ rf.0 in
+      let hD' : dots_to_vblank p'.region p'.scanline p'.dot + 1 ≡ frame_dots p.region =
+        ap (λ x. x + 1) (hDp' ∙ (λ t. dots_to_vblank p.region (hs' t) (hd' t))) ∙ rf.1 in
+      (hbv', hlt', hreg, inr (hv', omega only hDp, omega only hD'))
+  | inr (_, hv', hdrop) ↦
+      let hlt' : p'.vblanks < 2 ^ 64 = subst (λ x. x < 2 ^ 64) (sym hv') hvlt in
+      let hbounds :
+          (dots_to_vblank p'.region p'.scanline p'.dot ≤ dots_to_vblank p.region p.scanline p.dot)
+          × (dots_to_vblank p.region p.scanline p.dot
+              ≤ dots_to_vblank p'.region p'.scanline p'.dot + 2) =
+        elim hdrop [
+          inl d1 ↦ (omega only (hDp', d1), omega only (hDp', d1))
+        | inr d2 ↦ (omega only (hDp', d2.5), omega only (hDp', d2.5))
+        ] in
+      (hbv', hlt', hreg, inl (hv', hbounds.0, hbounds.1))
+  ]
+
+loop-vbl-step :
+  (f : ℕ) (p : Ppu) (c : Cart) (v : Video) (wait step until : ℕ)
+  → f ≤ 15 → PpuBeamValid p → p.vblanks < 2 ^ 64
+  → VblStep f p (run_ppu_loop_spec p c v wait step until f).0
+loop-vbl-step zero p _ _ _ _ _ _ hbv hvlt = (hbv, hvlt, refl, inl (refl, omega, omega))
+loop-vbl-step (suc f) p c v wait step until hfle hbv hvlt =
+  elim_bool (leb wait until)
+    (λ hle.
+      let r = ppu_tick p c v in
+      let s1 = tick-vbl-step p c v hbv hvlt in
+      let s2 = loop-vbl-step f r.0 r.1 r.2 (wait + step) step until (omega only hfle) s1.0 s1.1 in
+      let tr = vbl-step-trans 1 f p r.0 (run_ppu_loop_spec r.0 r.1 r.2 (wait + step) step until f).0
+        (omega only hfle) s1 s2 in
+      let heq : 1 + f ≡ suc f = omega in
+      rw hle (subst (λ k. VblStep k p (run_ppu_loop_spec r.0 r.1 r.2 (wait + step) step until f).0)
+        heq tr))
+    (λ hle. rw hle (hbv, hvlt, refl, inl (refl, omega, omega)))
+
+vbl-delta-1 : (v : ℕ) → v < 2 ^ 64 → ((v + 1) % 2 ^ 64 + 2 ^ 64 - v) % 2 ^ 64 ≡ 1
+vbl-delta-1 v hv =
+  let cases : (v + 1 < 2 ^ 64) ⊎ (v + 1 ≡ 2 ^ 64) = omega only hv in
+  elim cases [
+    inl lt ↦
+      let hm : (v + 1) % 2 ^ 64 ≡ v + 1 = mod-eq_of_lt lt in
+      rw hm (omega only lt)
+  | inr eq ↦
+      let hvmax : v ≡ 18446744073709551615 = omega only eq in
+      rw hvmax refl
+  ]
+
+r5-ppu-of : Nes → Pins → Input → Output → (Dma × BusOwner) → Ppu
+r5-ppu-of m p i o ds =
+  let t = timing_spec m.region in
+  let n0 = record m { dma = ds.0 } in
+  let at = access_at t ds.1 p.write p.addr (ppu_blank_line m.ppu) (ppu_is_rendering m.ppu) in
+  let status = is_ppu_status_read_spec ds.1 p.write p.addr in
+  let r1 = run_ppu_spec n0 at o in
+  let r2 = perform_bus_access_spec r1.0 ds.1 p.addr p.«data» p.write i in
+  let r3 = sample_ppu t status at r2.0 r1.1 in
+  let again = takes_again t ds.1 p.write p.addr r2.0 in
+  let r4 = settle_read r3.0 ds.1 r2.1 status again in
+  (run_ppu_spec r4.0 t.cpu_div r3.1).0.ppu
+
+body-ppu-eq-r5 :
+  (m : Nes) (p : Pins) (i : Input) (o : Output) → i.reset ≡ false
+  → (nes_cycle_body m p p.write i o).0.ppu
+    ≡ r5-ppu-of m p i o (dma_step m.dma (runs_on m p.write) m.apu.odd_cycle)
+unfolding r5-ppu-of
+body-ppu-eq-r5 m p i o hi =
+  let t = timing_spec m.region in
+  let d = dma_step m.dma (runs_on m p.write) m.apu.odd_cycle in
+  let n0 = record m { dma = d.0 } in
+  let at = access_at t d.1 p.write p.addr (ppu_blank_line m.ppu) (ppu_is_rendering m.ppu) in
+  let status = is_ppu_status_read_spec d.1 p.write p.addr in
+  let r1 = run_ppu_spec n0 at o in
+  let r2 = perform_bus_access_spec r1.0 d.1 p.addr p.«data» p.write i in
+  let r3 = sample_ppu t status at r2.0 r1.1 in
+  let again = takes_again t d.1 p.write p.addr r2.0 in
+  let r4 = settle_read r3.0 d.1 r2.1 status again in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let m6 = record n6 {
+    ports = ports_tick n6.ports n6.apu.odd_cycle i.pads;
+    apu = apu_clock n6.apu;
+  } in
+  let upd = update-dmc-ppu m6 (apu_dmc_request n6.apu)
+    (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining in
+  rw hi upd
+
+body-vbl-step :
+  (m : Nes) (p : Pins) (i : Input) (o : Output)
+  → owner m p ≡ BusOwner.Cpu → i.reset ≡ false → PpuBeamValid m.ppu → m.ppu.vblanks < 2 ^ 64
+  → let b = nes_cycle_body m p p.write i o in
+    PpuBeamValid b.0.ppu
+    × (b.0.ppu.vblanks < 2 ^ 64)
+    × ( ((b.5 ≡ 0)
+         × (dots_to_vblank b.0.ppu.region b.0.ppu.scanline b.0.ppu.dot
+             ≤ dots_to_vblank m.ppu.region m.ppu.scanline m.ppu.dot))
+      ⊎ ((b.5 ≡ 1)
+         × (dots_to_vblank m.ppu.region m.ppu.scanline m.ppu.dot
+             < dots_to_vblank b.0.ppu.region b.0.ppu.scanline b.0.ppu.dot)) )
+unfolding r5-ppu-of
+body-vbl-step m p i o hown hi hbv hvlt =
+  let d = dma_step m.dma (runs_on m p.write) m.apu.odd_cycle in
+  let hpair : d ≡ (d.0, BusOwner.Cpu) = λ t. (d.0, hown t) in
+  let t = timing_spec m.region in
+  let n0 = record m { dma = d.0 } in
+  let at = access_at t BusOwner.Cpu p.write p.addr (ppu_blank_line m.ppu) (ppu_is_rendering m.ppu) in
+  let status = is_ppu_status_read_spec BusOwner.Cpu p.write p.addr in
+  let r1 = run_ppu_spec n0 at o in
+  let s1 : VblStep 5 m.ppu r1.0.ppu =
+    loop-vbl-step 5 m.ppu m.cart o.video m.clock.ppu_wait (ppu_div m.region) at omega hbv hvlt in
+  let r2 = perform_bus_access_spec r1.0 BusOwner.Cpu p.addr p.«data» p.write i in
+  let s2 : VblStep 5 m.ppu r2.0.ppu =
+    vbl-step-beam-right 5 m.ppu r1.0.ppu r2.0.ppu
+      (access-beam-vbl r1.0 p.addr p.«data» p.write i) s1 in
+  let r3 = sample_ppu t status at r2.0 r1.1 in
+  let lm = lines_moment t status (ppu_vblank_ends_next r2.0.ppu) at in
+  let s3_step : VblStep 5 r2.0.ppu r3.0.ppu =
+    loop-vbl-step 5 r2.0.ppu r2.0.cart r1.1.video r2.0.clock.ppu_wait (ppu_div r2.0.region) lm
+      omega s2.0 s2.1 in
+  let s3 : VblStep 10 m.ppu r3.0.ppu = vbl-step-trans 5 5 m.ppu r2.0.ppu r3.0.ppu omega s2 s3_step in
+  let again = takes_again t BusOwner.Cpu p.write p.addr r2.0 in
+  let r4 = settle_read r3.0 BusOwner.Cpu r2.1 status again in
+  let s4 : VblStep 10 m.ppu r4.0.ppu =
+    vbl-step-beam-right 10 m.ppu r3.0.ppu r4.0.ppu
+      (settle-beam-vbl r3.0 r2.1 status again) s3 in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let s5_step : VblStep 5 r4.0.ppu r5.0.ppu =
+    loop-vbl-step 5 r4.0.ppu r4.0.cart r3.1.video r4.0.clock.ppu_wait (ppu_div r4.0.region)
+      t.cpu_div omega s4.0 s4.1 in
+  let s5 : VblStep 15 m.ppu r5.0.ppu = vbl-step-trans 10 5 m.ppu r4.0.ppu r5.0.ppu omega s4 s5_step in
+  let hppu_eq : (nes_cycle_body m p p.write i o).0.ppu ≡ r5.0.ppu =
+    body-ppu-eq-r5 m p i o hi ∙ ap (r5-ppu-of m p i o) hpair in
+  let hmin : 89342 ≤ frame_dots m.ppu.region = (region-dots-facts m.ppu.region).2 in
+  let s_fin : VblStep 15 m.ppu (nes_cycle_body m p p.write i o).0.ppu =
+    subst (VblStep 15 m.ppu) (sym hppu_eq) s5 in
+  ( s_fin.0, s_fin.1
+  , elim s_fin.3 [
+      inl (hv0, hle, _) ↦
+        inl (ap (λ v. (v + 2 ^ 64 - m.ppu.vblanks) % 2 ^ 64) hv0 ∙ omega only hvlt, hle)
+    | inr (hv1, hle, hup) ↦
+        inr (ap (λ v. (v + 2 ^ 64 - m.ppu.vblanks) % 2 ^ 64) hv1 ∙ vbl-delta-1 m.ppu.vblanks hvlt,
+          omega only (hmin, hle, hup))
+    ] )
+
+changed-of-dv :
+  (c c' d : ℕ) → c < 2 ^ 64 → c' ≡ (c + d) % 2 ^ 64 → ((d ≡ 0) ⊎ (d ≡ 1))
+  → (d ≡ 0 → not (eqb c c') ≡ false) × (d ≡ 1 → not (eqb c c') ≡ true)
+changed-of-dv c c' d hc hc' _ =
+  ( λ hd0.
+      let eq : c' ≡ c = hc' ∙ rw hd0 (mod-eq_of_lt (omega only hc) ∙ omega) in
+      ap (λ v. not (eqb c v)) eq ∙ ap not ((eqb-eq-true_iff c c).1 refl)
+  , λ hd1.
+      let hne : c ≢ c' = λ e.
+        let e1 : c ≡ (c + 1) % 2 ^ 64 = e ∙ hc' ∙ rw hd1 refl in
+        let cases : (c + 1 < 2 ^ 64) ⊎ (c + 1 ≡ 2 ^ 64) = omega only hc in
+        elim cases [
+          inl lt ↦ omega only (e1, mod-eq_of_lt lt)
+        | inr eq ↦
+            let hmax : c ≡ 18446744073709551615 = omega only eq in
+            let e2 : 18446744073709551615 ≡ (18446744073709551615 + 1) % 2 ^ 64 =
+              sym hmax ∙ e1 ∙ ap (λ v. (v + 1) % 2 ^ 64) hmax in
+            omega only e2
+        ] in
+      ap not ((eqb-eq-false_iff c c').1 hne) )
+
+-- ---- Part 5: Mask updates and main Layer 2 `step_sound_of_cycle` theorem ----
+
+bit-and-255-of-lt : (x : ℕ) → x < 256 → bit_and x 255 ≡ x
+bit-and-255-of-lt x hx = bit_and-two-pow-sub-one 8 x ∙ mod-eq_of_lt hx
+
+pub after_ram_update :
+  (a : Nes) (rm : List ℕ) → length rm ≡ 2048
+  → let pins = cpu_pins_fn a.cpu in
+    let rm1 = cond (pins.write && ltb pins.addr 8192) (set rm (pins.addr % 2048) 255) rm in
+    (length rm1 ≡ 2048)
+    × (ByteList rm → ByteList rm1)
+    × ((i : ℕ) → i < 2048 → bit_and (mask_fn rm1 i) (after (mask_fn rm) a i) ≡ mask_fn rm1 i)
+after_ram_update a rm hlen =
+  let pins = cpu_pins_fn a.cpu in
+  let idx = pins.addr % 2048 in
+  let hidx : idx < length rm = subst (λ n. idx < n) (sym hlen) (mod-lt pins.addr {m = 2048} omega) in
+  elim_bool (pins.write && ltb pins.addr 8192)
+    (λ hw.
+      rw hw
+        ( length-set rm idx 255 ∙ hlen
+        , λ hbl. byte_list_set rm idx 255 hbl omega
+        , λ i _.
+            elim_bool (eqb i idx)
+              (λ eq.
+                let e : i ≡ idx = (eqb-eq-true_iff i idx).0 eq in
+                let hg : get_or (set rm idx 255) i 0 ≡ 255 =
+                  ap (λ k. get_or (set rm idx 255) k 0) e ∙ get_or-set_same rm idx 255 0 hidx in
+                rw (eq, hg) refl)
+              (λ ne.
+                let hne : idx ≢ i = λ e. (eqb-eq-false_iff i idx).0 ne (sym e) in
+                let hg : get_or (set rm idx 255) i 0 ≡ get_or rm i 0 =
+                  get_or-set-ne rm idx i 255 0 hne in
+                rw (ne, hg) (bit_and_self (get_or rm i 0))) ))
+    (λ hnw. rw hnw (hlen, λ hbl. hbl, λ i _. bit_and_self (get_or rm i 0)))
+
+pub allowed_work_of_base :
+  (n : Nes) (rm wm : List ℕ)
+  → BaseOk n
+  → let pins = cpu_pins_fn n.cpu in
+    (pins.write ≡ false → pins.addr < 8192 → mask_fn rm (pins.addr % 2048) ≡ 255)
+  → (pins.write ≡ false → 24576 ≤ pins.addr → pins.addr < 32768
+      → mask_fn wm (pins.addr - 24576) ≡ 255)
+  → allowed_work (mask_fn rm) (mask_fn wm) n ≡ true
+allowed_work_of_base n rm wm (hoff, hidle, hres) hram hwork =
+  let pins = cpu_pins_fn n.cpu in
+  let hr : cond (not pins.write && ltb pins.addr 8192)
+      (eqb (mask_fn rm (pins.addr % 2048)) 255) true ≡ true =
+    elim_bool pins.write
+      (λ hw. rw hw refl)
+      (λ hrw.
+        elim_bool (ltb pins.addr 8192)
+          (λ hlt.
+            let eq = hram hrw ((ltb-eq-true_iff pins.addr 8192).0 hlt) in
+            rw (hrw, hlt, eq) refl)
+          (λ hge. rw (hrw, hge) refl)) in
+  let hw : cond (not pins.write && leb 24576 pins.addr && ltb pins.addr 32768)
+      (eqb (mask_fn wm (pins.addr - 24576)) 255) true ≡ true =
+    elim_bool pins.write
+      (λ hwr. rw hwr refl)
+      (λ hrw.
+        elim_bool (leb 24576 pins.addr)
+          (λ hge.
+            elim_bool (ltb pins.addr 32768)
+              (λ hlt.
+                let eq = hwork hrw ((leb-eq-true_iff 24576 pins.addr).0 hge)
+                  ((ltb-eq-true_iff pins.addr 32768).0 hlt) in
+                rw (hrw, hge, hlt, eq) refl)
+              (λ hge32. rw (hrw, hge, hge32) refl))
+          (λ hlt24. rw (hrw, hlt24) refl)) in
+  rw (hoff, hr, hidle, hres, hw) refl
+
+pub after_work_keep :
+  (a : Nes) (wm : List ℕ) → ByteList wm
+  → (i : ℕ) → i < 8192 → bit_and (mask_fn wm i) (after_work (mask_fn wm) a i) ≡ mask_fn wm i
+after_work_keep a wm hbl i _ =
+  let pins = cpu_pins_fn a.cpu in
+  let w = pins.write && leb 24576 pins.addr && ltb pins.addr 32768
+    && mmc1_writes_work (cart_at_access a) in
+  elim_bool w
+    (λ hw. rw hw
+      (elim_bool (eqb i (pins.addr - 24576))
+        (λ eq. rw eq (bit-and-255-of-lt (get_or wm i 0) (hbl i)))
+        (λ ne. rw ne (bit_and_self (get_or wm i 0)))))
+    (λ hnw. rw hnw (bit_and_self (get_or wm i 0)))
+
+pub after_ram_keep :
+  (a : Nes) (rm : List ℕ) → ByteList rm
+  → (i : ℕ) → i < 2048 → bit_and (mask_fn rm i) (after (mask_fn rm) a i) ≡ mask_fn rm i
+after_ram_keep a rm hbl i _ =
+  let pins = cpu_pins_fn a.cpu in
+  elim_bool (pins.write && ltb pins.addr 8192)
+    (λ hw. rw hw
+      (elim_bool (eqb i (pins.addr % 2048))
+        (λ eq. rw eq (bit-and-255-of-lt (get_or rm i 0) (hbl i)))
+        (λ ne. rw ne (bit_and_self (get_or rm i 0)))))
+    (λ hnw. rw hnw (bit_and_self (get_or rm i 0)))
+
+pub after_ram_set :
+  (a : Nes) (rm : List ℕ) → length rm ≡ 2048
+  → let pins = cpu_pins_fn a.cpu in
+    pins.write ≡ true → pins.addr < 8192
+  → let idx = pins.addr % 2048 in
+    let rm1 = set rm idx 255 in
+    (length rm1 ≡ 2048)
+    × (ByteList rm → ByteList rm1)
+    × ((i : ℕ) → i < 2048 → bit_and (mask_fn rm1 i) (after (mask_fn rm) a i) ≡ mask_fn rm1 i)
+after_ram_set a rm hlen hw hlt =
+  let pins = cpu_pins_fn a.cpu in
+  let h8 : ltb pins.addr 8192 ≡ true = (ltb-eq-true_iff pins.addr 8192).1 hlt in
+  let hcond : (pins.write && ltb pins.addr 8192) ≡ true = rw (hw, h8) refl in
+  let u = after_ram_update a rm hlen in
+  subst (λ b.
+      let rm1 = cond b (set rm (pins.addr % 2048) 255) rm in
+      (length rm1 ≡ 2048)
+      × (ByteList rm → ByteList rm1)
+      × ((i : ℕ) → i < 2048 → bit_and (mask_fn rm1 i) (after (mask_fn rm) a i) ≡ mask_fn rm1 i))
+    hcond u
+
+after-work-cond :
+  (wm : List ℕ) (w wr : Bool) (addr i : ℕ)
+  → w ≡ true → wr ≡ true → 24576 ≤ addr → addr < 32768
+  → after_work_mask (mask_fn wm) w wr addr i
+    ≡ cond (eqb i (addr - 24576)) 255 (mask_fn wm i)
+after-work-cond _ _ _ addr _ hw hwr hge hlt =
+  let hg = (leb-eq-true_iff 24576 addr).1 hge in
+  let hl = (ltb-eq-true_iff addr 32768).1 hlt in
+  rw (hw, hwr, hg, hl) refl
+
+pub after_work_set :
+  (a : Nes) (wm : List ℕ) → length wm ≡ 8192 → WorkWriteAlways a.cart
+  → let pins = cpu_pins_fn a.cpu in
+    pins.write ≡ true → 24576 ≤ pins.addr → pins.addr < 32768
+  → let idx = pins.addr - 24576 in
+    let wm1 = set wm idx 255 in
+    (length wm1 ≡ 8192)
+    × (ByteList wm → ByteList wm1)
+    × ((i : ℕ) → i < 8192 → bit_and (mask_fn wm1 i) (after_work (mask_fn wm) a i) ≡ mask_fn wm1 i)
+after_work_set a wm hlen hww hw hge hlt =
+  let pins = cpu_pins_fn a.cpu in
+  let idx = pins.addr - 24576 in
+  let hidx : idx < length wm = subst (λ n. idx < n) (sym hlen) (omega only (hge, hlt)) in
+  let hmm : mmc1_writes_work (cart_at_access a) ≡ true = work_write_always_at_access a hww in
+  ( length-set wm idx 255 ∙ hlen
+  , λ hbl. byte_list_set wm idx 255 hbl omega
+  , λ i _.
+      let haw : after_work (mask_fn wm) a i ≡ cond (eqb i idx) 255 (mask_fn wm i) =
+        after-work-cond wm pins.write (mmc1_writes_work (cart_at_access a)) pins.addr i
+          hw hmm hge hlt in
+      ap (bit_and (mask_fn (set wm idx 255) i)) haw
+      ∙ elim_bool (eqb i idx)
+          (λ eq.
+            let e : i ≡ idx = (eqb-eq-true_iff i idx).0 eq in
+            let hg : get_or (set wm idx 255) i 0 ≡ 255 =
+              ap (λ k. get_or (set wm idx 255) k 0) e ∙ get_or-set_same wm idx 255 0 hidx in
+            rw (eq, hg) refl)
+          (λ ne.
+            let hne : idx ≢ i = λ e. (eqb-eq-false_iff i idx).0 ne (sym e) in
+            let hg : get_or (set wm idx 255) i 0 ≡ get_or wm i 0 =
+              get_or-set-ne wm idx i 255 0 hne in
+            rw (ne, hg) (bit_and_self (get_or wm i 0))) )
+
+lines-eq :
+  (l1 l2 : Lines) → l1.irq ≡ l2.irq → l1.nmi ≡ l2.nmi → l1.rdy ≡ l2.rdy → l1.reset ≡ l2.reset
+  → l1 ≡ l2
+lines-eq l1 l2 h1 h2 h3 h4 =
+  let e1 : l1 ≡ record { irq = l1.irq; nmi = l1.nmi; rdy = l1.rdy; reset = l1.reset } = refl in
+  let e2 : l2 ≡ record { irq = l2.irq; nmi = l2.nmi; rdy = l2.rdy; reset = l2.reset } = refl in
+  e1 ∙ (λ t. record { irq = h1 t; nmi = h2 t; rdy = h3 t; reset = h4 t }) ∙ sym e2
+
+-- Main Layer 2 theorem: stepping one concrete `Way` via `Nes::cycle` preserves `WayOk` and
+-- yields `StepSound` for every `TwinNear` console.
+pub step_sound_of_cycle :
+  (a a' : Nes) (out out' : Output) (inp : Input) (rm0 wm0 rm1 wm1 : List ℕ) (names : List Bool)
+  → WayOk a rm0 wm0 names
+  → (cpu_pins_fn a.cpu).«data» < 256
+  → inp.reset ≡ false
+  → allowed_work (mask_fn rm0) (mask_fn wm0) a ≡ true
+  → clear_cycle (unk_fn names) a ≡ true
+  → nes_cycle_post a a' out out' inp
+  → (a', out') ≡ nes_cycle_lines_fn a out inp no_lines
+  → (sync a.cpu ≡ true → (a'.internal_bus < 256) × (is_official_opcode a'.internal_bus ≡ true))
+  → Supported a'.cpu
+  → length rm1 ≡ 2048 → length wm1 ≡ 8192 → ByteList rm1 → ByteList wm1
+  → ((i : ℕ) → i < 2048 → bit_and (mask_fn rm1 i) (after (mask_fn rm0) a i) ≡ mask_fn rm1 i)
+  → ((i : ℕ) → i < 8192 → bit_and (mask_fn wm1 i) (after_work (mask_fn wm0) a i) ≡ mask_fn wm1 i)
+  → WayOk a' rm1 wm1 names × StepSound a a' rm0 wm0 rm1 wm1 names
+step_sound_of_cycle a a' out out' inp rm0 wm0 rm1 wm1 names hw hdata hinp hok hcl hpost_a
+    hwhole_a hoff hsup' hrm1_len hwm1_len hrm1_b hwm1_b hrm1 hwm1 =
+  let fa = cpu_pins_fn a.cpu in
+  let ba = nes_cycle_body a fa fa.write inp out in
+  let a_fn = (nes_cycle_lines_fn a out inp no_lines).0 in
+  let ha_eq : a' ≡ a_fn = ap (λ (z : Nes × Output). z.0) hwhole_a in
+  let ha_body : a_fn ≡ record ba.0 {
+      cpu = cpu_cycle ba.0.cpu ba.2 ba.3;
+      counters = record {
+        master = (a.counters.master + cpu_div a.region) % 2 ^ 64;
+        cycles = (a.counters.cycles + 1) % 2 ^ 64;
+        frames = (a.counters.frames + ba.4) % 2 ^ 64;
+        vblanks = (a.counters.vblanks + ba.5) % 2 ^ 64;
+      };
+    } = nes-cycle-lines-fn-body a out inp in
+  let ha_cpu_fn : a'.cpu ≡ cpu_cycle ba.0.cpu ba.2 ba.3 =
+    ap (λ (m : Nes). m.cpu) (ha_eq ∙ ha_body) in
+  let ha_ibus : a'.internal_bus ≡ ba.0.internal_bus =
+    ap (λ (m : Nes). m.internal_bus) (ha_eq ∙ ha_body) in
+  let ha_ppu : a'.ppu ≡ ba.0.ppu = ap (λ (m : Nes). m.ppu) (ha_eq ∙ ha_body) in
+  let ha_vbl : a'.counters.vblanks ≡ (a.counters.vblanks + ba.5) % 2 ^ 64 =
+    ap (λ (m : Nes). m.counters.vblanks) (ha_eq ∙ ha_body) in
+  let ok_w = and-parts _ _ hok in
+  let a3 = and-parts _ _ ok_w.0 in
+  let a2 = and-parts _ _ a3.0 in
+  let hidle_a : DmaIdle a.dma = dma-idle-ok a.dma a2.1 in
+  let hown_a : owner a fa ≡ BusOwner.Cpu =
+    ap (λ (d : Dma × BusOwner). d.1) (dma-rests a.dma (runs_on a fa.write) a.apu.odd_cycle hidle_a) in
+  let hrdy_a : ba.3.rdy ≡ true = body-rdy-true a fa inp out hown_a in
+  let hself = twins_near (mask_fn rm0) (mask_fn wm0) (unk_fn names) a a inp inp out out
+    hinp hinp hw.0.0 hw.0.0 hw.0.1 hw.0.1 hw.0.2 hw.0.2 hw.0.3 hw.0.3 hw.0.4
+    (twin_near_self (mask_fn rm0) (mask_fn wm0) (unk_fn names) a hw.1) hw.3 hw.3 hok hcl in
+  let hvstep_a = body-vbl-step a fa inp out hown_a hinp hw.2 hw.5 in
+  let hway' : WayOk a' rm1 wm1 names =
+    ( subst WellFormed (sym ha_eq) (cycle_well_formed a out inp no_lines hw.0 hdata)
+    , ap (λ (m : Nes). length m.ppu.ciram) ha_eq ∙ hself.0.3.0
+    , subst PpuBeamValid (sym ha_ppu) hvstep_a.0
+    , subst (λ (m : Nes). Hush m.apu) (sym ha_eq) hself.1
+    , subst (λ v. v < 2 ^ 64) (sym ha_vbl) (mod-lt (a.counters.vblanks + ba.5) {m = 2 ^ 64} omega)
+    , subst (λ (p : Ppu). p.vblanks < 2 ^ 64) (sym ha_ppu) hvstep_a.1
+    , ap (λ (m : Nes). m.reset_held) (ha_eq ∙ ha_body) ∙ hinp
+    , hsup', hrm1_len, hwm1_len, hw.10, hrm1_b, hwm1_b ) in
+  let hwatch_a : Watch a a' =
+    λ hph _. hoff (ap (λ ph. elim ph [ Fetch ↦ true | _ ↦ false ]) hph) in
+  let hadm_a : Admitted ba.0.cpu ba.2 ba.3 =
+    pass a a' out inp hw.7 hinp hwatch_a ha_ibus in
+  let hchk_a = checked a a' out out' inp hpost_a hw.7 hinp hwatch_a in
+  let hclk_eq : cpu_clock_fn ba.0.cpu ba.2 ba.3 ≡ cpu_cycle ba.0.cpu ba.2 ba.3 =
+    sym hchk_a.1 ∙ ha_cpu_fn in
+  let hstep : StepSound a a' rm0 wm0 rm1 wm1 names =
+    λ n z o y i htv_n htw hpost_n hi.
+      let fn = cpu_pins_fn n.cpu in
+      let bn = nes_cycle_body n fn fn.write i o in
+      let n_fn = (nes_cycle_lines_fn n o i no_lines).0 in
+      let hn_body : n_fn ≡ record bn.0 {
+          cpu = cpu_cycle bn.0.cpu bn.2 bn.3;
+          counters = record {
+            master = (n.counters.master + cpu_div n.region) % 2 ^ 64;
+            cycles = (n.counters.cycles + 1) % 2 ^ 64;
+            frames = (n.counters.frames + bn.4) % 2 ^ 64;
+            vblanks = (n.counters.vblanks + bn.5) % 2 ^ 64;
+          };
+        } = nes-cycle-lines-fn-body n o i in
+      let hcpu_eq : n.cpu ≡ a.cpu = ap (λ (m : Nes). m.cpu) htw.0 in
+      let hfn_eq : fn ≡ fa = ap cpu_pins_fn hcpu_eq in
+      let hdma_eq : n.dma ≡ a.dma = ap (λ (m : Nes). m.dma) htw.0 in
+      let hidle_n : DmaIdle n.dma = subst DmaIdle (sym hdma_eq) hidle_a in
+      let hown_n : owner n fn ≡ BusOwner.Cpu =
+        ap (λ (d : Dma × BusOwner). d.1) (dma-rests n.dma (runs_on n fn.write) n.apu.odd_cycle hidle_n) in
+      let hrdy_n : bn.3.rdy ≡ true = body-rdy-true n fn i o hown_n in
+      let htw_an = twin_near_back (mask_fn rm0) (mask_fn wm0) (unk_fn names) n a htw in
+      let hres = twins_near (mask_fn rm0) (mask_fn wm0) (unk_fn names) a n inp i out o
+        hinp hi hw.0.0 htv_n.0.0 hw.0.1 htv_n.0.1 hw.0.2 htv_n.0.2 hw.0.3 htv_n.0.3 hw.0.4
+        htw_an hw.3 htv_n.1 hok hcl in
+      let htw_na = twin_near_back (after (mask_fn rm0) a) (after_work (mask_fn wm0) a)
+        (unk_fn names) a_fn n_fn hres.0 in
+      let hret_a = retain a fa inp out in
+      let hret_n = retain n fn i o in
+      let hb_cpu : bn.0.cpu ≡ ba.0.cpu = hret_n.0 ∙ hcpu_eq ∙ sym hret_a.0 in
+      let hb_data : bn.2 ≡ ba.2 =
+        elim_bool fa.write
+          (λ hwa.
+            let hwn : fn.write ≡ true = ap (λ (p : Pins). p.write) hfn_eq ∙ hwa in
+            body-write-data n fn i o hown_n hwn
+            ∙ ap (λ (p : Pins). p.«data») hfn_eq
+            ∙ sym (body-write-data a fa inp out hown_a hwa))
+          (λ hra.
+            let hrn : fn.write ≡ false = ap (λ (p : Pins). p.write) hfn_eq ∙ hra in
+            sym (hret_n.1 hown_n hrn)
+            ∙ sym (ap (λ (m : Nes). m.internal_bus) hn_body)
+            ∙ ap (λ (m : Nes). m.internal_bus) htw_na.0
+            ∙ ap (λ (m : Nes). m.internal_bus) ha_body
+            ∙ hret_a.1 hown_a hra) in
+      let hcl_a = cpu-cycle-lines ba.0.cpu ba.2 ba.3 hinp hrdy_a in
+      let hcl_n = cpu-cycle-lines bn.0.cpu bn.2 bn.3 hi hrdy_n in
+      let hcpu_fn_eq : cpu_cycle bn.0.cpu bn.2 bn.3 ≡ cpu_cycle ba.0.cpu ba.2 ba.3 =
+        sym (ap (λ (m : Nes). m.cpu) hn_body)
+        ∙ ap (λ (m : Nes). m.cpu) htw_na.0
+        ∙ ap (λ (m : Nes). m.cpu) ha_body in
+      let hnmi_eq : bn.3.nmi ≡ ba.3.nmi =
+        sym hcl_n.0 ∙ ap (λ (c : Cpu). c.nmi_prev) hcpu_fn_eq ∙ hcl_a.0 in
+      let hirq_eq : bn.3.irq ≡ ba.3.irq =
+        sym hcl_n.1 ∙ ap (λ (c : Cpu). c.irq_line) hcpu_fn_eq ∙ hcl_a.1 in
+      let hb_lines : bn.3 ≡ ba.3 =
+        lines-eq bn.3 ba.3 hirq_eq hnmi_eq (hrdy_n ∙ sym hrdy_a) (hi ∙ sym hinp) in
+      let hadm_n : Admitted bn.0.cpu bn.2 bn.3 =
+        subst (λ (x : Cpu × ℕ × Lines). Admitted x.0 x.1 x.2)
+          (λ t. (sym hb_cpu t, sym hb_data t, sym hb_lines t)) hadm_a in
+      let hz_cpu : z.cpu ≡ cpu_clock_fn bn.0.cpu bn.2 bn.3 = agrees n o i hadm_n z y hpost_n in
+      let hz_cpu_body : z.cpu ≡ cpu_cycle bn.0.cpu bn.2 bn.3 =
+        hz_cpu
+        ∙ (λ t. cpu_clock_fn (hb_cpu t) (hb_data t) (hb_lines t))
+        ∙ hclk_eq
+        ∙ sym hcpu_fn_eq in
+      let hpins1 : hpost_n.0 ≡ fn = cpu_pins_eq_fn n.cpu hpost_n.0 hpost_n.3.6.1 in
+      let hcw2 : hpost_n.1 ≡ fn.write = hpost_n.3.7 ∙ ap (λ (p : Pins). p.write) hpins1 in
+      let hbn1 : nes_cycle_body n hpost_n.0 hpost_n.1 i o ≡ bn =
+        ap (λ (p : Pins). nes_cycle_body n p hpost_n.1 i o) hpins1
+        ∙ ap (λ (w : Bool). nes_cycle_body n fn w i o) hcw2 in
+      let hnext_cpu : hpost_n.2 ≡ cpu_cycle bn.0.cpu bn.2 bn.3 =
+        sym (ap (λ (c : CoreState). c.cpu) hpost_n.3.0) ∙ hz_cpu_body in
+      let hcore : core_of z ≡ core_of n_fn =
+        hpost_n.3.0
+        ∙ (λ t. core_of (record (hbn1 t).0 { cpu = hnext_cpu t }))
+        ∙ sym (ap core_of hn_body) in
+      let hrest_zn : rest_near z ≡ rest_near n_fn =
+        ap (λ (c : CoreState). rest_near (with_counters c no_counts)) hcore in
+      let hram_zn : z.ram ≡ n_fn.ram = ap (λ (c : CoreState). c.ram) hcore in
+      let hcart_zn : z.cart ≡ n_fn.cart = ap (λ (c : CoreState). c.cart) hcore in
+      let hppu_zn : z.ppu ≡ n_fn.ppu = ap (λ (c : CoreState). c.ppu) hcore in
+      let hapu_zn : z.apu ≡ n_fn.apu = ap (λ (c : CoreState). c.apu) hcore in
+      let hbv_n : PpuBeamValid n.ppu =
+        let hr : n.ppu.region ≡ a.ppu.region = ap (λ (m : Nes). m.ppu.region) htw.0 in
+        let hs : n.ppu.scanline ≡ a.ppu.scanline = ap (λ (m : Nes). m.ppu.scanline) htw.0 in
+        let hd : n.ppu.dot ≡ a.ppu.dot = ap (λ (m : Nes). m.ppu.dot) htw.0 in
+        ( subst (λ (x : Region × ℕ). x.1 < lines_for x.0) (λ t. (sym hr t, sym hs t)) hw.2.0
+        , subst (λ d. d < 341) (sym hd) hw.2.1 ) in
+      let hvstep_n = body-vbl-step n fn i o hown_n hi hbv_n htv_n.3 in
+      let hD0 : dots_to_vblank n.ppu.region n.ppu.scanline n.ppu.dot
+          ≡ dots_to_vblank a.ppu.region a.ppu.scanline a.ppu.dot =
+        ap (λ (m : Nes). dots_to_vblank m.ppu.region m.ppu.scanline m.ppu.dot) htw.0 in
+      let hD1 : dots_to_vblank bn.0.ppu.region bn.0.ppu.scanline bn.0.ppu.dot
+          ≡ dots_to_vblank ba.0.ppu.region ba.0.ppu.scanline ba.0.ppu.dot =
+        sym (ap (λ (m : Nes). dots_to_vblank m.ppu.region m.ppu.scanline m.ppu.dot) hn_body)
+        ∙ ap (λ (m : Nes). dots_to_vblank m.ppu.region m.ppu.scanline m.ppu.dot) htw_na.0
+        ∙ ap (λ (m : Nes). dots_to_vblank m.ppu.region m.ppu.scanline m.ppu.dot) ha_body in
+      let hdv : (bn.5 ≡ ba.5) × ((ba.5 ≡ 0) ⊎ (ba.5 ≡ 1)) =
+        elim hvstep_n.2 [
+          inl (hn0, hle_n) ↦
+            elim hvstep_a.2 [
+              inl (ha0, _) ↦ (hn0 ∙ sym ha0, inl ha0)
+            | inr (_, hlt_a) ↦ absurd (omega only (hle_n, hlt_a, hD0, hD1))
+            ]
+        | inr (hn1, hlt_n) ↦
+            elim hvstep_a.2 [
+              inl (_, hle_a) ↦ absurd (omega only (hlt_n, hle_a, hD0, hD1))
+            | inr (ha1, _) ↦ (hn1 ∙ sym ha1, inr ha1)
+            ]
+        ] in
+      let hz_vbl : z.counters.vblanks ≡ (n.counters.vblanks + bn.5) % 2 ^ 64 =
+        hpost_n.3.5
+        ∙ ap (λ (b : Nes × Output × ℕ × Lines × ℕ × ℕ). (n.counters.vblanks + b.5) % 2 ^ 64)
+            hbn1 in
+      let hchg : changed n z ≡ changed a a' =
+        let cn = changed-of-dv n.counters.vblanks z.counters.vblanks bn.5 htv_n.2 hz_vbl
+          (elim hdv.1 [ inl h0 ↦ inl (hdv.0 ∙ h0) | inr h1 ↦ inr (hdv.0 ∙ h1) ]) in
+        let ca = changed-of-dv a.counters.vblanks a'.counters.vblanks ba.5 hw.4 ha_vbl hdv.1 in
+        elim hdv.1 [
+          inl h0 ↦ cn.0 (hdv.0 ∙ h0) ∙ sym (ca.0 h0)
+        | inr h1 ↦ cn.1 (hdv.0 ∙ h1) ∙ sym (ca.1 h1)
+        ] in
+      let hdata_n : fn.«data» < 256 =
+        subst (λ v. v < 256) (sym (ap (λ (p : Pins). p.«data») hfn_eq)) hdata in
+      let hwf_n' : WellFormed n_fn = cycle_well_formed n o i no_lines htv_n.0 hdata_n in
+      let hwf_z : WellFormed z =
+        ( ap length hram_zn ∙ hwf_n'.0
+        , subst ByteList (sym hram_zn) hwf_n'.1
+        , ap (λ (c : Cart). length c.prg_ram) hcart_zn ∙ hwf_n'.2
+        , subst (λ (c : Cart). ByteList c.prg_ram) (sym hcart_zn) hwf_n'.3
+        , (hwf_n'.4.0, ap (λ (c : Cart). c.board) hcart_zn ∙ hwf_n'.4.1) ) in
+      let htv_z : TwinValid z =
+        ( hwf_z
+        , subst Hush (sym hapu_zn) hres.2
+        , subst (λ v. v < 2 ^ 64) (sym hz_vbl) (mod-lt (n.counters.vblanks + bn.5) {m = 2 ^ 64} omega)
+        , subst (λ (p : Ppu). p.vblanks < 2 ^ 64)
+            (sym (hppu_zn ∙ ap (λ (m : Nes). m.ppu) hn_body)) hvstep_n.1 ) in
+      let htw_za_raw : TwinNear (after (mask_fn rm0) a) (after_work (mask_fn wm0) a) (unk_fn names) z a' =
+        ( hrest_zn ∙ htw_na.0 ∙ ap rest_near (sym ha_eq)
+        , λ k hk. ap (λ r. bit_and (get_or r k 0) (after (mask_fn rm0) a k)) hram_zn
+            ∙ htw_na.1 k hk
+            ∙ ap (λ m. bit_and (get_or m.ram k 0) (after (mask_fn rm0) a k)) (sym ha_eq)
+        , λ k hk. ap (λ c. bit_and (get_or c.prg_ram k 0) (after_work (mask_fn wm0) a k)) hcart_zn
+            ∙ htw_na.2 k hk
+            ∙ ap (λ m. bit_and (get_or m.cart.prg_ram k 0) (after_work (mask_fn wm0) a k)) (sym ha_eq)
+        , ( ap (λ p. length p.ciram) hppu_zn ∙ htw_na.3.0
+          , ap (λ m. length m.ppu.ciram) ha_eq ∙ htw_na.3.1
+          , λ k hk hu. ap (λ p. get_or p.ciram k 0) hppu_zn
+              ∙ htw_na.3.2 k hk hu
+              ∙ ap (λ m. get_or m.ppu.ciram k 0) (sym ha_eq) ) ) in
+      let htw_za : TwinNear (mask_fn rm1) (mask_fn wm1) (unk_fn names) z a' =
+        twin_near_less (after (mask_fn rm0) a) (after_work (mask_fn wm0) a)
+          (mask_fn rm1) (mask_fn wm1) (unk_fn names) z a' hrm1 hwm1 htw_za_raw in
+      (htv_z, htw_za, hchg) in
+  (hway', hstep)

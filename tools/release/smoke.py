@@ -131,6 +131,7 @@ def check_bundle(root, folder, video, translate=False):
             "lib.lift_load_rom_mem, lib.lift_init, lib.lift_step_fast; "
             "print(numpy.__version__, lib.state_size(), lib.rom_size())")
     print("NumPy and library sizes", run([python, "-I", "-B", "-c", code, root / "app", folder], folder, env).strip())
+    print(run([python, "-I", "-B", root / "app/check_pixels.py"], folder, env).strip())
     for cmd in ("demo", "sync", "splits", "time", "scan", "compare", "tally", "verify", "inputs", "route", "continuity"):
         run([sentar, cmd, "--help"], folder, env)
     example(folder, ratnes, [sentar], env, lifted=True, video=video)

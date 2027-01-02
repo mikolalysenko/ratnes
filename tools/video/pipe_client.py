@@ -8,6 +8,8 @@ import struct
 import subprocess
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from . import pixels
+
 FRAME_WIDTH = 256
 FRAME_HEIGHT = 240
 PIXEL_COUNT = FRAME_WIDTH * FRAME_HEIGHT
@@ -101,11 +103,13 @@ def pixels_to_rgb24(video_u16_le: bytes, lut: Sequence[bytes]) -> bytes:
     """Convert 122,880-byte u16 LE 9-bit PPU frame into 184,320-byte packed RGB24."""
     if len(video_u16_le) != VIDEO_BYTES:
         raise PipeClientError(f"expected {VIDEO_BYTES} video bytes, got {len(video_u16_le)}")
-    pixels = _FRAME_STRUCT.unpack(video_u16_le)
+    if len(lut) == 512 and isinstance(video_u16_le, bytes):
+        return pixels.rgb24(video_u16_le, b"".join(lut))
+    indices = _FRAME_STRUCT.unpack(video_u16_le)
     try:
-        return b"".join(map(lut.__getitem__, pixels))
+        return b"".join(map(lut.__getitem__, indices))
     except IndexError:
-        return b"".join(lut[p & 0x01FF] for p in pixels)
+        return b"".join(lut[p & 0x01FF] for p in indices)
 
 
 class PipeSession:

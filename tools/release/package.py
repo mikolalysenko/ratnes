@@ -58,6 +58,7 @@ def files(folder, dest):
 
 def application():
     yield "app/smoke.py", (ROOT / "tools/release/smoke.py").read_bytes()
+    yield "app/check_pixels.py", (ROOT / "tools/release/check_pixels.py").read_bytes()
     for module in ("sentar", "video"):
         for p in sorted((ROOT / "tools" / module).iterdir()):
             if p.is_file() and p.suffix in (".py", ".js", ".html") and not p.name.startswith("."):
@@ -106,7 +107,7 @@ def contents(args):
     if args.rust_version:
         info.append("Native programs built with " + args.rust_version)
     if args.cc_version:
-        info.append("SMB library built with " + args.cc_version)
+        info.append("Sentar picture and SMB library built with " + args.cc_version)
     for src in ASSETS[args.target].values():
         info.extend([src["url"], "SHA-256 " + src["sha256"]])
     yield "BUILD.txt", ("\n".join(info) + "\n").encode()

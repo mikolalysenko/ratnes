@@ -46,7 +46,7 @@ def find_rattle_toolchain():
     return None, None
 
 
-def compile_driver(exe, libs, name, src, out):
+def compile_driver(exe, libs, name, src, out, *, include_lift=False):
     """Build only in the test sandbox. The driver's assertions are runtime checks."""
     cmd = [
         exe, "build", "--unproved",
@@ -72,6 +72,9 @@ def compile_driver(exe, libs, name, src, out):
         f"quick={ROOT}/crates/quick/src/lib.rt,core,std,cart,cpu,ppu,apu,nes",
         f"{name}={src},core,std,hash,search,exact,cart,nes,quick,movie,cpu,ppu,apu",
     ]
+    if include_lift:
+        cmd.insert(-1, f"lift={ROOT}/crates/lift/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,movie")
+        cmd[-1] += ",lift"
     build = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if build.returncode != 0:
         raise AssertionError(f"{name} build failed:\n{build.stdout}\n{build.stderr}")
