@@ -1838,6 +1838,95 @@ fn requested_picture(options: &Options, frame: u64, last: u64) -> bool {
         || (options.png_every != 0 && frame % options.png_every == 0)
 }
 
+/// The current movie frame and the input that is on the pins. A cycle
+/// event may change that input in the middle of the frame.
+struct Playback {
+    event: usize,
+    frame: Frame,
+    active: Input,
+    start_master: u64,
+    start_lag: u64,
+    power: bool,
+    in_frame: bool,
+}
+
+struct RunPlan {
+    continuous: bool,
+    movie_len: Option<u64>,
+    by_cycle: bool,
+    last: u64,
+    no_limit: bool,
+    stop: Option<u64>,
+    bound: u64,
+}
+
+fn plan_run(state: &RunState, options: &Options, movie: Option<&Movie>, events: &[CycleEvent], region: Region) -> RunPlan {
+    let movie_len = match movie {
+        Some(m) => Some(m.frames.len() as u64),
+        None => None,
+    };
+    let by_cycle = movie_len == Some(0) && !events.is_empty();
+    let last = if options.frames == 0 { movie_len.unwrap_or(0) } else { options.frames };
+    let no_limit = options.frames == 0 && options.cycles == 0;
+    RunPlan {
+        continuous: continuous_video(state, options, movie),
+        movie_len, by_cycle, last, no_limit,
+        stop: event_limit(events, by_cycle && no_limit),
+        bound: max_frame_cycles(region),
+    }
+}
+
+/// Start a new frame. If the block runner can take it in one step,
+/// finish it here too and leave `in_frame` clear.
+fn begin_frame(
+    nes: &mut Nes,
+    out: &mut Output,
+    image: &[u8],
+    power_on: PowerOn,
+    region: Region,
+    overrides: HardwareOverrides,
+    movie: Option<&Movie>,
+    options: &Options,
+    events: &[CycleEvent],
+    state: &mut RunState,
+    plan: &RunPlan,
+    play: &mut Playback,
+) -> bool {
+    out.video.blind = !plan.continuous && !requested_picture(options, state.completed_frames.wrapping_add(1), plan.last);
+    play.power = false;
+    if !plan.by_cycle {
+        if state.completed_frames > 0 && play.frame.power {
+            if !power_cycle(nes, out, image, power_on, region, overrides, options, &mut state.partner) {
+                return false;
+            }
+            state.held_at_fetch = false;
+            play.power = true;
+            if let Some(ref mut cov) = state.coverage {
+                cov.on_power_cycle();
+            }
+        }
+        let pads = state.plugged.first_two(state.completed_frames, play.frame.pads);
+        play.active = Input { pads, reset: play.frame.reset };
+        record_frame_start(state, play.frame, play.power);
+    }
+    frame_commands(nes, state, play.frame.extra_commands);
+    play.start_master = state.total_master;
+    play.start_lag = state.lag_frames;
+    if play.active.reset && !nes.reset_held && options.reset_hold > 0 {
+        hold_button(nes, out, state, play.active, options.reset_hold);
+    }
+    if can_use_fast_path(events, play.event, movie_cycle(state), plan.bound, plan.by_cycle, state, options) {
+        if !step_fast_frame(nes, out, state, play.active, play.power, play.start_master, play.start_lag, play.frame, options) {
+            return false;
+        }
+        play.power = false;
+        play.frame = frame_for(movie, state.completed_frames);
+    } else {
+        play.in_frame = true;
+    }
+    true
+}
+
 fn run_normal(
     nes: &mut Nes,
     out: &mut Output,
@@ -1859,86 +1948,42 @@ fn run_normal(
             None => return ExitCode::FAILURE,
         }
     }
-    let continuous = continuous_video(&state, options, loaded_movie);
-    let movie_len = match loaded_movie {
-        Some(m) => Some(m.frames.len() as u64),
-        None => None,
-    };
     let events: &[CycleEvent] = match loaded_movie {
         Some(m) => &m.events,
         None => &[],
     };
-    let pure_event_movie = movie_len == Some(0) && !events.is_empty();
-    let last = if options.frames == 0 { movie_len.unwrap_or(0) } else { options.frames };
-    state.record_flat = options.record.is_some() && options.cycles != 0 && !pure_event_movie;
-    let no_explicit_limit = options.frames == 0 && options.cycles == 0;
-    let stop_after_cycle = event_limit(events, pure_event_movie && no_explicit_limit);
-    let frame_cycle_bound = max_frame_cycles(nes.region);
-    let mut event_idx: usize = 0;
-    let mut cur_frame = frame_for(loaded_movie, 0);
-    let mut active_input = Input::none();
-    let mut frame_start_master: u64 = 0;
-    let mut frame_start_lag: u64 = 0;
-    let mut pending_power = false;
-    let mut in_frame = false;
-
-    loop {
-        if should_stop(&state, options, no_explicit_limit, pure_event_movie, movie_len, stop_after_cycle) {
-            break;
+    let plan = plan_run(&state, options, loaded_movie, events, nes.region);
+    state.record_flat = options.record.is_some() && options.cycles != 0 && !plan.by_cycle;
+    let mut play = Playback {
+        event: 0, frame: frame_for(loaded_movie, 0), active: Input::none(),
+        start_master: 0, start_lag: 0, power: false, in_frame: false,
+    };
+    while !should_stop(&state, options, plan.no_limit, plan.by_cycle, plan.movie_len, plan.stop) {
+        if !play.in_frame {
+            if !begin_frame(nes, out, image, power_on, region, overrides, loaded_movie, options, events, &mut state, &plan, &mut play) {
+                return ExitCode::FAILURE;
+            }
+            if !play.in_frame { continue; }
         }
-        if !in_frame {
-            out.video.blind = !continuous && !requested_picture(options, state.completed_frames.wrapping_add(1), last);
-            pending_power = false;
-            if !pure_event_movie {
-                if state.completed_frames > 0 && cur_frame.power {
-                    if !power_cycle(nes, out, image, power_on, region, overrides, options, &mut state.partner) {
-                        return ExitCode::FAILURE;
-                    }
-                    state.held_at_fetch = false;
-                    pending_power = true;
-                    if let Some(ref mut cov) = state.coverage {
-                        cov.on_power_cycle();
-                    }
-                }
-                active_input = Input { pads: state.plugged.first_two(state.completed_frames, cur_frame.pads), reset: cur_frame.reset };
-                record_frame_start(&mut state, cur_frame, pending_power);
-            }
-            frame_commands(nes, &mut state, cur_frame.extra_commands);
-            frame_start_master = state.total_master;
-            frame_start_lag = state.lag_frames;
-            if active_input.reset && !nes.reset_held && options.reset_hold > 0 {
-                hold_button(nes, out, &mut state, active_input, options.reset_hold);
-            }
-            in_frame = true;
-            if can_use_fast_path(events, event_idx, movie_cycle(&state), frame_cycle_bound, pure_event_movie, &state, options) {
-                if !step_fast_frame(nes, out, &mut state, active_input, pending_power, frame_start_master, frame_start_lag, cur_frame, options) {
-                    return ExitCode::FAILURE;
-                }
-                pending_power = false;
-                cur_frame = frame_for(loaded_movie, state.completed_frames);
-                in_frame = false;
-                continue;
-            }
-        }
-        if !apply_cycle_events(events, &mut event_idx, &mut active_input, &mut pending_power, nes, out, image, power_on, region, overrides, &mut state, options) {
+        if !apply_cycle_events(events, &mut play.event, &mut play.active, &mut play.power,
+                              nes, out, image, power_on, region, overrides, &mut state, options) {
             return ExitCode::FAILURE;
         }
         let prev_frame = nes.frames();
-        state.tracker.on_cycle_input(active_input.pads, active_input.reset, pending_power);
-        pending_power = false;
-        if !step_one_cycle(nes, out, &mut state, active_input, options) {
+        state.tracker.on_cycle_input(play.active.pads, play.active.reset, play.power);
+        play.power = false;
+        if !step_one_cycle(nes, out, &mut state, play.active, options) {
             return ExitCode::FAILURE;
         }
         if nes.frames() != prev_frame {
-            if !finish_frame(nes, out, &mut state, frame_start_master, frame_start_lag, cur_frame, pure_event_movie, options) {
+            if !finish_frame(nes, out, &mut state, play.start_master, play.start_lag, play.frame, plan.by_cycle, options) {
                 return ExitCode::FAILURE;
             }
-            cur_frame = frame_for(loaded_movie, state.completed_frames);
-            in_frame = false;
+            play.frame = frame_for(loaded_movie, state.completed_frames);
+            play.in_frame = false;
         }
     }
-
-    finish_outputs(nes, out, image, power_on, overrides.palette, loaded_movie, &state, options, in_frame, pure_event_movie, active_input)
+    finish_outputs(nes, out, image, power_on, overrides.palette, loaded_movie, &state, options, play.in_frame, plan.by_cycle, play.active)
 }
 
 /// The cycle in which the reset button goes down and `count` more with it down. The movie waits: a
