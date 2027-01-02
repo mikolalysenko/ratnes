@@ -157,6 +157,23 @@ class KnownGames(unittest.TestCase):
             out.write(whole[:16] + forged(whole[16:], crc))
         return path
 
+    def test_recognition_with_bytes_after_the_cartridge(self):
+        # Console detection includes the extra bytes in the checksum.
+        # Exercise every final group length with nonuniform input.
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.early(folder, MAGIC_JOHN)
+            with open(path, "rb") as f:
+                data = f.read()
+            for length in range(4):
+                body = data[16:] + bytes(range(256)) + b"xyz"[:length]
+                for crc, expected in ((MAGIC_JOHN, b"2A"), (MAGIC_JOHN ^ 1, b"00")):
+                    with self.subTest(length=length, known=crc == MAGIC_JOHN):
+                        with open(path, "wb") as f:
+                            f.write(data[:16] + forged(body, crc))
+                        done = ratnes("run", path, "--frames", 2, "--peek", "0010")
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertIn(b"0010=" + expected, done.stdout)
+
     def test_a_game_that_needs_a_famicom_gets_one(self):
         """Magic John writes to the PPU after 9,217 cycles. An NES ignores that, "so the game will not boot on that system".
         https://www.nesdev.org/wiki/PPU_power_up_state#Famicom"""
