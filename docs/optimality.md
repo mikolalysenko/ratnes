@@ -915,6 +915,26 @@ full and filtered readers produced byte-identical indexes for all
 the index fell from 285.43 to 125.75 CPU seconds. At both starting rows
 the largest increase was zero with those prices and destinations fixed.
 
+For an experiment that changes only some books, add
+`--cache "$PRIVATE_DIR"` to the first command. Use a private, disposable
+directory. The report counts hits and misses. Repeat the command with
+the new inputs, a fresh output name and the same directory.
+
+The [cache](../tools/liftcheck/pricecache.py) keys each book by its bytes.
+It also checks the gate tables used by that book, excluding the claims
+and row charges. For every source and target it saves the smallest fixed
+offset, computed as spare plus the source price minus the target price.
+Changing prices shifts every exit of the pair by the same amount, so the
+same exit stays tightest. On a hit the reader recovers the spare using
+the **current** gate prices and segment bounds. The cache is for search
+only. The proved checker still reads the actual certificate.
+
+On the same Mac mini, building the 2,329 index took 127.32 CPU seconds
+with an empty cache and 4.74 seconds on a second read with all 114 hits.
+A candidate with 103 hits and 11 misses took 31.17 CPU seconds to read.
+Both experiments produced byte-identical indexes to fresh parses of
+their respective inputs. These times exclude solving and proof checking.
+
 Write `U` for the original claim less the row's own charge. An exit with
 spare `s` to a destination gaining `x` can pay `U + s + x`.
 For a termless row with a positive offer, round this up to a multiple
@@ -1787,6 +1807,12 @@ accepted [all 121 inputs](../wip/smb-1-1/checkpoints/2329.json) in
 pairs. It rejected a one-frame increase and a false initial world byte.
 The [replay instructions](../wip/smb-1-1/checkpoints/) describe these
 tests. They leave open whether other proofs can go higher.
+
+A [second proved build](https://github.com/mikolalysenko/ratnes/actions/runs/53352976774)
+checks a row with no split before making the copies needed for splitting.
+On the same machine with 14 threads, it accepted the same inputs in
+1,321.338 seconds and rejected both controls. These timings are single
+runs and include reading the files.
 
 ### The 2,322-frame check
 
