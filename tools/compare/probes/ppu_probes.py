@@ -203,13 +203,13 @@ def build_p02_vbl_clear():
 def build_p03_sprite0_hit():
     """Probe 3: First cycle/dot at which sprite 0 hit ($2002 bit 6) reads as set.
 
-    Sprite 0 is a single opaque pixel at (x=40, y=40), i.e., scanline 40, dot 41.
-    Background row 5 (scanlines 40..47) is solid opaque tile 1.
-    Rendering is turned ON at scanline ~2 and OFF at scanline ~60 (avoiding
-    odd-frame skip). Sweeps 18 steps of +1 PPU dot each across scanline 40 dot 41.
+    Sprite 0 has OAM Y=40. Its only opaque pixel is at x=40 on scanline 41.
+    Background row 5 (scanlines 41..48) is solid opaque tile 1.
+    Rendering starts on scanline 1 and stops before the pre-render line.
+    The sweep advances one PPU dot per iteration for 24 steps.
 
     Output:
-      $0300..$0311 (18 bytes): raw $2002 value read at each step (bit 6 = sprite 0 hit).
+      $0300..$0317 (24 bytes): raw $2002 value read at each step (bit 6 = sprite 0 hit).
     """
     a = Asm(0xC000)
     a.label("reset")
@@ -218,7 +218,7 @@ def build_p03_sprite0_hit():
     def bg_fn(asm):
         emit_fill_row(asm, 5, 0, 32, 1)
 
-    # Note: rendering turns ON at scanline 1 dot 0 (avoiding pre-render dot 338
+    # Note: rendering turns ON during scanline 1 (avoiding pre-render dot 338
     # odd-frame skip) with v=0, so BG row 5 appears on scanlines 41..48.
     emit_fill_palette_and_nt(a, bg_tiles_fn=bg_fn, sprite0=(40, 8, 0x00, 40))
     a.jsr("sync_vbl")
@@ -258,7 +258,7 @@ def build_p03_sprite0_hit():
 
 
 def _build_ppumask_probe(enable_mid_line):
-    """Helper for Probe 4: mid-line $2001 enable or disable around sprite 0 pixel (120, 40)."""
+    """Helper for Probe 4: mid-line $2001 enable or disable around sprite 0 pixel (120, 41)."""
     a = Asm(0xC000)
     a.label("reset")
     emit_reset_preamble(a)
@@ -266,7 +266,7 @@ def _build_ppumask_probe(enable_mid_line):
     def bg_fn(asm):
         emit_fill_row(asm, 5, 0, 32, 1)
 
-    # Rendering turns ON at scanline 1 dot 0 with v=0, so BG row 5 is on scanlines 41..48.
+    # Rendering turns ON during scanline 1 with v=0, so BG row 5 is on scanlines 41..48.
     emit_fill_palette_and_nt(a, bg_tiles_fn=bg_fn, sprite0=(40, 8, 0x00, 120))
     a.jsr("sync_vbl")
     # T_sync = (241, 2).
@@ -297,7 +297,7 @@ def _build_ppumask_probe(enable_mid_line):
         a.lda_imm(0x00)      # 2
         a.sta_abs(PPUMASK)   # 4  (OFF write completes at T_sync + 7082)
         elapsed_to_w = 7082 - 2500
-    # Wait past scanline 40 dot 121 (say +60 cycles = +180 dots -> dot ~300), read $2002.
+    # Wait past scanline 41 dot 121 (say +60 cycles = +180 dots -> dot ~300), read $2002.
     a.delay_y(60, "p04_wait")
     a.lda_abs(PPUSTATUS)     # 4
     a.sta_abx(OUT_BASE)      # 5
@@ -317,19 +317,19 @@ def _build_ppumask_probe(enable_mid_line):
 
 
 def build_p04_ppumask_on():
-    """Probe 4a: mid-line $2001 write turning rendering ON near sprite 0 pixel (120, 40).
+    """Probe 4a: mid-line $2001 write turning rendering ON near sprite 0 pixel (120, 41).
 
     Output:
-      $0300..$0311 (18 bytes): $2002 read after scanline 40 pixel 120 (bit 6 = hit).
+      $0300..$0317 (24 bytes): $2002 read after scanline 41 pixel 120 (bit 6 = hit).
     """
     return _build_ppumask_probe(enable_mid_line=True)
 
 
 def build_p04_ppumask_off():
-    """Probe 4b: mid-line $2001 write turning rendering OFF near sprite 0 pixel (120, 40).
+    """Probe 4b: mid-line $2001 write turning rendering OFF near sprite 0 pixel (120, 41).
 
     Output:
-      $0300..$0311 (18 bytes): $2002 read after scanline 40 pixel 120 (bit 6 = hit).
+      $0300..$0317 (24 bytes): $2002 read after scanline 41 pixel 120 (bit 6 = hit).
     """
     return _build_ppumask_probe(enable_mid_line=False)
 

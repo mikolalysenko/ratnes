@@ -48,8 +48,8 @@ are byte-for-byte unchanged in ratnes. Three new probes (`p16_smb_sprite0_poll`,
 | `p01_vbl_set` | `$2002` read around VBL set (`241, 1`) & NMI suppression | Agree | Pinned by `blargg:ppu_vbl_nmi` `02`, `06` & AccuracyCoin |
 | `p02_vbl_clear` | `$2002` read around pre-render clear (`261, 1`) | Agree | Moved toward Mesen after #18; AccuracyCoin `$2002 Flag Timing` now passes |
 | `p03_sprite0_hit` | Sprite 0 hit first visible dot (pixel 40, scanline 41) | Agree | AccuracyCoin `$2002 Flag Timing` now passes |
-| `p04_ppumask_on` | Mid-line `$2001` rendering ON near sprite 0 (x=120) | **Differ (large)** | **UNPINNED lead** (see below) |
-| `p04_ppumask_off` | Mid-line `$2001` rendering OFF near sprite 0 (x=120) | **Differ (large)** | **UNPINNED lead** (moved away from Mesen when `MASK_RENDER_DELAY_DOTS` went `5 -> 2`, and once more at `i = 15` with the pixel's way read from the chip) |
+| `p04_ppumask_on` | Mid-line `$2001` rendering ON near sprite 0 (x=120) | **Differ** | Chip results depend on OAM copies and clock position. See the [switch-level check](#the-two-ppumask-sweeps). |
+| `p04_ppumask_off` | Mid-line `$2001` rendering OFF near sprite 0 (x=120) | **Differ** | A stale pixel can hit after the next pre-render line. |
 | `p05_nmi_enable_delay` | `$2000` NMI enable/disable during VBL & 1-instr delay | Agree | Pinned by `blargg:ppu_vbl_nmi` `04`, `05`, `07`, `08` |
 | `p06_odd_frame` | Odd-frame skipped dot (off, on, dot-338 toggle) | Agree | Pinned by `blargg:ppu_vbl_nmi` `09`, `10` |
 | `p07_frame_irq_inhibit` | `$4015.6` at step 4 with `$4017` inhibit set | Agree (parity flip) | **Settled:** matches AccuracyCoin `Frame Counter IRQ` J–M (passes in ratnes) |
@@ -116,36 +116,9 @@ are byte-for-byte unchanged in ratnes. Three new probes (`p16_smb_sprite0_poll`,
 
 ### Remaining differences / UNPINNED behaviours
 
-4. **`p04_ppumask_on` / `p04_ppumask_off` — Mid-line `$2001` toggle & sprite counters**
-   - **Code check (`crates/ppu/src/sprites.rt:429-444`):** `sprites::shift_all`
-     is unchanged after #18. When `rendering == false`, it **still** decrements
-     `ppu.spr.x[i]` down to `0` and sets `ppu.spr.active[i] = true`, while
-     **not** shifting `pat_lo[i]`/`pat_hi[i]` (`else if rendering`).
-   - **Reference emulator check:** Mesen 2
-     [`Core/NES/NesPpu.cpp`](https://github.com/SourMesen/Mesen2/blob/master/Core/NES/NesPpu.cpp)
-     lines 836–854 computes `shift = _cycle - sprite.SpriteX - 1` directly from
-     `_cycle` rather than running an explicit X down-counter or frozen shifter.
-   - **Wiki check:**
-     - [`PPU_registers#PPUMASK`](https://www.nesdev.org/wiki/PPU_registers#PPUMASK):
-       > *"Toggling rendering takes effect approximately 3-4 dots after the write. This delay is required by Battletoads to avoid a crash."*
-       > *"Sprite 0 hit does not trigger in any area where the background or sprites are disabled."*
-     - [`PPU_OAM#Sprite_zero_hits`](https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits):
-       > *"Sprite 0 hit does not happen: If background or sprite rendering is disabled in PPUMASK ($2001)."*
-     - [`PPU_rendering`](https://www.nesdev.org/wiki/PPU_rendering) does **not**
-       explicitly state whether sprite X counters keep counting while pattern
-       shifters freeze during forced blanking. AccuracyCoin `Rendering Flag
-       Behavior` (`df7b38b3`) tests background shift registers and sprite
-       evaluation with one flag off, not mid-scanline re-enable after forced
-       blanking. `blargg`'s `sprite_hit_tests_2005.10.05` likewise does not
-       test mid-scanline forced blanking across sprite 0.
-   - **Status:** **UNPINNED.** On `p04_ppumask_off`, note that moving
-     `MASK_RENDER_DELAY_DOTS` from `5` (`crates/ppu/src/lib.rt:43`) to `2`
-     moved ratnes **away** from Mesen (`i = 12..14` changed `00 -> 40`, leaving
-     only `i = 15` at `00` before `i = 16` rises to `40`). The exact reason
-     `p04_ppumask_off` hits `40` at `i = 1..14` (and `00` at `i = 0` and
-     `i = 15`) in ratnes was not traced on the builder in this pass; both
-     `p04_ppumask_on` and `p04_ppumask_off` remain open leads needing a hardware
-     or Visual 2C02 check.
+4. **`p04_ppumask_on` / `p04_ppumask_off`**. The [switch-level check](#the-two-ppumask-sweeps)
+   below explains both differences. The earlier comparison used the default OAM copy setting.
+   The result on a physical console is still UNPINNED.
 
 5. **`p14_v_copy_delay` — 2nd `$2006` write `t -> v` copy delay (settled)**
    - ratnes was one dot later than Mesen 2.1.1 here, and nothing pinned either.
@@ -166,7 +139,7 @@ are byte-for-byte unchanged in ratnes. Three new probes (`p16_smb_sprite0_poll`,
 
 | Item | Evidence | Action |
 | --- | --- | --- |
-| `p04_ppumask_on` / `p04_ppumask_off` | Disagrees sharply with Mesen; `shift_all` claim lacks a Visual 2C02 / hardware citation | Trace `p04_ppumask_off` `i=0,1,14,15,16` and verify forced-blanking sprite X counter + shifter behaviour against Visual 2C02 or a hardware test ROM |
+| `p04_ppumask_on` / `p04_ppumask_off` | The two chip netlists give the four patterns in `test_ppumask_netlist.py` | Keep the X counter running through forced blanking. Check OAM corruption on a console. |
 | `p14_v_copy_delay` | Settled: verified on the 2C02's netlist | The delay now depends on the position of the clocks (`Moment`) |
 | `p12_nrom_prgram` | Issue #23 finding 3: both allocate 8 KiB PRG RAM on iNES 1.0 NROM byte 8 = 0 | Decide whether to model open bus on boards with no PRG RAM (tracked in #23) |
 | `p11_controllers` | Settled: Mesen needed `--nes.port1.type=NesController --nes.port2.type=NesController` | Fixed in `tools/compare/probes/runner.py` |
@@ -231,10 +204,59 @@ off 2002  ratnes: [00,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,4
 off 2002  mesen : [00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,40,40,40,40,40,40,40,40]
 ```
 
-**`p04_ppumask_off` moved away from Mesen** (`i = 12..14` flipped `00 -> 40`
-when `MASK_RENDER_DELAY_DOTS` moved from `5` to `2`). See the analysis above. With the pixel's way
-through the chip read from the 2C02's netlist (save format 18) `i = 15` followed. The probe is still
-open: no console and no run of the netlist has decided it.
+#### The two PPUMASK sweeps
+
+[`test_ppumask_netlist.py`](../tests/test_ppumask_netlist.py) runs these same two
+programs with `--oam-addr-copies on`, as for the 2C02G in the
+[Visual 2C02 netlist](https://www.nesdev.org/wiki/Visual_2C02).
+Each program keeps OAM through the sweep. The 24 bytes of `$2002` are
+written to `$0300-$0317`, followed by a completion marker elsewhere.
+The two columns of output below come from running the CPU and PPU
+netlists together. They include the low bits of the PPU I/O latch.
+
+| Clock position | Extra reset clocks, CPU and PPU | Switch off | Switch back on |
+| --- | --- | --- | --- |
+| 0 | 1, 0 | 00, 40 × 23 | 5E, 1E × 23 |
+| 1 | 0, 0 | 00, 40 × 23 | 5E, 1E × 23 |
+| 2 | 7, 0 | 00, 40 × 14, 00, 40 × 8 | 5E × 24 |
+| 3 | 10, 0 | 00, 40 × 14, 00, 40 × 8 | 5E × 24 |
+
+The positions are the quarters of a dot in [`test_clock_edges.py`](../tests/test_clock_edges.py).
+These programs synchronize to vblank themselves. The simulator applied
+96 CPU and 4 PPU master clocks of reset before the extra clocks shown,
+after initializing the dividers. At M2's falling edge, 7, 1, 3 and 5
+half-master-clocks have elapsed since the horizontal counter changed,
+respectively. This is measured from the nodes, cross-checked against
+the four saved states used to simulate the register tests. Adding two
+clocks while the PPU is held in reset does not move that edge.
+The PPU bus memory and the CPU lines
+at the PPU each have six half-master-clocks of delay (about 140 ns).
+Writes to `$2006` end one half-clock later still. The simulator uses
+delayed OAM row and column selection as in the [chip tests](../tools/hwtests/README.md).
+The following observations are in position 0, with the horizontal count
+of the chip at the falling edge of M2 except where a flag itself changes.
+
+- **Switch off**. At line 41 dot 124, slot 0 has reached X = 0
+  (`spr0_p0` through `spr0_p7`), its low shifter still contains the
+  pixel (inverted `spr0_/l0` through `spr0_/l7`, read as $01), and
+  `spr0_hit` (6776) is clear. The shifter still has that bit at line 1
+  dot 49 of the next frame. The flag rises at line 1 dot 52 as drawing
+  resumes. This explains a hit well before the sprite's normal line.
+- **Switch back on**. On line 41 the X counter goes from $65 at dot 19
+  to $14 at dot 100 to $00 at dot 121. The same shifter reads $01 at
+  all three samples. The first hit is at dot 122. In the following
+  iteration at dot 122, `bg_pixel_opaque` (1458) and
+  `spr_slot_0_opaque` (8706) are both high, but
+  `sprite_0_on_cur_scanline` (5834) is low. The first slot no longer
+  represents sprite 0. During a later evaluation, OAM address $00 gives
+  Y = $FF and $18 gives the original sprite's $28, $08, $00, $78.
+  See [OAM corruption](https://www.nesdev.org/wiki/Errata#Video) and
+  [sprite evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation).
+
+Neither pattern printed by Mesen 2.1.1 above matches any of the four
+positions. The test pins this digital simulation. Which OAM rows a
+physical console copies, including the effect of charge sharing, remains
+UNPINNED. The setting therefore stays optional.
 
 ### 5. `p05_nmi_enable_delay` — `$2000` NMI enable/disable and 1-instruction delay
 

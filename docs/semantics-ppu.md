@@ -1311,11 +1311,13 @@ while Mesen 2.1.1 returns `[00×16, 40×8]`:
   in the builder run produced 0 lines in `off.log`/`on.log`, so the cross-frame carryover
   explanation above is derived from source inspection and verified quantitatively against all
   96 bytes of the `d ∈ {2, 3, 4, 5}` sweep (exact match at every index), not from a cycle log.
-- **Hardware question still open:** `Stale Sprite Shift Registers` proves sprite pattern
-  shifters freeze during forced blanking, but no source in this repository or AccuracyCoin
-  explicitly confirms whether sprite X down-counters decrement or freeze during mid-scanline
-  forced blanking. Mesen 2.1.1 (`NesPpu.cpp:836-854`) computes sprite offset from `_cycle`
-  rather than running an X down-counter.
+- **Subsequent check with both chip netlists.** The X counter keeps counting
+  while the pattern shifter holds its bit. In the off sweep the stale hit
+  can be seen on the next line 1. In the on sweep, OAM copies can change
+  whether slot 0 is sprite 0 after the first hit. [The two PPUMASK sweeps](compare-probes.md#the-two-ppumask-sweeps)
+  give the nodes, clock settings and all four results, now checked by
+  [`test_ppumask_netlist.py`](../tests/test_ppumask_netlist.py). The delay
+  sweep above describes the older pixel pipeline.
 
 ### Finding 3: Left-column clipping (`$2001` bits 1–2) at `out_pipe` exit
 
