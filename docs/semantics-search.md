@@ -549,6 +549,49 @@ Any finite waiting time before Start is allowed. This theorem removes
 irrelevant input choices. It places no limit on the number of reachable
 states or how long the player can wait.
 
+### Minimizing elapsed frames on the full CPU
+
+For a lower bound from the first Start on either pad to a test of RAM at
+the end of a frame, the rightmost column suffices **from power-on**.
+Call `count`, `input` and `index` with `both = true` for this reduction.
+Track the actual clock separately with `started`, initially false. A
+silent cycle uses released buttons. A direct high read needs only the
+selected A bit. A latch still requires both complete bytes.
+
+[`WholeCycle.pair`](../crates/exact/proofs/WholeCycle.antt) applies
+the controller simulation to the cycle in the `whole` clause of
+`Nes::cycle`, with reset released and both standard pads. It uses
+`cpu_cycle` for the full CPU, including instructions outside the
+clock monitor. Wrapping the four counters on each call preserves the
+relation between the two consoles.
+
+[`WholeSparse.lower`](../crates/exact/proofs/WholeSparse.antt) transfers
+a lower bound on this smaller alphabet to every finite sequence of
+legal pad pairs from the same console with valid ports. The proof
+also works at a cut where the timer is already running. The replay
+matches every vblank event and all RAM. Its first Start may move later
+or disappear. At the winning sample the replay has paid at most the
+original cost, even if Start comes on the last cycle of a frame.
+An optimization that needs a prescribed first press must retain the
+more detailed alphabet above. This reduction alone supplies no numeric
+bound or finite limit on waiting.
+
+### Checking a single closing frame
+
+[`silent::exclude`](../crates/exact/src/silent.rt) takes a checkpoint,
+the number of silent cycles before the first possible button observation
+and a limit on cycles after that observation. A true result excludes the
+conjunction of RAM goals at the next vblank for every legal sequence of
+two controller bytes per CPU cycle. The starting ports must be valid.
+Reset stays released.
+
+The checker follows released cycles, branches over the entire reduced
+alphabet once and checks RAM when each branch closes. A bad hint, a
+second observation, an insufficient limit or an actual hit can all give
+false. A false result does not settle reachability. Its console and output
+arguments are scratch. The result concerns this checkpoint. Using it for
+a game-wide lower bound requires a proof covering all relevant checkpoints.
+
 ### Cycles in which no button can be seen
 
 [`silent.rt`](../crates/exact/src/silent.rt) uses the first row of that table

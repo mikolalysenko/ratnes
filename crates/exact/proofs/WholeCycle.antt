@@ -1,0 +1,99 @@
+-- Put the exact controller reduction on the full cycle. The
+-- CPU is the one from the whole postcondition of Nes::cycle.
+-- No opcode, fetch address or instruction boundary is assumed.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌, ◌^◌
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.cpu.specs.Whole use cpu_cycle
+from Rattle.cpu.types use Lines
+from Rattle.exact.crate.proofs.TwoPorts use simulate
+from Rattle.exact.crate.proofs.Wiring use console, lines
+from Rattle.exact.specs.Inputs use sense
+from Rattle.exact.specs.Sampling use Pads, State, Valid, advance, base, pins
+from Rattle.exact.specs.Sparse use Agrees, Together, probe
+from Rattle.exact.types use inputs-Sample as Sample
+from Rattle.nes.specs.Clock use cpu_div
+from Rattle.nes.specs.EqualFutures use nes_cycle_lines_fn
+from Rattle.nes.specs.Facts use nes_cycle_body_indep_counters
+from Rattle.nes.specs.Lines use nes_cycle_lines_body_zero, no_lines
+from Rattle.nes.specs.MemoryMap use CycleHooks, core_of, with_counters
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use false, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev cpu : CpuHooks
+cpu = record { pins = cpu_pins_fn; clock = cpu_cycle }
+
+abbrev machine : CycleHooks
+machine = nes_cycle_hooks cpu
+
+abbrev pub buttons : Pads → Input
+buttons x = record { pads = pins x; reset = false }
+
+abbrev pub next : State → Pads → State
+next s x = nes_cycle_lines_fn s.0 s.1 (buttons x) no_lines
+
+abbrev wrap : State → State
+wrap s =
+    let c = s.0.counters in
+    (record s.0 { counters = record {
+        master = c.master % 2 ^ 64;
+        cycles = c.cycles % 2 ^ 64;
+        frames = c.frames % 2 ^ 64;
+        vblanks = c.vblanks % 2 ^ 64
+    } }, s.1)
+
+abbrev Body : Type 0
+Body = Nes × Output × ℕ × Lines × ℕ × ℕ
+
+-- The controller proof uses mathematical counters. Wrap all
+-- four after each step, including when the input counter wraps.
+link : (s : State) (x : Pads) → next s x ≡ wrap (advance machine s x)
+unfolding nes_cycle_lines_fn
+link (n, o) x =
+    let f = cpu_pins_fn n.cpu in
+    let i = buttons x in
+    let m = with_counters (core_of n) (record { master = 0; cycles = 0; frames = 0; vblanks = 0 }) in
+    let a = nes_cycle_lines_body_zero n f f.write i o in
+    let b = nes_cycle_body_indep_counters n m f f.write i o refl in
+    let core = ap (λ (v : Body). core_of v.0) a ∙ b.0 in
+    let out = ap (λ (v : Body). v.1) a ∙ b.1 in
+    let byte = ap (λ (v : Body). v.2) a ∙ b.2 in
+    let wires = ap (λ (v : Body). v.3) a ∙ b.3 in
+    let frames = ap (λ (v : Body). v.4) a ∙ b.4 in
+    let blanks = ap (λ (v : Body). v.5) a ∙ b.5 in
+    λ t.
+        ( with_counters
+            (record (core t) { cpu = cpu_cycle (core t).cpu (byte t) (wires t) })
+            (record {
+                master = (n.counters.master + cpu_div n.region) % 2 ^ 64;
+                cycles = (n.counters.cycles + 1) % 2 ^ 64;
+                frames = (n.counters.frames + frames t) % 2 ^ 64;
+                vblanks = (n.counters.vblanks + blanks t) % 2 ^ 64
+            })
+        , out t )
+
+-- Read the probe from one trial call with released buttons.
+abbrev pub look : State → Sample
+look t =
+    let p = (next t (0, 0)).0.ports in
+    sense t.0.ports.out_strobe p.out_strobe p.oe
+
+sample : (s : State) → look s ≡ probe machine s
+sample s =
+    ap (λ (u : State). sense s.0.ports.out_strobe u.0.ports.out_strobe u.0.ports.oe) (link s (0, 0))
+
+wrapped : (s t : State) → Together s t → Together (wrap s) (wrap t)
+wrapped s t eq = (ap wrap eq.0, eq.1, eq.2, eq.3)
+
+-- Only the two shift registers may differ, and only while OUT0
+-- stays high. Both input bytes are independent on every latch.
+pub pair : (s t : State) (x y : Pads) →
+    Together s t → Valid x → Valid y → Agrees (look t) x y → Together (next s x) (next t y)
+pair s t x y eq legal valid agree =
+    let a = advance machine s x in
+    let b = advance machine t y in
+    let same = subst (λ mode. Agrees mode x y) (sample t) agree in
+    let r = simulate machine (console cpu) (lines cpu) s t x y eq legal valid same in
+    let left = subst (λ state. Together state (wrap b)) (sym (link s x)) (wrapped a b r) in
+    subst (Together (next s x)) (sym (link t y)) left
