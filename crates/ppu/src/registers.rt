@@ -311,9 +311,10 @@ fn locked(ppu: &Ppu, moment: Moment) -> bool
 /// was there before (`before`, `$20` for `STA $2003`) and then the CPU's. It happens here right after
 /// the dot in which M2 rises (`nes::access_at`), and M2 stays high for one or two dots more. An odd
 /// dot of evaluation then shows the byte at the new address, or at `before` where the CPU's byte only
-/// comes in the next dot. Evaluation's step out of the dot is made before the write takes hold of
-/// OAMADDR, but whether it was the last one is seen at its end. Read from the 2C02's netlist in all
-/// four positions of the clocks (docs/semantics-ppu.md).
+/// comes in the next dot, with the bits that the sense latch keeps (`retained_oam_bits`).
+/// Evaluation's step out of the dot is made before the write takes hold of OAMADDR, but whether
+/// it was the last one is seen at its end. Read from the 2C02's netlist in all four positions of
+/// the clocks (docs/semantics-ppu.md).
 /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
 /// https://www.nesdev.org/wiki/Visual_2C02
 fn write_oam_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
@@ -330,14 +331,18 @@ fn write_oam_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     if ppu.dot == 1 && ppu.rendering_active && !moment.open_at_rise {
         turn_again(ppu, if moment.open_at_value { before } else { data });
     }
+    let odd = last & 1 == 1;
+    let evaluates = super::sprites::evaluates(ppu, last);
+    let mut retained = 0;
     if ppu.spr.addr_copies && super::sprites::shows_primary(ppu) {
+        if evaluates && odd {
+            retained = retained_oam_bits(ppu, old, before, data, moment);
+        }
         spoil_rows(ppu, data, before, moment);
     }
     let shown = if moment.open_at_rise && !moment.open_at_value { before } else { data };
-    let odd = last & 1 == 1;
-    let evaluates = super::sprites::evaluates(ppu, last);
     if evaluates && odd {
-        ppu.spr.oam_read_latch = super::sprites::primary_byte(ppu, shown);
+        ppu.spr.oam_read_latch = super::sprites::primary_byte(ppu, shown) | retained;
         // Before dot 65 no step was made for 64 dots, so the next one is ready in its first half too.
         ppu.spr.eval_from = super::sprites::settled_addr(ppu, old, moment.open_at_rise || last == 65);
     } else if evaluates {
@@ -345,6 +350,35 @@ fn write_oam_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     }
     ppu.spr.addr_held = holds_addr(moment, evaluates && odd);
     ppu.oam_addr = data;
+}
+
+/// What the sense latch keeps when a write to $2003 changes columns in the second half of
+/// a dot, while the row is open. An attribute column leaves bits 2 to 4 disconnected, so
+/// they keep the preceding column's bits.
+///
+/// With both changes in that half, the row at `old` is copied over the row at `before`.
+/// Where a zero replaces a one in the column of `data`, both bit lines go low. Selecting
+/// that column leaves the latch (1522 and 8144 for bit 0) holding the bit from the column
+/// of `before`. The cell itself takes zero. Check for the one before `spoil_rows` erases it.
+/// Read from the 2C02 netlist (`OAM BUS`). No console's record is known.
+/// https://www.nesdev.org/wiki/Errata#Video
+fn retained_oam_bits(ppu: &Ppu, old: u8, before: u8, data: u8, moment: Moment) -> u8
+    ensures sem { result ≡ specs.reg_retained_oam_bits ppu.now «old» before «data» moment }
+{
+    let mut held = 0;
+    if moment.open_at_rise && before & 3 == 2 {
+        held = super::sprites::primary_byte(ppu, old) & 0x1C;
+    }
+    if !moment.open_at_value {
+        return held;
+    }
+    let mut first = before;
+    let mut mask = if data & 3 == 2 { 0x1C } else { 0 };
+    if moment.open_at_rise {
+        first = (old & 0xF8) | (before & 7);
+        mask |= super::sprites::primary_byte(ppu, (before & 0xF8) | (data & 7));
+    }
+    (super::sprites::primary_byte(ppu, first) | held) & mask
 }
 
 /// `sprites::turn_rows` once more, for a write to `$2003` that puts `addr` into OAMADDR in the first

@@ -1,0 +1,1359 @@
+-- Two consoles that differ in unknown RAM bits, unknown MMC1 cartridge work RAM bits, and unknown
+-- nametable (`ciram`) bytes stay that way across one CPU cycle.
+--
+-- Joins `crates/nes/specs/Twins.antt` (`TwinWork`, `twins_work`) with `crates/ppu/specs/Unread.antt`
+-- (`Near`, `NearCiram`, `clear_dot`, `clear_read`, `clear_write`, `near_tick`, `near_read`,
+-- `near_write`, `near_pins`, `near_reset`, `near_end_store`, `near_late_at`).
+--
+-- `rest_near n` is `rest_work n` with `stripped n.ppu` as its PPU, fixing `ciram` to `[]` as well as
+-- the unkeyed PPU fields, `ram`, `cart.prg_ram`, `apu`, `ports`, and `counters`.
+-- `clear_cycle unk n` runs the same PPU dot loops as `run_ppu_spec` before and after the CPU's bus
+-- access (independent of the video buffer) and checks `clear_dot` on every dot and `clear_read` /
+-- `clear_write` on any PPU register access. On every console cycle, `(ppu_moment r clk).middles ≤ 2`
+-- (`ppu_moment_middles_le_2`), so `clear_read` holds unconditionally (`clear_read_ppu_moment`).
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/PPU_rendering
+-- - https://www.nesdev.org/wiki/PPU_registers
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+-- - https://www.nesdev.org/wiki/MMC1
+-- - https://www.nesdev.org/wiki/DMA
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_clock, apu_dmc_request, apu_irq, apu_levels, apu_power_on, apu_reset
+from Rattle.apu.specs.Hush use Hush
+from Rattle.cart.specs.Cart use
+    cart_cpu_clock, cart_cpu_read_ack, cart_cpu_write, cart_irq, cart_reset, cart_snoop_vram
+from Rattle.cart.specs.Range use ByteList
+from Rattle.cart.types use Cart, Ntsc, Region
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn, cpu_power_on
+from Rattle.cpu.specs.Whole use cpu_cycle
+from Rattle.cpu.types use Fetch, Lines, Pins
+from Rattle.nes.specs.Clock use count_by, cpu_div, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_spec, lines_moment, runs_on
+from Rattle.nes.specs.Dma use
+    dma_note_place, dma_note_store, dma_power_on, dma_record_bus, dma_replaced, dma_reset, dma_step,
+    dmc_phase_eq, still_enters, store_ends
+from Rattle.nes.specs.EqualFutures use
+    alike, cycle_with, nes_cycle_lines_fn, no_counts, read-by, update-by, write-by
+from Rattle.nes.specs.Lines use
+    nes_cycle_lines_body, no_lines, perform_bus_access_lines_spec, perform_bus_access_lines_zero,
+    pulled, refresh_status, settle_read_lines
+from Rattle.nes.specs.MemoryMap use
+    ApuReg, ApuStatus, BusTarget, CartSpace, JoyPort, OamDma, OpenBus, PpuReg, Ram, decode_cpu_read,
+    decode_cpu_write, entered_by, ppu_moment, read_cart_nes, read_cart_val, read_ends, read_ram_nes,
+    read_ram_val, stored_by, write_cart_nes, write_ends, write_ram_nes
+from Rattle.nes.specs.NesCycle use
+    irq_seen, opt_is_none, opt_is_some, perform_bus_access_spec, pins_settled, read_cpu_spec,
+    run_ppu_loop_spec, run_ppu_spec, sample_ppu, take_pins, takes_again, update_dmc_after_apu_spec,
+    write_spec, zero_ram
+from Rattle.nes.specs.Picture use DmaIdle, dma-rests
+from Rattle.nes.specs.Ports use ports_end, ports_finish_bus, ports_power_on
+from Rattle.nes.specs.Twins use
+    Mmc1Cart, RamTwin, TwinWork, WorkTwin, after, after_work, after_work_mask, allowed_work,
+    cart_at_access, dma_idle, empty_video, mmc1_writes_work, rest_work, twins_work
+from Rattle.nes.types use
+    Input, Nes, Output, clock-Clock as Clock, clock-Timing as Timing, dma-BusOwner as BusOwner,
+    dma-Dma as Dma, dma-DmcPhase as DmcPhase
+from Rattle.ppu.specs.Choice use cond_holds, elim_bool
+from Rattle.ppu.specs.Facts use ppu_tick_indep_video
+from Rattle.ppu.specs.Keyed use same_choice
+from Rattle.ppu.specs.Ppu use
+    ppu_blank_line, ppu_line_body, ppu_nmi, ppu_power_on, ppu_reset, ppu_take_pins, ppu_tick,
+    ppu_vblank_ends_next
+from Rattle.ppu.specs.Registers use reg_late_at, reg_read_after, reg_write_after
+from Rattle.ppu.specs.Timing use ppu_is_rendering
+from Rattle.ppu.specs.Unread use
+    Near, NearCiram, clear_dot, clear_read, clear_read_of_valid, clear_write, example_nrom_cart,
+    near_end_store, near_late_at, near_pins, near_read, near_reset, near_tick, near_write, stripped
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌&&◌, ◌≡◌, ◌||◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use set
+from std.Bool use true≢false
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Public definitions ----
+
+-- `rest_work n` with `stripped n.ppu` as its PPU (fixing `ciram` to `[]` as well).
+abbrev pub rest_near : Nes → Nes
+rest_near n = record (rest_work n) { ppu = stripped n.ppu }
+
+-- Two consoles that differ only in unknown internal RAM bits, unknown 8 KiB cartridge work RAM
+-- bits, unknown 2 KiB nametable (`ciram`) bytes, hushed APUs, ports, counters, and unkeyed PPU fields.
+abbrev pub TwinNear : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → Bool) → Nes → Nes → Type 0
+TwinNear known known_work unk a b =
+  (rest_near a ≡ rest_near b)
+  × RamTwin known a.ram b.ram
+  × WorkTwin known_work a.cart.prg_ram b.cart.prg_ram
+  × NearCiram unk a.ppu.ciram b.ppu.ciram
+
+-- Fixed dummy input and output used when evaluating `clear_cycle` (neither affects PPU dots or
+-- accesses outside `$4000-$401F`).
+abbrev pub empty_input : Input
+empty_input = record { pads = []; reset = false }
+
+abbrev pub empty_output : Output
+empty_output = record { video = empty_video; audio = []; want_audio = false }
+
+-- True when every dot of `run_ppu_loop_spec ppu cart _ wait step until fuel` satisfies `clear_dot`,
+-- independent of the video buffer (`ppu_tick_indep_video`).
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub clear_ppu_loop : (ℕ → Bool) → Ppu → Cart → ℕ → ℕ → ℕ → ℕ → Bool
+clear_ppu_loop _ _ _ _ _ _ zero = true
+clear_ppu_loop unk ppu cart wait step until (suc fuel) =
+  cond (leb wait until)
+    (let r = ppu_tick ppu cart empty_video in
+     clear_dot unk ppu cart
+     && clear_ppu_loop unk r.0 r.1 (wait + step) step until fuel)
+    true
+
+-- True when every dot of `run_ppu_spec n until _` (fuel 5) satisfies `clear_dot`.
+abbrev pub clear_run_ppu : (ℕ → Bool) → Nes → ℕ → Bool
+clear_run_ppu unk n until =
+  clear_ppu_loop unk n.ppu n.cart n.clock.ppu_wait (ppu_div n.region) until 5
+
+-- True when a CPU bus access to a PPU register (`$2000-$3FFF`) satisfies `clear_write` on writes
+-- or `clear_read` on reads (and unconditionally true outside `$2000-$3FFF`).
+-- https://www.nesdev.org/wiki/CPU_memory_map
+-- https://www.nesdev.org/wiki/PPU_registers
+abbrev pub clear_bus_access : (ℕ → Bool) → Nes → Pins → Bool
+clear_bus_access unk n pins =
+  cond (leb 8192 pins.addr && ltb pins.addr 16384)
+    (let reg = bit_and pins.addr 7 in
+     let m = ppu_moment n.region n.clock in
+     cond pins.write
+       (clear_write unk n.ppu reg m n.cart)
+       (clear_read unk n.ppu reg m n.cart))
+    true
+
+-- True when every PPU dot of this CPU cycle (before the bus access, between the access and line
+-- sampling, and after line sampling) satisfies `clear_dot`, and the CPU's bus access (if to a PPU
+-- register) satisfies `clear_read` or `clear_write`. Computed from `unk` and `n` alone.
+-- https://www.nesdev.org/wiki/PPU_rendering
+-- https://www.nesdev.org/wiki/PPU_registers
+abbrev pub clear_cycle : (ℕ → Bool) → Nes → Bool
+clear_cycle unk n =
+  let pins = cpu_pins_fn n.cpu in
+  let t = timing_spec n.region in
+  let at = access_at t BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu) in
+  let c1 = clear_run_ppu unk n at in
+  let n1 = (run_ppu_spec n at empty_output).0 in
+  let c2 = clear_bus_access unk n1 pins in
+  let r2 = perform_bus_access_spec n1 BusOwner.Cpu pins.addr pins.«data» pins.write empty_input in
+  let status = is_ppu_status_read_spec BusOwner.Cpu pins.write pins.addr in
+  let lm = lines_moment t status (ppu_vblank_ends_next r2.0.ppu) at in
+  let c3 = clear_run_ppu unk r2.0 lm in
+  let n3 = (run_ppu_spec r2.0 lm empty_output).0 in
+  let again = takes_again t BusOwner.Cpu pins.write pins.addr r2.0 in
+  let r4 : Nes × ℕ = settle_read_lines 0 n3 BusOwner.Cpu r2.1 status again in
+  let c5 = clear_run_ppu unk r4.0 t.cpu_div in
+  c1 && c2 && c3 && c5
+
+-- ---- `ppu_moment` always satisfies `middles ≤ 2`, so `clear_read` is always true ----
+
+-- `count_by` returns 0, 1, or 2 for all arguments.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+pub count_by_le_2 : (first until step : ℕ) → count_by first until step ≤ 2
+count_by_le_2 first until step =
+  cond_holds (λ (n : ℕ). n ≤ 2) (ltb until first) 0
+    (cond (ltb (until - first) step) 1 2) omega
+    (cond_holds (λ (n : ℕ). n ≤ 2) (ltb (until - first) step) 1 2 omega omega)
+
+-- Every console cycle's `ppu_moment` has `middles ≤ 2`.
+pub ppu_moment_middles_le_2 : (r : Region) (clk : Clock) → (ppu_moment r clk).middles ≤ 2
+ppu_moment_middles_le_2 r clk =
+  let t = timing_spec r in
+  count_by_le_2 clk.ppu_wait ((t.cpu_div * 2 - 4 - t.ppu_div) / 2) t.ppu_div
+
+-- Consequently, a CPU register read in any console cycle satisfies `clear_read` unconditionally.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+pub clear_read_ppu_moment :
+  (unk : ℕ → Bool) (p : Ppu) (reg : ℕ) (r : Region) (clk : Clock) (c : Cart)
+  → clear_read unk p reg (ppu_moment r clk) c ≡ true
+clear_read_ppu_moment unk p reg r clk c =
+  clear_read_of_valid unk p reg (ppu_moment r clk) c (ppu_moment_middles_le_2 r clk)
+
+-- ---- Non-emptiness example for `clear_cycle` ----
+
+-- A console in VBlank (scanline 242, dot 10, rendering off) whose CPU fetches from ROM (`$8000`).
+-- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+abbrev pub example_nes : Nes
+example_nes = record {
+  region = Ntsc;
+  clock = record { ppu_wait = 4 };
+  counters = no_counts;
+  cpu = record cpu_power_on { phase = Fetch; pc = 32768 };
+  ppu = record (ppu_power_on Ntsc) { scanline = 242; dot = 10 };
+  apu = apu_power_on false;
+  cart = example_nrom_cart;
+  ram = zero_ram;
+  bus = 0;
+  internal_bus = 0;
+  ports = ports_power_on;
+  dma = dma_power_on;
+  reset_held = false;
+}
+
+-- `clear_cycle` holds on `example_nes` for every `unk` (in particular when `unk = λ _. true` is
+-- non-empty, marking every `ciram` cell unknown).
+pub clear_cycle_example : (unk : ℕ → Bool) → clear_cycle unk example_nes ≡ true
+unfolding ppu_line_body
+clear_cycle_example _ = refl
+
+pub clear_cycle_nonempty_example :
+  (clear_cycle (λ _. true) example_nes ≡ true) × ((λ (_ : ℕ). true) 0 ≡ true)
+clear_cycle_nonempty_example = (clear_cycle_example (λ _. true), refl)
+
+-- ---- Small Boolean, DMA, and address-decoding helpers ----
+
+and-parts : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-parts true b h = (refl, h)
+and-parts false _ h = absurd (true≢false (sym h))
+
+not-true : (b : Bool) → not b ≡ true → b ≡ false
+not-true true h = absurd (true≢false (sym h))
+not-true false _ = refl
+
+phase-idle : (p : DmcPhase) → dmc_phase_eq p DmcPhase.Idle ≡ true → p ≡ DmcPhase.Idle
+phase-idle DmcPhase.Idle _ = refl
+phase-idle DmcPhase.Delay h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Halt h = absurd (true≢false (sym h))
+phase-idle DmcPhase.HaltNow h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Dummy h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Read h = absurd (true≢false (sym h))
+phase-idle DmcPhase.Abort h = absurd (true≢false (sym h))
+
+dma-idle-ok : (d : Dma) → dma_idle d ≡ true → DmaIdle d
+dma-idle-ok d h =
+  let h5 = and-parts _ _ h in
+  let h4 = and-parts _ _ h5.0 in
+  let h3 = and-parts _ _ h4.0 in
+  let h2 = and-parts _ _ h3.0 in
+  let h1 = and-parts _ _ h2.0 in
+  ( phase-idle d.dmc_phase h1.0
+  , not-true d.oam_pending h1.1
+  , not-true d.oam_active h2.1
+  , (eqb-eq-true_iff d.dmc_enable_delay 0).0 h3.1
+  , (eqb-eq-true_iff d.dmc_disable_delay 0).0 h4.1
+  , (eqb-eq-true_iff d.dmc_after_load 0).0 h5.1 )
+
+decode-read-ram : (addr : ℕ) → ltb addr 8192 ≡ true → decode_cpu_read addr ≡ Ram (addr % 2048)
+decode-read-ram addr low =
+  let h : addr < 8192 = (ltb-eq-true_iff addr 8192).0 low in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n7 : eqb addr 16407 ≡ false = (eqb-eq-false_iff addr 16407).1 (λ e. absurd (omega (h, e))) in
+  λ i. cond (n5 i) ApuStatus
+    (cond (n6 i) (JoyPort 0)
+      (cond (n7 i) (JoyPort 1)
+        (cond (low i) (Ram (addr % 2048))
+          (cond (ltb addr 16384) (PpuReg (bit_and addr 7))
+            (cond (ltb addr 16416) OpenBus (CartSpace addr))))))
+
+decode-read-ppu :
+  (addr : ℕ) → ltb addr 8192 ≡ false → ltb addr 16384 ≡ true
+  → decode_cpu_read addr ≡ PpuReg (bit_and addr 7)
+decode-read-ppu addr nlow lt =
+  let h : addr < 16384 = (ltb-eq-true_iff addr 16384).0 lt in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n7 : eqb addr 16407 ≡ false = (eqb-eq-false_iff addr 16407).1 (λ e. absurd (omega (h, e))) in
+  λ i. cond (n5 i) ApuStatus
+    (cond (n6 i) (JoyPort 0)
+      (cond (n7 i) (JoyPort 1)
+        (cond (nlow i) (Ram (addr % 2048))
+          (cond (lt i) (PpuReg (bit_and addr 7))
+            (cond (ltb addr 16416) OpenBus (CartSpace addr))))))
+
+decode-read-cart : (addr : ℕ) → leb 16416 addr ≡ true → decode_cpu_read addr ≡ CartSpace addr
+decode-read-cart addr ge =
+  let h : 16416 ≤ addr = (leb-eq-true_iff 16416 addr).0 ge in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n7 : eqb addr 16407 ≡ false = (eqb-eq-false_iff addr 16407).1 (λ e. absurd (omega (h, e))) in
+  let nl1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega h) in
+  let nl2 : ltb addr 16384 ≡ false = (ltb-eq-false_iff addr 16384).1 (omega h) in
+  let nl3 : ltb addr 16416 ≡ false = (ltb-eq-false_iff addr 16416).1 (omega h) in
+  λ i. cond (n5 i) ApuStatus
+    (cond (n6 i) (JoyPort 0)
+      (cond (n7 i) (JoyPort 1)
+        (cond (nl1 i) (Ram (addr % 2048))
+          (cond (nl2 i) (PpuReg (bit_and addr 7))
+            (cond (nl3 i) OpenBus (CartSpace addr))))))
+
+decode-write-ram : (addr : ℕ) → ltb addr 8192 ≡ true → decode_cpu_write addr ≡ Ram (addr % 2048)
+decode-write-ram addr low =
+  ap (λ (b : Bool). cond b (Ram (addr % 2048))
+      (cond (ltb addr 16384) (PpuReg (bit_and addr 7))
+        (cond (eqb addr 16404) OamDma
+          (cond (eqb addr 16406) (JoyPort 0)
+            (cond (eqb addr 16405) ApuStatus
+              (cond (ltb addr 16408) (ApuReg addr)
+                (cond (leb 16416 addr) (CartSpace addr) OpenBus))))))) low
+
+decode-write-ppu :
+  (addr : ℕ) → ltb addr 8192 ≡ false → ltb addr 16384 ≡ true
+  → decode_cpu_write addr ≡ PpuReg (bit_and addr 7)
+decode-write-ppu addr nlow lt =
+  λ i. cond (nlow i) (Ram (addr % 2048))
+    (cond (lt i) (PpuReg (bit_and addr 7))
+      (cond (eqb addr 16404) OamDma
+        (cond (eqb addr 16406) (JoyPort 0)
+          (cond (eqb addr 16405) ApuStatus
+            (cond (ltb addr 16408) (ApuReg addr)
+              (cond (leb 16416 addr) (CartSpace addr) OpenBus))))))
+
+decode-write-cart : (addr : ℕ) → leb 16416 addr ≡ true → decode_cpu_write addr ≡ CartSpace addr
+decode-write-cart addr ge =
+  let h : 16416 ≤ addr = (leb-eq-true_iff 16416 addr).0 ge in
+  let nl1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega h) in
+  let nl2 : ltb addr 16384 ≡ false = (ltb-eq-false_iff addr 16384).1 (omega h) in
+  let n4 : eqb addr 16404 ≡ false = (eqb-eq-false_iff addr 16404).1 (λ e. absurd (omega (h, e))) in
+  let n6 : eqb addr 16406 ≡ false = (eqb-eq-false_iff addr 16406).1 (λ e. absurd (omega (h, e))) in
+  let n5 : eqb addr 16405 ≡ false = (eqb-eq-false_iff addr 16405).1 (λ e. absurd (omega (h, e))) in
+  let nl8 : ltb addr 16408 ≡ false = (ltb-eq-false_iff addr 16408).1 (omega h) in
+  λ i. cond (nl1 i) (Ram (addr % 2048))
+    (cond (nl2 i) (PpuReg (bit_and addr 7))
+      (cond (n4 i) OamDma
+        (cond (n6 i) (JoyPort 0)
+          (cond (n5 i) ApuStatus
+            (cond (nl8 i) (ApuReg addr)
+              (cond (ge i) (CartSpace addr) OpenBus))))))
+
+-- ---- Independence of `clear_cycle`'s intermediate states from `Input` and `Output` ----
+
+abbrev no_video : (Ppu × Cart × Video × ℕ) → (Ppu × Cart × ℕ)
+no_video r = (r.0, r.1, r.3)
+
+dots-indep-video :
+  (fuel : ℕ) (p : Ppu) (c : Cart) (v w : Video) (wait step until : ℕ)
+  → no_video (run_ppu_loop_spec p c v wait step until fuel)
+    ≡ no_video (run_ppu_loop_spec p c w wait step until fuel)
+dots-indep-video zero _ _ _ _ _ _ _ = refl
+dots-indep-video (suc n) p c v w wait step until =
+  let after_tick : (Ppu × Cart × Video) → (Ppu × Cart × Video × ℕ) =
+    λ z. run_ppu_loop_spec z.0 z.1 z.2 (wait + step) step until n in
+  let x = ppu_tick p c v in
+  let y = ppu_tick p c w in
+  let same = ppu_tick_indep_video p c v w in
+  let on : no_video (after_tick (x.0, x.1, y.2)) ≡ no_video (after_tick y) =
+    λ i. no_video (after_tick (same.0 i, same.1 i, y.2)) in
+  same_choice (leb wait until) no_video (after_tick x) (p, c, v, wait)
+    (after_tick y) (p, c, w, wait)
+    (dots-indep-video n x.0 x.1 x.2 y.2 (wait + step) step until ∙ on)
+    refl
+
+-- `n` with fixed `counters` and `ports` (neither affects PPU dots, accesses outside `$4000-$401F`,
+-- or read settling).
+abbrev no_ports : Nes → Nes
+no_ports n = record n { counters = no_counts; ports = ports_power_on }
+
+run-ppu-no-ports :
+  (n1 n2 : Nes) (u1 u2 : ℕ) (o1 o2 : Output)
+  → no_ports n1 ≡ no_ports n2 → u1 ≡ u2
+  → no_ports (run_ppu_spec n1 u1 o1).0 ≡ no_ports (run_ppu_spec n2 u2 o2).0
+run-ppu-no-ports n1 n2 u1 u2 o1 o2 hn hu =
+  let eq_v : no_ports (run_ppu_spec n1 u1 o1).0 ≡ no_ports (run_ppu_spec n1 u1 o2).0 =
+    ap {B = Nes} (λ (r : Ppu × Cart × ℕ).
+        record (no_ports n1) { ppu = r.0; cart = r.1; clock = record n1.clock { ppu_wait = r.2 } })
+      (dots-indep-video 5 n1.ppu n1.cart o1.video o2.video n1.clock.ppu_wait (ppu_div n1.region) u1) in
+  eq_v ∙ (λ t. no_ports (run_ppu_spec (hn t) (hu t) o2).0)
+
+write-no-ports :
+  (n1 n2 : Nes) (addr byte : ℕ) (i1 i2 : Input)
+  → no_ports n1 ≡ no_ports n2 → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → no_ports (write_spec n1 addr byte i1) ≡ no_ports (write_spec n2 addr byte i2)
+write-no-ports n1 n2 addr byte i1 i2 hn off =
+  elim_bool (ltb addr 8192)
+    (λ low.
+      let hdec : decode_cpu_write addr ≡ Ram (addr % 2048) = decode-write-ram addr low in
+      ap (λ (t : BusTarget). no_ports (write-by t n1 addr byte)) hdec
+      ∙ ap (λ (m : Nes). no_ports (write_ram_nes m addr byte)) hn
+      ∙ sym (ap (λ (t : BusTarget). no_ports (write-by t n2 addr byte)) hdec))
+    (λ nlow.
+      elim_bool (ltb addr 16384)
+        (λ lt.
+          let reg = bit_and addr 7 in
+          let hdec : decode_cpu_write addr ≡ PpuReg reg = decode-write-ppu addr nlow lt in
+          ap (λ (t : BusTarget). no_ports (write-by t n1 addr byte)) hdec
+          ∙ ap (λ (m : Nes). no_ports (write-by (PpuReg reg) m addr byte)) hn
+          ∙ sym (ap (λ (t : BusTarget). no_ports (write-by t n2 addr byte)) hdec))
+        (λ nlt.
+          let ge : leb 16416 addr ≡ true =
+            sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+          let hdec : decode_cpu_write addr ≡ CartSpace addr = decode-write-cart addr ge in
+          ap (λ (t : BusTarget). no_ports (write-by t n1 addr byte)) hdec
+          ∙ ap (λ (m : Nes). no_ports (write_cart_nes m addr byte)) hn
+          ∙ sym (ap (λ (t : BusTarget). no_ports (write-by t n2 addr byte)) hdec)))
+
+read-no-ports :
+  (n1 n2 : Nes) (addr : ℕ) (i1 i2 : Input)
+  → no_ports n1 ≡ no_ports n2 → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → let r1 = read_cpu_spec n1 addr i1 in
+    let r2 = read_cpu_spec n2 addr i2 in
+    (no_ports r1.0 ≡ no_ports r2.0) × (r1.1 ≡ r2.1)
+read-no-ports n1 n2 addr i1 i2 hn off =
+  let seen : (Nes × ℕ × ℕ) → (Nes × ℕ) = λ r. (no_ports r.0, r.1) in
+  let eq : seen (read_cpu_spec n1 addr i1) ≡ seen (read_cpu_spec n2 addr i2) =
+    elim_bool (ltb addr 8192)
+      (λ low.
+        let hdec : decode_cpu_read addr ≡ Ram (addr % 2048) = decode-read-ram addr low in
+        ap (λ (t : BusTarget). seen (read-by t n1 addr i1.pads)) hdec
+        ∙ ap (λ (m : Nes). (no_ports (read_ram_nes m addr), read_ram_val m addr)) hn
+        ∙ sym (ap (λ (t : BusTarget). seen (read-by t n2 addr i2.pads)) hdec))
+      (λ nlow.
+        elim_bool (ltb addr 16384)
+          (λ lt.
+            let reg = bit_and addr 7 in
+            let hdec : decode_cpu_read addr ≡ PpuReg reg = decode-read-ppu addr nlow lt in
+            ap (λ (t : BusTarget). seen (read-by t n1 addr i1.pads)) hdec
+            ∙ ap (λ (m : Nes). seen (read-by (PpuReg reg) m addr [])) hn
+            ∙ sym (ap (λ (t : BusTarget). seen (read-by t n2 addr i2.pads)) hdec))
+          (λ nlt.
+            let ge : leb 16416 addr ≡ true =
+              sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+            let hdec : decode_cpu_read addr ≡ CartSpace addr = decode-read-cart addr ge in
+            ap (λ (t : BusTarget). seen (read-by t n1 addr i1.pads)) hdec
+            ∙ ap (λ (m : Nes). (no_ports (read_cart_nes m addr), read_cart_val m addr)) hn
+            ∙ sym (ap (λ (t : BusTarget). seen (read-by t n2 addr i2.pads)) hdec))) in
+  (ap (λ (z : Nes × ℕ). z.0) eq, ap (λ (z : Nes × ℕ). z.1) eq)
+
+access-no-ports :
+  (n1 n2 : Nes) (pins : Pins) (i1 i2 : Input)
+  → no_ports n1 ≡ no_ports n2 → (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+  → let r1 = perform_bus_access_spec n1 BusOwner.Cpu pins.addr pins.«data» pins.write i1 in
+    let r2 = perform_bus_access_spec n2 BusOwner.Cpu pins.addr pins.«data» pins.write i2 in
+    (no_ports r1.0 ≡ no_ports r2.0) × (r1.1 ≡ r2.1)
+access-no-ports n1 n2 pins i1 i2 hn off =
+  let addr = pins.addr in
+  let byte = pins.«data» in
+  elim_bool pins.write
+    (λ w.
+      let hw = write-no-ports n1 n2 addr byte i1 i2 hn off in
+      let hst : stored_by n1.ppu (ppu_moment n1.region n1.clock) addr
+          ≡ stored_by n2.ppu (ppu_moment n2.region n2.clock) addr =
+        ap (λ (m : Nes). stored_by m.ppu (ppu_moment m.region m.clock) addr) hn in
+      let hent : entered_by n1.ppu (ppu_moment n1.region n1.clock) addr
+          ≡ entered_by n2.ppu (ppu_moment n2.region n2.clock) addr =
+        ap (λ (m : Nes). entered_by m.ppu (ppu_moment m.region m.clock) addr) hn in
+      let res : no_ports (perform_bus_access_spec n1 BusOwner.Cpu addr byte true i1).0
+          ≡ no_ports (perform_bus_access_spec n2 BusOwner.Cpu addr byte true i2).0 =
+        λ t. record (hw t) {
+          dma = dma_note_place (dma_note_store (dma_record_bus (hw t).dma addr true) (hst t))
+            (hent t);
+        } in
+      subst (λ (c : Bool).
+          let r1 = perform_bus_access_spec n1 BusOwner.Cpu addr byte c i1 in
+          let r2 = perform_bus_access_spec n2 BusOwner.Cpu addr byte c i2 in
+          (no_ports r1.0 ≡ no_ports r2.0) × (r1.1 ≡ r2.1))
+        (sym w) (res, refl))
+    (λ nw.
+      let hr = read-no-ports n1 n2 addr i1 i2 hn off in
+      let res : no_ports (perform_bus_access_spec n1 BusOwner.Cpu addr byte false i1).0
+          ≡ no_ports (perform_bus_access_spec n2 BusOwner.Cpu addr byte false i2).0 =
+        λ t. record (hr.0 t) {
+          internal_bus = hr.1 t;
+          dma = dma_record_bus (hr.0 t).dma addr false;
+        } in
+      subst (λ (c : Bool).
+          let r1 = perform_bus_access_spec n1 BusOwner.Cpu addr byte c i1 in
+          let r2 = perform_bus_access_spec n2 BusOwner.Cpu addr byte c i2 in
+          (no_ports r1.0 ≡ no_ports r2.0) × (r1.1 ≡ r2.1))
+        (sym nw) (res, hr.1))
+
+settle-no-ports :
+  (n1 n2 : Nes) (v1 v2 : ℕ) (status again : Bool)
+  → no_ports n1 ≡ no_ports n2 → v1 ≡ v2
+  → no_ports (settle_read_lines 0 n1 BusOwner.Cpu v1 status again).0
+    ≡ no_ports (settle_read_lines 0 n2 BusOwner.Cpu v2 status again).0
+settle-no-ports _ _ _ _ true _ hn hv =
+  λ t. no_ports (refresh_status 0 (hn t) BusOwner.Cpu (hv t)).0
+settle-no-ports _ _ _ _ false true hn _ =
+  λ t. no_ports (take_pins (hn t) BusOwner.Cpu).0
+settle-no-ports _ _ _ _ false false hn _ = hn
+
+-- ---- Consoles differing only in unknown `ciram` bytes (and counters / unkeyed PPU fields) ----
+
+abbrev stripped_nes : Nes → Nes
+stripped_nes n = record n { counters = no_counts; ppu = stripped n.ppu }
+
+abbrev NearConsole : (ℕ → Bool) → Nes → Nes → Type 0
+NearConsole unk a b =
+  (stripped_nes a ≡ stripped_nes b)
+  × NearCiram unk a.ppu.ciram b.ppu.ciram
+
+near-of-console : (unk : ℕ → Bool) (a b : Nes) → NearConsole unk a b → Near unk a.ppu b.ppu
+near-of-console _ _ _ h = (ap (λ (n : Nes). n.ppu) h.0, h.1.0, h.1.1, h.1.2)
+
+cond-near :
+  (unk : ℕ → Bool) (b : Bool) (p1 q1 p2 q2 : Ppu)
+  → Near unk p1 q1 → Near unk p2 q2 → Near unk (cond b p1 p2) (cond b q1 q2)
+cond-near _ true _ _ _ _ h _ = h
+cond-near _ false _ _ _ _ _ h = h
+
+-- The PPU dot loop preserves `Near` and exact cartridge / wait equality whenever every dot is clear.
+dots-near :
+  (unk : ℕ → Bool) (fuel : ℕ) (p q : Ppu) (c : Cart) (v w : Video) (wait step until : ℕ)
+  → Near unk p q → clear_ppu_loop unk p c wait step until fuel ≡ true
+  → let r1 = run_ppu_loop_spec p c v wait step until fuel in
+    let r2 = run_ppu_loop_spec q c w wait step until fuel in
+    Near unk r1.0 r2.0 × (r1.1 ≡ r2.1) × (r1.3 ≡ r2.3)
+dots-near _ zero _ _ _ _ _ _ _ _ hn _ = (hn, refl, refl)
+dots-near unk (suc f) p q c v w wait step until hn hcl =
+  let tp = ppu_tick p c v in
+  let tq = ppu_tick q c w in
+  let te = ppu_tick p c empty_video in
+  elim_bool (leb wait until)
+    (λ hb.
+      let hcl1 : (clear_dot unk p c
+          && clear_ppu_loop unk te.0 te.1 (wait + step) step until f) ≡ true =
+        subst (λ (b : Bool).
+            cond b (clear_dot unk p c
+              && clear_ppu_loop unk te.0 te.1 (wait + step) step until f) true ≡ true)
+          hb hcl in
+      let parts = and-parts _ _ hcl1 in
+      let nt = near_tick unk p q c v w hn parts.0 in
+      let ind = ppu_tick_indep_video p c v empty_video in
+      let hcl_next : clear_ppu_loop unk tp.0 tp.1 (wait + step) step until f ≡ true =
+        subst (λ (z : Ppu × Cart). clear_ppu_loop unk z.0 z.1 (wait + step) step until f ≡ true)
+          (λ t. (sym ind.0 t, sym ind.1 t)) parts.1 in
+      let ih = dots-near unk f tp.0 tq.0 tp.1 tp.2 tq.2 (wait + step) step until nt.0 hcl_next in
+      let moved =
+        subst (λ (k : Cart).
+            let r1 = run_ppu_loop_spec tp.0 tp.1 tp.2 (wait + step) step until f in
+            let r2 = run_ppu_loop_spec tq.0 k tq.2 (wait + step) step until f in
+            Near unk r1.0 r2.0 × (r1.1 ≡ r2.1) × (r1.3 ≡ r2.3))
+          nt.1 ih in
+      subst (λ (b : Bool).
+          let r1 : Ppu × Cart × Video × ℕ =
+            cond b (run_ppu_loop_spec tp.0 tp.1 tp.2 (wait + step) step until f) (p, c, v, wait) in
+          let r2 : Ppu × Cart × Video × ℕ =
+            cond b (run_ppu_loop_spec tq.0 tq.1 tq.2 (wait + step) step until f) (q, c, w, wait) in
+          Near unk r1.0 r2.0 × (r1.1 ≡ r2.1) × (r1.3 ≡ r2.3))
+        (sym hb) moved)
+    (λ hb.
+      subst (λ (b : Bool).
+          let r1 : Ppu × Cart × Video × ℕ =
+            cond b (run_ppu_loop_spec tp.0 tp.1 tp.2 (wait + step) step until f) (p, c, v, wait) in
+          let r2 : Ppu × Cart × Video × ℕ =
+            cond b (run_ppu_loop_spec tq.0 tq.1 tq.2 (wait + step) step until f) (q, c, w, wait) in
+          Near unk r1.0 r2.0 × (r1.1 ≡ r2.1) × (r1.3 ≡ r2.3))
+        (sym hb) (hn, refl, refl))
+
+run-ppu-near :
+  (unk : ℕ → Bool) (until : ℕ) (a b : Nes) (o u : Output)
+  → NearConsole unk a b → clear_run_ppu unk a until ≡ true
+  → NearConsole unk (run_ppu_spec a until o).0 (run_ppu_spec b until u).0
+run-ppu-near unk until a b o u h hcl =
+  let la = run_ppu_loop_spec a.ppu a.cart o.video a.clock.ppu_wait (ppu_div a.region) until 5 in
+  let lb0 = run_ppu_loop_spec b.ppu a.cart u.video a.clock.ppu_wait (ppu_div a.region) until 5 in
+  let lb = run_ppu_loop_spec b.ppu b.cart u.video b.clock.ppu_wait (ppu_div b.region) until 5 in
+  let dn = dots-near unk 5 a.ppu b.ppu a.cart o.video u.video a.clock.ppu_wait
+    (ppu_div a.region) until (near-of-console unk a b h) hcl in
+  let eq_lb : lb0 ≡ lb =
+    ap (λ (n : Nes). run_ppu_loop_spec b.ppu n.cart u.video n.clock.ppu_wait
+        (ppu_div n.region) until 5) h.0 in
+  let hn : Near unk la.0 lb.0 =
+    subst (λ (z : Ppu × Cart × Video × ℕ). Near unk la.0 z.0) eq_lb dn.0 in
+  let hc : la.1 ≡ lb.1 = dn.1 ∙ ap (λ (z : Ppu × Cart × Video × ℕ). z.1) eq_lb in
+  let hw : la.3 ≡ lb.3 = dn.2 ∙ ap (λ (z : Ppu × Cart × Video × ℕ). z.3) eq_lb in
+  let hs : stripped_nes (run_ppu_spec a until o).0 ≡ stripped_nes (run_ppu_spec b until u).0 =
+    λ t. record (h.0 t) {
+      ppu = hn.0 t;
+      cart = hc t;
+      clock = record (h.0 t).clock { ppu_wait = hw t };
+    } in
+  (hs, (hn.1, hn.2, hn.3))
+
+-- ---- Bus access and read settling preserve `NearConsole` ----
+
+write-ends-near :
+  (unk : ℕ → Bool) (a b : Nes) (byte : ℕ) (pa pb : Ppu)
+  → NearConsole unk a b → Near unk pa pb
+  → Near unk (write_ends a byte pa) (write_ends b byte pb)
+write-ends-near unk a b byte pa pb hab hp =
+  let at = ppu_moment a.region a.clock in
+  let step = near_end_store unk (opt_is_some (dma_replaced a.dma))
+    (still_enters a.dma at false) byte pa pb hp in
+  subst (λ (n : Nes). Near unk (write_ends a byte pa) (write_ends n byte pb)) hab.0 step
+
+read-ends-near :
+  (unk : ℕ → Bool) (a b : Nes) (reg : ℕ) (pa pb : Ppu)
+  → NearConsole unk a b → Near unk pa pb
+  → Near unk (read_ends a reg pa) (read_ends b reg pb)
+read-ends-near unk a b reg pa pb hab hp =
+  let at = ppu_moment a.region a.clock in
+  let flags = eqb reg 2 in
+  let there = still_enters a.dma at flags in
+  let hlate : reg_late_at a.ppu there reg at ≡ reg_late_at b.ppu there reg at =
+    near_late_at unk a.ppu b.ppu there reg at (near-of-console unk a b hab) in
+  let step : Near unk (read_ends a reg pa)
+      (store_ends a.dma at flags (reg_late_at a.ppu there reg at) pb) =
+    near_end_store unk (opt_is_some (dma_replaced a.dma)) there
+      (reg_late_at a.ppu there reg at) pa pb hp in
+  let step1 : Near unk (read_ends a reg pa)
+      (store_ends a.dma at flags (reg_late_at b.ppu there reg at) pb) =
+    subst (λ (v : ℕ). Near unk (read_ends a reg pa) (store_ends a.dma at flags v pb)) hlate step in
+  let eq_end : store_ends a.dma at flags (reg_late_at b.ppu there reg at) pb ≡ read_ends b reg pb =
+    ap (λ (n : Nes).
+        let atn = ppu_moment n.region n.clock in
+        store_ends n.dma atn flags (reg_late_at b.ppu (still_enters n.dma atn flags) reg atn) pb)
+      hab.0 in
+  subst (λ (q : Ppu). Near unk (read_ends a reg pa) q) eq_end step1
+
+write-ppu-near :
+  (unk : ℕ → Bool) (a b : Nes) (addr byte : ℕ)
+  → NearConsole unk a b
+  → clear_write unk a.ppu (bit_and addr 7) (ppu_moment a.region a.clock) a.cart ≡ true
+  → let reg = bit_and addr 7 in
+    NearConsole unk (write-by (PpuReg reg) a addr byte) (write-by (PpuReg reg) b addr byte)
+write-ppu-near unk a b addr byte h hcl =
+  let reg = bit_and addr 7 in
+  let xa = reg_write_after (dma_replaced a.dma) a.ppu reg byte a.bus
+    (ppu_moment a.region a.clock) a.cart in
+  let xb0 = reg_write_after (dma_replaced a.dma) b.ppu reg byte a.bus
+    (ppu_moment a.region a.clock) a.cart in
+  let xb = reg_write_after (dma_replaced b.dma) b.ppu reg byte b.bus
+    (ppu_moment b.region b.clock) b.cart in
+  let nw = near_write unk (dma_replaced a.dma) a.ppu b.ppu reg byte a.bus
+    (ppu_moment a.region a.clock) a.cart (near-of-console unk a b h) hcl in
+  let eq_xb : xb0 ≡ xb =
+    ap (λ (n : Nes). reg_write_after (dma_replaced n.dma) b.ppu reg byte n.bus
+        (ppu_moment n.region n.clock) n.cart) h.0 in
+  let hxp : Near unk xa.0 xb.0 =
+    subst (λ (z : Ppu × Cart). Near unk xa.0 z.0) eq_xb nw.0 in
+  let hxc : xa.1 ≡ xb.1 = nw.1 ∙ ap (λ (z : Ppu × Cart). z.1) eq_xb in
+  let hwe = write-ends-near unk a b byte xa.0 xb.0 h hxp in
+  let hs : stripped_nes (write-by (PpuReg reg) a addr byte)
+      ≡ stripped_nes (write-by (PpuReg reg) b addr byte) =
+    λ t. record (h.0 t) {
+      bus = byte;
+      internal_bus = byte;
+      ppu = hwe.0 t;
+      cart = record (hxc t) { vram = cart_snoop_vram (hxc t) addr byte };
+    } in
+  (hs, (hwe.1, hwe.2, hwe.3))
+
+write-near :
+  (unk : ℕ → Bool) (a b : Nes) (addr byte : ℕ) (i : Input)
+  → NearConsole unk a b
+  → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → cond (leb 8192 addr && ltb addr 16384)
+      (clear_write unk a.ppu (bit_and addr 7) (ppu_moment a.region a.clock) a.cart) true ≡ true
+  → NearConsole unk (write_spec a addr byte i) (write_spec b addr byte i)
+write-near unk a b addr byte i h off hcl =
+  elim_bool (ltb addr 8192)
+    (λ low.
+      let hdec : decode_cpu_write addr ≡ Ram (addr % 2048) = decode-write-ram addr low in
+      let ha : write_spec a addr byte i ≡ write_ram_nes a addr byte =
+        ap (λ (t : BusTarget). write-by t a addr byte) hdec in
+      let hb : write_spec b addr byte i ≡ write_ram_nes b addr byte =
+        ap (λ (t : BusTarget). write-by t b addr byte) hdec in
+      let hs : stripped_nes (write_ram_nes a addr byte) ≡ stripped_nes (write_ram_nes b addr byte) =
+        ap (λ (m : Nes). record m {
+            bus = byte;
+            internal_bus = byte;
+            ram = set m.ram (addr % 2048) byte;
+            cart = record m.cart { vram = cart_snoop_vram m.cart addr byte };
+          }) h.0 in
+      subst (λ (z : Nes × Nes). NearConsole unk z.0 z.1) (λ t. (sym ha t, sym hb t)) (hs, h.1))
+    (λ nlow.
+      elim_bool (ltb addr 16384)
+        (λ lt.
+          let reg = bit_and addr 7 in
+          let hdec : decode_cpu_write addr ≡ PpuReg reg = decode-write-ppu addr nlow lt in
+          let ha : write_spec a addr byte i ≡ write-by (PpuReg reg) a addr byte =
+            ap (λ (t : BusTarget). write-by t a addr byte) hdec in
+          let hb : write_spec b addr byte i ≡ write-by (PpuReg reg) b addr byte =
+            ap (λ (t : BusTarget). write-by t b addr byte) hdec in
+          let ge8 : leb 8192 addr ≡ true =
+            (leb-eq-true_iff 8192 addr).1 (omega ((ltb-eq-false_iff addr 8192).0 nlow)) in
+          let hcl_w : clear_write unk a.ppu reg (ppu_moment a.region a.clock) a.cart ≡ true =
+            subst (λ (c : Bool).
+                cond c (clear_write unk a.ppu reg (ppu_moment a.region a.clock) a.cart) true ≡ true)
+              (λ t. ge8 t && lt t) hcl in
+          let wp = write-ppu-near unk a b addr byte h hcl_w in
+          subst (λ (z : Nes × Nes). NearConsole unk z.0 z.1) (λ t. (sym ha t, sym hb t)) wp)
+        (λ nlt.
+          let ge : leb 16416 addr ≡ true =
+            sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+          let hdec : decode_cpu_write addr ≡ CartSpace addr = decode-write-cart addr ge in
+          let ha : write_spec a addr byte i ≡ write_cart_nes a addr byte =
+            ap (λ (t : BusTarget). write-by t a addr byte) hdec in
+          let hb : write_spec b addr byte i ≡ write_cart_nes b addr byte =
+            ap (λ (t : BusTarget). write-by t b addr byte) hdec in
+          let hs : stripped_nes (write_cart_nes a addr byte)
+              ≡ stripped_nes (write_cart_nes b addr byte) =
+            ap (λ (m : Nes). record m {
+                bus = byte;
+                internal_bus = byte;
+                cart = cart_cpu_write m.cart addr byte;
+              }) h.0 in
+          subst (λ (z : Nes × Nes). NearConsole unk z.0 z.1) (λ t. (sym ha t, sym hb t)) (hs, h.1)))
+
+read-ppu-near :
+  (unk : ℕ → Bool) (a b : Nes) (addr : ℕ)
+  → NearConsole unk a b
+  → let reg = bit_and addr 7 in
+    let ra = read-by (PpuReg reg) a addr [] in
+    let rb = read-by (PpuReg reg) b addr [] in
+    NearConsole unk ra.0 rb.0 × (ra.1 ≡ rb.1) × (ra.2 ≡ rb.2)
+read-ppu-near unk a b addr h =
+  let reg = bit_and addr 7 in
+  let xa = reg_read_after (dma_replaced a.dma) a.ppu reg (ppu_moment a.region a.clock) a.cart in
+  let xb0 = reg_read_after (dma_replaced a.dma) b.ppu reg (ppu_moment a.region a.clock) a.cart in
+  let xb = reg_read_after (dma_replaced b.dma) b.ppu reg (ppu_moment b.region b.clock) b.cart in
+  let nr = near_read unk (dma_replaced a.dma) a.ppu b.ppu reg (ppu_moment a.region a.clock) a.cart
+    (near-of-console unk a b h) (clear_read_ppu_moment unk a.ppu reg a.region a.clock a.cart) in
+  let eq_xb : xb0 ≡ xb =
+    ap (λ (n : Nes). reg_read_after (dma_replaced n.dma) b.ppu reg
+        (ppu_moment n.region n.clock) n.cart) h.0 in
+  let hxp : Near unk xa.0 xb.0 =
+    subst (λ (z : Ppu × Cart × ℕ). Near unk xa.0 z.0) eq_xb nr.0 in
+  let hxc : xa.1 ≡ xb.1 = nr.1 ∙ ap (λ (z : Ppu × Cart × ℕ). z.1) eq_xb in
+  let hxv : xa.2 ≡ xb.2 = nr.2 ∙ ap (λ (z : Ppu × Cart × ℕ). z.2) eq_xb in
+  let hre = read-ends-near unk a b reg xa.0 xb.0 h hxp in
+  let hs : stripped_nes (read-by (PpuReg reg) a addr []).0
+      ≡ stripped_nes (read-by (PpuReg reg) b addr []).0 =
+    λ t. record (h.0 t) { ppu = hre.0 t; cart = hxc t; bus = hxv t } in
+  ((hs, (hre.1, hre.2, hre.3)), hxv, refl)
+
+read-near :
+  (unk : ℕ → Bool) (a b : Nes) (addr : ℕ) (i : Input)
+  → NearConsole unk a b → (ltb addr 16384 || leb 16416 addr) ≡ true
+  → let ra = read_cpu_spec a addr i in
+    let rb = read_cpu_spec b addr i in
+    NearConsole unk ra.0 rb.0 × (ra.1 ≡ rb.1) × (ra.2 ≡ rb.2)
+read-near unk a b addr i h off =
+  elim_bool (ltb addr 8192)
+    (λ low.
+      let hdec : decode_cpu_read addr ≡ Ram (addr % 2048) = decode-read-ram addr low in
+      let ha : read_cpu_spec a addr i ≡ (read_ram_nes a addr, read_ram_val a addr, 0) =
+        ap (λ (t : BusTarget). read-by t a addr i.pads) hdec in
+      let hb : read_cpu_spec b addr i ≡ (read_ram_nes b addr, read_ram_val b addr, 0) =
+        ap (λ (t : BusTarget). read-by t b addr i.pads) hdec in
+      let hv : read_ram_val a addr ≡ read_ram_val b addr =
+        ap (λ (m : Nes). read_ram_val m addr) h.0 in
+      let hs : stripped_nes (read_ram_nes a addr) ≡ stripped_nes (read_ram_nes b addr) =
+        λ t. record (h.0 t) { bus = hv t } in
+      subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+          NearConsole unk z.0.0 z.1.0 × (z.0.1 ≡ z.1.1) × (z.0.2 ≡ z.1.2))
+        (λ t. (sym ha t, sym hb t)) ((hs, h.1), hv, refl))
+    (λ nlow.
+      elim_bool (ltb addr 16384)
+        (λ lt.
+          let reg = bit_and addr 7 in
+          let hdec : decode_cpu_read addr ≡ PpuReg reg = decode-read-ppu addr nlow lt in
+          let ha : read_cpu_spec a addr i ≡ read-by (PpuReg reg) a addr [] =
+            ap (λ (t : BusTarget). read-by t a addr i.pads) hdec in
+          let hb : read_cpu_spec b addr i ≡ read-by (PpuReg reg) b addr [] =
+            ap (λ (t : BusTarget). read-by t b addr i.pads) hdec in
+          let rp = read-ppu-near unk a b addr h in
+          subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+              NearConsole unk z.0.0 z.1.0 × (z.0.1 ≡ z.1.1) × (z.0.2 ≡ z.1.2))
+            (λ t. (sym ha t, sym hb t)) rp)
+        (λ nlt.
+          let ge : leb 16416 addr ≡ true =
+            sym (ap (λ (c : Bool). c || leb 16416 addr) nlt) ∙ off in
+          let hdec : decode_cpu_read addr ≡ CartSpace addr = decode-read-cart addr ge in
+          let ha : read_cpu_spec a addr i ≡ (read_cart_nes a addr, read_cart_val a addr, 0) =
+            ap (λ (t : BusTarget). read-by t a addr i.pads) hdec in
+          let hb : read_cpu_spec b addr i ≡ (read_cart_nes b addr, read_cart_val b addr, 0) =
+            ap (λ (t : BusTarget). read-by t b addr i.pads) hdec in
+          let hv : read_cart_val a addr ≡ read_cart_val b addr =
+            ap (λ (m : Nes). read_cart_val m addr) h.0 in
+          let hs : stripped_nes (read_cart_nes a addr) ≡ stripped_nes (read_cart_nes b addr) =
+            ap (λ (m : Nes). record m {
+                cart = cart_cpu_read_ack m.cart addr (read_cart_val m addr);
+                bus = read_cart_val m addr;
+              }) h.0 in
+          subst (λ (z : (Nes × ℕ × ℕ) × (Nes × ℕ × ℕ)).
+              NearConsole unk z.0.0 z.1.0 × (z.0.1 ≡ z.1.1) × (z.0.2 ≡ z.1.2))
+            (λ t. (sym ha t, sym hb t)) ((hs, h.1), hv, refl)))
+
+access-near :
+  (unk : ℕ → Bool) (a b : Nes) (pins : Pins) (i : Input)
+  → NearConsole unk a b
+  → (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+  → clear_bus_access unk a pins ≡ true
+  → let ra = perform_bus_access_lines_spec a BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+    let rb = perform_bus_access_lines_spec b BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+    NearConsole unk ra.0 rb.0 × (ra.1 ≡ rb.1)
+access-near unk a b pins i h off hcl =
+  let za = perform_bus_access_lines_zero a BusOwner.Cpu pins.addr pins.«data» pins.write i in
+  let zb = perform_bus_access_lines_zero b BusOwner.Cpu pins.addr pins.«data» pins.write i in
+  let addr = pins.addr in
+  let byte = pins.«data» in
+  let main :
+      let ra = perform_bus_access_spec a BusOwner.Cpu addr byte pins.write i in
+      let rb = perform_bus_access_spec b BusOwner.Cpu addr byte pins.write i in
+      NearConsole unk ra.0 rb.0 × (ra.1 ≡ rb.1) =
+    elim_bool pins.write
+      (λ w.
+        let hcl_w : cond (leb 8192 addr && ltb addr 16384)
+            (clear_write unk a.ppu (bit_and addr 7) (ppu_moment a.region a.clock) a.cart) true ≡ true =
+          subst (λ (c : Bool).
+              cond (leb 8192 addr && ltb addr 16384)
+                (cond c
+                  (clear_write unk a.ppu (bit_and addr 7) (ppu_moment a.region a.clock) a.cart)
+                  (clear_read unk a.ppu (bit_and addr 7) (ppu_moment a.region a.clock) a.cart))
+                true ≡ true)
+            w hcl in
+        let wn = write-near unk a b addr byte i h off hcl_w in
+        let hst : stored_by a.ppu (ppu_moment a.region a.clock) addr
+            ≡ stored_by b.ppu (ppu_moment b.region b.clock) addr =
+          ap (λ (m : Nes). stored_by m.ppu (ppu_moment m.region m.clock) addr) h.0 in
+        let hent : entered_by a.ppu (ppu_moment a.region a.clock) addr
+            ≡ entered_by b.ppu (ppu_moment b.region b.clock) addr =
+          ap (λ (m : Nes). entered_by m.ppu (ppu_moment m.region m.clock) addr) h.0 in
+        let hs : stripped_nes (perform_bus_access_spec a BusOwner.Cpu addr byte true i).0
+            ≡ stripped_nes (perform_bus_access_spec b BusOwner.Cpu addr byte true i).0 =
+          λ t. record (wn.0 t) {
+            dma = dma_note_place (dma_note_store (dma_record_bus (wn.0 t).dma addr true) (hst t))
+              (hent t);
+            ports = ports_finish_bus (wn.0 t).ports 0 i.pads;
+          } in
+        subst (λ (c : Bool).
+            let ra = perform_bus_access_spec a BusOwner.Cpu addr byte c i in
+            let rb = perform_bus_access_spec b BusOwner.Cpu addr byte c i in
+            NearConsole unk ra.0 rb.0 × (ra.1 ≡ rb.1))
+          (sym w) ((hs, wn.1), refl))
+      (λ nw.
+        let rn = read-near unk a b addr i h off in
+        let hs : stripped_nes (perform_bus_access_spec a BusOwner.Cpu addr byte false i).0
+            ≡ stripped_nes (perform_bus_access_spec b BusOwner.Cpu addr byte false i).0 =
+          λ t. record (rn.0.0 t) {
+            internal_bus = rn.1 t;
+            dma = dma_record_bus (rn.0.0 t).dma addr false;
+            ports = ports_finish_bus (rn.0.0 t).ports (rn.2 t) i.pads;
+          } in
+        subst (λ (c : Bool).
+            let ra = perform_bus_access_spec a BusOwner.Cpu addr byte c i in
+            let rb = perform_bus_access_spec b BusOwner.Cpu addr byte c i in
+            NearConsole unk ra.0 rb.0 × (ra.1 ≡ rb.1))
+          (sym nw) ((hs, rn.0.1), rn.1)) in
+  subst (λ (z : (Nes × ℕ) × (Nes × ℕ)). NearConsole unk z.0.0 z.1.0 × (z.0.1 ≡ z.1.1))
+    (λ t. (sym za t, sym zb t)) main
+
+settle-near :
+  (unk : ℕ → Bool) (a b : Nes) (v w : ℕ) (status again : Bool)
+  → NearConsole unk a b → v ≡ w
+  → let ra = settle_read_lines 0 a BusOwner.Cpu v status again in
+    let rb = settle_read_lines 0 b BusOwner.Cpu w status again in
+    NearConsole unk ra.0 rb.0 × (ra.1 ≡ rb.1)
+settle-near _ a b v w true _ h hv =
+  let hs : stripped_nes (refresh_status 0 a BusOwner.Cpu v).0
+      ≡ stripped_nes (refresh_status 0 b BusOwner.Cpu w).0 =
+    λ t. stripped_nes (refresh_status 0 (h.0 t) BusOwner.Cpu (hv t)).0 in
+  let hv' : (refresh_status 0 a BusOwner.Cpu v).1 ≡ (refresh_status 0 b BusOwner.Cpu w).1 =
+    λ t. (refresh_status 0 (h.0 t) BusOwner.Cpu (hv t)).1 in
+  ((hs, h.1), hv')
+settle-near unk a b _ _ false true h _ =
+  let hs_set : pins_settled a ≡ pins_settled b = ap pins_settled h.0 in
+  let np = near_pins unk a.ppu b.ppu (pins_settled a) (near-of-console unk a b h) in
+  let np' : Near unk (ppu_take_pins a.ppu (pins_settled a)).0
+      (ppu_take_pins b.ppu (pins_settled b)).0
+      × ((ppu_take_pins a.ppu (pins_settled a)).1 ≡ (ppu_take_pins b.ppu (pins_settled b)).1) =
+    subst (λ (s : Bool).
+        Near unk (ppu_take_pins a.ppu (pins_settled a)).0 (ppu_take_pins b.ppu s).0
+        × ((ppu_take_pins a.ppu (pins_settled a)).1 ≡ (ppu_take_pins b.ppu s).1))
+      hs_set np in
+  let hr : stripped_nes (take_pins a BusOwner.Cpu).0 ≡ stripped_nes (take_pins b BusOwner.Cpu).0 =
+    λ t. record (h.0 t) { bus = np'.1 t; internal_bus = np'.1 t; ppu = np'.0.0 t } in
+  ((hr, (np'.0.1, np'.0.2, np'.0.3)), np'.1)
+settle-near _ _ _ _ _ false false h hv = (h, hv)
+
+-- ---- Cycle end, whole CPU cycle under `NearConsole`, and `twins_near` ----
+
+update-by-near :
+  (before now : Option ℕ) (late off last empty again : Bool) (n : Nes)
+  → ((update-by before now late off last empty again n).ppu ≡ n.ppu)
+    × (stripped_nes (update-by before now late off last empty again (stripped_nes n))
+       ≡ stripped_nes (update-by before now late off last empty again n))
+update-by-near None (Some _) true _ _ _ _ _ = (refl, refl)
+update-by-near None (Some _) false _ _ _ _ _ = (refl, refl)
+update-by-near None None _ true true _ _ _ = (refl, refl)
+update-by-near None None _ true false _ _ _ = (refl, refl)
+update-by-near None None _ false _ true _ _ = (refl, refl)
+update-by-near None None _ false _ false _ _ = (refl, refl)
+update-by-near (Some _) (Some _) _ _ _ _ true _ = (refl, refl)
+update-by-near (Some _) (Some _) _ _ _ _ false _ = (refl, refl)
+update-by-near (Some _) None _ _ _ _ true _ = (refl, refl)
+update-by-near (Some _) None _ _ _ _ false _ = (refl, refl)
+
+update-self-near :
+  (n : Nes) (before : Option ℕ) (full : Bool) (bits : ℕ)
+  → ((update_dmc_after_apu_spec n before full bits).ppu ≡ n.ppu)
+    × (stripped_nes (update_dmc_after_apu_spec (stripped_nes n) before full bits)
+       ≡ stripped_nes (update_dmc_after_apu_spec n before full bits))
+update-self-near n before full bits =
+  let empty = full && opt_is_none n.apu.dmc.sample_buffer in
+  let reloaded = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+  update-by-near before (apu_dmc_request n.apu)
+    (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+    (empty && not (eqb n.dma.dmc_disable_delay 0))
+    (eqb n.dma.dmc_disable_delay 1)
+    empty
+    (reloaded && not n.dma.unexpected_dmc_reload)
+    n
+
+update-near :
+  (unk : ℕ → Bool) (a b : Nes) (before : Option ℕ) (full : Bool) (bits : ℕ)
+  → NearConsole unk a b
+  → NearConsole unk (update_dmc_after_apu_spec a before full bits)
+      (update_dmc_after_apu_spec b before full bits)
+update-near unk a b before full bits h =
+  let sa = update-self-near a before full bits in
+  let sb = update-self-near b before full bits in
+  let hs : stripped_nes (update_dmc_after_apu_spec a before full bits)
+      ≡ stripped_nes (update_dmc_after_apu_spec b before full bits) =
+    alike stripped_nes (λ (m : Nes). stripped_nes (update_dmc_after_apu_spec m before full bits))
+      (λ m. (update-self-near m before full bits).1) a b h.0 in
+  let hc : NearCiram unk (update_dmc_after_apu_spec a before full bits).ppu.ciram
+      (update_dmc_after_apu_spec b before full bits).ppu.ciram =
+    subst (λ (z : Ppu × Ppu). NearCiram unk z.0.ciram z.1.ciram) (λ t. (sym sa.0 t, sym sb.0 t))
+      h.1 in
+  (hs, hc)
+
+-- `nes_cycle_lines_body` with `no_lines` and `cw2 = pins.write`, abstracting `dma_step`.
+abbrev body_with_dma :
+    Nes → Pins → Input → Output → (Dma × BusOwner) → (Nes × Output × ℕ × Lines × ℕ × ℕ)
+body_with_dma old pins input out ds =
+  let t = timing_spec old.region in
+  let owner = ds.1 in
+  let n0 = record old { dma = ds.0 } in
+  let at = access_at t owner pins.write pins.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
+  let r1 = run_ppu_spec n0 at out in
+  let r2 = perform_bus_access_lines_spec r1.0 owner pins.addr pins.«data» pins.write input no_lines in
+  let status_read = is_ppu_status_read_spec owner pins.write pins.addr in
+  let r3 = sample_ppu t status_read at r2.0 r1.1 in
+  let again = takes_again t owner pins.write pins.addr r2.0 in
+  let r4 : Nes × ℕ = settle_read_lines 0 r3.0 owner r2.1 status_read again in
+  let nmi = ppu_nmi r4.0.ppu in
+  let cart_irq_v = cart_irq r4.0.cart in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let irq = pulled false (irq_seen owner (apu_irq old.apu) n6.apu || cart_irq_v) in
+  let dmc_before = apu_dmc_request n6.apu in
+  let buf_before = opt_is_some n6.apu.dmc.sample_buffer in
+  let bits_before = n6.apu.dmc.bits_remaining in
+  let p_ticked = ports_end n6.ports false n6.apu.odd_cycle input.pads in
+  let a_clocked = apu_clock n6.apu in
+  let n7 = update_dmc_after_apu_spec
+    (record n6 { ports = p_ticked; apu = a_clocked })
+    dmc_before buf_before bits_before in
+  let c_clocked = cart_cpu_clock n7.cart in
+  let out_final = record r5.1 {
+    audio = cond r5.1.want_audio (r5.1.audio ++ (apu_levels n7.apu ∷ [])) r5.1.audio;
+  } in
+  let do_reset = input.reset && not n7.reset_held in
+  let n8 = record n7 {
+    cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+    ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+    apu = cond do_reset (apu_reset n7.apu) n7.apu;
+    dma = cond do_reset (dma_reset n7.dma) n7.dma;
+    reset_held = input.reset;
+  } in
+  let rdy : Bool = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ] in
+  let cpu_lines : Lines = record { irq = irq; nmi = nmi; rdy = rdy; reset = input.reset } in
+  let df = (n8.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64 in
+  let dv = (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 in
+  (n8, out_final, r4.1, cpu_lines, df, dv)
+
+end-near :
+  (unk : ℕ → Bool) (n5a n5b : Nes) (ta tb : Timing) (input : Input)
+  → ta ≡ tb → NearConsole unk n5a n5b
+  → let end_of : Nes → Timing → Nes = λ n5 t.
+      let n6 = record n5 {
+        clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+        counters = record n5.counters {
+          master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+          cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+        };
+      } in
+      let n7 = update_dmc_after_apu_spec
+        (record n6 {
+          ports = ports_end n6.ports false n6.apu.odd_cycle input.pads;
+          apu = apu_clock n6.apu;
+        })
+        (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining in
+      let c_clocked = cart_cpu_clock n7.cart in
+      let do_reset = input.reset && not n7.reset_held in
+      record n7 {
+        cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+        ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+        apu = cond do_reset (apu_reset n7.apu) n7.apu;
+        dma = cond do_reset (dma_reset n7.dma) n7.dma;
+        reset_held = input.reset;
+      } in
+    NearConsole unk (end_of n5a ta) (end_of n5b tb)
+end-near unk n5a n5b ta tb input ht h5 =
+  let n6a = record n5a {
+    clock = record n5a.clock { ppu_wait = n5a.clock.ppu_wait - ta.cpu_div };
+    counters = record n5a.counters {
+      master = (n5a.counters.master + ta.cpu_div) % 2 ^ 64;
+      cycles = (n5a.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let n6b = record n5b {
+    clock = record n5b.clock { ppu_wait = n5b.clock.ppu_wait - tb.cpu_div };
+    counters = record n5b.counters {
+      master = (n5b.counters.master + tb.cpu_div) % 2 ^ 64;
+      cycles = (n5b.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let m6a = record n6a {
+    ports = ports_end n6a.ports false n6a.apu.odd_cycle input.pads;
+    apu = apu_clock n6a.apu;
+  } in
+  let m6b = record n6b {
+    ports = ports_end n6b.ports false n6b.apu.odd_cycle input.pads;
+    apu = apu_clock n6b.apu;
+  } in
+  let hm6 : NearConsole unk m6a m6b =
+    ( λ t. record (h5.0 t) {
+        clock = record (h5.0 t).clock { ppu_wait = (h5.0 t).clock.ppu_wait - (ht t).cpu_div };
+        ports = ports_end (h5.0 t).ports false (h5.0 t).apu.odd_cycle input.pads;
+        apu = apu_clock (h5.0 t).apu;
+      }
+    , h5.1 ) in
+  let h7_0 = update-near unk m6a m6b (apu_dmc_request n6a.apu)
+    (opt_is_some n6a.apu.dmc.sample_buffer) n6a.apu.dmc.bits_remaining hm6 in
+  let h7 : NearConsole unk
+      (update_dmc_after_apu_spec m6a (apu_dmc_request n6a.apu)
+        (opt_is_some n6a.apu.dmc.sample_buffer) n6a.apu.dmc.bits_remaining)
+      (update_dmc_after_apu_spec m6b (apu_dmc_request n6b.apu)
+        (opt_is_some n6b.apu.dmc.sample_buffer) n6b.apu.dmc.bits_remaining) =
+    subst (λ (n : Nes). NearConsole unk
+        (update_dmc_after_apu_spec m6a (apu_dmc_request n6a.apu)
+          (opt_is_some n6a.apu.dmc.sample_buffer) n6a.apu.dmc.bits_remaining)
+        (update_dmc_after_apu_spec m6b (apu_dmc_request n.apu)
+          (opt_is_some n.apu.dmc.sample_buffer) n.apu.dmc.bits_remaining))
+      h5.0 h7_0 in
+  let n7a = update_dmc_after_apu_spec m6a (apu_dmc_request n6a.apu)
+    (opt_is_some n6a.apu.dmc.sample_buffer) n6a.apu.dmc.bits_remaining in
+  let n7b = update_dmc_after_apu_spec m6b (apu_dmc_request n6b.apu)
+    (opt_is_some n6b.apu.dmc.sample_buffer) n6b.apu.dmc.bits_remaining in
+  let dr_a = input.reset && not n7a.reset_held in
+  let dr_b = input.reset && not n7b.reset_held in
+  let eq_dr : dr_a ≡ dr_b = ap (λ (n : Nes). input.reset && not n.reset_held) h7.0 in
+  let nr = near_reset unk n7a.ppu n7b.ppu (near-of-console unk n7a n7b h7) in
+  let ppu8 : Near unk (cond dr_a (ppu_reset n7a.ppu) n7a.ppu)
+      (cond dr_b (ppu_reset n7b.ppu) n7b.ppu) =
+    subst (λ (d : Bool). Near unk (cond dr_a (ppu_reset n7a.ppu) n7a.ppu)
+        (cond d (ppu_reset n7b.ppu) n7b.ppu))
+      eq_dr
+      (cond-near unk dr_a (ppu_reset n7a.ppu) (ppu_reset n7b.ppu) n7a.ppu n7b.ppu nr
+        (near-of-console unk n7a n7b h7)) in
+  let hs8 : stripped_nes
+      (record n7a {
+        cart = cond dr_a (cart_reset (cart_cpu_clock n7a.cart) n7a.ppu.reset_wired)
+          (cart_cpu_clock n7a.cart);
+        ppu = cond dr_a (ppu_reset n7a.ppu) n7a.ppu;
+        apu = cond dr_a (apu_reset n7a.apu) n7a.apu;
+        dma = cond dr_a (dma_reset n7a.dma) n7a.dma;
+        reset_held = input.reset;
+      })
+      ≡ stripped_nes
+      (record n7b {
+        cart = cond dr_b (cart_reset (cart_cpu_clock n7b.cart) n7b.ppu.reset_wired)
+          (cart_cpu_clock n7b.cart);
+        ppu = cond dr_b (ppu_reset n7b.ppu) n7b.ppu;
+        apu = cond dr_b (apu_reset n7b.apu) n7b.apu;
+        dma = cond dr_b (dma_reset n7b.dma) n7b.dma;
+        reset_held = input.reset;
+      }) =
+    λ t.
+      let c = cart_cpu_clock (h7.0 t).cart in
+      let d = eq_dr t in
+      record (h7.0 t) {
+        cart = cond d (cart_reset c (h7.0 t).ppu.reset_wired) c;
+        ppu = ppu8.0 t;
+        apu = cond d (apu_reset (h7.0 t).apu) (h7.0 t).apu;
+        dma = cond d (dma_reset (h7.0 t).dma) (h7.0 t).dma;
+        reset_held = input.reset;
+      } in
+  (hs8, (ppu8.1, ppu8.2, ppu8.3))
+
+-- Transport the four checks inside `clear_cycle unk a` to the actual intermediate states of
+-- `body_with_dma a pins i o (a.dma, BusOwner.Cpu)`.
+clear-cycle-stages :
+  (unk : ℕ → Bool) (a : Nes) (i : Input) (o : Output)
+  → let pins = cpu_pins_fn a.cpu in
+    (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true → clear_cycle unk a ≡ true
+  → let t = timing_spec a.region in
+    let at = access_at t BusOwner.Cpu pins.write pins.addr
+      (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+    let r1 = run_ppu_spec a at o in
+    let r2 = perform_bus_access_lines_spec r1.0 BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+    let status = is_ppu_status_read_spec BusOwner.Cpu pins.write pins.addr in
+    let lm = lines_moment t status (ppu_vblank_ends_next r2.0.ppu) at in
+    let r3 = sample_ppu t status at r2.0 r1.1 in
+    let again = takes_again t BusOwner.Cpu pins.write pins.addr r2.0 in
+    let r4 : Nes × ℕ = settle_read_lines 0 r3.0 BusOwner.Cpu r2.1 status again in
+    (clear_run_ppu unk a at ≡ true)
+    × (clear_bus_access unk r1.0 pins ≡ true)
+    × (clear_run_ppu unk r2.0 lm ≡ true)
+    × (clear_run_ppu unk r4.0 t.cpu_div ≡ true)
+clear-cycle-stages unk a i o off hcl =
+  let pins = cpu_pins_fn a.cpu in
+  let t = timing_spec a.region in
+  let at = access_at t BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+  let p3 = and-parts _ _ hcl in
+  let p2 = and-parts _ _ p3.0 in
+  let p1 = and-parts _ _ p2.0 in
+  let n1 = (run_ppu_spec a at empty_output).0 in
+  let r2_cl = perform_bus_access_spec n1 BusOwner.Cpu pins.addr pins.«data» pins.write empty_input in
+  let status = is_ppu_status_read_spec BusOwner.Cpu pins.write pins.addr in
+  let lm_cl = lines_moment t status (ppu_vblank_ends_next r2_cl.0.ppu) at in
+  let n3 = (run_ppu_spec r2_cl.0 lm_cl empty_output).0 in
+  let ag_cl = takes_again t BusOwner.Cpu pins.write pins.addr r2_cl.0 in
+  let r4_cl : Nes × ℕ = settle_read_lines 0 n3 BusOwner.Cpu r2_cl.1 status ag_cl in
+  let r1 = run_ppu_spec a at o in
+  let hnp1 : no_ports r1.0 ≡ no_ports n1 = run-ppu-no-ports a a at at o empty_output refl refl in
+  let c2 : clear_bus_access unk r1.0 pins ≡ true =
+    subst (λ (m : Nes). clear_bus_access unk m pins ≡ true) (sym hnp1) p1.1 in
+  let r2 = perform_bus_access_lines_spec r1.0 BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+  let z2 = perform_bus_access_lines_zero r1.0 BusOwner.Cpu pins.addr pins.«data» pins.write i in
+  let anp = access-no-ports r1.0 n1 pins i empty_input hnp1 off in
+  let hnp2 : no_ports r2.0 ≡ no_ports r2_cl.0 =
+    ap (λ (z : Nes × ℕ). no_ports z.0) z2 ∙ anp.0 in
+  let hv2 : r2.1 ≡ r2_cl.1 = ap (λ (z : Nes × ℕ). z.1) z2 ∙ anp.1 in
+  let lm = lines_moment t status (ppu_vblank_ends_next r2.0.ppu) at in
+  let hlm : lm ≡ lm_cl =
+    ap (λ (m : Nes). lines_moment t status (ppu_vblank_ends_next m.ppu) at) hnp2 in
+  let c3 : clear_run_ppu unk r2.0 lm ≡ true =
+    subst (λ (z : Nes × ℕ). clear_run_ppu unk z.0 z.1 ≡ true) (λ s. (sym hnp2 s, sym hlm s)) p2.1 in
+  let r3 = sample_ppu t status at r2.0 r1.1 in
+  let hnp3 : no_ports r3.0 ≡ no_ports n3 =
+    run-ppu-no-ports r2.0 r2_cl.0 lm lm_cl r1.1 empty_output hnp2 hlm in
+  let ag = takes_again t BusOwner.Cpu pins.write pins.addr r2.0 in
+  let hag : ag ≡ ag_cl = ap (λ (m : Nes). takes_again t BusOwner.Cpu pins.write pins.addr m) hnp2 in
+  let r4 : Nes × ℕ = settle_read_lines 0 r3.0 BusOwner.Cpu r2.1 status ag in
+  let hnp4 : no_ports r4.0 ≡ no_ports r4_cl.0 =
+    settle-no-ports r3.0 n3 r2.1 r2_cl.1 status ag hnp3 hv2
+    ∙ ap (λ (g : Bool). no_ports (settle_read_lines 0 n3 BusOwner.Cpu r2_cl.1 status g).0) hag in
+  let c5 : clear_run_ppu unk r4.0 t.cpu_div ≡ true =
+    subst (λ (m : Nes). clear_run_ppu unk m t.cpu_div ≡ true) (sym hnp4) p3.1 in
+  (p1.0, c2, c3, c5)
+
+body-cpu-near :
+  (unk : ℕ → Bool) (a b : Nes) (i : Input) (o u : Output)
+  → let pins = cpu_pins_fn a.cpu in
+    NearConsole unk a b
+    → (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+    → clear_cycle unk a ≡ true
+    → let ba = body_with_dma a pins i o (a.dma, BusOwner.Cpu) in
+      let bb = body_with_dma b pins i u (b.dma, BusOwner.Cpu) in
+      NearConsole unk ba.0 bb.0 × (ba.2 ≡ bb.2) × (ba.3 ≡ bb.3)
+body-cpu-near unk a b i o u h off hcl =
+  let pins = cpu_pins_fn a.cpu in
+  let st = clear-cycle-stages unk a i o off hcl in
+  let ta = timing_spec a.region in
+  let tb = timing_spec b.region in
+  let ht : ta ≡ tb = ap (λ (n : Nes). timing_spec n.region) h.0 in
+  let ata = access_at ta BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+  let atb = access_at tb BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line b.ppu) (ppu_is_rendering b.ppu) in
+  let hat : ata ≡ atb =
+    ap (λ (n : Nes). access_at (timing_spec n.region) BusOwner.Cpu pins.write pins.addr
+        (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu)) h.0 in
+  let r1a = run_ppu_spec a ata o in
+  let r1b = run_ppu_spec b atb u in
+  let h1 : NearConsole unk r1a.0 r1b.0 =
+    subst (λ (k : ℕ). NearConsole unk r1a.0 (run_ppu_spec b k u).0) hat
+      (run-ppu-near unk ata a b o u h st.0) in
+  let r2a = perform_bus_access_lines_spec r1a.0 BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+  let r2b = perform_bus_access_lines_spec r1b.0 BusOwner.Cpu pins.addr pins.«data» pins.write i no_lines in
+  let acc = access-near unk r1a.0 r1b.0 pins i h1 off st.1 in
+  let status = is_ppu_status_read_spec BusOwner.Cpu pins.write pins.addr in
+  let lma = lines_moment ta status (ppu_vblank_ends_next r2a.0.ppu) ata in
+  let lmb = lines_moment tb status (ppu_vblank_ends_next r2b.0.ppu) atb in
+  let hlm : lma ≡ lmb =
+    ap (λ (n : Nes). lines_moment ta status (ppu_vblank_ends_next n.ppu) ata) acc.0.0
+    ∙ (λ t. lines_moment (ht t) status (ppu_vblank_ends_next r2b.0.ppu) (hat t)) in
+  let r3a = sample_ppu ta status ata r2a.0 r1a.1 in
+  let r3b = sample_ppu tb status atb r2b.0 r1b.1 in
+  let h3 : NearConsole unk r3a.0 r3b.0 =
+    subst (λ (k : ℕ). NearConsole unk r3a.0 (run_ppu_spec r2b.0 k r1b.1).0) hlm
+      (run-ppu-near unk lma r2a.0 r2b.0 r1a.1 r1b.1 acc.0 st.2) in
+  let ga = takes_again ta BusOwner.Cpu pins.write pins.addr r2a.0 in
+  let gb = takes_again tb BusOwner.Cpu pins.write pins.addr r2b.0 in
+  let hg : ga ≡ gb =
+    ap (λ (n : Nes). takes_again ta BusOwner.Cpu pins.write pins.addr n) acc.0.0
+    ∙ ap (λ (t : Timing). takes_again t BusOwner.Cpu pins.write pins.addr r2b.0) ht in
+  let r4a : Nes × ℕ = settle_read_lines 0 r3a.0 BusOwner.Cpu r2a.1 status ga in
+  let r4b : Nes × ℕ = settle_read_lines 0 r3b.0 BusOwner.Cpu r2b.1 status gb in
+  let h4 : NearConsole unk r4a.0 r4b.0 × (r4a.1 ≡ r4b.1) =
+    subst (λ (g : Bool).
+        let rb : Nes × ℕ = settle_read_lines 0 r3b.0 BusOwner.Cpu r2b.1 status g in
+        NearConsole unk r4a.0 rb.0 × (r4a.1 ≡ rb.1))
+      hg (settle-near unk r3a.0 r3b.0 r2a.1 r2b.1 status ga h3 acc.1) in
+  let r5a = run_ppu_spec r4a.0 ta.cpu_div r3a.1 in
+  let r5b = run_ppu_spec r4b.0 tb.cpu_div r3b.1 in
+  let h5 : NearConsole unk r5a.0 r5b.0 =
+    subst (λ (t : Timing). NearConsole unk r5a.0 (run_ppu_spec r4b.0 t.cpu_div r3b.1).0) ht
+      (run-ppu-near unk ta.cpu_div r4a.0 r4b.0 r3a.1 r3b.1 h4.0 st.3) in
+  let h8 = end-near unk r5a.0 r5b.0 ta tb i ht h5 in
+  let nmi_eq : ppu_nmi r4a.0.ppu ≡ ppu_nmi r4b.0.ppu = ap (λ (n : Nes). ppu_nmi n.ppu) h4.0.0 in
+  let irq_eq : (apu_irq r5a.0.apu || cart_irq r4a.0.cart)
+      ≡ (apu_irq r5b.0.apu || cart_irq r4b.0.cart) =
+    λ t. apu_irq (h5.0 t).apu || cart_irq (h4.0.0 t).cart in
+  let la : Lines = record {
+    irq = apu_irq r5a.0.apu || cart_irq r4a.0.cart;
+    nmi = ppu_nmi r4a.0.ppu;
+    rdy = true;
+    reset = i.reset;
+  } in
+  let lb : Lines = record {
+    irq = apu_irq r5b.0.apu || cart_irq r4b.0.cart;
+    nmi = ppu_nmi r4b.0.ppu;
+    rdy = true;
+    reset = i.reset;
+  } in
+  let lines_eq : la ≡ lb =
+    λ t. record { irq = irq_eq t; nmi = nmi_eq t; rdy = true; reset = i.reset } in
+  (h8, h4.1, lines_eq)
+
+-- One full CPU cycle preserves `NearConsole` when DMA is idle, the address is outside `$4000-$401F`,
+-- and `clear_cycle unk a ≡ true`.
+cycle-near :
+  (unk : ℕ → Bool) (a b : Nes) (i : Input) (o u : Output)
+  → NearConsole unk a b
+  → dma_idle a.dma ≡ true
+  → let pins = cpu_pins_fn a.cpu in
+    (ltb pins.addr 16384 || leb 16416 pins.addr) ≡ true
+  → clear_cycle unk a ≡ true
+  → NearConsole unk (nes_cycle_lines_fn a o i no_lines).0 (nes_cycle_lines_fn b u i no_lines).0
+unfolding nes_cycle_lines_fn
+cycle-near unk a b i o u h hidle off hcl =
+  let pins = cpu_pins_fn a.cpu in
+  let ha_idle : DmaIdle a.dma = dma-idle-ok a.dma hidle in
+  let hb_idle : DmaIdle b.dma = subst DmaIdle (ap (λ (n : Nes). n.dma) h.0) ha_idle in
+  let hpins : cpu_pins_fn b.cpu ≡ pins = ap (λ (n : Nes). cpu_pins_fn n.cpu) (sym h.0) in
+  let dsa : dma_step a.dma (runs_on a pins.write) a.apu.odd_cycle ≡ (a.dma, BusOwner.Cpu) =
+    dma-rests a.dma (runs_on a pins.write) a.apu.odd_cycle ha_idle in
+  let dsb : dma_step b.dma (runs_on b pins.write) b.apu.odd_cycle ≡ (b.dma, BusOwner.Cpu) =
+    dma-rests b.dma (runs_on b pins.write) b.apu.odd_cycle hb_idle in
+  let ba = body_with_dma a pins i o (a.dma, BusOwner.Cpu) in
+  let bb = body_with_dma b pins i u (b.dma, BusOwner.Cpu) in
+  let hba_body : nes_cycle_lines_body a pins pins.write i no_lines o ≡ ba =
+    ap (body_with_dma a pins i o) dsa in
+  let hbb_body : nes_cycle_lines_body b pins pins.write i no_lines u ≡ bb =
+    ap (body_with_dma b pins i u) dsb in
+  let res = body-cpu-near unk a b i o u h off hcl in
+  let hcpu : cpu_cycle ba.0.cpu ba.2 ba.3 ≡ cpu_cycle bb.0.cpu bb.2 bb.3 =
+    λ t. cpu_cycle (res.0.0 t).cpu (res.1 t) (res.2 t) in
+  let wrap : Nes → (Nes × Output × ℕ × Lines × ℕ × ℕ) → Nes = λ old z.
+    record z.0 {
+      cpu = cpu_cycle z.0.cpu z.2 z.3;
+      counters = record {
+        master = (old.counters.master + cpu_div old.region) % 2 ^ 64;
+        cycles = (old.counters.cycles + 1) % 2 ^ 64;
+        frames = (old.counters.frames + z.4) % 2 ^ 64;
+        vblanks = (old.counters.vblanks + z.5) % 2 ^ 64;
+      };
+    } in
+  let xa : (cycle_with pins a o i no_lines).0 ≡ wrap a ba = ap (wrap a) hba_body in
+  let yb : (cycle_with (cpu_pins_fn b.cpu) b u i no_lines).0 ≡ wrap b bb =
+    ap (λ (p : Pins). (cycle_with p b u i no_lines).0) hpins ∙ ap (wrap b) hbb_body in
+  let fin : stripped_nes (wrap a ba) ≡ stripped_nes (wrap b bb) =
+    λ t. record (res.0.0 t) { cpu = hcpu t } in
+  subst (λ (z : Nes × Nes). NearConsole unk z.0 z.1) (λ t. (sym xa t, sym yb t)) (fin, res.0.1)
+
+-- The cartridge at the access instant agrees for `NearConsole` consoles when the initial dots are clear.
+cart-at-access-near :
+  (unk : ℕ → Bool) (a b : Nes) → NearConsole unk a b → clear_cycle unk a ≡ true
+  → cart_at_access a ≡ cart_at_access b
+cart-at-access-near unk a b h hcl =
+  let p3 = and-parts _ _ hcl in
+  let p2 = and-parts _ _ p3.0 in
+  let p1 = and-parts _ _ p2.0 in
+  let pins = cpu_pins_fn a.cpu in
+  let ata = access_at (timing_spec a.region) BusOwner.Cpu pins.write pins.addr
+    (ppu_blank_line a.ppu) (ppu_is_rendering a.ppu) in
+  let dn = dots-near unk 5 a.ppu b.ppu a.cart empty_video empty_video a.clock.ppu_wait
+    (ppu_div a.region) ata (near-of-console unk a b h) p1.0 in
+  let eq_b :
+      (run_ppu_loop_spec b.ppu a.cart empty_video a.clock.ppu_wait (ppu_div a.region) ata 5).1
+      ≡ cart_at_access b =
+    ap (λ (n : Nes).
+        let pn = cpu_pins_fn n.cpu in
+        let atn = access_at (timing_spec n.region) BusOwner.Cpu pn.write pn.addr
+          (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu) in
+        (run_ppu_loop_spec b.ppu n.cart empty_video n.clock.ppu_wait (ppu_div n.region) atn 5).1)
+      h.0 in
+  dn.1 ∙ eq_b
+
+-- ---- Main theorem ----
+
+-- Two MMC1 consoles that differ in unknown internal RAM bits, unknown 8 KiB cartridge work RAM
+-- bits, unknown 2 KiB nametable (`ciram`) bytes, hushed APUs, ports, counters, and unkeyed PPU
+-- fields stay that way after one cycle (`nes_cycle_lines_fn` with `no_lines`), provided
+-- `allowed_work known known_work a ≡ true` and `clear_cycle unk a ≡ true`.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+-- https://www.nesdev.org/wiki/PPU_rendering
+-- https://www.nesdev.org/wiki/MMC1
+pub twins_near :
+  (known known_work : ℕ → ℕ) (unk : ℕ → Bool) (a b : Nes) (i j : Input) (o u : Output)
+  → i.reset ≡ false → j.reset ≡ false
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → ByteList a.ram → ByteList b.ram
+  → length a.cart.prg_ram ≡ 8192 → length b.cart.prg_ram ≡ 8192
+  → ByteList a.cart.prg_ram → ByteList b.cart.prg_ram
+  → Mmc1Cart a.cart
+  → TwinNear known known_work unk a b → Hush a.apu → Hush b.apu
+  → allowed_work known known_work a ≡ true
+  → clear_cycle unk a ≡ true
+  → let x = (nes_cycle_lines_fn a o i no_lines).0 in
+    let y = (nes_cycle_lines_fn b u j no_lines).0 in
+    TwinNear (after known a) (after_work known_work a) unk x y × Hush x.apu × Hush y.apu
+twins_near known known_work unk a b i j o u hi hj hla hlb hba hbb hlaw hlbw hbaw hbbw hm tw ha hb
+    ok hcl =
+  let ok_w = and-parts _ _ ok in
+  let a3 = and-parts _ _ ok_w.0 in
+  let a2 = and-parts _ _ a3.0 in
+  let a1 = and-parts _ _ a2.0 in
+  let mid : Nes = record a { ppu = record a.ppu { ciram = b.ppu.ciram } } in
+  let hnc_am : NearConsole unk a mid = (refl, tw.3) in
+  let x = (nes_cycle_lines_fn a o i no_lines).0 in
+  let xm = (nes_cycle_lines_fn mid o i no_lines).0 in
+  let y = (nes_cycle_lines_fn b u j no_lines).0 in
+  let nc : NearConsole unk x xm = cycle-near unk a mid i o o hnc_am a2.1 a1.0 hcl in
+  let hc_acc : cart_at_access a ≡ cart_at_access mid = cart-at-access-near unk a mid hnc_am hcl in
+  let hafter_w : after_work known_work mid ≡ after_work known_work a =
+    let pins = cpu_pins_fn a.cpu in
+    ap (λ (c : Cart). after_work_mask known_work pins.write (mmc1_writes_work c) pins.addr)
+      (sym hc_acc) in
+  let rw_eq : rest_work mid ≡ rest_work b =
+    ap (λ (n : Nes). record n { ppu = record n.ppu { ciram = b.ppu.ciram } }) tw.0 in
+  let tw_mb : TwinWork known known_work mid b = (rw_eq, tw.1, tw.2) in
+  let wres = twins_work known known_work mid b i j o u hi hj hla hlb hba hbb hlaw hlbw hbaw hbbw
+    hm tw_mb ha hb ok in
+  let hrest : rest_near x ≡ rest_near y = ap rest_near nc.0 ∙ ap rest_near wres.0.0 in
+  let hram : RamTwin (after known a) x.ram y.ram =
+    subst (λ (r : List ℕ). RamTwin (after known a) r y.ram)
+      (sym (ap (λ (n : Nes). n.ram) nc.0)) wres.0.1 in
+  let hwork : WorkTwin (after_work known_work a) x.cart.prg_ram y.cart.prg_ram =
+    subst (λ (z : (ℕ → ℕ) × List ℕ). WorkTwin z.0 z.1 y.cart.prg_ram)
+      (λ t. (hafter_w t, sym (ap (λ (n : Nes). n.cart.prg_ram) nc.0) t)) wres.0.2 in
+  let hciram_my : xm.ppu.ciram ≡ y.ppu.ciram = ap (λ (n : Nes). n.ppu.ciram) wres.0.0 in
+  let hciram : NearCiram unk x.ppu.ciram y.ppu.ciram =
+    subst (λ (m : List ℕ). NearCiram unk x.ppu.ciram m) hciram_my nc.1 in
+  let hapu_x : Hush x.apu = subst Hush (sym (ap (λ (n : Nes). n.apu) nc.0)) wres.1 in
+  ((hrest, hram, hwork, hciram), hapu_x, wres.2)

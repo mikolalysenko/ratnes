@@ -180,7 +180,12 @@ class PipeSession:
 
     def _read_exact(self, n: int) -> bytes:
         assert self.proc.stdout is not None
-        buf = bytearray()
+        # A blocking buffered pipe normally returns all n bytes. Avoid
+        # copying a full picture twice, while still supporting short reads.
+        first = self.proc.stdout.read(n)
+        if len(first) == n:
+            return first
+        buf = bytearray(first)
         while len(buf) < n:
             chunk = self.proc.stdout.read(n - len(buf))
             if not chunk:
