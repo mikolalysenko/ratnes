@@ -90,7 +90,18 @@ def verify_files(root):
     print("Verified", len(names), "file checksums.")
 
 
-def check_bundle(root, folder, video):
+def check_planner(folder, ratnes, planner, env):
+    """Exercise translation and full replay with independent cache and input paths."""
+    env = dict(env, ROUTE_CACHE=str(folder / "planner cache"))
+    dest = folder / "my example"
+    report = run([planner, "search", "press.txt", "--threads", "2", "-o", "translated.fm2"], dest, env)
+    require("goal after 1 inputs, frame 8" in report, "translated search missed the goal")
+    result = run([ratnes, "run", "dots.nes", "--movie", "translated.fm2", "--peek", "0000"], dest, env)
+    require("peek 0000=01" in result, "translated result failed independent replay")
+    print("Verified translated search and replay at frame 8.")
+
+
+def check_bundle(root, folder, video, translate=False):
     verify_files(root)
     env = os.environ.copy()
     for var in ("RATNES", "SENTAR_PROBE", "PYTHONPATH", "PYTHONHOME"):
@@ -115,15 +126,20 @@ def check_bundle(root, folder, video):
     for cmd in ("demo", "sync", "splits", "time", "scan", "compare", "tally", "verify", "inputs", "route", "continuity"):
         run([sentar, cmd, "--help"], folder, env)
     example(folder, ratnes, [sentar], env, lifted=True, video=video)
+    planner = root / ("ratnes-route" + suffix)
+    run([planner, "--help"], folder, env)
+    if translate:
+        check_planner(folder, ratnes, planner, env)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory", type=Path)
     p.add_argument("--video", action="store_true", help="also test lossless FFV1 via FFmpeg")
+    p.add_argument("--planner", action="store_true", help="also translate and replay the demo with a C compiler")
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="ratnes example ") as d:
-        check_bundle(args.directory.resolve(), Path(d), args.video)
+        check_bundle(args.directory.resolve(), Path(d), args.video, args.planner)
     print("Verified 12 pictures, 19 rows, state, key, audio, screenshot, input recovery and search.")
 
 

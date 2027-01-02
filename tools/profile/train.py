@@ -21,8 +21,9 @@ sys.path.insert(0, str(HERE))
 import counts  # noqa: E402
 import speed  # noqa: E402
 
-# For how many frames, the seed of the buttons, and what else to ask for.
-MIX = [(300, 1, ["--wav", "/dev/null"]), (260, 2, [])]
+# Keep both the renderer and the headless path in the profile. One hash
+# at the end requests pictures throughout without training on hashing.
+MIX = [(300, 1, ["--wav", "/dev/null", "--hash-every", "300"]), (260, 2, [])]
 
 LISTS = ("games.txt", "slow.txt", "play.txt")
 

@@ -31,13 +31,9 @@
 #include "machine.h"
 #include "layer.h"
 
-#include <fcntl.h>
-#include <pthread.h>
+#include "host.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/mman.h>
-#include <time.h>
-#include <unistd.h>
 
 typedef struct { u64 key; i32 score; u32 at, niche, had; } Cand; /* at: the child's place in the layer; had: with `share`, below */
 typedef struct { u32 parent, input; } Pick;
@@ -47,11 +43,11 @@ static u16 pads[256];
 static u32 inputs, threads = 1;
 
 static void die(const char *what) { fprintf(stderr, "beam: %s\n", what); exit(2); }
-static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
-static double cpu_now(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+static double now(void) { return rt_seconds(); }
+static double cpu_now(void) { return rt_cpu_seconds(); }
 static void *room(size_t bytes) {
-    void *p = mmap(0, bytes ? bytes : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) die("not enough memory");
+    void *p = rt_pages(bytes ? bytes : 1);
+    if (!p) die("not enough memory");
     return p;
 }
 
@@ -61,13 +57,13 @@ static void *room(size_t bytes) {
 
 typedef struct { void (*f)(size_t, void *); void *arg; size_t n; size_t next; } Job;
 static struct {
-    pthread_mutex_t lock;
-    pthread_cond_t start, idle;
+    RtMutex lock;
+    RtCond start, idle;
     Job *job;
     u32 busy, count;
     int stop;
-    pthread_t helpers[255];
-} team = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
+    RtThread helpers[255];
+} team = {RT_MUTEX_INIT, RT_COND_INIT, RT_COND_INIT};
 
 static void work(Job *j) {
     for (;;) {
@@ -78,29 +74,29 @@ static void work(Job *j) {
 }
 static void *worker(void *unused) {
     (void)unused;
-    pthread_mutex_lock(&team.lock);
+    rt_lock(&team.lock);
     for (;;) {
-        while (!team.job && !team.stop) pthread_cond_wait(&team.start, &team.lock);
+        while (!team.job && !team.stop) rt_wait(&team.start, &team.lock);
         if (team.stop) break;
         Job *j = team.job;
         team.busy++;
-        pthread_mutex_unlock(&team.lock);
+        rt_unlock(&team.lock);
         work(j);
-        pthread_mutex_lock(&team.lock);
+        rt_lock(&team.lock);
         /* All pieces have now been claimed. Late wakeups can skip this
          * pass. The caller waits for everyone who took a reference to j. */
         team.job = 0;
-        if (!--team.busy) pthread_cond_signal(&team.idle);
+        if (!--team.busy) rt_signal(&team.idle);
     }
-    pthread_mutex_unlock(&team.lock);
+    rt_unlock(&team.lock);
     return 0;
 }
 static void finish_team(void) {
-    pthread_mutex_lock(&team.lock);
+    rt_lock(&team.lock);
     team.stop = 1;
-    pthread_cond_broadcast(&team.start);
-    pthread_mutex_unlock(&team.lock);
-    for (u32 i = 0; i < team.count; i++) pthread_join(team.helpers[i], 0);
+    rt_broadcast(&team.start);
+    rt_unlock(&team.lock);
+    for (u32 i = 0; i < team.count; i++) rt_join(team.helpers[i]);
 }
 static void each(size_t n, void (*f)(size_t, void *), void *arg) {
     if (threads == 1 || n < 2) {
@@ -110,18 +106,18 @@ static void each(size_t n, void (*f)(size_t, void *), void *arg) {
     Job j = {f, arg, n, 0};
     const u32 wanted = threads < n ? threads : (u32)n;
     while (team.count + 1 < wanted) {
-        if (pthread_create(&team.helpers[team.count], 0, worker, 0)) die("no thread");
+        if (rt_start(&team.helpers[team.count], worker, 0)) die("no thread");
         team.count++;
     }
-    pthread_mutex_lock(&team.lock);
+    rt_lock(&team.lock);
     team.job = &j;
-    pthread_cond_broadcast(&team.start);
-    pthread_mutex_unlock(&team.lock);
+    rt_broadcast(&team.start);
+    rt_unlock(&team.lock);
     work(&j);
-    pthread_mutex_lock(&team.lock);
+    rt_lock(&team.lock);
     team.job = 0;
-    while (team.busy) pthread_cond_wait(&team.idle, &team.lock);
-    pthread_mutex_unlock(&team.lock);
+    while (team.busy) rt_wait(&team.idle, &team.lock);
+    rt_unlock(&team.lock);
 }
 
 /* ---- where layers are computed */
@@ -149,9 +145,14 @@ static size_t chunk_of(size_t n) { return n < CHUNK * 16 ? FINE : CHUNK; }
  * they choose again. States that keep different inputs and become equal later are still taken for one: keeping them all apart
  * filled the beam with near copies, and the runs got longer on three of four games. */
 static void tell_held_apart(Child *out, int chosen, u32 phase) {
-    if (!chosen || !phase || (out[0].info & CHILD_DROP)) return;
+    if (!chosen || !phase) return;
     for (u32 k = 1; k < inputs; k++) if (out[k].info & CHILD_SAME) {
+#if SEEK_PAD
+        if (out[k].info & CHILD_DROP) continue; /* judged separately */
+#else
+        if (out[0].info & CHILD_DROP) return;
         out[k] = out[0]; out[k].info |= CHILD_SAME;
+#endif
         out[k].key[0] ^= mixed(k + 1u); out[k].key[1] ^= mixed(k + 77777u);
     }
 }
@@ -574,7 +575,7 @@ static size_t choose(Choice *q, Pick *pick, size_t width) {
 }
 
 /* What to know about a layer's children. Goals leave the race. */
-typedef struct { Child *child; size_t n; Facts all; pthread_mutex_t one; } Look;
+typedef struct { Child *child; size_t n; Facts all; RtMutex one; } Look;
 static void look_part(size_t k, void *arg) {
     Look *l = arg;
     u64 frames = 0, errors = 0, goals = 0, at = 0;
@@ -586,15 +587,15 @@ static void look_part(size_t k, void *arg) {
         if (!goals++ || v->score > l->child[at].score) at = i;
         v->info |= CHILD_DROP | CHILD_WON;
     }
-    pthread_mutex_lock(&l->one);
+    rt_lock(&l->one);
     Facts *f = &l->all;
     f->frames += frames; f->errors += errors;
     if (goals && (!f->goals || l->child[at].score > l->child[f->goal_at].score || (l->child[at].score == l->child[f->goal_at].score && at < f->goal_at))) f->goal_at = at;
     f->goals += goals;
-    pthread_mutex_unlock(&l->one);
+    rt_unlock(&l->one);
 }
 static void look(Child *child, size_t n, Facts *f) {
-    Look l = {child, n, {0}, PTHREAD_MUTEX_INITIALIZER};
+    Look l = {child, n, {0}, RT_MUTEX_INIT};
     each((n + BLOCK_ - 1) / BLOCK_, look_part, &l);
     *f = l.all;
 }
@@ -828,7 +829,7 @@ int main(int argc, char **argv) {
     const char *run = 0, *way = 0;
     u32 check = 0, quota = 0, dot = RT_DOT_OFFSET, get = RT_GET_FIRST, use_gpu = 0;
     if (argc < 4) die("usage: beam ROM.bin START.pads OUT.pads --pads 82,83 [options]; see beam.c");
-    threads = (u32)sysconf(_SC_NPROCESSORS_ONLN);
+    threads = (u32)rt_processors();
     for (int i = 4; i < argc; i++) {
         const char *o = argv[i];
         if (!strcmp(o, "--gpu")) { use_gpu = 1; continue; }
@@ -929,8 +930,8 @@ int main(int argc, char **argv) {
     l.n = 1;
     l.pick = room((width + 1) * sizeof(Pick));
     if (whole) {
-        void *lib = again ? dlopen(again, RTLD_NOW) : 0;
-        if (!lib || !(l.again = (u32 (*)(const RtRom *, RtState *, u32, const Child *))dlsym(lib, "play_again"))) die("--whole needs the library that again.c makes: --again");
+        void *lib = again ? rt_library(again) : 0;
+        if (!lib || !(l.again = (u32 (*)(const RtRom *, RtState *, u32, const Child *))rt_symbol(lib, "play_again"))) die("--whole needs the library that again.c makes: --again");
         if (!again_rom || !(f = fopen(again_rom, "rb")) || fread(&blocks, sizeof blocks, 1, f) != 1) die("cannot read the --again-rom file");
         fclose(f);
         l.came = room((width + 1) * 4);

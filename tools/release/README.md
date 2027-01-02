@@ -7,12 +7,17 @@ into the archives. The build generates its own test programs.
 
 ## What ships
 
-Each archive contains `ratnes`, `sentar`, a private Python runtime, NumPy,
+Each archive contains `ratnes`, `sentar`, `ratnes-route`, a private Python runtime, NumPy,
 the sentar modules, the probe and the library for the optional SMB lift.
-Keep the directory together. The two commands take paths relative to your
+Keep the directory together. The three commands take paths relative to your
 working directory. See `BUILD.txt` for the source revision and compiler
 information, `SHA256SUMS` for file hashes and `notices/` for licenses.
 NumPy also supplies licenses inside its `.dist-info` directory.
+
+`ratnes-route` launches the translated planner with the private interpreter.
+The planner uses a local C compiler to build the emulator for each game.
+The release test generates a cartridge, compiles it, finds a controller
+sequence and replays the result with the packaged `ratnes`.
 
 | Target | Emulator | Distribution |
 |---|---|---|

@@ -173,25 +173,30 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("-o", "--output", type=Path, help="output file for native ratnes")
     p.add_argument("--sentar", type=Path, help="output file for the sentar launcher")
+    p.add_argument("--planner", type=Path, help="output file for the translated search launcher")
     p.add_argument("--probe", type=Path, help="output file for sentar's optional --lift observer")
     p.add_argument("--test-tools", type=Path, help="build unverified test harnesses here (never distributed)")
     p.add_argument("--rustc", default=os.environ.get("RUSTC", "rustc"))
     p.add_argument("--target", help="Rust target triple (default is the host)")
     p.add_argument("--rustflag", action="append", default=[])
     args = p.parse_args()
-    if not (args.output or args.sentar or args.probe or args.test_tools):
-        p.error("specify at least one of --output, --sentar, --probe, --test-tools")
+    if not (args.output or args.sentar or args.planner or args.probe or args.test_tools):
+        p.error("specify at least one of --output, --sentar, --planner, --probe, --test-tools")
     if args.output or args.probe or args.test_tools:
         with tempfile.TemporaryDirectory(prefix="ratnes-native-") as d:
             compile_native(Path(d), args)
-    if args.sentar:
-        args.sentar.parent.mkdir(parents=True, exist_ok=True)
+    for name, dest in (("sentar", args.sentar), ("ratnes-route", args.planner)):
+        if not dest:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
         command = [args.rustc, "--edition=2021", "-Funsafe-code", "-Copt-level=3",
                    "-Ccodegen-units=1", "-Clto=fat", "-Cpanic=abort", "-Cstrip=symbols"]
         if args.target:
             command.extend(("--target", args.target))
-        print("Building sentar launcher", flush=True)
-        subprocess.run(command + args.rustflag + [str(HERE / "launcher.rs"), "-o", str(args.sentar)], check=True)
+        if name == "ratnes-route":
+            command.extend(("--cfg", "planner"))
+        print(f"Building {name} launcher", flush=True)
+        subprocess.run(command + args.rustflag + [str(HERE / "launcher.rs"), "-o", str(dest)], check=True)
 
 
 if __name__ == "__main__":

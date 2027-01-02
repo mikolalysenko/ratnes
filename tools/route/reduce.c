@@ -39,7 +39,7 @@ static u32 slice_saw(u32 at);
 #endif
 #include "layer.h"
 
-#include <pthread.h>
+#include "host.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -144,11 +144,11 @@ static void *check(void *arg) {
 }
 /* Moves up to 8 of the tests that come out wrong to the runs, those with the earliest faults. 0 if all are right. */
 static u32 learn_more(void) {
-    pthread_t t[256];
+    RtThread t[256];
     u32 took = 0;
     next_test = 0;
-    for (u32 i = 0; i < threads; i++) if (pthread_create(&t[i], 0, check, 0)) exit(2);
-    for (u32 i = 0; i < threads; i++) pthread_join(t[i], 0);
+    for (u32 i = 0; i < threads; i++) if (rt_start(&t[i], check, 0)) exit(2);
+    for (u32 i = 0; i < threads; i++) rt_join(t[i]);
     while (took < 8u && runs < RUNS_) {
         u32 k = tests;
         for (u32 r = 0; r < tests; r++) if (test[r].takes < test[r].n && (k == tests || test[r].takes < test[k].takes)) k = r;
@@ -163,10 +163,10 @@ static u32 learn_more(void) {
 }
 /* Plays the runs that are marked; or all from number `from` on, to learn what is wanted. */
 static int same(int learn, u32 from) {
-    pthread_t t[256];
+    RtThread t[256];
     next_run = from; failed = 0;
-    for (u32 i = 0; i < threads; i++) if (pthread_create(&t[i], 0, play, learn ? &rom : 0)) exit(2);
-    for (u32 i = 0; i < threads; i++) pthread_join(t[i], 0);
+    for (u32 i = 0; i < threads; i++) if (rt_start(&t[i], play, learn ? &rom : 0)) exit(2);
+    for (u32 i = 0; i < threads; i++) rt_join(t[i]);
     return !failed;
 }
 static void keep(void) {

@@ -22,7 +22,13 @@ def build(target, folder, rustc):
     windows = target.startswith("windows")
     linux = target.startswith("linux")
     suffix = ".exe" if windows else ""
-    native = ["--sentar", folder / ("sentar" + suffix), "--probe", folder / ("probe" + suffix)]
+    folder.mkdir(exist_ok=True, parents=True)
+    test = folder / ("lane-tests" + suffix)
+    subprocess.run([rustc, "--edition=2021", "-Funsafe-code", "--test", "-O", HERE / "lanes.rs",
+                    "-o", test], check=True)
+    subprocess.run([test], check=True)
+    native = ["--sentar", folder / ("sentar" + suffix), "--probe", folder / ("probe" + suffix),
+              "--planner", folder / ("ratnes-route" + suffix)]
     flags = ["--rustflag=--remap-path-prefix=" + str(Path.cwd()) + "=ratnes"]
     if windows:
         flags.append("--rustflag=-Clink-arg=/STACK:16777216")
@@ -33,7 +39,6 @@ def build(target, folder, rustc):
         run("native.py", *native, *flags)
     else:
         # Count only generated programs. Start with fresh counters every time.
-        folder.mkdir(exist_ok=True, parents=True)
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             work = Path(tmp).resolve()
             raw, profile = work / "counts", work / "train.profdata"
@@ -60,7 +65,7 @@ def check(archive, results):
         root, = Path(tmp).iterdir()
         windows = os.name == "nt"
         python = root / ("python/python.exe" if windows else "python/bin/python3.13")
-        subprocess.run([python, "-I", "-B", "-X", "utf8", root / "app/smoke.py", root], check=True)
+        subprocess.run([python, "-I", "-B", "-X", "utf8", root / "app/smoke.py", root, "--planner"], check=True)
         run("parity.py", "--ratnes", root / ("ratnes.exe" if windows else "ratnes"), results)
 
 

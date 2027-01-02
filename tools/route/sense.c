@@ -18,7 +18,7 @@
  */
 #include "machine.h"
 #include "layer.h"
-#include <pthread.h>
+#include "host.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +31,7 @@ static u32 inputs, bytes, next_job;
 static u32 at[BYTES_], changed[BYTES_], varies[BYTES_], pairs;
 static RtState *stop;
 static u32 stops;
-static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+static RtMutex one = RT_MUTEX_INIT;
 
 static u8 *byte_at(RtState *s, u32 a) {
 #if RT_WRAM
@@ -120,10 +120,10 @@ static void *work(void *arg) {
             mine[k] += !comes_to(s, way, &with) || with != without;
         }
     }
-    pthread_mutex_lock(&one);
+    rt_lock(&one);
     for (u32 k = 0; k < bytes; k++) changed[k] += mine[k];
     pairs += 2u * n;
-    pthread_mutex_unlock(&one);
+    rt_unlock(&one);
     free(mine);
     return 0;
 }
@@ -173,9 +173,9 @@ int main(int argc, char **argv) {
     }
     if (place) { places(); return 0; }
     for (u32 k = 0; k < bytes; k++) for (u32 i = 1; i < stops; i++) varies[k] |= *byte_at(&stop[i], at[k]) != *byte_at(&stop[0], at[k]);
-    pthread_t t[256];
-    for (u32 i = 0; i < threads; i++) if (pthread_create(&t[i], 0, work, 0)) return 2;
-    for (u32 i = 0; i < threads; i++) pthread_join(t[i], 0);
+    RtThread t[256];
+    for (u32 i = 0; i < threads; i++) if (rt_start(&t[i], work, 0)) return 2;
+    for (u32 i = 0; i < threads; i++) rt_join(t[i]);
     u64 tried = 0;
     for (u32 k = 0; k < bytes; k++) tried += varies[k];
     fprintf(stderr, "%llu\n", (unsigned long long)(tried * pairs * AHEAD)); /* the frames, or a few less if some runs ended before */

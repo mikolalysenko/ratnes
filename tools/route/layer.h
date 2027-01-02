@@ -10,7 +10,7 @@
 #ifndef ROUTE_LAYER_H
 #define ROUTE_LAYER_H
 
-enum { CHILD_DROP = 1 << 16, CHILD_GOAL = 1 << 17, CHILD_SAME = 1 << 18 /* as the first child: not computed */,
+enum { CHILD_DROP = 1 << 16, CHILD_GOAL = 1 << 17, CHILD_SAME = 1 << 18 /* no extra frame executed */,
        CHILD_WON = 1 << 19 /* it reached the goal and left the race */ };
 
 #ifdef __OPENCL_VERSION__
@@ -271,7 +271,21 @@ FN void expand(ROMQ RtRom *rom, FROM RtState *from, RtState *mid, RtState *s, PA
                 rt_choose(&c, pad & 255u, pad >> 8);
                 continue;
             }
-            if (how == RT_OK && SEEK_HOLD == 1) { /* the pads were not read: the first child is all of them */
+            if (how == RT_OK && SEEK_HOLD == 1) { /* the machine did not sample any pad */
+#if SEEK_PAD
+                /* All inputs share the frame, but the question sees each
+                 * input. Only seek_on changes state, in the stage byte. */
+                if (!keep) {
+                    const u32 before = STAGE(first);
+                    for (u32 j = 0; j < n; j++) {
+                        STAGE(first) = (u8)before;
+                        seek_on(first, pads[j]);
+                        judge(first, pads[j], 0, &out[j]);
+                        if (j) out[j].info |= CHILD_SAME;
+                    }
+                    return;
+                }
+#endif
                 seek_on(first, pad);
                 if (keep) { *keep = *first; return; }
                 judge(first, pad, 0, &out[0]);

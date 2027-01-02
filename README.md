@@ -35,11 +35,12 @@ You can generate your first game and recording locally with no external download
 Open `example/review.html` to compare all twelve pictures. For route planning on any
 supported standard-controller cartridge, start with [`ratnes search`](docs/search.md).
 Use `--beam` and `--score` for a multi-core search. On supported NTSC boards,
-[`tools/route`](docs/route.md) in the source tree can translate the game for faster searches.
+[`ratnes-route`](docs/route.md) uses a local C compiler to translate the game for faster
+searches. Try `./ratnes-route search example/press.txt -o example/translated.fm2`.
 
 The checked Rattle emulator and `liftcheck` ship in the Linux archive. The native Mac and Windows
 emulators use the same sources with an **unverified** Rust build. On every platform, sentar
-and its helpers are outside the proof. See [release builds and cross-platform tests](tools/release/README.md).
+and the translated planner are outside the proof. See [release builds and cross-platform tests](tools/release/README.md).
 
 ### Building from source
 

@@ -7,8 +7,8 @@ check whether a particular sequence of button presses reproduces what you saw.
 ## Get started
 
 Choose a [release archive](https://github.com/mikolalysenko/ratnes/releases)
-for your computer. Each archive includes both commands, a private Python 3.13
-runtime, NumPy and the optional sentar search helpers. Extract the **whole**
+for your computer. Each archive includes `ratnes`, `sentar`, `ratnes-route`,
+a private Python 3.13 runtime, NumPy and the sentar search helpers. Extract the **whole**
 archive. Keep `app` and `python` next to the executables. There are no
 cartridge images in the download.
 
@@ -30,7 +30,8 @@ beside the same filename. The inner `SHA256SUMS` covers the extracted files.
 For a self-test from the extracted directory, run
 `./python/bin/python3.13 -I -B -X utf8 app/smoke.py .` on Linux or macOS, or
 `.\python\python.exe -I -B -X utf8 app\smoke.py .` in PowerShell. It checks
-the files, runs both commands and tests a replay in a temporary directory.
+the files, runs all three commands and tests a replay in a temporary directory.
+Add `--planner` to test C compilation and translated search.
 
 ## Reconstruct twelve pictures
 
@@ -76,6 +77,7 @@ cycles**. The last picture hash starts with `3cb2a35583219764`. Open
 | `guess.json` | Picture scores, candidates and the settings used for the search. Keep it beside the movie for verification. |
 | `check.json` | A compact record of the independent replay check. |
 | `last.png`, `replay.wav` | The final frame and captured sound. The example deliberately produces no music. |
+| `press.txt`, `start.pads` | A route question and the first seven frames for the translated planner below. |
 
 The columns in `RLDUTSBA` stand for Right, Left, Down, Up, Start, Select, B
 and A. A dot means released. The all-buttons row is deliberate and tests
@@ -122,6 +124,41 @@ if `0011` and `0010` are the high and low bytes of a distance, use
 least 256. Addresses and values are hexadecimal. Try a small button set,
 then widen the beam. Increase `--max-states` if a layer reaches the cap
 before the best states are selected. Replay any movie you plan to use.
+
+## Translate a game for faster search
+
+For a [supported NTSC board](https://github.com/mikolalysenko/ratnes/blob/main/docs/route.md#which-games),
+`ratnes-route` compiles the game for your computer and searches across CPU
+cores. It needs a local C compiler. Use Clang or GCC on Linux, Apple Clang
+on macOS, or x64 Clang with Visual Studio C++ build tools and the Windows SDK
+on Windows. Set `CC` to a compiler path if it is outside your usual search
+path. The built-in `ratnes search` needs no compiler.
+
+Try this from the same directory where you ran `sentar demo example`.
+
+```sh
+./ratnes-route search example/press.txt -o example/translated.fm2
+./ratnes run example/dots.nes --movie example/translated.fm2 --peek 0000
+```
+
+```powershell
+.\ratnes-route.exe search example\press.txt -o example\translated.fm2
+.\ratnes.exe run example\dots.nes --movie example\translated.fm2 --peek 0000
+```
+
+Expect a goal at frame 8 and `peek 0000=01`. Open `press.txt` to see the
+starting movie, allowed inputs, score and goal. Use paths relative to
+that file. The planner can also try to shorten a movie with
+`ratnes-route improve QUESTION MOVIE -o shorter.fm2`. For wide searches
+try `--gpu` on a computer with an OpenCL 1.2 driver. Compilation takes
+time on the first run. Measure the same query a second time to compare
+search speeds.
+
+Use your own questions or ones you trust. A question can ask the compiler
+to build and run a custom C file. Generated code contains game data. Keep
+the cache private and out of your project. Its default location is
+`~/.cache/ratnes-route` and `ROUTE_CACHE` overrides it. The planner uses
+heuristics. Replay its output on `ratnes` before relying on it.
 
 ## Use your own cartridge and recording
 
@@ -173,8 +210,8 @@ project's hosted proof job. Its [claims and limits](https://github.com/mikolalys
 apply to the specific verified functions. The Mac and Windows executables
 are optimized native Rust builds from the same emulator sources. Their
 translation and compilation are **unverified**. Use the checked Linux build
-for proof-related work. Sentar and its optional helpers are analysis tools
-outside that proof on every platform.
+for proof-related work. Sentar, its helpers and the translated route planner
+are outside that proof on every platform.
 
 `sentar --help` lists commands. Each has its own help, such as
 `sentar verify --help`. Pass `--ratnes PATH` or set `RATNES` to select a

@@ -64,6 +64,9 @@ class Needs(Exception):
 
 # ---- formulas: Python's grammar, C's 32-bit numbers
 
+PAD_VALUE = '((i32)pad)'
+
+
 class Formula(ast.NodeVisitor):
     """An expression over ram[..], wram[..], word(low, high), s8(..), min, max, abs, bit(value, n), pad and names, as C."""
     OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.BitAnd: '&', ast.BitOr: '|', ast.BitXor: '^', ast.LShift: '<<', ast.RShift: '>>'}
@@ -80,7 +83,7 @@ class Formula(ast.NodeVisitor):
         return '%d' % n.value
 
     def visit_Name(self, n):
-        if n.id == 'pad': return '((i32)pad)'
+        if n.id == 'pad': return PAD_VALUE
         if n.id == 'stage': return '((i32)STAGE(s))'
         if n.id == 'score' and self.score: return 'seek_score(s, pad)'
         if n.id not in self.names: raise Mistake('the name "%s" is not known' % n.id)
@@ -290,7 +293,13 @@ class Question:
         return ['#ifdef __OPENCL_VERSION__', '#define SEEK_WORDS ' + ' '.join(words), '#else'] + out + ['#endif']
 
     def goal_h(self, wram):
+        # A question can observe a pad even when the game skips its read.
+        # Include let and stage expressions and ignore the generated pad
+        # arguments passed through to other expressions.
+        expressions = [self.text.get(k, '') for k in ('score', 'goal', 'dead', 'niche')]
+        uses_pad = any(PAD_VALUE in c for c in expressions + self.stages + list(self.lets.values()))
         f = ['/* made by route.py */', '#define SEEK_HOLD %d' % self.numbers['hold'], '#define SEEK_PICTURE %d' % self.numbers['picture'], '#define SEEK_SHARE %du' % self.numbers['share'],
+             '#define SEEK_PAD %d' % uses_pad,
              '#ifndef RAM_AT /* reduce.c brings its own */', '#define RAM_AT(a) s->ram[(a) & 0x7FFu]', '#define WRAM_AT(a) %s' % ('s->wram[(a) & (RT_WRAM - 1u)]' if wram else '0u'), '#endif',
              ] + self.key_rows(wram)
         f += ['FN i32 signed_byte(i32 v) { return (v & 255) >= 128 ? (v & 255) - 256 : v & 255; }',
@@ -317,7 +326,11 @@ def cache():
 
 def digest(*files):
     h = hashlib.sha256()
-    for f in files: h.update(open(f, 'rb').read() if os.path.exists(f) else f.encode()); h.update(b'\0')
+    for f in files:
+        if os.path.exists(f):
+            with open(f, 'rb') as source: h.update(source.read())
+        else: h.update(f.encode())
+        h.update(b'\0')
     return h.hexdigest()[:16]
 
 
@@ -345,7 +358,8 @@ class Build:
         if self.game.left_out and any('wram' in str(v) for v in q.text.values()): raise Needs('wram')
         home = os.path.join(cache(), self.game.sha[:16])
         # a folder for each question, so that two searches in one game don't meet; what is compiled they share
-        self.dir = os.path.join(home, digest(str((q.text, q.lift, q.reduce, q.numbers, q.start, q.phase, translated, self.game.sound, self.game.ram_code, self.game.wram))))
+        self.dir = os.path.join(home, digest(str((q.text, q.lets, q.lift, q.reduce, q.numbers, q.start, q.phase,
+                                                 translated, self.game.sound, self.game.ram_code, self.game.wram))))
         self.bin = os.path.join(home, 'bin')
         for d in (self.dir, self.bin): os.makedirs(d, exist_ok=True)
         self.alone()
@@ -356,12 +370,14 @@ class Build:
                 if n == 'bin' or not os.path.exists(last) or time.time() - os.path.getmtime(last) < 30 * 86400: continue
                 if d == home: shutil.rmtree(f, ignore_errors=True)
                 else: os.remove(f)
-        self.cc = os.environ.get('CC') or next((c for c in ('clang', 'cc', 'gcc') if shutil.which(c)), 'cc')
+        self.cc = os.environ.get('CC') or next((c for c in ('clang', 'cc', 'gcc') if shutil.which(c)), '')
+        if not self.cc or not shutil.which(self.cc):
+            raise Mistake('the translated planner needs Clang or GCC. Set CC to the compiler or use ratnes search')
         self.write('spec.h', self.game.spec())
         self.image = os.path.join(self.dir, 'rom.bin')
         with open(self.image, 'wb') as f: f.write(self.game.image())
         self.plain = self.start = self.image # as it is in the file; as a reduction finds it
-        self.sources = [os.path.join(HERE, n) for n in ('machine.h', 'engine.c', 'lifted.h', 'layer.h', 'beam.c', 'mend.h', 'again.c', 'gpu.h', 'replay.c', 'reduce.c', 'sense.c', 'learn.c', 'slice.h', 'plain.h', 'clock.h', 'mmc3.h', 'choose.cl')]
+        self.sources = [os.path.join(HERE, n) for n in ('host.h', 'machine.h', 'engine.c', 'lifted.h', 'layer.h', 'beam.c', 'mend.h', 'again.c', 'gpu.h', 'replay.c', 'reduce.c', 'sense.c', 'learn.c', 'slice.h', 'plain.h', 'clock.h', 'mmc3.h', 'choose.cl')]
         self.fast, self.translated, self.whole, self.lifted, self.clock, self.hand = translated, False, None, False, False, None
         self.auto = 'auto' in q.text.get('ignore', '').split()
         self.own = q.lift if q.lift not in LIFTS else None
@@ -386,9 +402,21 @@ class Build:
 
     def alone(self):
         """Wait for a search with the same question. A reduced build holds its original build alive."""
-        if not fcntl: return
-        self.lock = open(os.path.join(self.dir, 'lock'), 'w')
+        self.lock = open(os.path.join(self.dir, 'lock'), 'a+b')
         weakref.finalize(self, self.lock.close)
+        if os.name == 'nt':
+            import msvcrt
+            self.lock.seek(0)
+            try: msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except PermissionError:
+                print('another search has the same question: waiting for its end', file=sys.stderr)
+                while True:
+                    try:
+                        msvcrt.locking(self.lock.fileno(), msvcrt.LK_LOCK, 1)
+                        break
+                    except PermissionError: continue
+            return
+        if not fcntl: return
         try: fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             print('another search has the same question: waiting for its end', file=sys.stderr)
@@ -406,11 +434,13 @@ class Build:
         blocks = os.path.join(self.card if as_card else self.dir, 'blocks.inc')
         flags = ['-march=native', '-w'] + ([] if '-O1' in extra else ['-O3']) + (['-DRT_LIFTED'] if self.translated else []) + (['-DRT_CARD=1', '-DRT_MEETS=%d' % self.meets, '-DRT_STORE=%d' % self.store] if as_card else []) + (['-DRT_PLAIN'] + ['-DRT_OWN=1'] * bool(self.own) + ['-DRT_CLOCK'] * self.clock if self.lifted else []) + extra
         key = digest(*(self.sources + [os.path.join(self.dir, 'spec.h'), blocks if self.translated else 'none', os.path.join(where, 'goal.h') if source != 'replay.c' else 'none', self.cc, ' '.join(flags)]))
-        exe = os.path.join(self.bin, '%s-%s' % (name, key))
+        suffix = ('.dll' if '-shared' in extra else '.exe') if os.name == 'nt' else ''
+        exe = os.path.join(self.bin, '%s-%s%s' % (name, key, suffix))
         if os.path.exists(exe): os.utime(exe); return exe
         apart = source in ('beam.c', 'again.c', 'sense.c') and not as_card
         parts = self.engine([f for f in flags if f not in ('-shared', '-fPIC', '-fvisibility=hidden')]) if apart else []
-        self.compilers([(exe, flags + ['-DRT_ELSEWHERE'] * apart + ['-I' + where] + (['-I' + self.card] if as_card else []) + ['-I' + self.dir, '-I' + HERE, os.path.join(HERE, source)] + parts + ['-lm', '-ldl', '-lpthread'])])
+        libs = [] if os.name == 'nt' else ['-lm', '-ldl', '-lpthread']
+        self.compilers([(exe, flags + ['-DRT_ELSEWHERE'] * apart + ['-I' + where] + (['-I' + self.card] if as_card else []) + ['-I' + self.dir, '-I' + HERE, os.path.join(HERE, source)] + parts + libs)])
         return exe
 
     def engine(self, flags):
@@ -426,12 +456,23 @@ class Build:
 
     def compilers(self, jobs):
         """Runs the compiler for each (file to make, arguments), all at once."""
-        fresh = lambda path: '%s.%d' % (path, os.getpid())
+        def fresh(path):
+            # Windows linkers add .exe to extensionless output names.
+            root, ext = os.path.splitext(path)
+            return '%s.%d%s' % (root, os.getpid(), ext)
+        if os.name == 'nt':
+            jobs = [(path, ['-std=gnu11'] + [f for f in flags if f not in ('-fPIC', '-fvisibility=hidden')])
+                    for path, flags in jobs]
         running = [subprocess.Popen([self.cc] + args + ['-o', fresh(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for path, args in jobs]
         said = [r.communicate()[1] for r in running]
         for r, text in zip(running, said):
             if r.returncode: raise Mistake('%s failed:\n%s' % (self.cc, text[:3000]))
-        for path, _ in jobs: os.replace(fresh(path), path)
+        for path, _ in jobs:
+            try: os.replace(fresh(path), path)
+            except PermissionError:
+                # Another question can already be running this exact build.
+                if os.name != 'nt' or not os.path.isfile(path): raise
+                os.remove(fresh(path))
 
     def translate(self):
         """Which places the game runs, from the start of the question and from the movies to learn from."""

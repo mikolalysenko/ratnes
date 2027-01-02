@@ -83,7 +83,11 @@ def demo_main(argv):
         for key in KEYS:
             out.write(pixels_to_rgb24(pipe.step(key)[0], pipe.lut))
     (folder / "answers.txt").write_text("".join(format_pad_str(k) + "\n" for k in KEYS), encoding="ascii")
-    print(f"Wrote {rom}, {raw} and answers.txt. The clip starts after {START} idle rows.")
+    (folder / "start.pads").write_text("00 00\n" * START, encoding="ascii")
+    (folder / "press.txt").write_text(
+        "rom = dots.nes\nstart = start.pads\ninputs = - B A\n"
+        "score = ram[0]\ngoal = ram[0] == 1\nwidth = 8\nframes = 2\n", encoding="ascii")
+    print(f"Wrote {rom}, {raw}, answers.txt, start.pads and press.txt. The clip starts after {START} idle rows.")
     if args.video:
         movie = folder / "clip.mkv"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "rawvideo", "-pix_fmt", "rgb24",

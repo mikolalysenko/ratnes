@@ -1,6 +1,5 @@
 /* gpu.h: layers on a graphics card, through OpenCL 1.2. Part of beam.c. The library is looked up when it is
  * asked for, so nothing has to be installed to build this. https://registry.khronos.org/OpenCL/ */
-#include <dlfcn.h>
 #include <stdarg.h>
 
 typedef struct _cl_platform_id *cl_platform_id;
@@ -169,10 +168,9 @@ static cl_mem gpu_rom(Gpu *g, cl_context ctx, const RtRom *as, const char *file_
 /* `whole`: the program to search on is a reduced one, and `entire` plays the winners. */
 static Gpu *gpu_open(size_t width, u32 quota, size_t seen_slots, int whole) {
     Gpu *g = calloc(1, sizeof *g);
-    void *lib = dlopen("libOpenCL.so.1", RTLD_NOW);
-    if (!lib) lib = dlopen("/System/Library/Frameworks/OpenCL.framework/OpenCL", RTLD_NOW);
+    void *lib = rt_opencl();
     if (!lib) die("no OpenCL library here");
-#define F(type, name, args) if (!(g->name = (type (*) args)dlsym(lib, "cl" #name))) die("the OpenCL library lacks cl" #name);
+#define F(type, name, args) if (!(g->name = (type (*) args)rt_symbol(lib, "cl" #name))) die("the OpenCL library lacks cl" #name);
     CL_FUNCTIONS(F)
 #undef F
     cl_platform_id platform[8];

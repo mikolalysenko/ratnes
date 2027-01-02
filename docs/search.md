@@ -194,8 +194,11 @@ can share the part of a frame before the game can sample input. Each worker
 returns complete keys and saved states. The calling thread compares full keys,
 applies the state limit and resolves ties in serial order. The reported
 `expanded` count is the number of logical frame steps in that order. The
-workers can share a step or speculate beyond a winning move. Layers with
-fewer than 16 edges and holds longer than 64 frames stay serial.
+workers can share a step or speculate beyond a winning move. The same
+prefix sharing works with one thread. If two adjacent candidates have
+identical key bytes, the second reuses the first record and counts as a
+duplicate. Layers with fewer than 16 edges and holds longer than 64 frames
+stay serial. Long holds play the inputs independently.
 
 For the [generated example](quickstart.md), this also works with the installed
 commands in PowerShell after replacing `./ratnes` with `.\ratnes.exe`.

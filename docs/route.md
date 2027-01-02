@@ -11,11 +11,15 @@ python3 tools/route/route.py improve QUESTION MOVIE [-o OUT.fm2]
 
 The second makes a run shorter that you have already: [searches within a run](#searches-within-a-run).
 
-It needs Python 3.9, a C compiler and nothing else; `--gpu` needs a driver with OpenCL 1.2. No game comes with it.
+In a [release archive](quickstart.md#translate-a-game-for-faster-search)
+use `./ratnes-route` or `.\ratnes-route.exe` in place of `python3 tools/route/route.py`.
+The release includes Python. From source, use Python 3.9 or newer.
+Use Clang or GCC on Linux and macOS, or x64 Clang with Visual Studio C++ build
+tools and the Windows SDK on Windows. `--gpu` needs a driver with OpenCL 1.2.
+Use a trusted question file. A custom lift can run C code on your computer.
 What it makes from a game (its translated code) stays in a private folder, `~/.cache/ratnes-route` or `$ROUTE_CACHE`.
 
-This planner runs from a source checkout on a Unix host with POSIX threads. For
-Windows or a game outside [the supported NTSC boards](#which-games), use
+For a game outside [the supported NTSC boards](#which-games), use
 [`ratnes search`](search.md#beam-and-longer-holds) in the release archive.
 It expands a beam on the full emulator for supported cartridge images, including
 PAL and Dendy. It takes controller 1 buttons, RAM conditions and a score made
@@ -47,6 +51,11 @@ width  = 3000
 
 Formulas have Python's grammar and 32-bit whole numbers. They know `ram[a]`, `wram[a]`, `word(low, high)`, `s8(v)`,
 `bit(v, n)`, `min`, `max`, `abs`, `pad` and the names from `let` lines.
+The low byte of `pad` holds controller 1, the next byte holds controller 2.
+Within a byte A is bit 0, B is bit 1, Select is bit 2, Start is bit 3,
+and Up, Down, Left and Right are bits 4 through 7. For example,
+`goal = bit(pad, 9)` asks for B on controller 2. The planner checks these
+conditions even on a frame when the game never samples the controllers.
 
 | Line | Meaning |
 |---|---|

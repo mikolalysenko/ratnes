@@ -32,7 +32,7 @@ def programs(args):
     windows = args.target.startswith("windows")
     exe = ".exe" if windows else ""
     ext = ".dll" if windows else ".dylib" if args.target.startswith("macos") else ".so"
-    for name in ("sentar" + exe, "probe" + exe, "sentar-lift" + ext):
+    for name in ("sentar" + exe, "ratnes-route" + exe, "probe" + exe, "sentar-lift" + ext):
         yield ("app/" if name.startswith(("probe", "sentar-lift")) else "") + name, (args.bin / name).read_bytes()
     if args.target != "linux-x86_64":
         yield "ratnes" + exe, (args.bin / ("ratnes" + exe)).read_bytes()
@@ -64,6 +64,12 @@ def application():
                 yield "app/" + p.relative_to(ROOT).as_posix(), p.read_bytes()
     for rel in ("lifts/smb.json", "lifts/smb-combo.json", "examples/klmz-1080m.rnm"):
         yield "app/tools/sentar/" + rel, (ROOT / "tools" / "sentar" / rel).read_bytes()
+    for name in ("src/known.rt", "tools/kit/__init__.py", "tools/kit/cpu.py", "tools/kit/image.py",
+                 "tools/kit/pads.py", "tools/movie/bk2_to_rnm.py"):
+        yield "app/" + name, (ROOT / name).read_bytes()
+    for p in sorted((ROOT / "tools/route").iterdir()):
+        if not p.name.startswith(".") and p.suffix in (".py", ".c", ".cl", ".h"):
+            yield "app/tools/route/" + p.name, p.read_bytes()
 
 
 def licenses(args):
@@ -86,7 +92,7 @@ def contents(args):
             "Source https://github.com/mikolalysenko/ratnes/tree/" + args.revision,
             "ratnes comes from the checked Rattle build." if linux else
             "ratnes is an unverified native Rust build of the Rust-dialect sources.",
-            "The sentar launcher, observer, SMB library and analysis tools are outside the proof.",
+            "The translated planner, sentar launcher, observer, SMB library and analysis tools are outside the proof.",
             "See README.md for requirements, commands and limits.",
             "The notices directory and app/numpy-*.dist-info contain third-party licenses.", ""]
     if linux:
@@ -146,7 +152,8 @@ def pack(args, name):
             with tarfile.open(fileobj=gz, mode="w|") as tar:
                 for rel, data in checked_files(args):
                     info = tarfile.TarInfo(name + "/" + rel)
-                    info.mode = 0o755 if rel in ("ratnes", "sentar", "app/probe", "liftcheck", "python/bin/python3.13") else 0o644
+                    programs = ("ratnes", "sentar", "ratnes-route", "app/probe", "liftcheck", "python/bin/python3.13")
+                    info.mode = 0o755 if rel in programs else 0o644
                     info.size = len(data)
                     tar.addfile(info, io.BytesIO(data))
     return output

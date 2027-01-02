@@ -4,6 +4,8 @@ use std::env;
 use std::io;
 use std::process::{self, Command};
 
+const PROGRAM: &str = if cfg!(planner) { "ratnes-route" } else { "sentar" };
+
 fn launch() -> io::Result<i32> {
     let exe = env::current_exe()?;
     let root = exe.parent().ok_or_else(|| io::Error::other("missing program directory"))?;
@@ -11,8 +13,9 @@ fn launch() -> io::Result<i32> {
     let mut cmd = Command::new(root.join(python));
     // Isolate the release from site packages, PYTHONPATH and the working
     // directory. Keep assert checks, and don't write into the installation.
+    let entry = if cfg!(planner) { "app/tools/route/route.py" } else { "app/tools/sentar/__main__.py" };
     cmd.args(["-I", "-B", "-X", "utf8"])
-        .arg(root.join("app/tools/sentar/__main__.py"))
+        .arg(root.join(entry))
         .args(env::args_os().skip(1));
     if env::var_os("RATNES").is_none_or(|path| path.is_empty()) {
         cmd.env("RATNES", root.join(if cfg!(windows) { "ratnes.exe" } else { "ratnes" }));
@@ -35,7 +38,7 @@ fn main() {
     match launch() {
         Ok(code) => process::exit(code),
         Err(e) => {
-            eprintln!("sentar: could not start the bundled Python runtime ({e}). Extract the whole archive first.");
+            eprintln!("{PROGRAM}: could not start the bundled Python runtime ({e}). Extract the whole archive first.");
             process::exit(2)
         }
     }

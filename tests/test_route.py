@@ -1411,6 +1411,22 @@ class RouteTests(unittest.TestCase):
         self.assertIn("within a run of 0 inputs, which does not arrive yet", text)
         self.assertEqual(len(route.read_pads(self.path("q.fm2"))) - START, self.best)
 
+    def test_pad_goals_before_the_first_controller_read(self):
+        # During startup the CPU ignores the pad. A question can still
+        # distinguish inputs, even on the second port and through a let.
+        self.write("""inputs = - A -/B
+let chosen = pad
+stage = chosen == 1
+goal = chosen == 512
+dead = chosen == 0
+score = chosen
+frames = 2
+width = 4
+""", start=1)
+        status, text = self.says("search", self.path("q.txt"))
+        self.assertEqual(status, 0, text)
+        self.assertEqual(route.read_pads(self.path("q.fm2")), [(0, 0), (1, 0), (0, 2)])
+
     def test_a_kept_input_that_is_not_read_at_once(self):
         """The first of the frames for which a state keeps an input may be one that doesn't read the pads. There is still a choice."""
         for start in START, START + 1:
