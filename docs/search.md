@@ -1,4 +1,4 @@
-# Exhaustive Breadth-First Search (`ratnes search`)
+# Find a route with `ratnes search`
 
 `ratnes search` starts from a fixed console state and looks for a sequence
 of controller-1 inputs that satisfies a RAM test. Its default mode checks
@@ -10,21 +10,21 @@ no lower bound.
 ## Command
 
 ```sh
-ratnes search ROM --start-movie FILE [--start-frames N] \
+ratnes search ROM [--start-movie FILE] [--start-frames N] \
     [--region ntsc|pal|dendy] [--board-revision NAME] [--power-on-palette zero|blargg-nes] \
     --buttons SET[,SET...] --goal COND [--goal COND ...] [--avoid COND ...] \
     --max-depth D [--max-states N] \
-    [--beam N --score ADDR[+ADDR...] [--score-min]] [--hold K] [--hint SET[,SET...]] \
+    [--beam N --score ADDR[+ADDR...] [--score-min] [--threads N]] [--hold K] [--hint SET[,SET...]] \
     [--write-movie OUT.rnm]
 ```
 
 | Option | Meaning |
 |---|---|
 | `ROM` | Path to the iNES / NES 2.0 ROM image. |
-| `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Any supplied ROM hashes are verified. |
+| `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Required for exhaustive search. With `--beam` you can omit the file to start from power-on with default settings and the cartridge's region. Any supplied ROM hashes are verified. |
 | `--board-revision NAME` | Use `sharp-b`, `alt`, `nec-a`, `nec-b`, `mmc6` or `mc-acc` for an ambiguous mapper 4 image, as in `run`. An explicit NES 2.0 submapper takes precedence. |
 | `--power-on-palette NAME` | Use `zero` (default) or `blargg-nes` for initial PPU palette RAM, overriding the start movie's `power-on.palette` header; written to `--write-movie`. |
-| `--start-frames N` | Number of frames of `--start-movie` to play before starting the search (defaults to the entire movie). `0` starts at power-on. |
+| `--start-frames N` | Number of frames to play before starting the search. Defaults to the whole movie, or zero without a movie. Missing frames have both pads released. |
 | `--region ntsc\|pal\|dendy` | Same rule as `run`. This option overrides the movie and ROM. Otherwise the movie selects the region and a conflicting explicit ROM region is an error. |
 | `--buttons SET[,SET...]` | Allowed controller-1 button sets, one held for each frame. Each `SET` is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). Controller 2 is released. |
 | `--goal COND` | Repeatable. A state is a goal when **every** `--goal` condition holds (and no `--avoid` condition holds). |
@@ -32,6 +32,7 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 | `--max-depth D` | Maximum number of moves. A move normally lasts one frame. |
 | `--max-states N` | Maximum number of distinct states permitted in a single frontier layer (default `20000`). In beam mode, this limit still applies **before** selection. If adding a state would exceed `N`, the search stops immediately (exit code `2`). |
 | `--beam N` | Enable heuristic beam search: after each layer is built and deduplicated, keep only the `N` states with the best score and drop the rest. Requires `--score`; `N` must be `>= 1`. Without `--beam`, the exhaustive mode is unchanged. |
+| `--threads N` | Set the maximum number of CPU workers for a beam, including the calling thread. Accepts 1 to 64. The default uses the available processors up to 16. Choose 1 for serial expansion. |
 | `--score ADDR[+ADDR...]` | Score expression for `--beam`: 1 to 8 hexadecimal console RAM addresses (`0000`–`07FF`), combined **most significant byte first** as an unsigned `u64`. Larger is better unless `--score-min` is given. Required with `--beam` and refused without it. |
 | `--score-min` | With `--beam --score`, prefer smaller scores instead of larger ones. Refused without `--beam`. |
 | `--hint SET[,SET...]` | Try the proposed final step first at its depth. Requires one-frame exact search. See [trying a proposed route](#trying-a-proposed-route). |
@@ -46,7 +47,14 @@ frame count, the rest is played with both pads and reset released.
 The root is the state **after** that prefix, including its precise
 clock phase. Avoid rules apply from there onward.
 
-Search supports frame inputs on standard pads. It refuses raw input in
+The beam uses the cartridge loader and console wiring of `ratnes run`,
+including games identified as requiring a Famicom and supported OneBus
+boards. Exhaustive search refuses those two cases because its model
+assumes the standard console. Both modes require cartridge images and
+standard pad inputs. Vs. System, FDS and peripheral controls such as the
+Zapper are outside this search. Check your image with `ratnes info ROM`.
+
+Search refuses raw input in
 the prefix, unsupported commands, savestate starts, unsupported devices
 and unknown RNM or FM2 header extensions. The replayable extension
 `binary 0` is allowed.
@@ -179,6 +187,28 @@ These modes use the host search. With `--beam N`, after generating a layer
 and enforcing the state cap, [`beam::select`](../crates/search/src/beam.rt)
 retains the best `N` scores. Ties favor the earlier entry. Selected entries
 stay in discovery order.
+
+The beam runs its movie prefix through the same accelerated frame operation as
+its children. Workers take consecutive ranges of parent and input pairs. They
+can share the part of a frame before the game can sample input. Each worker
+returns complete keys and saved states. The calling thread compares full keys,
+applies the state limit and resolves ties in serial order. The reported
+`expanded` count is the number of logical frame steps in that order. The
+workers can share a step or speculate beyond a winning move. Layers with
+fewer than 16 edges and holds longer than 64 frames stay serial.
+
+For the [generated example](quickstart.md), this also works with the installed
+commands in PowerShell after replacing `./ratnes` with `.\ratnes.exe`.
+
+```sh
+./ratnes search example/dots.nes --start-frames 7 --buttons "-,R,L,U,D,B,RB,LB,UB,DB,RA,LA,UA,DA,AB,A" --goal eq:0000:01 --max-depth 2 --beam 8 --score 0000 --threads 2 --write-movie example/beam.rnm
+```
+
+The answer is `found depth 1 frames 1 moves A`. Try `--threads 1` to check
+the same result. For a larger search choose a score that measures progress
+toward your goal and raise the width gradually. To allow an entire layer of
+new states, set `--max-states` to at least the width times the number of
+allowed inputs. Memory use depends on the cartridge's writable memory.
 
 With `--hold K` the search tests avoid and goal after **each** frame.
 A hit on frame `h` of move `d` takes `(d - 1) * K + h` frames. Other moves

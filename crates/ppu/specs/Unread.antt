@@ -1,0 +1,3181 @@
+-- Nametable bytes that the picture unit does not fetch make no difference.
+--
+-- `open : ℕ → Bool` marks the indices of the console's 2 KiB nametable RAM (`ciram`) whose bytes are
+-- unknown. Two PPUs are `Near open` when they agree on every keyed field except `ciram`, both have
+-- 2,048 bytes of `ciram`, and they agree at every `ciram` index with `open i ≡ false`.
+--
+-- `clear_dot open p c` computes, from `open`, `p` and `c` alone with no quantifier, whether every
+-- picture-memory read performed by `ppu_tick p c _` either bypasses `ciram` (pattern memory,
+-- cartridge VRAM, or open bus) or reads a `ciram` index with `open i ≡ false`. `clear_read` and
+-- `clear_write` do the same for `reg_read_after` and `reg_write_after` (the latter can trigger
+-- `bg_store_in_last_dot` on two back-to-back `$2007` accesses during rendering). `ppu_take_pins`
+-- never reads `ciram`, so `near_pins` needs no condition.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_memory_map
+-- - https://www.nesdev.org/wiki/Mirroring
+-- - https://www.nesdev.org/wiki/PPU_rendering
+-- - https://www.nesdev.org/wiki/PPU_registers
+-- - https://www.nesdev.org/wiki/PPU_pinout
+
+from Prim.Native.Nat use
+    suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Addressing use ciram_index
+from Rattle.cart.specs.Boards use paged_ciram_index, txsrom_ciram_index
+from Rattle.cart.specs.Cart use
+    cart_arrangement, cart_ciram_index, cart_ppu_addr, cart_ppu_read_chr, cart_ppu_read_state,
+    cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_ciram
+from Rattle.cart.specs.Coolgirl use cool_ciram_at, cool_in_ciram
+from Rattle.cart.specs.Copier use copier_arrangement, copier_in_ciram
+from Rattle.cart.specs.Disk use disk_ciram_index
+from Rattle.cart.specs.Exp use exp_ciram_index
+from Rattle.cart.specs.ExpHost use exp_host_ciram_index
+from Rattle.cart.specs.ExpLatch use exp_latch_ciram_index
+from Rattle.cart.specs.ExpVrc use exp_vrc_ciram_index
+from Rattle.cart.specs.Jy use jy_ciram_at, jy_ppu_read, jy_ppu_write_ciram, jy_rom_table
+from Rattle.cart.specs.Lone use lone_ciram_index
+from Rattle.cart.specs.Mmc3port use mmc3port_ciram_index
+from Rattle.cart.specs.Mmc3vram use
+    mmc3vram_arrangement, mmc3vram_ppu_read, mmc3vram_ppu_write_ciram, mmc3vram_tables_here
+from Rattle.cart.specs.Mmc5 use
+    mmc5_fetch_now, mmc5_nt_source, mmc5_own_byte, mmc5_ppu_read_nt, mmc5_ppu_write_nt_ciram,
+    mmc5_rendering, mmc5_split_now
+from Rattle.cart.specs.Ntbank use
+    ntbank_ciram_at, ntbank_in_ciram, ntbank_page, ntbank_ppu_read, ntbank_ppu_write_ciram,
+    ntbank_slot_of
+from Rattle.cart.specs.Ramcart use ramcart_ppu_read, ramcart_ppu_write_ciram
+from Rattle.cart.specs.Tilebank use
+    tilebank_arrangement, tilebank_nametable, tilebank_own_attribute, tilebank_ppu_read,
+    tilebank_ppu_write_ciram
+from Rattle.cart.specs.Vrc5 use
+    vrc5_arrangement, vrc5_ppu_read, vrc5_ppu_write_ciram, vrc5_to_qtram
+from Rattle.cart.specs.Vrcclone use
+    vrcclone_ciram_at, vrcclone_in_ciram, vrcclone_ppu_read, vrcclone_ppu_write_ciram
+from Rattle.cart.types use
+    Board, Cart, Header, Mirroring, Ntsc, Rom,
+    board-Arrangement as Arrangement,
+    board-coolgirl-CoolGirl as CoolGirl,
+    board-disk-Disk as Disk,
+    board-exp-Exp as Exp,
+    board-exp_host-ExpHost as ExpHost,
+    board-exp_latch-ExpLatch as ExpLatch,
+    board-exp_vrc-ExpVrc as ExpVrc,
+    board-exp_vrc-ExpVrcKind as ExpVrcKind,
+    board-jy-Jy as Jy,
+    board-lone-Lone as Lone,
+    board-mmc3port-Mmc3Port as Mmc3Port,
+    board-mmc3vram-Mmc3Vram as Mmc3Vram,
+    board-mmc5-Mmc5 as Mmc5,
+    board-ntbank-Ntbank as Ntbank,
+    board-paged-Paged as Paged,
+    board-ramcart-RamCart as RamCart,
+    board-tilebank-Tilebank as Tilebank,
+    board-tilebank-TilebankKind as TilebankKind,
+    board-txsrom-Txsrom as Txsrom,
+    board-vrc5-Vrc5 as Vrc5,
+    board-vrcclone-VrcClone as VrcClone,
+    board-vrcclone-VrcCloneKind as VrcCloneKind
+from Rattle.ppu.specs.Background use
+    access_lands, at_addr, bg_ale_body, bg_ale_conflict, bg_ale_contended, bg_ale_plain, bg_bus_ale,
+    bg_bus_read, bg_fetch_addr, bg_fetch_body, bg_fetch_step, bg_idle_ale, bg_keep_instead,
+    bg_land_on_step, bg_last_dot_body, bg_load_shifters, bg_names_ale, bg_names_ale_body,
+    bg_names_read, bg_open_bus, bg_open_bus_body, bg_raises_ale, bg_read_body, bg_read_under_access,
+    bg_read_under_body, bg_shift, bg_starts_early, bg_step_access, bg_stepped_v,
+    bg_store_in_last_dot, bg_store_low_address, bg_tile_palette, bg_unused_body,
+    bg_unused_nt_fetch, bus_only, nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_holds, cond_off, cond_out, elim_bool, leb_no, ltb_no
+from Rattle.ppu.specs.Facts use ppu_tick_indep_video
+from Rattle.ppu.specs.Keyed use
+    end_store_keyed, keyed, keyed_byte, keyed_pair, read_after_keyed, reset_keyed, same_tick,
+    take_pins_keyed, write_after_keyed, write_keyed
+from Rattle.ppu.specs.Latch use
+    decay_steps, oam_shows, refresh_age_steps, reg_follow_at, reg_refresh_latch, reg_tick_decay
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_choose, pixel_colored, pixel_held, pixel_only,
+    pixel_own_address, pixel_show, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    conflict_vertical, dot_only, line_only, ppu_begin_dot, ppu_blank_line, ppu_clear_flags,
+    ppu_count_waits, ppu_end_dot, ppu_finish, ppu_line_body, ppu_nmi, ppu_open_bus,
+    ppu_picture_body, ppu_power_on, ppu_pre_render_body, ppu_prefetch_body, ppu_reload_body,
+    ppu_reload_v, ppu_reset, ppu_restart, ppu_second_read_waits, ppu_sprite_fetch_body,
+    ppu_sprite_latch_body, ppu_take_pins, ppu_tick,
+    ppu_tick_blank, ppu_tick_line, ppu_tick_mask, ppu_tick_picture, ppu_tick_pre_render,
+    ppu_tick_prefetch, ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible,
+    ppu_tick_visible_d0, ppu_vblank_ends_next, ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Registers use
+    access_wait, data_only, loses_second, mask_wait, reg_begin_access, reg_begin_body,
+    reg_copy_again, reg_end_body, reg_end_store, reg_finish_access, reg_finish_body,
+    reg_holds_addr, reg_inc_v_after_data, reg_is_buffer, reg_late_at, reg_late_wait, reg_left,
+    reg_locked, reg_misses_set, reg_oam_addr_body, reg_place, reg_port_at, reg_port_body,
+    reg_port_byte, reg_read, reg_read_after, reg_read_data, reg_read_data_body, reg_read_oam_data,
+    reg_read_status, reg_reload_again, reg_replaced, reg_retained_oam_bits, reg_row_copied, reg_seen, reg_spoil_rows,
+    reg_store_late, reg_take_back, reg_turn_again, reg_unstored, reg_write_addr, reg_write_after,
+    reg_write_ctrl, reg_write_data, reg_write_data_body, reg_write_mask, reg_write_oam_addr,
+    reg_write_oam_data, reg_write_scroll, reg_write_with_bus, with_column, with_line, with_names
+from Rattle.ppu.specs.Sprites use
+    fetch_only, reverse_bits, spr_addr_at_rise, spr_apply_counting_reset, spr_clear_body,
+    spr_clear_step, spr_close_eval, spr_copy_row, spr_copy_step, spr_ctrl_ahead, spr_eval_body,
+    spr_eval_last, spr_eval_step, spr_evaluates, spr_fetch_body, spr_fetch_oam, spr_fetch_oam_body,
+    spr_fetch_pattern, spr_fetch_step, spr_first_dot, spr_in_range, spr_inc_oam2_addr,
+    spr_late_addr, spr_latch_row, spr_only, spr_pattern_addr, spr_pattern_body,
+    spr_pre_render_body, spr_pre_render_step, spr_primary_byte, spr_restart_secondary,
+    spr_secondary_byte, spr_settled_addr, spr_shift_one, spr_shift_steps, spr_show_secondary,
+    spr_shows_primary, spr_step_addr, spr_switch_body, spr_switch_step, spr_turn_rows,
+    spr_uses_primary, spr_visible_step, sprite_pattern_addr
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, copy_horizontal, copy_vertical, finish_frame_ppu, increment_x_v, increment_y_v,
+    ppu_is_rendering, region_timing, skip_last_dot, switches_early
+from Rattle.ppu.types use
+    Ppu, Video, registers-Moment as Moment, registers-Place as Place,
+    timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    refl, true, ◌&&◌, ◌||◌
+from native.Bits use bit_and-le_right, bit_or-lt-two-pow
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, set
+from std.Bool use true≢false
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Near PPUs and combinators ----
+
+-- `ppu` with the six key-omitted fields fixed and `ciram` replaced by `[]`.
+abbrev pub stripped : Ppu → Ppu
+stripped ppu = record (keyed ppu) { ciram = [] }
+
+-- `ppu` with `m` in place of its `ciram`.
+abbrev with_ciram : List ℕ → Ppu → Ppu
+with_ciram m ppu = record ppu { ciram = m }
+
+-- Two 2 KiB nametable memories agreeing at every cell not marked `open`.
+abbrev pub NearCiram : (ℕ → Bool) → List ℕ → List ℕ → Type 0
+NearCiram unk m1 m2 =
+  (length m1 ≡ 2048)
+  × (length m2 ≡ 2048)
+  × ((i : ℕ) → i < 2048 → unk i ≡ false → get_or m1 i 0 ≡ get_or m2 i 0)
+
+-- Two PPUs equal once `keyed` and stripped of `ciram`, both with 2,048 bytes of `ciram`,
+-- agreeing at every `ciram` index with `open i ≡ false`.
+abbrev pub Near : (ℕ → Bool) → Ppu → Ppu → Type 0
+Near unk p q =
+  (stripped p ≡ stripped q)
+  × (length p.ciram ≡ 2048)
+  × (length q.ciram ≡ 2048)
+  × ((i : ℕ) → i < 2048 → unk i ≡ false → get_or p.ciram i 0 ≡ get_or q.ciram i 0)
+
+-- Internal equivalence keeping even key-omitted fields identical; only `ciram` may differ at `open`.
+abbrev SameExcept : (ℕ → Bool) → Ppu → Ppu → Type 0
+SameExcept unk p q = (q ≡ with_ciram q.ciram p) × NearCiram unk p.ciram q.ciram
+
+abbrev SamePair : (ℕ → Bool) → (Ppu × Cart) → (Ppu × Cart) → Type 0
+SamePair unk x y = SameExcept unk x.0 y.0 × (x.1 ≡ y.1)
+
+abbrev SameByte : (ℕ → Bool) → (Ppu × Cart × ℕ) → (Ppu × Cart × ℕ) → Type 0
+SameByte unk x y = SameExcept unk x.0 y.0 × (x.1 ≡ y.1) × (x.2 ≡ y.2)
+
+and-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-left true _ _ = refl
+and-left false _ h = h
+
+and-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-right true _ h = h
+and-right false _ h = absurd (true≢false (sym h))
+
+not-true : (b : Bool) → not b ≡ true → b ≡ false
+not-true false _ = refl
+not-true true h = absurd (true≢false (sym h))
+
+bool-holds : (P : Bool → Type 0) (b : Bool) → P true → P false → P b
+bool-holds _ true ht _ = ht
+bool-holds _ false _ hf = hf
+
+near-ciram-cond :
+  (unk : ℕ → Bool) (b : Bool) (a1 a2 b1 b2 : List ℕ) →
+  NearCiram unk a1 a2 → NearCiram unk b1 b2 → NearCiram unk (cond b a1 b1) (cond b a2 b2)
+near-ciram-cond _ true _ _ _ _ ha _ = ha
+near-ciram-cond _ false _ _ _ _ _ hb = hb
+
+-- Writing the same byte to the same index preserves `NearCiram` without shrinking `open`.
+near-ciram-set :
+  (unk : ℕ → Bool) (m1 m2 : List ℕ) (idx byte : ℕ) →
+  NearCiram unk m1 m2 → NearCiram unk (set m1 idx byte) (set m2 idx byte)
+near-ciram-set unk m1 m2 idx byte h =
+  (length-set m1 idx byte ∙ h.0,
+   length-set m2 idx byte ∙ h.1,
+   λ i lt cl.
+     elim_bool (eqb idx i)
+       (λ eq.
+         let e : idx ≡ i = (eqb-eq-true_iff idx i).0 eq in
+         let lt1 : i < length m1 = subst (λ n. i < n) (sym h.0) lt in
+         let lt2 : i < length m2 = subst (λ n. i < n) (sym h.1) lt in
+         ap (λ k. get_or (set m1 k byte) i 0) e
+         ∙ get_or-set_same m1 i byte 0 lt1
+         ∙ sym (get_or-set_same m2 i byte 0 lt2)
+         ∙ ap (λ k. get_or (set m2 k byte) i 0) (sym e))
+       (λ ne.
+         let hne : idx ≢ i = (eqb-eq-false_iff idx i).0 ne in
+         get_or-set-ne m1 idx i byte 0 hne
+         ∙ h.2 i lt cl
+         ∙ sym (get_or-set-ne m2 idx i byte 0 hne)))
+
+same-step :
+  (unk : ℕ → Bool) (g : Ppu → Ppu) →
+  ((p : Ppu) (m : List ℕ) → g (with_ciram m p) ≡ with_ciram m (g p)) →
+  (p q : Ppu) → SameExcept unk p q → SameExcept unk (g p) (g q)
+same-step unk g hg p q h =
+  let eq : g q ≡ with_ciram q.ciram (g p) = ap g h.0 ∙ hg p q.ciram in
+  let cp : (g p).ciram ≡ p.ciram = ap (λ x. x.ciram) (hg p p.ciram) in
+  let cq : (g q).ciram ≡ q.ciram = ap (λ x. x.ciram) eq in
+  (eq ∙ ap (λ m. with_ciram m (g p)) (sym cq),
+   subst (λ m. NearCiram unk m (g q).ciram) (sym cp)
+     (subst (λ m. NearCiram unk p.ciram m) (sym cq) h.1))
+
+same-pair-map :
+  (unk : ℕ → Bool) (g : Ppu → Ppu) →
+  ((p : Ppu) (m : List ℕ) → g (with_ciram m p) ≡ with_ciram m (g p)) →
+  (x y : Ppu × Cart) → SamePair unk x y → SamePair unk (g x.0, x.1) (g y.0, y.1)
+same-pair-map unk g hg x y h = (same-step unk g hg x.0 y.0 h.0, h.1)
+
+same-byte-map :
+  (unk : ℕ → Bool) (g : Ppu → Ppu) →
+  ((p : Ppu) (m : List ℕ) → g (with_ciram m p) ≡ with_ciram m (g p)) →
+  (x y : Ppu × Cart × ℕ) → SameByte unk x y → SameByte unk (g x.0, x.1, x.2) (g y.0, y.1, y.2)
+same-byte-map unk g hg x y h = (same-step unk g hg x.0 y.0 h.0, h.1, h.2)
+
+pair-cond :
+  (unk : ℕ → Bool) (b : Bool) (x1 y1 x2 y2 : Ppu × Cart) →
+  (b ≡ true → SamePair unk x1 y1) → (b ≡ false → SamePair unk x2 y2) →
+  SamePair unk (cond b x1 x2) (cond b y1 y2)
+pair-cond _ true _ _ _ _ ht _ = ht refl
+pair-cond _ false _ _ _ _ _ hf = hf refl
+
+pair-if :
+  (unk : ℕ → Bool) (b c1 c2 : Bool) (x1 y1 x2 y2 : Ppu × Cart) →
+  cond b c1 c2 ≡ true →
+  (c1 ≡ true → SamePair unk x1 y1) → (c2 ≡ true → SamePair unk x2 y2) →
+  SamePair unk (cond b x1 x2) (cond b y1 y2)
+pair-if _ true _ _ _ _ _ _ h ht _ = ht h
+pair-if _ false _ _ _ _ _ _ h _ hf = hf h
+
+pair-if-with :
+  (unk : ℕ → Bool) (b c1 c2 : Bool) (x1 y1 x2 y2 : Ppu × Cart) →
+  cond b c1 c2 ≡ true →
+  (b ≡ true → c1 ≡ true → SamePair unk x1 y1) →
+  (b ≡ false → c2 ≡ true → SamePair unk x2 y2) →
+  SamePair unk (cond b x1 x2) (cond b y1 y2)
+pair-if-with _ true _ _ _ _ _ _ h ht _ = ht refl h
+pair-if-with _ false _ _ _ _ _ _ h _ hf = hf refl h
+
+triple-if :
+  (unk : ℕ → Bool) (b c1 c2 : Bool) (x1 y1 x2 y2 : Ppu × Cart × Video) →
+  cond b c1 c2 ≡ true →
+  (c1 ≡ true → SamePair unk (x1.0, x1.1) (y1.0, y1.1)) →
+  (c2 ≡ true → SamePair unk (x2.0, x2.1) (y2.0, y2.1)) →
+  SamePair unk ((cond b x1 x2).0, (cond b x1 x2).1) ((cond b y1 y2).0, (cond b y1 y2).1)
+triple-if _ true _ _ _ _ _ _ h ht _ = ht h
+triple-if _ false _ _ _ _ _ _ h _ hf = hf h
+
+byte-if :
+  (unk : ℕ → Bool) (b c1 c2 : Bool) (x1 y1 x2 y2 : Ppu × Cart × ℕ) →
+  cond b c1 c2 ≡ true →
+  (c1 ≡ true → SameByte unk x1 y1) → (c2 ≡ true → SameByte unk x2 y2) →
+  SameByte unk (cond b x1 x2) (cond b y1 y2)
+byte-if _ true _ _ _ _ _ _ h ht _ = ht h
+byte-if _ false _ _ _ _ _ _ h _ hf = hf h
+
+pair-then :
+  (unk : ℕ → Bool) (f : Ppu → Cart → (Ppu × Cart)) (cl : Ppu → Cart → Bool) →
+  ((p : Ppu) (m : List ℕ) (c : Cart) → NearCiram unk p.ciram m → cl p c ≡ true →
+    SamePair unk (f p c) (f (with_ciram m p) c)) →
+  (x y : Ppu × Cart) → SamePair unk x y → cl x.0 x.1 ≡ true →
+  SamePair unk (f x.0 x.1) (f y.0 y.1)
+pair-then unk f cl hf x y h hcl =
+  let s = hf x.0 y.0.ciram x.1 h.0.1 hcl in
+  subst (λ q. SamePair unk (f x.0 x.1) (f q y.1)) (sym h.0.0)
+    (subst (λ k. SamePair unk (f x.0 x.1) (f (with_ciram y.0.ciram x.0) k)) h.1 s)
+
+byte-then :
+  (unk : ℕ → Bool) (f : Ppu → Cart → (Ppu × Cart × ℕ)) (cl : Ppu → Cart → Bool) →
+  ((p : Ppu) (m : List ℕ) (c : Cart) → NearCiram unk p.ciram m → cl p c ≡ true →
+    SameByte unk (f p c) (f (with_ciram m p) c)) →
+  (x y : Ppu × Cart) → SamePair unk x y → cl x.0 x.1 ≡ true →
+  SameByte unk (f x.0 x.1) (f y.0 y.1)
+byte-then unk f cl hf x y h hcl =
+  let s = hf x.0 y.0.ciram x.1 h.0.1 hcl in
+  subst (λ q. SameByte unk (f x.0 x.1) (f q y.1)) (sym h.0.0)
+    (subst (λ k. SameByte unk (f x.0 x.1) (f (with_ciram y.0.ciram x.0) k)) h.1 s)
+
+-- ---- Which `ciram` index a cartridge reads ----
+
+-- Nametable selection for each board family in `cart_ppu_read_val`:
+-- https://www.nesdev.org/wiki/PPU_memory_map
+-- https://www.nesdev.org/wiki/Mirroring
+
+abbrev pub mmc5_ciram_read_at : Mmc5 → List ℕ → ℕ → Option ℕ
+mmc5_ciram_read_at b vram addr =
+  let inner = bit_and addr 1023 in
+  let source = mmc5_nt_source b addr in
+  let split = mmc5_split_now b vram in
+  let extended = eqb b.exram_mode 1 && mmc5_rendering b vram in
+  cond (leb 12288 addr) None
+    (cond (ltb source 2 && not split && not (extended && eqb (bit_and (mmc5_fetch_now b) 3) 3))
+      (Some (source * 1024 + inner))
+      None)
+
+abbrev pub ntbank_ciram_read_at : Ntbank → ℕ → Option ℕ
+ntbank_ciram_read_at b addr =
+  let slot = ntbank_slot_of b addr in
+  cond (ntbank_in_ciram b slot) (Some (ntbank_ciram_at (ntbank_page b slot) addr)) None
+
+abbrev pub jy_ciram_read_at : Jy → ℕ → Option ℕ
+jy_ciram_read_at b addr =
+  cond (jy_rom_table b (bit_and (addr / 1024) 3)) None (Some (jy_ciram_at b addr))
+
+abbrev pub vrcclone_ciram_read_at : VrcClone → ℕ → Option ℕ
+vrcclone_ciram_read_at b addr =
+  cond (vrcclone_in_ciram b addr) (Some (vrcclone_ciram_at b addr)) None
+
+abbrev pub mmc3vram_ciram_read_at : Mmc3Vram → ℕ → ℕ → Option ℕ
+mmc3vram_ciram_read_at b len addr =
+  cond (mmc3vram_tables_here b len) None (Some (ciram_index (mmc3vram_arrangement b) addr))
+
+abbrev pub tilebank_ciram_read_at : Tilebank → ℕ → Option ℕ
+tilebank_ciram_read_at b addr =
+  cond (tilebank_own_attribute b addr) None (Some (tilebank_nametable b addr))
+
+abbrev pub ramcart_ciram_read_at : RamCart → ℕ → Option ℕ
+ramcart_ciram_read_at b addr = elim b [
+  RamCart.Copier u ↦
+    cond (copier_in_ciram u addr) (Some (ciram_index (copier_arrangement u) addr)) None
+  | RamCart.CoolGirl u ↦ cond (cool_in_ciram u addr) (Some (cool_ciram_at u addr)) None
+]
+
+abbrev pub cart_low_read_at : Cart → ℕ → Option ℕ
+cart_low_read_at c masked = elim c.board [
+  Board.Ntbank b ↦ ntbank_ciram_read_at b masked
+  | Board.VrcClone b ↦ vrcclone_ciram_read_at b masked
+  | _ ↦ None
+]
+
+abbrev pub cart_high_read_at : Cart → ℕ → Option ℕ
+cart_high_read_at c masked =
+  let four : Bool = elim c.rom.header.mirroring [
+    Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false
+  ] in
+  elim c.board [
+    Board.Mmc5 b ↦ mmc5_ciram_read_at b c.vram masked
+    | Board.Ntbank b ↦ ntbank_ciram_read_at b masked
+    | Board.Jy b ↦ jy_ciram_read_at b masked
+    | Board.VrcClone b ↦ vrcclone_ciram_read_at b masked
+    | Board.Mmc3Vram b ↦ mmc3vram_ciram_read_at b (length c.vram) masked
+    | Board.Vrc5 b ↦ Some (ciram_index (vrc5_arrangement b) masked)
+    | Board.Tilebank b ↦ tilebank_ciram_read_at b masked
+    | Board.RamCart b ↦ ramcart_ciram_read_at b masked
+    | _ ↦ cond four None (Some (cart_ciram_index c masked))
+  ]
+
+-- Index in the console's 2 KiB `ciram` that `cart_ppu_read_val c addr` reads, or `None` if this
+-- read does not touch `ciram`. Uses each board's own nametable addressing function.
+-- https://www.nesdev.org/wiki/PPU_memory_map
+-- https://www.nesdev.org/wiki/Mirroring
+abbrev pub cart_ciram_read_at : Cart → ℕ → Option ℕ
+cart_ciram_read_at c addr =
+  let masked = bit_and addr 16383 in
+  cond (ltb masked 8192) (cart_low_read_at c masked) (cart_high_read_at c masked)
+
+-- True when a PPU read at `addr` with cartridge `c` does not depend on any `open` cell of `ciram`.
+abbrev pub clear_addr : (ℕ → Bool) → Cart → ℕ → Bool
+clear_addr unk c addr = elim (cart_ciram_read_at c addr) [
+  None ↦ true
+  | Some idx ↦ not (unk idx)
+]
+
+-- ---- Every `ciram` index stays below 2,048 ----
+
+ciram-index-lt : (arr : Arrangement) (addr : ℕ) → ciram_index arr addr < 2048
+ciram-index-lt Arrangement.Horizontal addr =
+  cond_holds (λ x. x < 2048) (ltb ((addr / 1024) % 4) 2)
+    (addr % 1024) (1024 + addr % 1024) omega omega
+ciram-index-lt Arrangement.Vertical addr =
+  cond_holds (λ x. x < 2048) (eqb (((addr / 1024) % 4) % 2) 0)
+    (addr % 1024) (1024 + addr % 1024) omega omega
+ciram-index-lt Arrangement.SingleLower _ = omega
+ciram-index-lt Arrangement.SingleUpper _ = omega
+ciram-index-lt Arrangement.FourScreen addr =
+  cond_holds (λ x. x < 2048) (eqb (((addr / 1024) % 4) % 2) 0)
+    (addr % 1024) (1024 + addr % 1024) omega omega
+
+or-ciram-lt :
+  (b : Bool) (hi lo addr : ℕ) → hi < 2048 → lo < 2048 →
+  bit_or (cond b hi lo) (bit_and addr 1023) < 2048
+or-ciram-lt b hi lo addr hhi hlo =
+  bit_or-lt-two-pow 11 (cond b hi lo) (bit_and addr 1023)
+    (cond_holds (λ x. x < 2048) b hi lo hhi hlo)
+    (omega (bit_and-le_right addr 1023))
+
+bit-one-lt : (n addr : ℕ) → bit_and n 1 * 1024 + bit_and addr 1023 < 2048
+bit-one-lt n addr = omega (bit_and-le_right n 1, bit_and-le_right addr 1023)
+
+bit-128-lt : (n addr : ℕ) → bit_and n 128 * 8 + bit_and addr 1023 < 2048
+bit-128-lt n addr = omega (bit_and-le_right n 128, bit_and-le_right addr 1023)
+
+txsrom-lt : (b : Txsrom) (addr : ℕ) → txsrom_ciram_index b addr < 2048
+txsrom-lt _ addr = or-ciram-lt _ 0 1024 addr omega omega
+
+paged-lt : (b : Paged) (header : Mirroring) (addr : ℕ) → paged_ciram_index b header addr < 2048
+paged-lt _ _ addr = or-ciram-lt _ 1024 0 addr omega omega
+
+disk-lt : (b : Disk) (header : Mirroring) (addr : ℕ) → disk_ciram_index b header addr < 2048
+disk-lt _ _ addr = or-ciram-lt _ 1024 0 addr omega omega
+
+mmc3port-lt : (b : Mmc3Port) (addr : ℕ) → mmc3port_ciram_index b addr < 2048
+mmc3port-lt _ addr =
+  cond_holds (λ x. x < 2048) _ _ _
+    (cond_holds (λ x. x + bit_and addr 1023 < 2048) _ 1024 0
+      (omega (bit_and-le_right addr 1023))
+      (omega (bit_and-le_right addr 1023)))
+    (ciram-index-lt _ addr)
+
+lone-lt : (b : Lone) (addr : ℕ) → lone_ciram_index b addr < 2048
+lone-lt _ addr =
+  cond_holds (λ x. x < 2048) _ _ _
+    (cond_holds (λ x. x + bit_and addr 1023 < 2048) _ 1024 0
+      (omega (bit_and-le_right addr 1023))
+      (omega (bit_and-le_right addr 1023)))
+    (ciram-index-lt _ addr)
+
+exp-latch-lt :
+  (b : ExpLatch) (header : Mirroring) (addr : ℕ) → exp_latch_ciram_index b header addr < 2048
+exp-latch-lt _ _ addr =
+  cond_holds (λ x. x < 2048) _ _ _
+    (bit_or-lt-two-pow 11 1024 (bit_and addr 1023) omega (omega (bit_and-le_right addr 1023)))
+    (ciram-index-lt _ addr)
+
+exp-vrc-lt : (b : ExpVrc) (addr : ℕ) → exp_vrc_ciram_index b addr < 2048
+exp-vrc-lt b addr =
+  elim b.kind as (λ k. exp_vrc_ciram_index (record b { kind = k }) addr < 2048) [
+    ExpVrcKind.M559 ↦ bit-one-lt _ addr
+    | _ ↦ ciram-index-lt _ addr
+  ]
+
+exp-host-lt : (b : ExpHost) (addr : ℕ) → exp_host_ciram_index b addr < 2048
+exp-host-lt _ addr =
+  cond_holds (λ x. x < 2048) _ _ _ (bit-one-lt _ addr) (ciram-index-lt _ addr)
+
+exp-lt : (e : Exp) (header : Mirroring) (addr : ℕ) → exp_ciram_index e header addr < 2048
+exp-lt (Exp.Latch b) header addr = exp-latch-lt b header addr
+exp-lt (Exp.Mmc3 _) _ addr = ciram-index-lt _ addr
+exp-lt (Exp.Regs _) _ addr = ciram-index-lt _ addr
+exp-lt (Exp.Mmc1 _) _ addr = ciram-index-lt _ addr
+exp-lt (Exp.Vrc b) _ addr = exp-vrc-lt b addr
+exp-lt (Exp.Lone _) _ addr = ciram-index-lt _ addr
+exp-lt (Exp.Host b) _ addr = exp-host-lt b addr
+exp-lt (Exp.OneBus _) _ addr = ciram-index-lt _ addr
+
+cart-ciram-index-lt : (c : Cart) (addr : ℕ) → cart_ciram_index c addr < 2048
+cart-ciram-index-lt c addr =
+  elim c.board as (λ b. cart_ciram_index (record c { board = b }) addr < 2048) [
+    Board.Txsrom b ↦ txsrom-lt b addr
+    | Board.Paged b ↦ paged-lt b c.rom.header.mirroring addr
+    | Board.Exp b ↦ exp-lt b c.rom.header.mirroring addr
+    | Board.Disk b ↦ disk-lt b c.rom.header.mirroring addr
+    | Board.Mmc3Port b ↦ mmc3port-lt b addr
+    | Board.Lone b ↦ lone-lt b addr
+    | other ↦ ciram-index-lt (cart_arrangement (record c { board = other })) addr
+  ]
+
+ntbank-lt : (page addr : ℕ) → ntbank_ciram_at page addr < 2048
+ntbank-lt page addr = bit-one-lt page addr
+
+jy-lt : (b : Jy) (addr : ℕ) → jy_ciram_at b addr < 2048
+jy-lt _ addr =
+  cond_holds (λ x. x < 2048) _ _ _ (bit-one-lt _ addr) (ciram-index-lt _ addr)
+
+vrcclone-lt : (b : VrcClone) (addr : ℕ) → vrcclone_ciram_at b addr < 2048
+vrcclone-lt b addr =
+  elim b.kind as (λ k. vrcclone_ciram_at (record b { kind = k }) addr < 2048) [
+    VrcCloneKind.M544 ↦ cond_holds (λ x. x < 2048) (ltb addr 8192) _ _
+      (omega (bit_and-le_right addr 1023)) (bit-one-lt _ addr)
+    | VrcCloneKind.M527 ↦ cond_holds (λ x. x < 2048) (ltb addr 8192) _ _
+      (omega (bit_and-le_right addr 1023)) (bit-128-lt _ addr)
+    | _ ↦ cond_holds (λ x. x < 2048) (ltb addr 8192) _ _
+      (omega (bit_and-le_right addr 1023)) (ciram-index-lt _ addr)
+  ]
+
+tilebank-lt : (b : Tilebank) (addr : ℕ) → tilebank_nametable b addr < 2048
+tilebank-lt b addr =
+  elim b.kind as (λ k. tilebank_nametable (record b { kind = k }) addr < 2048) [
+    TilebankKind.M495 ↦
+      cond_holds (λ x. x + bit_and addr 1023 < 2048) _ 1024 0
+        (omega (bit_and-le_right addr 1023))
+        (omega (bit_and-le_right addr 1023))
+    | other ↦ ciram-index-lt (tilebank_arrangement (record b { kind = other })) addr
+  ]
+
+cool-lt : (u : CoolGirl) (addr : ℕ) → cool_ciram_at u addr < 2048
+cool-lt _ addr =
+  cond_holds (λ x. x < 2048) _ (bit_and addr 1023 + 1024) (bit_and addr 1023)
+    (omega (bit_and-le_right addr 1023))
+    (omega (bit_and-le_right addr 1023))
+
+-- ---- Cartridge PPU read and write congruence on `NearCiram` ----
+
+abbrev opt_clear : (ℕ → Bool) → Option ℕ → Bool
+opt_clear unk o = elim o [ None ↦ true | Some idx ↦ not (unk idx) ]
+
+read-cond-ciram :
+  (unk : ℕ → Bool) (cond_b : Bool) (idx other : ℕ) (m1 m2 : List ℕ) →
+  idx < 2048 → NearCiram unk m1 m2 →
+  opt_clear unk (cond cond_b (Some idx) None) ≡ true →
+  cond cond_b (get_or m1 idx 0) other ≡ cond cond_b (get_or m2 idx 0) other
+read-cond-ciram unk true idx _ m1 m2 lt hm hcl = hm.2 idx lt (not-true (unk idx) hcl)
+read-cond-ciram _ false _ _ _ _ _ _ _ = refl
+
+read-cond-other :
+  (unk : ℕ → Bool) (cond_b : Bool) (other idx : ℕ) (m1 m2 : List ℕ) →
+  idx < 2048 → NearCiram unk m1 m2 →
+  opt_clear unk (cond cond_b None (Some idx)) ≡ true →
+  cond cond_b other (get_or m1 idx 0) ≡ cond cond_b other (get_or m2 idx 0)
+read-cond-other _ true _ _ _ _ _ _ _ = refl
+read-cond-other unk false _ idx m1 m2 lt hm hcl = hm.2 idx lt (not-true (unk idx) hcl)
+
+mmc5-read-near :
+  (unk : ℕ → Bool) (b : Mmc5) (vram m1 m2 : List ℕ) (addr : ℕ) →
+  NearCiram unk m1 m2 → opt_clear unk (mmc5_ciram_read_at b vram addr) ≡ true →
+  mmc5_ppu_read_nt b addr m1 vram ≡ mmc5_ppu_read_nt b addr m2 vram
+mmc5-read-near unk b vram m1 m2 addr hm hcl =
+  let split = mmc5_split_now b vram in
+  let ext = eqb b.exram_mode 1 && mmc5_rendering b vram in
+  go (leb 12288 addr) (ltb (mmc5_nt_source b addr) 2) refl
+    (not split) (not (ext && eqb (bit_and (mmc5_fetch_now b) 3) 3)) hcl
+  where
+    go :
+      (hi low : Bool) → ltb (mmc5_nt_source b addr) 2 ≡ low → (s_ok e_ok : Bool) →
+      opt_clear unk
+        (cond hi None
+          (cond (low && s_ok && e_ok)
+            (Some (mmc5_nt_source b addr * 1024 + bit_and addr 1023)) None)) ≡ true →
+      cond hi (bit_and addr 255)
+        (cond (low && s_ok && e_ok)
+          (get_or m1 (mmc5_nt_source b addr * 1024 + bit_and addr 1023) 0)
+          (mmc5_own_byte b vram addr (mmc5_split_now b vram)
+            (eqb b.exram_mode 1 && mmc5_rendering b vram)))
+        ≡ cond hi (bit_and addr 255)
+            (cond (low && s_ok && e_ok)
+              (get_or m2 (mmc5_nt_source b addr * 1024 + bit_and addr 1023) 0)
+              (mmc5_own_byte b vram addr (mmc5_split_now b vram)
+                (eqb b.exram_mode 1 && mmc5_rendering b vram)))
+    go true _ _ _ _ _ = refl
+    go false false _ _ _ _ = refl
+    go false true _ false _ _ = refl
+    go false true _ true false _ = refl
+    go false true hlt true true h =
+      let s_lt : mmc5_nt_source b addr < 2 = (ltb-eq-true_iff (mmc5_nt_source b addr) 2).0 hlt in
+      let idx = mmc5_nt_source b addr * 1024 + bit_and addr 1023 in
+      let idx_lt : idx < 2048 = omega (s_lt, bit_and-le_right addr 1023) in
+      hm.2 idx idx_lt (not-true (unk idx) h)
+
+abbrev cart_low_val : Cart → ℕ → List ℕ → ℕ
+cart_low_val c masked m = elim c.board [
+  Board.Ntbank b ↦ ntbank_ppu_read b c.rom.chr c.chr_ram m masked
+  | Board.Jy b ↦ jy_ppu_read b c.rom.chr c.chr_ram m masked
+  | Board.VrcClone b ↦ vrcclone_ppu_read b c.rom.chr c.chr_ram m masked
+  | Board.Mmc3Vram b ↦ mmc3vram_ppu_read b c.rom.prg c.rom.chr c.chr_ram c.vram m masked
+  | Board.Vrc5 b ↦ vrc5_ppu_read b c.rom.chr c.chr_ram m masked
+  | Board.Tilebank b ↦ tilebank_ppu_read b c.rom.chr c.chr_ram c.vram m masked
+  | Board.RamCart b ↦ ramcart_ppu_read b c.rom.chr c.chr_ram m masked
+  | _ ↦ cart_ppu_read_chr c.board c.rom.chr c.chr_ram c.vram masked
+]
+
+abbrev cart_high_val : Cart → ℕ → List ℕ → ℕ
+cart_high_val c masked m =
+  let four : Bool = elim c.rom.header.mirroring [
+    Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false
+  ] in
+  elim c.board [
+    Board.Mmc5 b ↦ mmc5_ppu_read_nt b masked m c.vram
+    | Board.Ntbank b ↦ ntbank_ppu_read b c.rom.chr c.chr_ram m masked
+    | Board.Jy b ↦ jy_ppu_read b c.rom.chr c.chr_ram m masked
+    | Board.VrcClone b ↦ vrcclone_ppu_read b c.rom.chr c.chr_ram m masked
+    | Board.Mmc3Vram b ↦ mmc3vram_ppu_read b c.rom.prg c.rom.chr c.chr_ram c.vram m masked
+    | Board.Vrc5 b ↦ vrc5_ppu_read b c.rom.chr c.chr_ram m masked
+    | Board.Tilebank b ↦ tilebank_ppu_read b c.rom.chr c.chr_ram c.vram m masked
+    | Board.RamCart b ↦ ramcart_ppu_read b c.rom.chr c.chr_ram m masked
+    | _ ↦ cond four
+        (get_or c.vram (bit_and masked 4095) 0)
+        (get_or m (cart_ciram_index c masked) 0)
+  ]
+
+cart-read-low :
+  (unk : ℕ → Bool) (c : Cart) (masked : ℕ) (m1 m2 : List ℕ) →
+  ltb masked 8192 ≡ true → NearCiram unk m1 m2 →
+  opt_clear unk (cart_low_read_at c masked) ≡ true →
+  cart_low_val c masked m1 ≡ cart_low_val c masked m2
+cart-read-low unk c masked m1 m2 hlt hm hcl =
+  let hge : leb 8192 masked ≡ false =
+    leb_no 8192 masked ((ltb-eq-true_iff masked 8192).0 hlt) in
+  elim c.board as (λ bk.
+    let c' = record c { board = bk } in
+    opt_clear unk (cart_low_read_at c' masked) ≡ true →
+    cart_low_val c' masked m1 ≡ cart_low_val c' masked m2) [
+    Board.Ntbank b ↦ λ h.
+      let slot = ntbank_slot_of b masked in
+      read-cond-ciram unk (ntbank_in_ciram b slot)
+        (ntbank_ciram_at (ntbank_page b slot) masked) _ m1 m2
+        (ntbank-lt (ntbank_page b slot) masked) hm h
+    | Board.Jy _ ↦ λ _. rw hlt refl
+    | Board.VrcClone b ↦ λ h.
+      read-cond-ciram unk (vrcclone_in_ciram b masked) (vrcclone_ciram_at b masked) _ m1 m2
+        (vrcclone-lt b masked) hm h
+    | Board.Mmc3Vram _ ↦ λ _. rw hlt refl
+    | Board.Vrc5 _ ↦ λ _. rw hlt refl
+    | Board.Tilebank _ ↦ λ _. rw hlt refl
+    | Board.RamCart b ↦ λ _.
+      elim b as (λ rb.
+        ramcart_ppu_read rb c.rom.chr c.chr_ram m1 masked
+        ≡ ramcart_ppu_read rb c.rom.chr c.chr_ram m2 masked) [
+        RamCart.Copier _ ↦ rw hge refl
+        | RamCart.CoolGirl _ ↦ rw hge refl
+      ]
+    | _ ↦ λ _. refl
+  ] hcl
+
+cart-read-high :
+  (unk : ℕ → Bool) (c : Cart) (masked : ℕ) (m1 m2 : List ℕ) →
+  ltb masked 8192 ≡ false → NearCiram unk m1 m2 →
+  opt_clear unk (cart_high_read_at c masked) ≡ true →
+  cart_high_val c masked m1 ≡ cart_high_val c masked m2
+cart-read-high unk c masked m1 m2 hlt hm hcl =
+  let four : Bool = elim c.rom.header.mirroring [
+    Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false
+  ] in
+  elim c.board as (λ bk.
+    let c' = record c { board = bk } in
+    opt_clear unk (cart_high_read_at c' masked) ≡ true →
+    cart_high_val c' masked m1 ≡ cart_high_val c' masked m2) [
+    Board.Mmc5 b ↦ λ h. mmc5-read-near unk b c.vram m1 m2 masked hm h
+    | Board.Ntbank b ↦ λ h.
+      let slot = ntbank_slot_of b masked in
+      read-cond-ciram unk (ntbank_in_ciram b slot)
+        (ntbank_ciram_at (ntbank_page b slot) masked) _ m1 m2
+        (ntbank-lt (ntbank_page b slot) masked) hm h
+    | Board.Jy b ↦ λ h.
+      rw hlt (read-cond-other unk (jy_rom_table b (bit_and (masked / 1024) 3)) _
+        (jy_ciram_at b masked) m1 m2 (jy-lt b masked) hm h)
+    | Board.VrcClone b ↦ λ h.
+      read-cond-ciram unk (vrcclone_in_ciram b masked) (vrcclone_ciram_at b masked) _ m1 m2
+        (vrcclone-lt b masked) hm h
+    | Board.Mmc3Vram b ↦ λ h.
+      rw hlt (read-cond-other unk (mmc3vram_tables_here b (length c.vram)) _
+        (ciram_index (mmc3vram_arrangement b) masked) m1 m2
+        (ciram-index-lt (mmc3vram_arrangement b) masked) hm h)
+    | Board.Vrc5 b ↦ λ h.
+      let idx = ciram_index (vrc5_arrangement b) masked in
+      rw hlt (hm.2 idx (ciram-index-lt (vrc5_arrangement b) masked) (not-true (unk idx) h))
+    | Board.Tilebank b ↦ λ h.
+      rw hlt (read-cond-other unk (tilebank_own_attribute b masked) _
+        (tilebank_nametable b masked) m1 m2 (tilebank-lt b masked) hm h)
+    | Board.RamCart b ↦ λ h.
+      elim b as (λ rb. opt_clear unk (ramcart_ciram_read_at rb masked) ≡ true →
+        ramcart_ppu_read rb c.rom.chr c.chr_ram m1 masked
+        ≡ ramcart_ppu_read rb c.rom.chr c.chr_ram m2 masked) [
+        RamCart.Copier u ↦ λ h1.
+          read-cond-ciram unk (copier_in_ciram u masked)
+            (ciram_index (copier_arrangement u) masked) _ m1 m2
+            (ciram-index-lt (copier_arrangement u) masked) hm h1
+        | RamCart.CoolGirl u ↦ λ h1.
+          read-cond-ciram unk (cool_in_ciram u masked) (cool_ciram_at u masked) _ m1 m2
+            (cool-lt u masked) hm h1
+      ] h
+    | other ↦ λ h.
+      let c' = record c { board = other } in
+      read-cond-other unk four (get_or c.vram (bit_and masked 4095) 0)
+        (cart_ciram_index c' masked) m1 m2 (cart-ciram-index-lt c' masked) hm h
+  ] hcl
+
+cart-read-near :
+  (unk : ℕ → Bool) (c : Cart) (addr : ℕ) (m1 m2 : List ℕ) →
+  NearCiram unk m1 m2 → clear_addr unk c addr ≡ true →
+  cart_ppu_read_val c addr m1 ≡ cart_ppu_read_val c addr m2
+cart-read-near unk c addr m1 m2 hm hcl = go (ltb (bit_and addr 16383) 8192) refl hcl
+  where
+    go :
+      (low : Bool) → ltb (bit_and addr 16383) 8192 ≡ low →
+      opt_clear unk
+        (cond low (cart_low_read_at c (bit_and addr 16383))
+          (cart_high_read_at c (bit_and addr 16383))) ≡ true →
+      cond low (cart_low_val c (bit_and addr 16383) m1) (cart_high_val c (bit_and addr 16383) m1)
+      ≡ cond low (cart_low_val c (bit_and addr 16383) m2) (cart_high_val c (bit_and addr 16383) m2)
+    go true hlt h = cart-read-low unk c (bit_and addr 16383) m1 m2 hlt hm h
+    go false hge h = cart-read-high unk c (bit_and addr 16383) m1 m2 hge hm h
+
+abbrev cart_write_low : Cart → ℕ → ℕ → List ℕ → List ℕ
+cart_write_low c masked byte m = elim c.board [
+  Board.Ntbank b ↦ ntbank_ppu_write_ciram b masked byte m
+  | Board.Jy b ↦ jy_ppu_write_ciram b masked byte m
+  | Board.VrcClone b ↦ vrcclone_ppu_write_ciram b masked byte m
+  | Board.RamCart b ↦ ramcart_ppu_write_ciram b masked byte m
+  | _ ↦ m
+]
+
+abbrev cart_write_high : Cart → ℕ → ℕ → List ℕ → List ℕ
+cart_write_high c masked byte m =
+  let four : Bool = elim c.rom.header.mirroring [
+    Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false
+  ] in
+  elim c.board [
+    Board.Mmc5 b ↦ mmc5_ppu_write_nt_ciram b masked byte m
+    | Board.Ntbank b ↦ ntbank_ppu_write_ciram b masked byte m
+    | Board.Jy b ↦ jy_ppu_write_ciram b masked byte m
+    | Board.VrcClone b ↦ vrcclone_ppu_write_ciram b masked byte m
+    | Board.RamCart b ↦ ramcart_ppu_write_ciram b masked byte m
+    | Board.Mmc3Vram b ↦ mmc3vram_ppu_write_ciram b masked byte c.vram m
+    | Board.Vrc5 b ↦ vrc5_ppu_write_ciram b masked byte c.vram m
+    | Board.Tilebank b ↦ tilebank_ppu_write_ciram b masked byte m
+    | _ ↦ cond four m (set m (cart_ciram_index c masked) byte)
+  ]
+
+ramcart-write-near :
+  (unk : ℕ → Bool) (b : RamCart) (masked byte : ℕ) (m1 m2 : List ℕ) →
+  NearCiram unk m1 m2 →
+  NearCiram unk (ramcart_ppu_write_ciram b masked byte m1)
+    (ramcart_ppu_write_ciram b masked byte m2)
+ramcart-write-near unk (RamCart.Copier u) masked byte m1 m2 hm =
+  near-ciram-cond unk (copier_in_ciram u masked) _ _ _ _
+    (near-ciram-set unk m1 m2 (ciram_index (copier_arrangement u) masked) byte hm) hm
+ramcart-write-near unk (RamCart.CoolGirl u) masked byte m1 m2 hm =
+  near-ciram-cond unk (cool_in_ciram u masked) _ _ _ _
+    (near-ciram-set unk m1 m2 (cool_ciram_at u masked) byte hm) hm
+
+cart-write-near :
+  (unk : ℕ → Bool) (c : Cart) (addr byte : ℕ) (m1 m2 : List ℕ) →
+  NearCiram unk m1 m2 →
+  NearCiram unk (cart_ppu_write_ciram c addr byte m1) (cart_ppu_write_ciram c addr byte m2)
+cart-write-near unk c addr byte m1 m2 hm =
+  let masked = bit_and addr 16383 in
+  let four : Bool = elim c.rom.header.mirroring [
+    Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false
+  ] in
+  near-ciram-cond unk (ltb masked 8192) _ _ _ _
+    (elim c.board as (λ bk.
+      let c' = record c { board = bk } in
+      NearCiram unk (cart_write_low c' masked byte m1) (cart_write_low c' masked byte m2)) [
+      Board.Ntbank b ↦
+        let slot = ntbank_slot_of b masked in
+        near-ciram-cond unk (ntbank_in_ciram b slot) _ _ _ _
+          (near-ciram-set unk m1 m2 (ntbank_ciram_at (ntbank_page b slot) masked) byte hm) hm
+      | Board.Jy b ↦
+        near-ciram-cond unk
+          (leb 8192 masked && not (jy_rom_table b (bit_and (masked / 1024) 3))) _ _ _ _
+          (near-ciram-set unk m1 m2 (jy_ciram_at b masked) byte hm) hm
+      | Board.VrcClone b ↦
+        near-ciram-cond unk (vrcclone_in_ciram b masked) _ _ _ _
+          (near-ciram-set unk m1 m2 (vrcclone_ciram_at b masked) byte hm) hm
+      | Board.RamCart b ↦ ramcart-write-near unk b masked byte m1 m2 hm
+      | _ ↦ hm
+    ])
+    (elim c.board as (λ bk.
+      let c' = record c { board = bk } in
+      NearCiram unk (cart_write_high c' masked byte m1) (cart_write_high c' masked byte m2)) [
+      Board.Mmc5 b ↦
+        near-ciram-cond unk (ltb masked 12288 && ltb (mmc5_nt_source b masked) 2) _ _ _ _
+          (near-ciram-set unk m1 m2
+            (mmc5_nt_source b masked * 1024 + bit_and masked 1023) byte hm) hm
+      | Board.Ntbank b ↦
+        let slot = ntbank_slot_of b masked in
+        near-ciram-cond unk (ntbank_in_ciram b slot) _ _ _ _
+          (near-ciram-set unk m1 m2 (ntbank_ciram_at (ntbank_page b slot) masked) byte hm) hm
+      | Board.Jy b ↦
+        near-ciram-cond unk
+          (leb 8192 masked && not (jy_rom_table b (bit_and (masked / 1024) 3))) _ _ _ _
+          (near-ciram-set unk m1 m2 (jy_ciram_at b masked) byte hm) hm
+      | Board.VrcClone b ↦
+        near-ciram-cond unk (vrcclone_in_ciram b masked) _ _ _ _
+          (near-ciram-set unk m1 m2 (vrcclone_ciram_at b masked) byte hm) hm
+      | Board.RamCart b ↦ ramcart-write-near unk b masked byte m1 m2 hm
+      | Board.Mmc3Vram b ↦
+        near-ciram-cond unk (mmc3vram_tables_here b (length c.vram)) _ _ _ _ hm
+          (near-ciram-set unk m1 m2 (ciram_index (mmc3vram_arrangement b) masked) byte hm)
+      | Board.Vrc5 b ↦
+        near-ciram-cond unk (vrc5_to_qtram b (length c.vram)) _ _ _ _ hm
+          (near-ciram-set unk m1 m2 (ciram_index (vrc5_arrangement b) masked) byte hm)
+      | Board.Tilebank b ↦
+        near-ciram-set unk m1 m2 (tilebank_nametable b masked) byte hm
+      | other ↦
+        near-ciram-cond unk four _ _ _ _ hm
+          (near-ciram-set unk m1 m2
+            (cart_ciram_index (record c { board = other }) masked) byte hm)
+    ])
+
+-- ---- Computable predicates for when a dot or register access avoids `open` cells ----
+
+-- An empty video buffer for computing the intermediate PPU state of a dot without touching pixels.
+abbrev pub empty_video : Video
+empty_video = record { pixels = []; frames = 0; blind = false }
+
+-- True when `bg_bus_ale ppu addr c` reads no `open` cell of `ciram`. Only ALE+RD conflict
+-- (`ppudata_read_pending = 1`) reads picture memory during an ALE dot.
+-- https://www.nesdev.org/wiki/PPU_pinout
+abbrev pub clear_ale : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_ale unk ppu addr c =
+  let a = bit_and addr 16383 in
+  let at = bit_or (bit_and a 16128) ppu.bus_data in
+  cond (eqb ppu.ppudata_read_pending 1) (clear_addr unk (cart_ppu_addr c at) at) true
+
+abbrev pub clear_read_under_at : (ℕ → Bool) → ℕ → ℕ → List ℕ → ℕ → Bool → Cart → Bool
+clear_read_under_at unk addr_high latch ciram addr wrote c =
+  let before = bit_or ((addr_high * 256) % 65536) latch in
+  let first = cart_ppu_read_val c before ciram in
+  let c1 = cart_ppu_read_state c (bit_and before 16383) in
+  let low = cond wrote latch first in
+  let at = bit_or (bit_and addr 16128) low in
+  let c2 = cond wrote (cart_ppu_write_cart c1 at first) c1 in
+  clear_addr unk c before && clear_addr unk c2 at
+
+-- True when both reads performed by `bg_read_under_access ppu addr wrote c` avoid `open` cells.
+-- https://www.nesdev.org/wiki/PPU_pinout
+abbrev pub clear_read_under : (ℕ → Bool) → Ppu → ℕ → Bool → Cart → Bool
+clear_read_under unk ppu addr wrote c =
+  clear_read_under_at unk ppu.bg.addr_high ppu.addr_latch ppu.ciram addr wrote c
+
+abbrev pub clear_bus_body : (ℕ → Bool) → Ppu → ℕ → Cart → Bool → Bool
+clear_bus_body unk ppu addr c writes =
+  let at = bit_or (bit_and addr 16128) ppu.addr_latch in
+  let byte = bit_and at 255 in
+  let next = cond (ltb 0 ppu.bg.next_access) (ppu.bg.next_access - 1) ppu.bg.next_access in
+  let wait = cond writes next ppu.ppudata_read_pending in
+  let next_acc = cond writes 0 ppu.bg.next_access in
+  let raises = eqb wait 3 || eqb wait 9 || (eqb wait 2 && ltb 0 next_acc && leb next_acc 6) in
+  let wrote = eqb wait 8 in
+  let c1 = cond writes (cart_ppu_write_cart c at byte) c in
+  let ciram1 = cond writes (cart_ppu_write_ciram c at byte ppu.ciram) ppu.ciram in
+  cond (eqb ppu.mask_delay 1 && not ppu.mask_next_active)
+    true
+    (cond (wrote || raises)
+      (clear_read_under_at unk ppu.bg.addr_high ppu.addr_latch ciram1 addr wrote c1)
+      (clear_addr unk c1 at))
+
+-- True when `bg_bus_read ppu addr c` reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub clear_bus_read : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_bus_read unk ppu addr c = clear_bus_body unk ppu addr c (eqb ppu.ppudata_read_pending 7)
+
+-- True when `bg_idle_ale ppu c` (dot 0 of a rendered line) reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+abbrev pub clear_idle_ale : (ℕ → Bool) → Ppu → Cart → Bool
+clear_idle_ale unk ppu c =
+  let a = pt_addr ppu in
+  let follows = eqb ppu.ppudata_read_pending 2 in
+  clear_ale unk ppu a c && cond follows (clear_addr unk (cart_ppu_addr c (bit_and a 16383)) a) true
+
+-- True when one step of the 8-dot background fetch cycle reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub clear_fetch_step : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_fetch_step unk ppu dot c =
+  let step = bit_and dot 7 in
+  let low = pt_addr ppu in
+  let high = bit_and ((low + 8) % 65536) 16383 in
+  cond (eqb step 1) (clear_ale unk ppu (nt_addr ppu.v) c)
+  (cond (eqb step 2) (clear_bus_read unk ppu (nt_addr ppu.v) c)
+  (cond (eqb step 3) (clear_ale unk ppu (at_addr ppu.v) c)
+  (cond (eqb step 4) (clear_bus_read unk ppu (at_addr ppu.v) c)
+  (cond (eqb step 5) (clear_ale unk ppu low c)
+  (cond (eqb step 6) (clear_bus_read unk ppu low c)
+  (cond (eqb step 7) (clear_ale unk ppu high c)
+    (clear_bus_read unk ppu high c)))))))
+
+-- True when an unused nametable fetch (dots 337..=340) reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub clear_unused : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_unused unk ppu dot c =
+  cond (eqb (bit_and dot 1) 1)
+    (clear_ale unk ppu (nt_addr ppu.v) c)
+    (clear_bus_read unk ppu (nt_addr ppu.v) c)
+
+-- True when `ppu_open_bus ppu dot c` (rendering turning on mid-dot) reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub clear_open_bus : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_open_bus unk ppu dot c =
+  cond (eqb (bit_and dot 1) 1 && not ppu.rendering_active && bg_starts_early ppu)
+    (clear_ale unk ppu (bg_fetch_addr ppu dot) c)
+    true
+
+-- True when a sprite pattern fetch dot (steps 4..7 of eight) reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub clear_sprite_pattern : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_sprite_pattern unk ppu dot c =
+  let step = bit_and (dot - 1) 7 in
+  let low = spr_pattern_addr ppu in
+  let addr = cond (ltb step 6) low (low + 8) in
+  cond (eqb (bit_and step 1) 0)
+    (clear_ale unk ppu addr c)
+    (clear_bus_read unk ppu addr c)
+
+-- True when one dot of the sprite fetches (dots 257..=320) reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub clear_sprite_fetch : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_sprite_fetch unk ppu dot c =
+  let step = bit_and (dot - 1) 7 in
+  cond (eqb step 0) (clear_ale unk ppu (nt_addr ppu.v) c)
+  (cond (eqb step 2) (clear_ale unk ppu (nt_addr ppu.v) c)
+  (cond (eqb step 1) (clear_bus_read unk ppu (nt_addr ppu.v) c)
+  (cond (eqb step 3) (clear_bus_read unk ppu (nt_addr ppu.v) c)
+    (clear_sprite_pattern unk ppu dot c))))
+
+-- True when a deferred `$2007` access outside rendering reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+abbrev pub clear_finish : (ℕ → Bool) → Bool → Ppu → Cart → Bool
+clear_finish unk late ppu c =
+  let bus = bit_and ppu.v 16383 in
+  let low = cond (bg_raises_ale ppu) (bit_and bus 255) ppu.addr_latch in
+  let addr = bit_or (bit_and bus 16128) low in
+  cond (late && eqb ppu.ppudata_read_pending 1) (clear_addr unk c addr) true
+
+abbrev pub clear_visible_d0 : (ℕ → Bool) → Ppu → Cart → Bool
+clear_visible_d0 unk ppu c =
+  cond (not ppu.rendering_active) true
+    (cond (eqb ppu.scanline 0 && ppu.spr.counting_reset_pending)
+      (clear_unused unk ppu 340 c)
+      (clear_idle_ale unk ppu c))
+
+abbrev pub clear_picture : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_picture unk ppu dot c =
+  cond ppu.rendering_active (clear_fetch_step unk ppu dot c) true
+
+abbrev pub clear_sprite_fetch_dot : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_sprite_fetch_dot unk ppu dot c =
+  cond ppu.rendering_active (clear_sprite_fetch unk ppu dot c) true
+
+abbrev pub clear_prefetch : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_prefetch unk ppu dot c =
+  cond ppu.rendering_active
+    (cond (leb dot 336) (clear_fetch_step unk ppu dot c) (clear_unused unk ppu dot c))
+    true
+
+abbrev pub clear_visible : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_visible unk ppu dot c =
+  cond (eqb dot 0) (clear_visible_d0 unk ppu c)
+  (cond (leb dot 256) (clear_picture unk ppu dot c)
+  (cond (leb dot 320) (clear_sprite_fetch_dot unk ppu dot c)
+    (clear_prefetch unk ppu dot c)))
+
+abbrev pub clear_pre_render : (ℕ → Bool) → Ppu → ℕ → Cart → Bool
+clear_pre_render unk ppu dot c =
+  cond (not ppu.rendering_active) true
+  (cond (eqb dot 0) true
+  (cond (leb dot 256) (clear_fetch_step unk ppu dot c)
+  (cond (leb dot 320) (clear_sprite_fetch_dot unk ppu dot c)
+    (clear_prefetch unk ppu dot c))))
+
+abbrev pub clear_blank : (ℕ → Bool) → Ppu → ℕ → ℕ → RegionTiming → Cart → Bool
+clear_blank unk ppu line dot t c =
+  cond (eqb line t.post_render_line && eqb dot 0 && ppu.rendering_active)
+    (clear_idle_ale unk ppu c)
+    true
+
+abbrev pub clear_line : (ℕ → Bool) → Ppu → ℕ → ℕ → RegionTiming → Cart → Bool
+clear_line unk ppu line dot t c =
+  let access = access_lands ppu in
+  let late = ltb 0 ppu.ppudata_read_pending && not (ppu_is_rendering ppu) in
+  let copying = not (eqb ppu.spr.eval_copy_step 0) in
+  cond (ltb line t.visible_lines)
+    (let vis = ppu_tick_visible ppu dot c empty_video in
+     let q = ppu_tick_sprite_latch (ppu_reload_v vis.0 dot false access) dot
+       ppu.spr.oam_read_latch copying ppu.oam_addr ppu.spr.oam2_addr in
+     let f = ppu_finish late q vis.1 in
+     clear_visible unk ppu dot c
+       && clear_finish unk late q vis.1
+       && clear_open_bus unk f.0 dot f.1)
+    (cond (eqb line t.pre_render_line)
+      (let pre = ppu_tick_pre_render ppu dot c in
+       let q = ppu_tick_sprite_latch (ppu_reload_v pre.0 dot true access) dot
+         ppu.spr.oam_read_latch copying ppu.oam_addr ppu.spr.oam2_addr in
+       let f = ppu_finish late q pre.1 in
+       clear_pre_render unk ppu dot c
+         && clear_finish unk late q pre.1
+         && clear_open_bus unk f.0 dot f.1)
+      (let blank = ppu_tick_blank ppu line dot t c in
+       clear_blank unk ppu line dot t c
+         && clear_finish unk late blank.0 blank.1))
+
+-- True when no picture-memory read performed by `ppu_tick ppu c _` reads an `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub clear_dot : (ℕ → Bool) → Ppu → Cart → Bool
+clear_dot unk ppu c =
+  clear_line unk (ppu_begin_dot ppu) ppu.scanline ppu.dot (region_timing ppu.region) c
+
+-- True when `bg_store_in_last_dot` (triggered on two consecutive `$2007` writes while rendering)
+-- reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+abbrev pub clear_last_dot : (ℕ → Bool) → Ppu → Cart → Bool
+clear_last_dot unk ppu c =
+  let at = bit_or ((ppu.bg.addr_high * 256) % 65536) ppu.addr_latch in
+  let c1 = cart_ppu_write_cart c at ppu.addr_latch in
+  cond (eqb (bit_and ppu.dot 1) 1) (clear_addr unk c1 at) true
+
+abbrev pub clear_begin_access : (ℕ → Bool) → Ppu → ℕ → Moment → Cart → Bool
+clear_begin_access unk ppu wait moment c =
+  let first = ppu.ppudata_read_pending in
+  let same = cond (ltb 6 first) (ltb 6 wait) (not (ltb 6 wait)) in
+  cond (eqb first 0) true
+    (cond (same && loses_second moment) true
+      (cond (same && not (access_lands ppu))
+        (cond (eqb first 8 && ppu_is_rendering ppu) (clear_last_dot unk ppu c) true)
+        true))
+
+-- True when `reg_read_after` reads no `open` cell of `ciram`. Always true for valid `Moment`s
+-- (`m.middles ≤ 2`, see `clear_read_of_valid`), since `access_wait m ≤ 6`.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+abbrev pub clear_read : (ℕ → Bool) → Ppu → ℕ → Moment → Cart → Bool
+clear_read unk ppu reg moment c =
+  cond (eqb (bit_and reg 7) 7) (clear_begin_access unk ppu (access_wait moment) moment c) true
+
+-- True when `reg_write_after` reads no `open` cell of `ciram`.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+abbrev pub clear_write : (ℕ → Bool) → Ppu → ℕ → Moment → Cart → Bool
+clear_write unk ppu reg moment c =
+  cond (eqb (bit_and reg 7) 7) (clear_begin_access unk ppu (6 + access_wait moment) moment c) true
+
+-- For any hardware-valid `Moment` (`m.middles ≤ 2`), a CPU register read never triggers
+-- `bg_store_in_last_dot`, so `clear_read` is unconditionally `true`.
+pub clear_read_of_valid :
+  (unk : ℕ → Bool) (p : Ppu) (reg : ℕ) (m : Moment) (c : Cart) →
+  m.middles ≤ 2 → clear_read unk p reg m c ≡ true
+clear_read_of_valid unk p reg m c hm =
+  let first = p.ppudata_read_pending in
+  let wait = access_wait m in
+  let hwait : ltb 6 wait ≡ false = ltb_no 6 wait omega in
+  let body : clear_begin_access unk p wait m c ≡ true =
+    elim_bool (eqb first 8)
+      (λ h8.
+        let hf : first ≡ 8 = (eqb-eq-true_iff first 8).0 h8 in
+        let h6 : ltb 6 first ≡ true = ap (ltb 6) hf in
+        rw (h6, hwait)
+          (cond_holds (λ b. b ≡ true) (eqb first 0) true true refl refl))
+      (λ hn8.
+        rw hn8
+          (cond_holds (λ b. b ≡ true) (eqb first 0) true _ refl
+            (cond_holds (λ b. b ≡ true) _ true _ refl
+              (cond_holds (λ b. b ≡ true) _ true true refl refl)))) in
+  cond_holds (λ b. b ≡ true) (eqb (bit_and reg 7) 7)
+    (clear_begin_access unk p wait m c) true body refl
+
+-- ---- Non-emptiness examples for `clear_dot` ----
+
+abbrev pub example_header : Header
+example_header = record {
+  mapper = 0;
+  submapper = 0;
+  mirroring = Mirroring.Vertical;
+  vertical = true;
+  battery = false;
+  trainer = false;
+  region = Ntsc;
+  prg_ram = 0;
+  prg_nvram = 0;
+  chr_ram = 0;
+  chr_nvram = 0;
+  nes2 = false;
+}
+
+abbrev pub example_rom : Rom
+example_rom = record {
+  header = example_header;
+  trainer = [];
+  prg = [];
+  chr = [];
+  misc = [];
+}
+
+abbrev pub example_nrom_cart : Cart
+example_nrom_cart = record {
+  rom = example_rom;
+  board = Board.Nrom;
+  prg_ram = [];
+  chr_ram = [];
+  vram = [];
+}
+
+-- Dot 6 of visible scanline 0 with rendering on fetches the low pattern byte (`$0000`), which never
+-- touches `ciram`: `clear_dot` holds even when every `ciram` index is `open`.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+abbrev pub pattern_dot_ppu : Ppu
+pattern_dot_ppu = record (ppu_power_on Ntsc) { rendering_active = true; dot = 6 }
+
+pub clear_dot_pattern_example :
+  (unk : ℕ → Bool) → clear_dot unk pattern_dot_ppu example_nrom_cart ≡ true
+clear_dot_pattern_example _ = refl
+
+-- Dot 2 of visible scanline 0 with rendering on and `v = 0` fetches nametable byte `$2000`, which
+-- vertical mirroring maps to `ciram` index 0: `clear_dot` holds whenever index 0 is known.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+abbrev pub nametable_dot_ppu : Ppu
+nametable_dot_ppu = record (ppu_power_on Ntsc) { rendering_active = true; dot = 2 }
+
+pub clear_dot_known_example :
+  (unk : ℕ → Bool) → unk 0 ≡ false → clear_dot unk nametable_dot_ppu example_nrom_cart ≡ true
+clear_dot_known_example _ h0 = ap (λ b. not b && true && true) h0
+
+pub clear_dot_open_example :
+  (unk : ℕ → Bool) → unk 0 ≡ true → clear_dot unk nametable_dot_ppu example_nrom_cart ≡ false
+clear_dot_open_example _ h0 = ap (λ b. not b && true && true) h0
+
+-- ---- Parts of the PPU that do not touch `ciram` ----
+
+ages-ciram :
+  (n i mask : ℕ) (p : Ppu) (m : List ℕ) →
+  refresh_age_steps n i mask (with_ciram m p) ≡ with_ciram m (refresh_age_steps n i mask p)
+ages-ciram zero _ _ _ _ = refl
+ages-ciram (suc n) i mask p m =
+  let taken = not (eqb (bit_and (mask / 2 ^ i) 1) 0) in
+  let young : Ppu → Ppu = λ q. record q { latch_age = set q.latch_age i 0 } in
+  let e : cond taken (young (with_ciram m p)) (with_ciram m p)
+      ≡ with_ciram m (cond taken (young p) p) =
+    cond_out taken (young p) p (with_ciram m)
+      (young (with_ciram m p)) (with_ciram m p) refl refl in
+  ap (λ q. refresh_age_steps n (i + 1) mask q) e ∙ ages-ciram n (i + 1) mask (cond taken (young p) p) m
+
+refresh-ciram :
+  (p : Ppu) (m : List ℕ) (value mask : ℕ) →
+  reg_refresh_latch (with_ciram m p) value mask ≡ with_ciram m (reg_refresh_latch p value mask)
+refresh-ciram p m value mask =
+  ages-ciram 8 0 mask
+    (record p {
+      io_latch = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and value mask)
+    }) m
+
+decay-steps-ciram :
+  (n i : ℕ) (p : Ppu) (m : List ℕ) →
+  decay_steps n i (with_ciram m p) ≡ with_ciram m (decay_steps n i p)
+decay-steps-ciram zero _ _ _ = refl
+decay-steps-ciram (suc n) i p m =
+  let set_bit = not (eqb (bit_and (p.io_latch / 2 ^ i) 1) 0) in
+  let age0 = get_or p.latch_age i 0 in
+  let age1 = cond (ltb age0 18446744073709551615) (age0 + 1) 18446744073709551615 in
+  let low = bit_and p.io_latch (255 - bit_and (2 ^ i) 255) in
+  let gone : Ppu → Ppu = λ q. record q { io_latch = low; latch_age = set p.latch_age i 0 } in
+  let older : Ppu → Ppu = λ q. record q { latch_age = set p.latch_age i age1 } in
+  let step : Ppu → Ppu = λ q.
+    cond set_bit (cond (leb p.latch_decay_dots age1) (gone q) (older q)) q in
+  let e : step (with_ciram m p) ≡ with_ciram m (step p) =
+    cond_out set_bit (cond (leb p.latch_decay_dots age1) (gone p) (older p)) p (with_ciram m)
+      (cond (leb p.latch_decay_dots age1) (gone (with_ciram m p)) (older (with_ciram m p)))
+      (with_ciram m p)
+      (cond_out (leb p.latch_decay_dots age1) (gone p) (older p) (with_ciram m)
+        (gone (with_ciram m p)) (older (with_ciram m p)) refl refl)
+      refl in
+  ap (λ q. decay_steps n (i + 1) q) e ∙ decay-steps-ciram n (i + 1) (step p) m
+
+decay-ciram :
+  (p : Ppu) (m : List ℕ) → reg_tick_decay (with_ciram m p) ≡ with_ciram m (reg_tick_decay p)
+decay-ciram p m =
+  cond_out (eqb p.io_latch 0 || eqb p.latch_decay_dots 0) p (decay_steps 8 0 p) (with_ciram m)
+    (with_ciram m p) (decay_steps 8 0 (with_ciram m p)) refl (decay-steps-ciram 8 0 p m)
+
+follow-ciram :
+  (oam : ℕ) (p : Ppu) (m : List ℕ) →
+  reg_follow_at oam (with_ciram m p) ≡ with_ciram m (reg_follow_at oam p)
+follow-ciram oam p m =
+  let what = p.latch_follows in
+  let p1 = record p { latch_follows = 0 } in
+  let hit = cond p.sprite0_hit (cond (eqb what 3) (bit_and p.io_latch 64) 64) 0 in
+  let over = cond p.sprite_overflow 32 0 in
+  cond_out (eqb what 1) _ _ (with_ciram m) _ _
+    (refresh-ciram p1 m oam 255)
+    (cond_out (eqb what 4) _ _ (with_ciram m) _ _
+      (refresh-ciram p1 m p.read_buffer 255)
+      (refresh-ciram p1 m (bit_or hit over) 96))
+
+begin-ciram :
+  (p : Ppu) (m : List ℕ) → ppu_begin_dot (with_ciram m p) ≡ with_ciram m (ppu_begin_dot p)
+begin-ciram p m = ap ppu_count_waits (decay-ciram p m)
+
+shift-one-ciram :
+  (p : Ppu) (m : List ℕ) (i : ℕ) (on : Bool) →
+  spr_shift_one (with_ciram m p) i on ≡ with_ciram m (spr_shift_one p i on)
+shift-one-ciram p m i on =
+  cond_out (not (get_or p.spr.active i false)) _ _ (with_ciram m) _ _ refl
+    (cond_out on _ _ (with_ciram m) _ _ refl refl)
+
+shift-ciram :
+  (n i : ℕ) (p : Ppu) (m : List ℕ) (on : Bool) →
+  spr_shift_steps n i (with_ciram m p) on ≡ with_ciram m (spr_shift_steps n i p on)
+shift-ciram zero _ _ _ _ = refl
+shift-ciram (suc n) i p m on =
+  ap (λ q. spr_shift_steps n (i + 1) q on) (shift-one-ciram p m i on)
+  ∙ shift-ciram n (i + 1) (spr_shift_one p i on) m on
+
+advance-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) →
+  pixel_advance (with_ciram m p) dot ≡ with_ciram m (pixel_advance p dot)
+advance-ciram p m dot =
+  let put : (Ppu × ℕ) → Ppu = λ r.
+    record r.0 { pixel = record r.0.pixel { out = set r.0.pixel.out 1 r.1 } } in
+  let q = pixel_colored p in
+  let q1 = pixel_colored (with_ciram m p) in
+  ap put
+    (cond_out (leb 2 dot && leb dot 257) (pixel_choose q (dot - 2)) (q, 0)
+      (λ (r : Ppu × ℕ). (with_ciram m r.0, r.1)) (pixel_choose q1 (dot - 2)) (q1, 0) refl refl)
+
+pixel-ciram :
+  (p : Ppu) (m : List ℕ) (y dot : ℕ) (vid : Video) →
+  pixel_step (with_ciram m p) y dot vid
+  ≡ (let r = pixel_step p y dot vid in (with_ciram m r.0, r.1))
+unfolding pixel_step_body
+pixel-ciram p m y dot vid =
+  let go : Ppu → Ppu = λ q. cond (leb dot 256) (pixel_capture q) q in
+  let q = pixel_advance p dot in
+  let e : go (pixel_advance (with_ciram m p) dot) ≡ with_ciram m (go q) =
+    ap go (advance-ciram p m dot)
+    ∙ cond_out (leb dot 256) (pixel_capture q) q (with_ciram m)
+        (pixel_capture (with_ciram m q)) (with_ciram m q)
+        (shift-ciram 8 0 (pixel_held q) m q.rendering_active) refl in
+  let shown = cond (leb 5 dot) (pixel_show p y (dot - 5) vid) vid in
+  λ i. (pixel_only (with_ciram m p) (e i), shown)
+
+clear-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) →
+  spr_clear_step (with_ciram m p) dot ≡ with_ciram m (spr_clear_step p dot)
+unfolding spr_clear_body
+clear-ciram p m dot =
+  let show : Ppu → Ppu = λ q. record q { spr = record q.spr { oam_read_latch = 255 } } in
+  let wipe : Ppu → Ppu = λ q. spr_inc_oam2_addr (record q { spr = record q.spr {
+    secondary_oam = set q.spr.secondary_oam (bit_and q.spr.oam2_addr 31) 255;
+    oam_read_latch = 255;
+  } }) in
+  let fin : Ppu → Ppu = λ q.
+    let p2 = record q { spr = record q.spr { eval_copy_step = 0; eval_end = false } } in
+    cond (eqb dot 64) (spr_restart_secondary p2) p2 in
+  let odd = eqb (bit_and dot 1) 1 in
+  let q = cond odd (show p) (wipe p) in
+  let e : fin (cond odd (show (with_ciram m p)) (wipe (with_ciram m p)))
+      ≡ with_ciram m (fin q) =
+    ap fin (cond_out odd (show p) (wipe p) (with_ciram m)
+      (show (with_ciram m p)) (wipe (with_ciram m p)) refl refl)
+    ∙ cond_out (eqb dot 64) _ _ (with_ciram m) _ _ refl refl in
+  ap (λ (x : Ppu). record (with_ciram m p) { spr = x.spr }) e
+
+eval-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) →
+  spr_eval_step (with_ciram m p) dot ≡ with_ciram m (spr_eval_step p dot)
+unfolding spr_eval_body
+eval-ciram p m dot =
+  let judged = p.spr.oam_read_latch in
+  let at = bit_and p.spr.oam2_addr 31 in
+  let shows = p.spr.oam2_overflow || p.spr.eval_end in
+  let hit = eqb p.spr.eval_copy_step 0 && not p.spr.eval_end
+    && spr_in_range p.scanline judged (spr_ctrl_ahead p) in
+  let copies = hit || not (eqb p.spr.eval_copy_step 0) in
+  let put : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    oam_read_latch = cond shows (get_or q.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows q.spr.secondary_oam (set q.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb dot 66) hit q.spr.sprite0_in_next;
+  } } in
+  let step : Ppu → Ppu = λ q.
+    spr_step_addr (record q { spr = record q.spr { eval_copies = copies } }) copies in
+  let fin : Ppu → Ppu = λ q.
+    cond (eqb dot 256) (spr_restart_secondary (spr_close_eval (step q) true)) (step q) in
+  let q1 = put (with_ciram m p) in
+  let q = put p in
+  let mid : cond copies (spr_copy_step q1) q1 ≡ with_ciram m (cond copies (spr_copy_step q) q) =
+    cond_out copies (spr_copy_step q) q (with_ciram m) (spr_copy_step q1) q1 refl refl in
+  ap (spr_only (with_ciram m p))
+    (cond_out (eqb (bit_and dot 1) 1) _ _ (with_ciram m) _ _ refl
+      (ap fin mid ∙ cond_out (eqb dot 256) _ _ (with_ciram m) _ _ refl refl))
+
+eval-last-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) (early : Bool) →
+  spr_eval_last (with_ciram m p) dot early ≡ with_ciram m (spr_eval_last p dot early)
+eval-last-ciram p m dot early =
+  let even = eqb (bit_and dot 1) 0 in
+  let fin : Ppu → Ppu = λ q. record (cond even (spr_close_eval q true) q) {
+    oam_addr = cond even
+      ((p.oam_addr + 1) % 256)
+      (cond (early && ltb 65 dot)
+        (bit_or (bit_and p.oam_addr 252) (bit_and ((p.spr.eval_from + 1) % 256) 3))
+        q.oam_addr);
+  } in
+  let q = spr_eval_step p dot in
+  let e : cond even (spr_close_eval (with_ciram m q) true) (with_ciram m q)
+      ≡ with_ciram m (cond even (spr_close_eval q true) q) =
+    cond_out even (spr_close_eval q true) q (with_ciram m)
+      (spr_close_eval (with_ciram m q) true) (with_ciram m q) refl refl in
+  ap fin (eval-ciram p m dot) ∙ (λ i. record (e i) { oam_addr = (fin q).oam_addr })
+
+visible-step-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) →
+  spr_visible_step (with_ciram m p) dot ≡ with_ciram m (spr_visible_step p dot)
+visible-step-ciram p m dot =
+  ap (spr_only (with_ciram m p))
+    (cond_out (leb dot 64) _ _ (with_ciram m) _ _ (clear-ciram p m dot)
+      (cond_out (eqb p.mask_delay 1 && not p.mask_next_active) _ _ (with_ciram m) _ _
+        (eval-last-ciram p m dot (switches_early p))
+        (eval-ciram p m dot)))
+
+pre-render-step-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) →
+  spr_pre_render_step (with_ciram m p) dot ≡ with_ciram m (spr_pre_render_step p dot)
+unfolding spr_pre_render_body
+pre-render-step-ciram p m dot =
+  let counts = ltb dot 64 && eqb (bit_and dot 1) 0 in
+  let two : Ppu → Ppu = λ q.
+    cond (leb dot 64)
+      (record q { spr = record q.spr { eval_copy_step = 0; eval_end = false } }) q in
+  let three : Ppu → Ppu = λ q.
+    let p3 = record q { spr = record q.spr {
+      oam_read_latch = cond (leb dot 64) 255 (spr_secondary_byte q)
+    } } in
+    cond (eqb dot 64 || eqb dot 256) (spr_restart_secondary p3) p3 in
+  let q1 = cond counts (spr_inc_oam2_addr p) p in
+  let e1 : cond counts (spr_inc_oam2_addr (with_ciram m p)) (with_ciram m p) ≡ with_ciram m q1 =
+    cond_out counts (spr_inc_oam2_addr p) p (with_ciram m)
+      (spr_inc_oam2_addr (with_ciram m p)) (with_ciram m p) refl refl in
+  let e2 : two (with_ciram m q1) ≡ with_ciram m (two q1) =
+    cond_out (leb dot 64) _ _ (with_ciram m) _ _ refl refl in
+  let e3 : three (with_ciram m (two q1)) ≡ with_ciram m (three (two q1)) =
+    cond_out (eqb dot 64 || eqb dot 256) _ _ (with_ciram m) _ _ refl refl in
+  ap (λ (x : Ppu). record (with_ciram m p) { spr = x.spr })
+    (ap (λ x. three (two x)) e1 ∙ ap three e2 ∙ e3)
+
+fetch-oam-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) →
+  spr_fetch_oam (with_ciram m p) dot ≡ with_ciram m (spr_fetch_oam p dot)
+unfolding spr_fetch_oam_body
+fetch-oam-ciram p m dot =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let byte = spr_secondary_byte p in
+  let show : Ppu → Ppu = λ q. record q { spr = record q.spr { oam_read_latch = byte } } in
+  let fin : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    fetch_attr = cond (eqb step 2) (bit_and byte 227) q.spr.fetch_attr;
+    attr = cond (eqb step 2) (set q.spr.attr slot (bit_and byte 227)) q.spr.attr;
+    x = cond (not (eqb step 2) && eqb step 3) (set q.spr.x slot byte) q.spr.x;
+  } } in
+  ap (λ x. spr_only (with_ciram m p) (fin x))
+    (cond_out (not (eqb p.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0)
+      (spr_copy_step (show p)) _ (with_ciram m) (spr_copy_step (show (with_ciram m p))) _ refl
+      (cond_out (ltb step 3 || eqb step 7) (spr_inc_oam2_addr (show p)) (show p)
+        (with_ciram m) (spr_inc_oam2_addr (show (with_ciram m p))) (show (with_ciram m p))
+        refl refl))
+
+turn-rows-ciram :
+  (p : Ppu) (m : List ℕ) (addr : ℕ) (ends : Bool) →
+  spr_turn_rows (with_ciram m p) addr ends ≡ with_ciram m (spr_turn_rows p addr ends)
+turn-rows-ciram p m _ ends =
+  cond_out p.oam_prerender_copy _ _ (with_ciram m) _ _
+    (cond_out ends _ _ (with_ciram m) _ _ refl refl)
+    refl
+
+first-dot-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) →
+  spr_first_dot (with_ciram m p) dot ≡ with_ciram m (spr_first_dot p dot)
+first-dot-ciram p m dot =
+  ap (spr_only (with_ciram m p))
+    (cond_out (leb 256 dot && ltb dot 320) _ _ (with_ciram m) _ _ (fetch-oam-ciram p m dot) refl)
+
+switch-ciram :
+  (p : Ppu) (m : List ℕ) (dot addr ptr : ℕ) →
+  spr_switch_step (with_ciram m p) dot addr ptr ≡ with_ciram m (spr_switch_step p dot addr ptr)
+unfolding spr_switch_body
+switch-ciram p m dot addr ptr =
+  let switching = eqb p.mask_delay 1
+    && cond p.mask_next_active (not p.rendering_active) p.rendering_active in
+  let turned = cond p.spr.row_turns (spr_copy_row p (p.oam_addr / 8) p.spr.oam2_addr) p in
+  let turned-same :
+      cond p.spr.row_turns
+        (spr_copy_row (with_ciram m p) (p.oam_addr / 8) p.spr.oam2_addr) (with_ciram m p)
+      ≡ with_ciram m turned =
+    cond_out p.spr.row_turns _ _ (with_ciram m) _ _ refl refl in
+  ap (spr_only (with_ciram m p))
+    (cond_out (switching && p.rendering_active) _ _ (with_ciram m) _ _
+      (cond_out (p.spr.row_turns && not (spr_uses_primary p dot)) _ _ (with_ciram m) _ _ refl refl)
+    (cond_out switching _ _ (with_ciram m) _ _
+      (ap (λ x. spr_first_dot x dot) turned-same ∙ first-dot-ciram turned m dot)
+      (cond_out (not p.rendering_active && not (eqb p.spr.eval_copy_step 0)
+          && eqb (bit_and dot 1) 0) _ _
+        (with_ciram m) _ _ refl refl)))
+
+sprite-latch-ciram :
+  (p : Ppu) (m : List ℕ) (dot shown : ℕ) (copying : Bool) (addr ptr : ℕ) →
+  ppu_tick_sprite_latch (with_ciram m p) dot shown copying addr ptr
+  ≡ with_ciram m (ppu_tick_sprite_latch p dot shown copying addr ptr)
+unfolding ppu_sprite_latch_body
+sprite-latch-ciram p m dot shown copying addr ptr =
+  let takes = p.rendering_active && eqb (bit_and dot 7) 2 in
+  let settle : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    counting_reset_pending = cond (eqb p.mask_delay 1) p.mask_next_active p.rendering_active;
+  } } in
+  let two : Ppu → Ppu = λ q.
+    cond (eqb dot 339) (settle q)
+      (cond (eqb dot 340 && q.spr.counting_reset_pending) (spr_apply_counting_reset q) q) in
+  let switches = not p.rendering_active || eqb p.mask_delay 1 in
+  let three : Ppu → Ppu = λ q. cond switches (spr_switch_step q dot addr ptr) q in
+  let q1 = cond takes (spr_latch_row p shown copying) p in
+  let e1 : cond takes (spr_latch_row (with_ciram m p) shown copying) (with_ciram m p)
+      ≡ with_ciram m q1 =
+    cond_out takes (spr_latch_row p shown copying) p (with_ciram m)
+      (spr_latch_row (with_ciram m p) shown copying) (with_ciram m p) refl refl in
+  let e2 : two (with_ciram m q1) ≡ with_ciram m (two q1) =
+    cond_out (eqb dot 339) _ _ (with_ciram m) _ _ refl
+      (cond_out (eqb dot 340 && q1.spr.counting_reset_pending) _ _ (with_ciram m) _ _ refl refl) in
+  let e3 : three (with_ciram m (two q1)) ≡ with_ciram m (three (two q1)) =
+    cond_out switches _ _ (with_ciram m) _ _ (switch-ciram (two q1) m dot addr ptr) refl in
+  ap (spr_only (with_ciram m p)) (ap (λ x. three (two x)) e1 ∙ ap three e2 ∙ e3)
+
+reload-ciram :
+  (p : Ppu) (m : List ℕ) (dot : ℕ) (pre access : Bool) →
+  ppu_reload_v (with_ciram m p) dot pre access ≡ with_ciram m (ppu_reload_v p dot pre access)
+unfolding ppu_reload_body
+reload-ciram p m dot pre access =
+  let copies = eqb dot 257 && p.bg.was_on in
+  let on = cond (switches_early p) p.mask_next_active p.rendering_active in
+  let fin : Ppu → Ppu = λ q.
+    cond (pre && leb 280 dot && leb dot 304 && on)
+      (cond access (conflict_vertical q) (copy_vertical q)) q in
+  let q = cond copies (copy_horizontal p) p in
+  let e1 : cond copies (copy_horizontal (with_ciram m p)) (with_ciram m p) ≡ with_ciram m q =
+    cond_out copies (copy_horizontal p) p (with_ciram m)
+      (copy_horizontal (with_ciram m p)) (with_ciram m p) refl refl in
+  let e2 : fin (with_ciram m q) ≡ with_ciram m (fin q) =
+    cond_out (pre && leb 280 dot && leb dot 304 && on) _ _ (with_ciram m) _ _
+      (cond_out access _ _ (with_ciram m) _ _ refl refl)
+      refl in
+  ap (λ (x : Ppu). record (with_ciram m p) { v = x.v; t = x.t }) (ap fin e1 ∙ e2)
+
+end-ciram :
+  (p : Ppu) (m : List ℕ) (addr : ℕ) (c : Cart) →
+  ppu_end_dot (with_ciram m p) addr c ≡ (let r = ppu_end_dot p addr c in (with_ciram m r.0, r.1))
+end-ciram p m addr c =
+  let follows = ltb 0 p.latch_follows in
+  let held = p.spr.addr_held in
+  let next = cond (eqb held 1) addr
+    (cond (not (eqb (bit_and held 4) 0)) (spr_late_addr p) p.oam_addr) in
+  let shown = oam_shows (record p { oam_addr = next }) in
+  let e : cond follows (reg_follow_at shown (with_ciram m p)) (with_ciram m p)
+      ≡ with_ciram m (cond follows (reg_follow_at shown p) p) =
+    cond_out follows (reg_follow_at shown p) p (with_ciram m)
+      (reg_follow_at shown (with_ciram m p)) (with_ciram m p) (follow-ciram shown p m) refl in
+  let r = ppu_end_dot (with_ciram m p) addr c in
+  λ i. (record r.0 { io_latch = (e i).io_latch; latch_age = (e i).latch_age }, r.1)
+
+beam-ciram :
+  (q : Ppu) (m : List ℕ) (t : RegionTiming) →
+  advance_dot_ppu (with_ciram m q) t ≡ with_ciram m (advance_dot_ppu q t)
+beam-ciram q m t =
+  let nd = (q.dot + 1) % 65536 in
+  let nl = (q.scanline + 1) % 65536 in
+  let next : Ppu → Ppu = λ x. record x { dot = 0; scanline = nl } in
+  let on : Ppu → Ppu = λ x. record x { dot = nd } in
+  let wrap : Ppu → Ppu = λ x. cond (leb t.lines_per_frame nl) (finish_frame_ppu x) (next x) in
+  let rest : Ppu → Ppu = λ x. cond (leb t.dots_per_line nd) (wrap x) (on x) in
+  cond_out (skip_last_dot t q) (finish_frame_ppu q) (rest q) (with_ciram m)
+    (finish_frame_ppu (with_ciram m q)) (rest (with_ciram m q))
+    refl
+    (cond_out (leb t.dots_per_line nd) (wrap q) (on q) (with_ciram m)
+      (wrap (with_ciram m q)) (on (with_ciram m q))
+      (cond_out (leb t.lines_per_frame nl) (finish_frame_ppu q) (next q) (with_ciram m)
+        (finish_frame_ppu (with_ciram m q)) (next (with_ciram m q)) refl refl)
+      refl)
+
+-- ---- Auxiliary preservation lemmas for `clear_dot` ----
+
+pixel-step-indep :
+  (p : Ppu) (y dot : ℕ) (v1 v2 : Video) →
+  (pixel_step p y dot v1).0 ≡ (pixel_step p y dot v2).0
+unfolding pixel_step_body
+pixel-step-indep _ _ _ _ _ = refl
+
+cond-eq-01 :
+  (b : Bool) (x1 y1 x2 y2 : Ppu × Cart × Video) →
+  (x1.0 ≡ y1.0) × (x1.1 ≡ y1.1) → (x2.0 ≡ y2.0) × (x2.1 ≡ y2.1) →
+  ((cond b x1 x2).0 ≡ (cond b y1 y2).0) × ((cond b x1 x2).1 ≡ (cond b y1 y2).1)
+cond-eq-01 true _ _ _ _ h1 _ = h1
+cond-eq-01 false _ _ _ _ _ h2 = h2
+
+picture-indep :
+  (p : Ppu) (dot : ℕ) (c : Cart) (v1 v2 : Video) →
+  ((ppu_tick_picture p dot c v1).0 ≡ (ppu_tick_picture p dot c v2).0)
+  × ((ppu_tick_picture p dot c v1).1 ≡ (ppu_tick_picture p dot c v2).1)
+unfolding ppu_picture_body
+picture-indep p dot c v1 v2 =
+  let ep : (pixel_step p p.scanline dot v1).0 ≡ (pixel_step p p.scanline dot v2).0 =
+    pixel-step-indep p p.scanline dot v1 v2 in
+  let start : Ppu → Ppu = λ q.
+    cond (eqb dot 1 && q.spr.counting_reset_pending) (spr_apply_counting_reset q) q in
+  let ep1 = ap start ep in
+  let ef = ap (λ q. bg_fetch_step (bg_shift q) dot c) ep1 in
+  let h = cond-eq-01 p.rendering_active _ _ _ _
+    (ap (λ (r : Ppu × Cart). spr_visible_step r.0 dot) ef, ap (λ (r : Ppu × Cart). r.1) ef)
+    (ep1, refl) in
+  (ap (line_only p) h.0, h.1)
+
+visible-indep :
+  (p : Ppu) (dot : ℕ) (c : Cart) (v1 v2 : Video) →
+  ((ppu_tick_visible p dot c v1).0 ≡ (ppu_tick_visible p dot c v2).0)
+  × ((ppu_tick_visible p dot c v1).1 ≡ (ppu_tick_visible p dot c v2).1)
+unfolding ppu_visible_body
+visible-indep p dot c v1 v2 =
+  let e-pix : (cond (leb dot 260) (pixel_step p p.scanline dot v1) (p, v1)).0
+      ≡ (cond (leb dot 260) (pixel_step p p.scanline dot v2) (p, v2)).0 =
+    bool-holds (λ b. (cond b (pixel_step p p.scanline dot v1) (p, v1)).0
+        ≡ (cond b (pixel_step p p.scanline dot v2) (p, v2)).0)
+      (leb dot 260) (pixel-step-indep p p.scanline dot v1 v2) refl in
+  let e-spr = ap (λ q. ppu_tick_sprite_fetch q dot c) e-pix in
+  let h = cond-eq-01 (eqb dot 0) _ _ _ _ (refl, refl)
+    (cond-eq-01 (leb dot 256) _ _ _ _ (picture-indep p dot c v1 v2)
+      (cond-eq-01 (leb dot 320) _ _ _ _
+        (ap (λ (r : Ppu × Cart). r.0) e-spr, ap (λ (r : Ppu × Cart). r.1) e-spr)
+        (refl, refl))) in
+  (ap (line_only p) h.0, h.1)
+
+abbrev pat-with : ℕ → Ppu → ℕ
+pat-with ctrl x = sprite_pattern_addr ctrl x.spr.fetch_row x.spr.fetch_tile x.spr.fetch_attr
+
+shift-one-keeps-pat :
+  (ctrl : ℕ) (q : Ppu) (i : ℕ) (on : Bool) → pat-with ctrl (spr_shift_one q i on) ≡ pat-with ctrl q
+shift-one-keeps-pat ctrl q i on =
+  cond_holds (λ x. pat-with ctrl x ≡ pat-with ctrl q)
+    (not (get_or q.spr.active i false)) _ _ refl
+    (cond_holds (λ x. pat-with ctrl x ≡ pat-with ctrl q) on _ _ refl refl)
+
+shift-keeps-pat :
+  (ctrl n i : ℕ) (q : Ppu) (on : Bool) →
+  pat-with ctrl (spr_shift_steps n i q on) ≡ pat-with ctrl q
+shift-keeps-pat _ zero _ _ _ = refl
+shift-keeps-pat ctrl (suc n) i q on =
+  shift-keeps-pat ctrl n (i + 1) (spr_shift_one q i on) on ∙ shift-one-keeps-pat ctrl q i on
+
+advance-keeps-pat :
+  (ctrl : ℕ) (q : Ppu) (dot : ℕ) → pat-with ctrl (pixel_advance q dot) ≡ pat-with ctrl q
+advance-keeps-pat ctrl q dot =
+  cond_holds (λ (r : Ppu × ℕ).
+      pat-with ctrl (record r.0 { pixel = record r.0.pixel { out = set r.0.pixel.out 1 r.1 } })
+      ≡ pat-with ctrl q)
+    (leb 2 dot && leb dot 257) _ _ refl refl
+
+pixel-keeps-pat :
+  (p : Ppu) (y dot : ℕ) (vid : Video) →
+  spr_pattern_addr (pixel_step p y dot vid).0 ≡ spr_pattern_addr p
+unfolding pixel_step_body
+pixel-keeps-pat p _ dot _ =
+  let q = pixel_advance p dot in
+  cond_holds (λ x. pat-with p.ctrl_out x ≡ pat-with p.ctrl_out p) (leb dot 256)
+    (pixel_capture q) q
+    (shift-keeps-pat p.ctrl_out 8 0 (pixel_held q) q.rendering_active
+      ∙ advance-keeps-pat p.ctrl_out p dot)
+    (advance-keeps-pat p.ctrl_out p dot)
+
+spr-oam-keeps-pat :
+  (p : Ppu) (dot : ℕ) → eqb (bit_and (dot - 1) 7) 2 ≡ false →
+  spr_pattern_addr (spr_fetch_oam p dot) ≡ spr_pattern_addr p
+unfolding spr_fetch_oam_body
+spr-oam-keeps-pat p dot h2 =
+  let step = bit_and (dot - 1) 7 in
+  let byte = spr_secondary_byte p in
+  let p1 = record p { spr = record p.spr { oam_read_latch = byte } } in
+  let p2 = cond (not (eqb p.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0)
+    (spr_copy_step p1)
+    (cond (ltb step 3 || eqb step 7) (spr_inc_oam2_addr p1) p1) in
+  let pat-of : Ppu → ℕ = λ x.
+    sprite_pattern_addr p.ctrl_out x.spr.fetch_row x.spr.fetch_tile x.spr.fetch_attr in
+  let p2-pat : pat-of p2 ≡ spr_pattern_addr p =
+    cond_holds (λ x. pat-of x ≡ spr_pattern_addr p)
+      (not (eqb p.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0) _ _ refl
+      (cond_holds (λ x. pat-of x ≡ spr_pattern_addr p) (ltb step 3 || eqb step 7) _ _ refl refl) in
+  let attr-same : cond (eqb step 2) (bit_and byte 227) p2.spr.fetch_attr ≡ p2.spr.fetch_attr =
+    cond_off (eqb step 2) (bit_and byte 227) p2.spr.fetch_attr h2 in
+  ap (λ a. sprite_pattern_addr p.ctrl_out p2.spr.fetch_row p2.spr.fetch_tile a) attr-same ∙ p2-pat
+
+-- ---- The bus of a dot that renders ----
+
+store-low-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (at : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m →
+  SamePair unk (bg_store_low_address p at c) (bg_store_low_address (with_ciram m p) at c)
+store-low-near unk p m at c hm =
+  let byte = bit_and at 255 in
+  let p1 = bg_step_access p in
+  let h_latch = refresh-ciram (record p1 { bus_data = byte }) m byte 255 in
+  let h_ciram = cart-write-near unk c at byte p.ciram m hm in
+  let put : Ppu → Ppu = λ held.
+    record (bg_step_access (with_ciram m p)) {
+      ciram = cart_ppu_write_ciram c at byte m;
+      v = increment_y_v (increment_x_v p.v);
+      bus_data = byte;
+      io_latch = held.io_latch;
+      latch_age = held.latch_age;
+    } in
+  ((ap put h_latch, h_ciram), refl)
+
+ale-conflict-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (a : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m →
+  clear_addr unk (cart_ppu_addr c (bit_or (bit_and a 16128) p.bus_data))
+    (bit_or (bit_and a 16128) p.bus_data) ≡ true →
+  SamePair unk (bg_ale_conflict p a c) (bg_ale_conflict (with_ciram m p) a c)
+ale-conflict-near unk p m a c hm hcl =
+  let at = bit_or (bit_and a 16128) p.bus_data in
+  let c1 = cart_ppu_addr c at in
+  let hval : cart_ppu_read_val c1 at p.ciram ≡ cart_ppu_read_val c1 at m =
+    cart-read-near unk c1 at p.ciram m hm hcl in
+  let put : ℕ → Ppu = λ v.
+    record (bg_step_access (with_ciram m p)) {
+      v = increment_y_v (increment_x_v p.v);
+      addr_latch = p.bus_data;
+      bus_data = v;
+      read_buffer = v;
+    } in
+  ((ap put (sym hval), hm), refl)
+
+ale-contended-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (a : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m →
+  SamePair unk (bg_ale_contended p a c) (bg_ale_contended (with_ciram m p) a c)
+ale-contended-near unk p m a c hm =
+  let at = bit_or (bit_and a 16128) (bit_and a p.io_latch) in
+  let s = store-low-near unk (record p { addr_latch = bit_and at 255 }) m at
+    (cart_ppu_addr c at) hm in
+  same-pair-map unk (λ q. record q { io_latch = p.io_latch }) (λ _ _. refl) _ _ s
+
+ale-plain-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (a : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m →
+  SamePair unk (bg_ale_plain p a c) (bg_ale_plain (with_ciram m p) a c)
+ale-plain-near unk p m a c hm =
+  let low = bit_and a 255 in
+  let p1 = record p { addr_latch = low } in
+  let c1 = cart_ppu_addr c a in
+  pair-cond unk (eqb p.ppudata_read_pending 7) _ _ _ _
+    (λ _. store-low-near unk p1 m a c1 hm)
+    (λ _. pair-cond unk (eqb p.ppudata_read_pending 8) _ _ _ _
+      (λ _. ((refl, cart-write-near unk c1 a low p.ciram m hm), refl))
+      (λ _. ((refl, hm), refl)))
+
+ale-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (addr : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_ale unk p addr c ≡ true →
+  SamePair unk (bg_bus_ale p addr c) (bg_bus_ale (with_ciram m p) addr c)
+unfolding bg_ale_body
+ale-near unk p m addr c hm hcl =
+  let a = bit_and addr 16383 in
+  let p1 = record p { bg = record p.bg { addr_high = (a / 256) % 256 } } in
+  let body : SamePair unk (bg_ale_body p addr c) (bg_ale_body (with_ciram m p) addr c) =
+    pair-if unk (eqb p.ppudata_read_pending 1) _ true _ _ _ _ hcl
+      (λ h1. ale-conflict-near unk p1 m a c hm h1)
+      (λ _. pair-cond unk (eqb p.ppudata_read_pending 7 && ltb 6 p.bg.next_access) _ _ _ _
+        (λ _. ale-contended-near unk p1 m a c hm)
+        (λ _. ale-plain-near unk p1 m a c hm)) in
+  same-pair-map unk (bus_only p) (λ _ _. refl) _ _ body
+
+names-ale-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_ale unk p (nt_addr p.v) c ≡ true →
+  SamePair unk (bg_names_ale p c) (bg_names_ale (with_ciram m p) c)
+unfolding bg_names_ale_body
+names-ale-near unk p m c hm hcl =
+  let a = nt_addr p.v in
+  let at = bit_or (bit_and a 16128) p.io_latch in
+  let p1 = record p {
+    bg = record p.bg { addr_high = (a / 256) % 256 };
+    addr_latch = p.io_latch;
+  } in
+  let body : SamePair unk (bg_names_ale_body p c) (bg_names_ale_body (with_ciram m p) c) =
+    pair-cond unk (not (eqb p.ppudata_read_pending 7)) _ _ _ _
+      (λ _. ale-near unk p m a c hm hcl)
+      (λ _. store-low-near unk p1 m at (cart_ppu_addr c at) hm) in
+  same-pair-map unk (bus_only p) (λ _ _. refl) _ _ body
+
+-- `bg_read_under_body` parameterized by the byte `first` read from the previous address.
+abbrev under-rest : Ppu → ℕ → Bool → ℕ → Cart → List ℕ → (Ppu × Cart × ℕ)
+under-rest p addr wrote first c1 cir =
+  let low = cond wrote p.addr_latch first in
+  let at = bit_or (bit_and addr 16128) low in
+  let ciram1 = cond wrote (cart_ppu_write_ciram c1 at first cir) cir in
+  let c2 = cond wrote (cart_ppu_write_cart c1 at first) c1 in
+  (record p { addr_latch = low; ciram = ciram1 },
+   cart_ppu_read_state c2 (bit_and at 16383), cart_ppu_read_val c2 at ciram1)
+
+read-under-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (addr : ℕ) (wrote : Bool) (c : Cart) →
+  NearCiram unk p.ciram m → clear_read_under unk p addr wrote c ≡ true →
+  SameByte unk (bg_read_under_access p addr wrote c)
+    (bg_read_under_access (with_ciram m p) addr wrote c)
+unfolding bg_read_under_body
+read-under-near unk p m addr wrote c hm hcl =
+  let before = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let first = cart_ppu_read_val c before p.ciram in
+  let c1 = cart_ppu_read_state c (bit_and before 16383) in
+  let low = cond wrote p.addr_latch first in
+  let at = bit_or (bit_and addr 16128) low in
+  let c2 = cond wrote (cart_ppu_write_cart c1 at first) c1 in
+  let h1 : clear_addr unk c before ≡ true = and-left _ _ hcl in
+  let h2 : clear_addr unk c2 at ≡ true = and-right _ _ hcl in
+  let hfirst : first ≡ cart_ppu_read_val c before m =
+    cart-read-near unk c before p.ciram m hm h1 in
+  let hm1 : NearCiram unk
+      (cond wrote (cart_ppu_write_ciram c1 at first p.ciram) p.ciram)
+      (cond wrote (cart_ppu_write_ciram c1 at first m) m) =
+    near-ciram-cond unk wrote _ _ _ _ (cart-write-near unk c1 at first p.ciram m hm) hm in
+  let hval :
+      cart_ppu_read_val c2 at (cond wrote (cart_ppu_write_ciram c1 at first p.ciram) p.ciram)
+      ≡ cart_ppu_read_val c2 at (cond wrote (cart_ppu_write_ciram c1 at first m) m) =
+    cart-read-near unk c2 at _ _ hm1 h2 in
+  let same-first :
+      SameByte unk (under-rest p addr wrote first c1 p.ciram)
+        (under-rest p addr wrote first c1 m) =
+    ((refl, hm1), refl, hval) in
+  let body :
+      SameByte unk (bg_read_under_body p addr wrote c)
+        (bg_read_under_body (with_ciram m p) addr wrote c) =
+    subst (λ v. SameByte unk (under-rest p addr wrote first c1 p.ciram)
+        (under-rest p addr wrote v c1 m))
+      hfirst same-first in
+  same-byte-map unk (λ q. record p { addr_latch = q.addr_latch; ciram = q.ciram })
+    (λ _ _. refl) _ _ body
+
+abbrev taken : ℕ → ℕ → Ppu → Cart → (Ppu × Cart × ℕ)
+taken addr at q c =
+  let wrote = eqb q.ppudata_read_pending 8 in
+  cond (eqb q.mask_delay 1 && not q.mask_next_active)
+    (q, c, bit_and (cond (switches_early q && ltb addr 8192) q.v addr) 255)
+    (cond (wrote || bg_raises_ale q)
+      (bg_read_under_access q addr wrote c)
+      (q, cart_ppu_read_state c (bit_and at 16383), cart_ppu_read_val c at q.ciram))
+
+abbrev clear-taken : (ℕ → Bool) → ℕ → ℕ → Ppu → Cart → Bool
+clear-taken unk addr at q c =
+  let wrote = eqb q.ppudata_read_pending 8 in
+  cond (eqb q.mask_delay 1 && not q.mask_next_active)
+    true
+    (cond (wrote || bg_raises_ale q)
+      (clear_read_under unk q addr wrote c)
+      (clear_addr unk c at))
+
+taken-near :
+  (unk : ℕ → Bool) (addr at : ℕ) (q : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk q.ciram m → clear-taken unk addr at q c ≡ true →
+  SameByte unk (taken addr at q c) (taken addr at (with_ciram m q) c)
+taken-near unk addr at q m c hm hcl =
+  let wrote = eqb q.ppudata_read_pending 8 in
+  byte-if unk (eqb q.mask_delay 1 && not q.mask_next_active) true _ _ _ _ _ hcl
+    (λ _. ((refl, hm), refl, refl))
+    (λ h1. byte-if unk (wrote || bg_raises_ale q) _ _ _ _ _ _ h1
+      (λ h2. read-under-near unk q m addr wrote c hm h2)
+      (λ h2. ((refl, hm), refl, cart-read-near unk c at q.ciram m hm h2)))
+
+abbrev kept : Bool → ℕ → ℕ → Ppu → Ppu
+kept writes at byte q =
+  let p1 = record q { bg = record q.bg { addr_high = (at / 256) % 256 }; bus_data = byte } in
+  let p2 = cond (eqb p1.ppudata_read_pending 1)
+    (record p1 { read_buffer = byte; v = increment_y_v (increment_x_v p1.v) })
+    p1 in
+  cond writes p1 (bg_step_access p2)
+
+kept-ciram :
+  (writes : Bool) (at byte : ℕ) (q : Ppu) (m : List ℕ) →
+  kept writes at byte (with_ciram m q) ≡ with_ciram m (kept writes at byte q)
+kept-ciram writes at byte q m =
+  let p1 = record q { bg = record q.bg { addr_high = (at / 256) % 256 }; bus_data = byte } in
+  let p2 = cond (eqb p1.ppudata_read_pending 1)
+    (record p1 { read_buffer = byte; v = increment_y_v (increment_x_v p1.v) }) p1 in
+  let e : cond (eqb p1.ppudata_read_pending 1)
+      (record (with_ciram m p1) { read_buffer = byte; v = increment_y_v (increment_x_v p1.v) })
+      (with_ciram m p1) ≡ with_ciram m p2 =
+    cond_out (eqb p1.ppudata_read_pending 1) _ _ (with_ciram m) _ _ refl refl in
+  cond_out writes p1 (bg_step_access p2) (with_ciram m) (with_ciram m p1) _ refl
+    (ap bg_step_access e)
+
+read-step-rest :
+  (unk : ℕ → Bool) (writes : Bool) (addr at : ℕ) (wp wm : Ppu × Cart) →
+  SamePair unk wp wm → clear-taken unk addr at wp.0 wp.1 ≡ true →
+  let rp = taken addr at wp.0 wp.1 in
+  let rm = taken addr at wm.0 wm.1 in
+  SameByte unk (kept writes at rp.2 rp.0, rp.1, rp.2) (kept writes at rm.2 rm.0, rm.1, rm.2)
+read-step-rest unk writes addr at wp wm hw htk =
+  let s = byte-then unk (taken addr at) (clear-taken unk addr at)
+    (taken-near unk addr at) wp wm hw htk in
+  let rp = taken addr at wp.0 wp.1 in
+  let rm = taken addr at wm.0 wm.1 in
+  let h0 = same-step unk (kept writes at rp.2) (kept-ciram writes at rp.2) rp.0 rm.0 s.0 in
+  (subst (λ b. SameExcept unk (kept writes at rp.2 rp.0) (kept writes at b rm.0)) s.2 h0, s.1, s.2)
+
+read-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (addr : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_bus_read unk p addr c ≡ true →
+  SameByte unk (bg_bus_read p addr c) (bg_bus_read (with_ciram m p) addr c)
+unfolding bg_read_body
+read-near unk p m addr c hm hcl =
+  same-byte-map unk (bus_only p) (λ _ _. refl) _ _
+    (go (eqb p.ppudata_read_pending 7) refl hcl)
+  where
+    go :
+      (writes : Bool) → eqb p.ppudata_read_pending 7 ≡ writes →
+      clear_bus_body unk p addr c writes ≡ true →
+      let at = bit_or (bit_and addr 16128) p.addr_latch in
+      let wp : (Ppu × Cart) = cond writes (bg_store_low_address p at c) (p, c) in
+      let wm : (Ppu × Cart) =
+        cond writes (bg_store_low_address (with_ciram m p) at c) (with_ciram m p, c) in
+      let rp = taken addr at wp.0 wp.1 in
+      let rm = taken addr at wm.0 wm.1 in
+      SameByte unk (kept writes at rp.2 rp.0, rp.1, rp.2) (kept writes at rm.2 rm.0, rm.1, rm.2)
+    go true hw7 h =
+      let at = bit_or (bit_and addr 16128) p.addr_latch in
+      let byte = bit_and at 255 in
+      let hp7 : p.ppudata_read_pending ≡ 7 = (eqb-eq-true_iff p.ppudata_read_pending 7).0 hw7 in
+      let hland : access_lands p ≡ true = ap (λ n. eqb n 1 || eqb n 7) hp7 in
+      let next = cond (ltb 0 p.bg.next_access) (p.bg.next_access - 1) p.bg.next_access in
+      let w0 : Bool → ℕ = λ b.
+        cond b next
+          (cond (ltb 0 p.ppudata_read_pending)
+            (p.ppudata_read_pending - 1) p.ppudata_read_pending) in
+      let n0 : Bool → ℕ = λ b. cond b 0 next in
+      let fam : Bool → Bool = λ b.
+        let wait = w0 b in
+        let next_acc = n0 b in
+        let raises = eqb wait 3 || eqb wait 9 || (eqb wait 2 && ltb 0 next_acc && leb next_acc 6) in
+        let wrote = eqb wait 8 in
+        let c1 = cart_ppu_write_cart c at byte in
+        let ciram1 = cart_ppu_write_ciram c at byte p.ciram in
+        cond (eqb p.mask_delay 1 && not p.mask_next_active)
+          true
+          (cond (wrote || raises)
+            (clear_read_under_at unk p.bg.addr_high p.addr_latch ciram1 addr wrote c1)
+            (clear_addr unk c1 at)) in
+      let wp = bg_store_low_address p at c in
+      let wm = bg_store_low_address (with_ciram m p) at c in
+      let htk : clear-taken unk addr at wp.0 wp.1 ≡ true =
+        subst (λ b. fam b ≡ true) (sym hland) h in
+      read-step-rest unk true addr at wp wm (store-low-near unk p m at c hm) htk
+    go false _ h =
+      let at = bit_or (bit_and addr 16128) p.addr_latch in
+      read-step-rest unk false addr at (p, c) (with_ciram m p, c) ((refl, hm), refl) h
+
+names-read-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_bus_read unk p (nt_addr p.v) c ≡ true →
+  SameByte unk (bg_names_read p c) (bg_names_read (with_ciram m p) c)
+names-read-near unk p m c hm hcl =
+  same-byte-map unk (λ q. record q { io_latch = p.io_latch }) (λ _ _. refl) _ _
+    (read-near unk p m (nt_addr p.v) c hm hcl)
+
+ale-pending-2-cart :
+  (p : Ppu) (a : ℕ) (c : Cart) → eqb p.ppudata_read_pending 2 ≡ true →
+  (bg_bus_ale p a c).1 ≡ cart_ppu_addr c (bit_and a 16383)
+unfolding bg_ale_body
+ale-pending-2-cart p a c hfol =
+  let hp2 : p.ppudata_read_pending ≡ 2 = (eqb-eq-true_iff p.ppudata_read_pending 2).0 hfol in
+  ap (λ n. (bg_bus_ale (record p { ppudata_read_pending = n }) a c).1) hp2
+
+idle-ale-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_idle_ale unk p c ≡ true →
+  SamePair unk (bg_idle_ale p c) (bg_idle_ale (with_ciram m p) c)
+idle-ale-near unk p m c hm hcl =
+  let a = pt_addr p in
+  let h1 : clear_ale unk p a c ≡ true = and-left _ _ hcl in
+  let h2 = and-right _ _ hcl in
+  let s : SamePair unk (bg_bus_ale p a c) (bg_bus_ale (with_ciram m p) a c) =
+    ale-near unk p m a c hm h1 in
+  go (eqb p.ppudata_read_pending 2) refl h2 s
+  where
+    go :
+      (fol : Bool) → eqb p.ppudata_read_pending 2 ≡ fol →
+      cond fol (clear_addr unk (cart_ppu_addr c (bit_and (pt_addr p) 16383)) (pt_addr p)) true
+      ≡ true →
+      let a = pt_addr p in
+      let rp = bg_bus_ale p a c in
+      let rm = bg_bus_ale (with_ciram m p) a c in
+      SamePair unk rp rm →
+      SamePair unk
+        (record rp.0 { bus_data = cond fol (cart_ppu_read_val rp.1 a rp.0.ciram) rp.0.bus_data },
+         cond fol (cart_ppu_read_state rp.1 (bit_and a 16383)) rp.1)
+        (record rm.0 { bus_data = cond fol (cart_ppu_read_val rm.1 a rm.0.ciram) rm.0.bus_data },
+         cond fol (cart_ppu_read_state rm.1 (bit_and a 16383)) rm.1)
+    go true hfol hcl2 s =
+      let a = pt_addr p in
+      let rp = bg_bus_ale p a c in
+      let rm = bg_bus_ale (with_ciram m p) a c in
+      let hc1 : rp.1 ≡ cart_ppu_addr c (bit_and a 16383) = ale-pending-2-cart p a c hfol in
+      let hcl2' : clear_addr unk rp.1 a ≡ true =
+        subst (λ k. clear_addr unk k a ≡ true) (sym hc1) hcl2 in
+      let hval : cart_ppu_read_val rp.1 a rp.0.ciram ≡ cart_ppu_read_val rm.1 a rm.0.ciram =
+        cart-read-near unk rp.1 a rp.0.ciram rm.0.ciram s.0.1 hcl2'
+        ∙ ap (λ k. cart_ppu_read_val k a rm.0.ciram) s.1 in
+      let h0 = same-step unk (λ q. record q { bus_data = cart_ppu_read_val rp.1 a rp.0.ciram })
+        (λ _ _. refl) rp.0 rm.0 s.0 in
+      (subst (λ v. SameExcept unk
+          (record rp.0 { bus_data = cart_ppu_read_val rp.1 a rp.0.ciram })
+          (record rm.0 { bus_data = v })) hval h0,
+       ap (λ k. cart_ppu_read_state k (bit_and a 16383)) s.1)
+    go false _ _ s = s
+
+-- ---- The background's and sprites' fetches ----
+
+abbrev tile-end-ppu : Bool → ℕ → ℕ → ℕ → Ppu → Ppu
+tile-end-ppu steps column dot byte q =
+  let p1 = record q { bg = record q.bg { latch_hi = byte } } in
+  let p2 = cond (eqb p1.v_copy_delay 1)
+    (bg_land_on_step p1 dot)
+    (record p1 { v = cond steps (bg_stepped_v p1 dot) p1.v }) in
+  bg_load_shifters p2 (bg_tile_palette p2 column)
+
+tile-end-ciram :
+  (steps : Bool) (column dot byte : ℕ) (q : Ppu) (m : List ℕ) →
+  tile-end-ppu steps column dot byte (with_ciram m q)
+  ≡ with_ciram m (tile-end-ppu steps column dot byte q)
+tile-end-ciram steps column dot byte q m =
+  let p1 = record q { bg = record q.bg { latch_hi = byte } } in
+  let moved : Ppu → Ppu = λ x. record x { v = cond steps (bg_stepped_v x dot) x.v } in
+  let e : cond (eqb p1.v_copy_delay 1) (bg_land_on_step (with_ciram m p1) dot)
+        (moved (with_ciram m p1))
+      ≡ with_ciram m (cond (eqb p1.v_copy_delay 1) (bg_land_on_step p1 dot) (moved p1)) =
+    cond_out (eqb p1.v_copy_delay 1) (bg_land_on_step p1 dot) (moved p1) (with_ciram m)
+      (bg_land_on_step (with_ciram m p1) dot) (moved (with_ciram m p1)) refl refl in
+  ap (λ x. bg_load_shifters x (bg_tile_palette x column)) e
+
+with-byte-near :
+  (unk : ℕ → Bool) (g : ℕ → Ppu → Ppu) →
+  ((b : ℕ) (q : Ppu) (m : List ℕ) → g b (with_ciram m q) ≡ with_ciram m (g b q)) →
+  (x y : Ppu × Cart × ℕ) → SameByte unk x y → SamePair unk (g x.2 x.0, x.1) (g y.2 y.0, y.1)
+with-byte-near unk g hg x y h =
+  (subst (λ b. SameExcept unk (g x.2 x.0) (g b y.0)) h.2
+    (same-step unk (g x.2) (hg x.2) x.0 y.0 h.0), h.1)
+
+fetch-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_fetch_step unk p dot c ≡ true →
+  SamePair unk (bg_fetch_step p dot c) (bg_fetch_step (with_ciram m p) dot c)
+unfolding bg_fetch_body
+fetch-near unk p m dot c hm hcl =
+  let step = bit_and dot 7 in
+  let low = pt_addr p in
+  let high = bit_and ((low + 8) % 65536) 16383 in
+  let steps = not (access_lands p) in
+  let body : SamePair unk (bg_fetch_body p dot c) (bg_fetch_body (with_ciram m p) dot c) =
+    pair-if unk (eqb step 1) _ _ _ _ _ _ hcl (λ h. names-ale-near unk p m c hm h) (λ h1.
+    pair-if unk (eqb step 2) _ _ _ _ _ _ h1
+      (λ h. with-byte-near unk (λ b q. record q { bg = record q.bg { latch_nt = b } })
+        (λ _ _ _. refl) _ _ (names-read-near unk p m c hm h)) (λ h2.
+    pair-if unk (eqb step 3) _ _ _ _ _ _ h2 (λ h. ale-near unk p m (at_addr p.v) c hm h) (λ h3.
+    pair-if unk (eqb step 4) _ _ _ _ _ _ h3
+      (λ h. with-byte-near unk (λ b q. record q { bg = record q.bg { latch_at = b } })
+        (λ _ _ _. refl) _ _ (read-near unk p m (at_addr p.v) c hm h)) (λ h4.
+    pair-if unk (eqb step 5) _ _ _ _ _ _ h4 (λ h. ale-near unk p m low c hm h) (λ h5.
+    pair-if unk (eqb step 6) _ _ _ _ _ _ h5
+      (λ h. with-byte-near unk (λ b q. record q { bg = record q.bg { latch_lo = b } })
+        (λ _ _ _. refl) _ _ (read-near unk p m low c hm h)) (λ h6.
+    pair-if unk (eqb step 7) _ _ _ _ _ _ h6 (λ h. ale-near unk p m high c hm h)
+      (λ h. with-byte-near unk (tile-end-ppu steps p.v dot) (tile-end-ciram steps p.v dot)
+        _ _ (read-near unk p m high c hm h)))))))) in
+  same-pair-map unk (bus_only p) (λ _ _. refl) _ _ body
+
+unused-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_unused unk p dot c ≡ true →
+  SamePair unk (bg_unused_nt_fetch p dot c) (bg_unused_nt_fetch (with_ciram m p) dot c)
+unfolding bg_unused_body
+unused-near unk p m dot c hm hcl =
+  let body : SamePair unk (bg_unused_body p dot c) (bg_unused_body (with_ciram m p) dot c) =
+    pair-if unk (eqb (bit_and dot 1) 1) _ _ _ _ _ _ hcl
+      (λ h. names-ale-near unk p m c hm h)
+      (λ h. with-byte-near unk
+        (λ b q. record q { bg = record q.bg { latch_nt = cond (eqb dot 338) b q.bg.latch_nt } })
+        (λ _ _ _. refl) _ _ (names-read-near unk p m c hm h)) in
+  same-pair-map unk (bus_only p) (λ _ _. refl) _ _ body
+
+open-bus-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_open_bus unk p dot c ≡ true →
+  SamePair unk (ppu_open_bus p dot c) (ppu_open_bus (with_ciram m p) dot c)
+unfolding bg_open_bus_body
+open-bus-near unk p m dot c hm hcl =
+  let addr = bg_fetch_addr p dot in
+  let inner : SamePair unk (cond (bg_starts_early p) (bg_open_bus p dot c) (p, c))
+      (cond (bg_starts_early p) (bg_open_bus (with_ciram m p) dot c) (with_ciram m p, c)) =
+    pair-cond unk (bg_starts_early p) _ _ _ _
+      (λ hs.
+        let hnr : not p.rendering_active ≡ true = and-right _ _ hs in
+        same-pair-map unk (bus_only p) (λ _ _. refl) _ _
+          (pair-cond unk (eqb (bit_and dot 1) 1) _ _ _ _
+            (λ hodd.
+              let hon : (eqb (bit_and dot 1) 1 && not p.rendering_active && bg_starts_early p)
+                  ≡ true = rw (hodd, hs, hnr) refl in
+              let h1 : clear_ale unk p addr c ≡ true =
+                subst (λ b. cond b (clear_ale unk p addr c) true ≡ true) hon hcl in
+              ale-near unk p m addr c hm h1)
+            (λ _. ((refl, hm), refl))))
+      (λ _. ((refl, hm), refl)) in
+  same-pair-map unk (bus_only p) (λ _ _. refl) _ _ inner
+
+abbrev patterned : ℕ → ℕ → Ppu → Ppu
+patterned dot byte q =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let bits = cond (leb 16 q.spr.fetch_row)
+    0
+    (cond (not (eqb (bit_and q.spr.fetch_attr 64) 0)) (reverse_bits byte) byte) in
+  record q { spr = record q.spr {
+    pat_lo = cond (eqb step 5) (set q.spr.pat_lo slot bits) q.spr.pat_lo;
+    pat_hi = cond (eqb step 5) q.spr.pat_hi (set q.spr.pat_hi slot bits);
+  } }
+
+pattern-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_sprite_pattern unk p dot c ≡ true →
+  SamePair unk (spr_fetch_pattern p dot c) (spr_fetch_pattern (with_ciram m p) dot c)
+unfolding spr_pattern_body
+pattern-near unk p m dot c hm hcl =
+  let step = bit_and (dot - 1) 7 in
+  let low = spr_pattern_addr p in
+  let addr = cond (ltb step 6) low (low + 8) in
+  let body : SamePair unk (spr_pattern_body p dot c) (spr_pattern_body (with_ciram m p) dot c) =
+    pair-if unk (eqb (bit_and step 1) 0) _ _ _ _ _ _ hcl
+      (λ h. ale-near unk p m addr c hm h)
+      (λ h. with-byte-near unk (patterned dot) (λ _ _ _. refl) _ _
+        (read-near unk p m addr c hm h)) in
+  same-pair-map unk (fetch_only p) (λ _ _. refl) _ _ body
+
+sprite-fetch-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_sprite_fetch unk p dot c ≡ true →
+  SamePair unk (spr_fetch_step p dot c) (spr_fetch_step (with_ciram m p) dot c)
+unfolding spr_fetch_body
+sprite-fetch-near unk p m dot c hm hcl =
+  let step = bit_and (dot - 1) 7 in
+  let mark : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    is_zero = cond (eqb dot 257) (set q.spr.is_zero 0 q.spr.sprite0_in_next) q.spr.is_zero;
+  } } in
+  let p2 = mark (spr_fetch_oam p dot) in
+  let q2 = mark (spr_fetch_oam (with_ciram m p) dot) in
+  let eq2 : q2 ≡ with_ciram m p2 = ap mark (fetch-oam-ciram p m dot) in
+  let turn : Ppu → Ppu = λ x. record x {
+    t = cond (eqb dot 257 && access_lands p2)
+      (bit_or (bit_and x.t 31712) (bit_and (bit_and x.v x.t) 1055)) x.t;
+  } in
+  let run : Ppu → (Ppu × Cart) = λ x.
+    let n = bg_names_ale x c in
+    cond (eqb step 0) (turn n.0, n.1)
+    (cond (eqb step 2) n
+    (cond (eqb step 1)
+      (let r = bg_names_read x c in (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+    (cond (eqb step 3) (let r = bg_names_read x c in (r.0, r.1))
+      (spr_fetch_pattern x dot c)))) in
+  let body : SamePair unk (run p2) (run (with_ciram m p2)) =
+    pair-if unk (eqb step 0) _ _ _ _ _ _ hcl
+      (λ h. same-pair-map unk turn (λ _ _. refl) _ _ (names-ale-near unk p2 m c hm h)) (λ h0.
+    pair-if-with unk (eqb step 2) _ _ _ _ _ _ h0
+      (λ _ h. names-ale-near unk p2 m c hm h)
+      (λ h2f h1.
+        pair-if unk (eqb step 1) _ _ _ _ _ _ h1
+          (λ h. with-byte-near unk (λ b q. record q { bg = record q.bg { latch_nt = b } })
+            (λ _ _ _. refl) _ _ (names-read-near unk p2 m c hm h)) (λ h3.
+        pair-if unk (eqb step 3) _ _ _ _ _ _ h3
+          (λ h. let s = names-read-near unk p2 m c hm h in (s.0, s.1))
+          (λ hpat.
+            let epat : spr_pattern_addr p2 ≡ spr_pattern_addr p = spr-oam-keeps-pat p dot h2f in
+            let hpat2 : clear_sprite_pattern unk p2 dot c ≡ true =
+              ap (λ low.
+                let addr = cond (ltb step 6) low (low + 8) in
+                cond (eqb (bit_and step 1) 0)
+                  (clear_ale unk p addr c) (clear_bus_read unk p addr c))
+                epat ∙ hpat in
+            pattern-near unk p2 m dot c hm hpat2)))) in
+  let lifted : SamePair unk (run p2) (run q2) =
+    subst (λ x. SamePair unk (run p2) (run x)) (sym eq2) body in
+  same-pair-map unk (fetch_only p) (λ _ _. refl) _ _ lifted
+
+-- ---- An access to `$2007` outside rendering ----
+
+finish-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_finish unk true p c ≡ true →
+  SamePair unk (reg_finish_access p c) (reg_finish_access (with_ciram m p) c)
+unfolding reg_finish_body
+finish-near unk p m c hm hcl =
+  let bus = bit_and p.v 16383 in
+  let low = cond (bg_raises_ale p) (bit_and bus 255) p.addr_latch in
+  let addr = bit_or (bit_and bus 16128) low in
+  let p1 = bg_step_access (record p {
+    addr_latch = low; bg = record p.bg { addr_high = (bus / 256) % 256 }
+  }) in
+  let at = cond (leb 16128 bus) bus addr in
+  let palette = leb 16128 at in
+  let body : SamePair unk (reg_finish_body p c) (reg_finish_body (with_ciram m p) c) =
+    pair-if unk (eqb p.ppudata_read_pending 1) _ true _ _ _ _ hcl
+      (λ hr.
+        let hval : cart_ppu_read_val c addr p.ciram ≡ cart_ppu_read_val c addr m =
+          cart-read-near unk c addr p.ciram m hm hr in
+        let put : ℕ → Ppu → Ppu = λ v q.
+          (reg_inc_v_after_data (record q { read_buffer = cond p.warming_up 0 v; bus_data = v })
+            (cart_ppu_read_state c (bit_and addr 16383))).0 in
+        ((ap (λ v. put v (with_ciram m p1)) (sym hval), hm), refl))
+      (λ _. pair-cond unk (eqb p.ppudata_read_pending 7) _ _ _ _
+        (λ _.
+          let hm1 : NearCiram unk
+              (cond palette p.ciram (cart_ppu_write_ciram c at p1.io_latch p.ciram))
+              (cond palette m (cart_ppu_write_ciram c at p1.io_latch m)) =
+            near-ciram-cond unk palette _ _ _ _ hm
+              (cart-write-near unk c at p1.io_latch p.ciram m hm) in
+          ((refl, hm1), refl))
+        (λ _. ((refl, hm), refl))) in
+  same-pair-map unk (data_only p) (λ _ _. refl) _ _ body
+
+maybe-finish-near :
+  (unk : ℕ → Bool) (late : Bool) (p : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_finish unk late p c ≡ true →
+  SamePair unk (ppu_finish late p c) (ppu_finish late (with_ciram m p) c)
+maybe-finish-near unk true p m c hm hcl = finish-near unk p m c hm hcl
+maybe-finish-near _ false _ _ _ hm _ = ((refl, hm), refl)
+
+-- ---- The dots of a line ----
+
+line-start-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_visible_d0 unk p c ≡ true →
+  SamePair unk (ppu_tick_visible_d0 p c) (ppu_tick_visible_d0 (with_ciram m p) c)
+unfolding ppu_visible_d0_body
+line-start-near unk p m c hm hcl =
+  let body : SamePair unk (ppu_visible_d0_body p c) (ppu_visible_d0_body (with_ciram m p) c) =
+    pair-if unk (not p.rendering_active) true _ _ _ _ _ hcl
+      (λ _. ((refl, hm), refl))
+      (λ h1. same-pair-map unk spr_show_secondary (λ _ _. refl) _ _
+        (pair-if unk (eqb p.scanline 0 && p.spr.counting_reset_pending) _ _ _ _ _ _ h1
+          (λ h2. unused-near unk p m 340 c hm h2)
+          (λ h2. idle-ale-near unk p m c hm h2))) in
+  same-pair-map unk (fetch_only p) (λ _ _. refl) _ _ body
+
+picture-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) (vid : Video) →
+  NearCiram unk p.ciram m → clear_picture unk p dot c ≡ true →
+  let r1 = ppu_tick_picture p dot c vid in
+  let r2 = ppu_tick_picture (with_ciram m p) dot c vid in
+  SamePair unk (r1.0, r1.1) (r2.0, r2.1)
+unfolding ppu_picture_body
+picture-near unk p m dot c vid hm hcl =
+  let em = pixel_step p p.scanline dot vid in
+  let em' = pixel_step (with_ciram m p) p.scanline dot vid in
+  let eq-em : em'.0 ≡ with_ciram m em.0 =
+    ap (λ (r : Ppu × Video). r.0) (pixel-ciram p m p.scanline dot vid) in
+  let resets = eqb dot 1 && em.0.spr.counting_reset_pending in
+  let start : Ppu → Ppu = λ q. cond resets (spr_apply_counting_reset q) q in
+  let eq-p1 : start em'.0 ≡ with_ciram m (start em.0) =
+    ap start eq-em ∙ cond_out resets _ _ (with_ciram m) _ _ refl refl in
+  let p1 = start em.0 in
+  let cp1 : p1.ciram ≡ p.ciram =
+    bool-holds (λ b. (cond b (spr_apply_counting_reset em.0) em.0).ciram ≡ p.ciram)
+      resets refl refl in
+  let cq1 : (start em'.0).ciram ≡ m = ap (λ x. x.ciram) eq-p1 in
+  let hm1 : NearCiram unk p1.ciram m = subst (λ k. NearCiram unk k m) (sym cp1) hm in
+  let eq-resets : (eqb dot 1 && em'.0.spr.counting_reset_pending) ≡ resets =
+    ap (λ (q : Ppu). eqb dot 1 && q.spr.counting_reset_pending) eq-em in
+  let body : SamePair unk
+      ((ppu_picture_body p dot c vid).0, (ppu_picture_body p dot c vid).1)
+      (let p1' = start em'.0 in
+       let f' = bg_fetch_step (bg_shift p1') dot c in
+       let res : Ppu × Cart × Video =
+         cond p.rendering_active (spr_visible_step f'.0 dot, f'.1, em'.1) (p1', c, em'.1) in
+       (res.0, res.1)) =
+    triple-if unk p.rendering_active _ true _ _ _ _ hcl
+      (λ h0.
+        let hcl1 : clear_fetch_step unk (bg_shift p1) dot c ≡ true =
+          bool-holds (λ b. clear_fetch_step unk
+              (bg_shift (cond b (spr_apply_counting_reset em.0) em.0)) dot c ≡ true)
+            resets h0 h0 in
+        let sf : SamePair unk (bg_fetch_step (bg_shift p1) dot c)
+            (bg_fetch_step (bg_shift (with_ciram m p1)) dot c) =
+          fetch-near unk (bg_shift p1) m dot c hm1 hcl1 in
+        let sf' : SamePair unk (bg_fetch_step (bg_shift p1) dot c)
+            (bg_fetch_step (bg_shift (start em'.0)) dot c) =
+          subst (λ q. SamePair unk (bg_fetch_step (bg_shift p1) dot c)
+              (bg_fetch_step (bg_shift q) dot c))
+            (sym eq-p1) sf in
+        same-pair-map unk (λ q. spr_visible_step q dot)
+          (λ q m'. visible-step-ciram q m' dot) _ _ sf')
+      (λ _.
+        ((eq-p1 ∙ ap (λ k. with_ciram k p1) (sym cq1),
+          subst (λ k. NearCiram unk p1.ciram k) (sym cq1) hm1), refl)) in
+  let body' : SamePair unk
+      ((ppu_picture_body p dot c vid).0, (ppu_picture_body p dot c vid).1)
+      ((ppu_picture_body (with_ciram m p) dot c vid).0,
+       (ppu_picture_body (with_ciram m p) dot c vid).1) =
+    subst (λ b. SamePair unk
+      ((ppu_picture_body p dot c vid).0, (ppu_picture_body p dot c vid).1)
+      (let p1' = cond b (spr_apply_counting_reset em'.0) em'.0 in
+       let f' = bg_fetch_step (bg_shift p1') dot c in
+       let res : Ppu × Cart × Video =
+         cond p.rendering_active (spr_visible_step f'.0 dot, f'.1, em'.1) (p1', c, em'.1) in
+       (res.0, res.1)))
+      (sym eq-resets) body in
+  same-pair-map unk (line_only p) (λ _ _. refl) _ _ body'
+
+sprite-dot-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_sprite_fetch_dot unk p dot c ≡ true →
+  SamePair unk (ppu_tick_sprite_fetch p dot c) (ppu_tick_sprite_fetch (with_ciram m p) dot c)
+unfolding ppu_sprite_fetch_body
+sprite-dot-near unk p m dot c hm hcl =
+  let body : SamePair unk (ppu_sprite_fetch_body p dot c)
+      (ppu_sprite_fetch_body (with_ciram m p) dot c) =
+    pair-if unk p.rendering_active _ true _ _ _ _ hcl
+      (λ h. sprite-fetch-near unk (record p { oam_addr = 0 }) m dot c hm h)
+      (λ _. ((refl, hm), refl)) in
+  same-pair-map unk (fetch_only p) (λ _ _. refl) _ _ body
+
+prefetch-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_prefetch unk p dot c ≡ true →
+  SamePair unk (ppu_tick_prefetch p dot c) (ppu_tick_prefetch (with_ciram m p) dot c)
+unfolding ppu_prefetch_body
+prefetch-near unk p m dot c hm hcl =
+  let show : Ppu → Ppu = λ q.
+    record q { spr = record q.spr { oam_read_latch = spr_secondary_byte q } } in
+  let body : SamePair unk (ppu_prefetch_body p dot c)
+      (ppu_prefetch_body (with_ciram m p) dot c) =
+    pair-if unk p.rendering_active _ true _ _ _ _ hcl
+      (λ h1. same-pair-map unk show (λ _ _. refl) _ _
+        (pair-if unk (leb dot 336) _ _ _ _ _ _ h1
+          (λ h2. fetch-near unk (bg_shift p) m dot c hm h2)
+          (λ h2. unused-near unk p m dot c hm h2)))
+      (λ _. ((refl, hm), refl)) in
+  same-pair-map unk (fetch_only p) (λ _ _. refl) _ _ body
+
+visible-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) (vid : Video) →
+  NearCiram unk p.ciram m → clear_visible unk p dot c ≡ true →
+  let r1 = ppu_tick_visible p dot c vid in
+  let r2 = ppu_tick_visible (with_ciram m p) dot c vid in
+  SamePair unk (r1.0, r1.1) (r2.0, r2.1)
+unfolding ppu_visible_body
+visible-near unk p m dot c vid hm hcl =
+  let fp : (Ppu × Video) = cond (leb dot 260) (pixel_step p p.scanline dot vid) (p, vid) in
+  let fm : (Ppu × Video) =
+    cond (leb dot 260) (pixel_step (with_ciram m p) p.scanline dot vid) (with_ciram m p, vid) in
+  let eq-f : fm.0 ≡ with_ciram m fp.0 =
+    bool-holds (λ b.
+        (cond b (pixel_step (with_ciram m p) p.scanline dot vid) (with_ciram m p, vid)).0
+        ≡ with_ciram m (cond b (pixel_step p p.scanline dot vid) (p, vid)).0)
+      (leb dot 260) (ap (λ (r : Ppu × Video). r.0) (pixel-ciram p m p.scanline dot vid)) refl in
+  let epat : spr_pattern_addr fp.0 ≡ spr_pattern_addr p =
+    bool-holds (λ b. spr_pattern_addr (cond b (pixel_step p p.scanline dot vid) (p, vid)).0
+        ≡ spr_pattern_addr p)
+      (leb dot 260) (pixel-keeps-pat p p.scanline dot vid) refl in
+  let hcl-spr : clear_sprite_fetch_dot unk p dot c ≡ true →
+      clear_sprite_fetch_dot unk fp.0 dot c ≡ true = λ h.
+    let step = bit_and (dot - 1) 7 in
+    let same-clear : clear_sprite_fetch_dot unk fp.0 dot c
+        ≡ clear_sprite_fetch_dot unk p dot c =
+      bool-holds (λ b. let q = (cond b (pixel_step p p.scanline dot vid) (p, vid)).0 in
+          spr_pattern_addr q ≡ spr_pattern_addr p →
+          clear_sprite_fetch_dot unk q dot c ≡ clear_sprite_fetch_dot unk p dot c)
+        (leb dot 260)
+        (λ ep. ap (λ low. cond p.rendering_active
+          (cond (eqb step 0) (clear_ale unk p (nt_addr p.v) c)
+          (cond (eqb step 2) (clear_ale unk p (nt_addr p.v) c)
+          (cond (eqb step 1) (clear_bus_read unk p (nt_addr p.v) c)
+          (cond (eqb step 3) (clear_bus_read unk p (nt_addr p.v) c)
+            (let addr = cond (ltb step 6) low (low + 8) in
+             cond (eqb (bit_and step 1) 0)
+               (clear_ale unk p addr c) (clear_bus_read unk p addr c))))))
+          true) ep)
+        (λ _. refl) epat in
+    same-clear ∙ h in
+  let body : SamePair unk ((ppu_visible_body p dot c vid).0, (ppu_visible_body p dot c vid).1)
+      ((ppu_visible_body (with_ciram m p) dot c vid).0,
+       (ppu_visible_body (with_ciram m p) dot c vid).1) =
+    triple-if unk (eqb dot 0) _ _ _ _ _ _ hcl
+      (λ h. line-start-near unk p m c hm h) (λ h1.
+    triple-if unk (leb dot 256) _ _ _ _ _ _ h1
+      (λ h. picture-near unk p m dot c vid hm h) (λ h2.
+    triple-if unk (leb dot 320) _ _ _ _ _ _ h2
+      (λ h.
+        let cf : fp.0.ciram ≡ p.ciram =
+          bool-holds (λ b. (cond b (pixel_step p p.scanline dot vid) (p, vid)).0.ciram ≡ p.ciram)
+            (leb dot 260) refl refl in
+        let s = sprite-dot-near unk fp.0 m dot c
+          (subst (λ c1. NearCiram unk c1 m) (sym cf) hm) (hcl-spr h) in
+        subst (λ q. SamePair unk (ppu_tick_sprite_fetch fp.0 dot c)
+            (ppu_tick_sprite_fetch q dot c))
+          (sym eq-f) s)
+      (λ h. prefetch-near unk p m dot c hm h))) in
+  same-pair-map unk (line_only p) (λ _ _. refl) _ _ body
+
+pre-render-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (dot : ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_pre_render unk p dot c ≡ true →
+  SamePair unk (ppu_tick_pre_render p dot c) (ppu_tick_pre_render (with_ciram m p) dot c)
+unfolding ppu_pre_render_body
+pre-render-near unk p m dot c hm hcl =
+  let q = ppu_clear_flags p dot in
+  let body : SamePair unk (ppu_pre_render_body q dot c)
+      (ppu_pre_render_body (with_ciram m q) dot c) =
+    pair-if unk (not p.rendering_active) true _ _ _ _ _ hcl
+      (λ _. ((refl, hm), refl)) (λ h1.
+    pair-if unk (eqb dot 0) true _ _ _ _ _ h1
+      (λ _.
+        let step0 : Ppu → Ppu = λ x.
+          bg_step_access (spr_show_secondary (spr_turn_rows x q.oam_addr false)) in
+        let eq : step0 (with_ciram m q) ≡ with_ciram m (step0 q) =
+          ap (λ x. bg_step_access (spr_show_secondary x)) (turn-rows-ciram q m q.oam_addr false) in
+        let cp : (step0 q).ciram ≡ q.ciram =
+          ap (λ x. x.ciram) (ap (λ x. bg_step_access (spr_show_secondary x))
+            (turn-rows-ciram q q.ciram q.oam_addr false)) in
+        let cq : (step0 (with_ciram m q)).ciram ≡ m = ap (λ x. x.ciram) eq in
+        ((eq ∙ ap (λ k. with_ciram k (step0 q)) (sym cq),
+          subst (λ k. NearCiram unk k (step0 (with_ciram m q)).ciram) (sym cp)
+            (subst (λ k. NearCiram unk q.ciram k) (sym cq) hm)),
+         refl)) (λ h2.
+    pair-if unk (leb dot 256) _ _ _ _ _ _ h2
+      (λ h. same-pair-map unk (λ x. spr_pre_render_step x dot)
+        (λ x m'. pre-render-step-ciram x m' dot) _ _
+        (fetch-near unk (bg_shift q) m dot c hm h)) (λ h3.
+    pair-if unk (leb dot 320) _ _ _ _ _ _ h3
+      (λ h. sprite-dot-near unk q m dot c hm h)
+      (λ h. prefetch-near unk q m dot c hm h)))) in
+  same-pair-map unk (fetch_only q) (λ _ _. refl) _ _ body
+
+blank-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (line dot : ℕ) (t : RegionTiming) (c : Cart) →
+  NearCiram unk p.ciram m → clear_blank unk p line dot t c ≡ true →
+  SamePair unk (ppu_tick_blank p line dot t c) (ppu_tick_blank (with_ciram m p) line dot t c)
+blank-near unk p m line dot t c hm hcl =
+  let ends = eqb line t.post_render_line && ltb dot 2 && p.rendering_active in
+  let starts = eqb line t.vblank_start_line && eqb dot 1 in
+  let refreshes = not starts && t.forced_oam_refresh && leb 265 line && leb line 310
+    && leb 1 dot && eqb (bit_and dot 1) 0 in
+  let put-ppu : Ppu → Ppu = λ x. record (fetch_only p x) {
+    vblanks = cond starts ((p.vblanks + 1) % 18446744073709551616) p.vblanks;
+    vblank = cond (starts && not p.suppress_vbl) true p.vblank;
+    suppress_vbl = cond starts false p.suppress_vbl;
+    oam_addr = cond refreshes ((p.oam_addr + 1) % 256) p.oam_addr;
+  } in
+  let on = eqb line t.post_render_line && eqb dot 0 && p.rendering_active in
+  elim_bool on
+    (λ hon.
+      let hline : eqb line t.post_render_line ≡ true = and-left _ _ (and-left _ _ hon) in
+      let hdot : eqb dot 0 ≡ true = and-right _ _ (and-left _ _ hon) in
+      let hren : p.rendering_active ≡ true = and-right _ _ hon in
+      let hdot0 : dot ≡ 0 = (eqb-eq-true_iff dot 0).0 hdot in
+      let hlt2 : ltb dot 2 ≡ true = ap (λ d. ltb d 2) hdot0 in
+      let hends : ends ≡ true = rw (hline, hlt2, hren) refl in
+      let hcl1 : clear_idle_ale unk p c ≡ true =
+        subst (λ b. cond b (clear_idle_ale unk p c) true ≡ true) hon hcl in
+      let s = idle-ale-near unk p m c hm hcl1 in
+      let hend-on : (ends && eqb dot 0) ≡ true = rw (hends, hdot) refl in
+      let ip = (bg_idle_ale p c).0 in
+      let im = (bg_idle_ale (with_ciram m p) c).0 in
+      let turned : SameExcept unk (spr_turn_rows ip ip.oam_addr true)
+          (spr_turn_rows im im.oam_addr true) =
+        subst (λ a. SameExcept unk (spr_turn_rows ip ip.oam_addr true)
+            (spr_turn_rows im a true))
+          (ap (λ q. q.oam_addr) (sym s.0.0))
+          (same-step unk (λ x. spr_turn_rows x ip.oam_addr true)
+            (λ x m'. turn-rows-ciram x m' ip.oam_addr true) _ _ s.0) in
+      let hp = subst (λ b. SameExcept unk
+            (put-ppu (cond b (spr_turn_rows ip ip.oam_addr true) p))
+            (put-ppu (cond b (spr_turn_rows im im.oam_addr true) (with_ciram m p))))
+          (sym hend-on) (same-step unk put-ppu (λ _ _. refl) _ _ turned) in
+      let hc = subst (λ b.
+            cond b (cond (eqb dot 0) (bg_idle_ale p c).1 (cart_ppu_addr c (bit_and p.v 16383))) c
+            ≡ cond b (cond (eqb dot 0) (bg_idle_ale (with_ciram m p) c).1
+                (cart_ppu_addr c (bit_and p.v 16383))) c)
+          (sym hends)
+          (subst (λ d.
+              cond d (bg_idle_ale p c).1 (cart_ppu_addr c (bit_and p.v 16383))
+              ≡ cond d (bg_idle_ale (with_ciram m p) c).1 (cart_ppu_addr c (bit_and p.v 16383)))
+            (sym hdot) s.1) in
+      (hp, hc))
+    (λ hoff.
+      let hend0 : (ends && eqb dot 0) ≡ false =
+        elim_bool (eqb dot 0)
+          (λ hdot.
+            let hdot0 : dot ≡ 0 = (eqb-eq-true_iff dot 0).0 hdot in
+            let hlt2 : ltb dot 2 ≡ true = ap (λ d. ltb d 2) hdot0 in
+            let eq1 : (ends && eqb dot 0) ≡ on =
+              rw (hdot, hlt2)
+                (elim_bool (eqb line t.post_render_line)
+                  (λ hl. rw hl (elim_bool p.rendering_active
+                    (λ hr. rw hr refl) (λ hr. rw hr refl)))
+                  (λ hl. rw hl refl)) in
+            eq1 ∙ hoff)
+          (λ hdot. rw hdot (bool-holds (λ b. (b && false) ≡ false) ends refl refl)) in
+      let ip = (bg_idle_ale p c).0 in
+      let im = (bg_idle_ale (with_ciram m p) c).0 in
+      let hp = subst (λ b. SameExcept unk
+            (put-ppu (cond b (spr_turn_rows ip ip.oam_addr true) p))
+            (put-ppu (cond b (spr_turn_rows im im.oam_addr true) (with_ciram m p))))
+          (sym hend0) (same-step unk put-ppu (λ _ _. refl) p (with_ciram m p) (refl, hm)) in
+      let hc :
+          cond ends (cond (eqb dot 0) (bg_idle_ale p c).1
+            (cart_ppu_addr c (bit_and p.v 16383))) c
+          ≡ cond ends (cond (eqb dot 0) (bg_idle_ale (with_ciram m p) c).1
+              (cart_ppu_addr c (bit_and p.v 16383))) c =
+        elim_bool ends
+          (λ he.
+            let hd : eqb dot 0 ≡ false = subst (λ b. (b && eqb dot 0) ≡ false) he hend0 in
+            subst (λ b.
+                cond b (cond (eqb dot 0) (bg_idle_ale p c).1
+                  (cart_ppu_addr c (bit_and p.v 16383))) c
+                ≡ cond b (cond (eqb dot 0) (bg_idle_ale (with_ciram m p) c).1
+                    (cart_ppu_addr c (bit_and p.v 16383))) c)
+              (sym he)
+              (subst (λ d.
+                  cond d (bg_idle_ale p c).1 (cart_ppu_addr c (bit_and p.v 16383))
+                  ≡ cond d (bg_idle_ale (with_ciram m p) c).1 (cart_ppu_addr c (bit_and p.v 16383)))
+                (sym hd) refl))
+          (λ he.
+            subst (λ b.
+                cond b (cond (eqb dot 0) (bg_idle_ale p c).1
+                  (cart_ppu_addr c (bit_and p.v 16383))) c
+                ≡ cond b (cond (eqb dot 0) (bg_idle_ale (with_ciram m p) c).1
+                    (cart_ppu_addr c (bit_and p.v 16383))) c)
+              (sym he) refl) in
+      (hp, hc))
+
+-- ---- The whole dot ----
+
+line-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (line dot : ℕ)
+  (t : RegionTiming) (c : Cart) (vid : Video) →
+  NearCiram unk p.ciram m → clear_line unk p line dot t c ≡ true →
+  let r1 = ppu_tick_line p line dot t c vid in
+  let r2 = ppu_tick_line (with_ciram m p) line dot t c vid in
+  SamePair unk (r1.0, r1.1) (r2.0, r2.1)
+unfolding ppu_line_body
+line-near unk p m line dot t c vid hm hcl =
+  let copying = not (eqb p.spr.eval_copy_step 0) in
+  let access = access_lands p in
+  let late = ltb 0 p.ppudata_read_pending && not (ppu_is_rendering p) in
+  let latch : Ppu → Ppu = λ q.
+    ppu_tick_sprite_latch q dot p.spr.oam_read_latch copying p.oam_addr p.spr.oam2_addr in
+  let latch-ciram : (q : Ppu) (m' : List ℕ) → latch (with_ciram m' q) ≡ with_ciram m' (latch q) =
+    λ q m'. sprite-latch-ciram q m' dot p.spr.oam_read_latch copying p.oam_addr p.spr.oam2_addr in
+  let step-after : Bool → (Ppu × Cart) → (Ppu × Cart) = λ pre r.
+    let q = latch (ppu_reload_v r.0 dot pre access) in
+    let f = ppu_finish late q r.1 in
+    ppu_open_bus f.0 dot f.1 in
+  let after-near :
+      (pre : Bool) (r1 r2 : Ppu × Cart) → SamePair unk r1 r2 →
+      let q = latch (ppu_reload_v r1.0 dot pre access) in
+      let f = ppu_finish late q r1.1 in
+      clear_finish unk late q r1.1 ≡ true → clear_open_bus unk f.0 dot f.1 ≡ true →
+      SamePair unk (step-after pre r1) (step-after pre r2) =
+    λ pre r1 r2 hr hf ho.
+      let s1 = same-pair-map unk (λ x. ppu_reload_v x dot pre access)
+        (λ x m'. reload-ciram x m' dot pre access) r1 r2 hr in
+      let s2 = same-pair-map unk latch latch-ciram _ _ s1 in
+      let s3 = pair-then unk (ppu_finish late) (clear_finish unk late)
+        (maybe-finish-near unk late) _ _ s2 hf in
+      pair-then unk (λ x k. ppu_open_bus x dot k) (λ x k. clear_open_bus unk x dot k)
+        (λ x m' k hm' h'. open-bus-near unk x m' dot k hm' h') _ _ s3 ho in
+  let body : SamePair unk ((ppu_line_body p line dot t c vid).0, (ppu_line_body p line dot t c vid).1)
+      ((ppu_line_body (with_ciram m p) line dot t c vid).0,
+       (ppu_line_body (with_ciram m p) line dot t c vid).1) =
+    triple-if unk (ltb line t.visible_lines) _ _ _ _ _ _ hcl
+      (λ hvis.
+        let vis = ppu_tick_visible p dot c vid in
+        let vis_e = ppu_tick_visible p dot c empty_video in
+        let evis = visible-indep p dot c vid empty_video in
+        let h12 : (clear_visible unk p dot c && clear_finish unk late
+            (latch (ppu_reload_v vis_e.0 dot false access)) vis_e.1) ≡ true = and-left _ _ hvis in
+        let h1 : clear_visible unk p dot c ≡ true = and-left _ _ h12 in
+        let h2e = and-right _ _ h12 in
+        let h3e = and-right _ _ hvis in
+        let h2 : clear_finish unk late (latch (ppu_reload_v vis.0 dot false access)) vis.1 ≡ true =
+          subst (λ (x : Ppu × Cart).
+              clear_finish unk late (latch (ppu_reload_v x.0 dot false access)) x.1 ≡ true)
+            (λ i. (sym evis.0 i, sym evis.1 i)) h2e in
+        let h3 : clear_open_bus unk
+            (ppu_finish late (latch (ppu_reload_v vis.0 dot false access)) vis.1).0 dot
+            (ppu_finish late (latch (ppu_reload_v vis.0 dot false access)) vis.1).1 ≡ true =
+          subst (λ (x : Ppu × Cart).
+              let f = ppu_finish late (latch (ppu_reload_v x.0 dot false access)) x.1 in
+              clear_open_bus unk f.0 dot f.1 ≡ true)
+            (λ i. (sym evis.0 i, sym evis.1 i)) h3e in
+        after-near false _ _ (visible-near unk p m dot c vid hm h1) h2 h3)
+      (λ hrest.
+        triple-if unk (eqb line t.pre_render_line) _ _ _ _ _ _ hrest
+          (λ hpre.
+            let h12 = and-left _ _ hpre in
+            after-near true _ _ (pre-render-near unk p m dot c hm (and-left _ _ h12))
+              (and-right _ _ h12) (and-right _ _ hpre))
+          (λ hbl.
+            pair-then unk (ppu_finish late) (clear_finish unk late)
+              (maybe-finish-near unk late) _ _
+              (blank-near unk p m line dot t c hm (and-left _ _ hbl))
+              (and-right _ _ hbl))) in
+  same-pair-map unk (dot_only p) (λ _ _. refl) _ _ body
+
+tick-ciram-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (c : Cart) (vid : Video) →
+  NearCiram unk p.ciram m → clear_dot unk p c ≡ true →
+  let r1 = ppu_tick p c vid in
+  let r2 = ppu_tick (with_ciram m p) c vid in
+  SamePair unk (r1.0, r1.1) (r2.0, r2.1)
+tick-ciram-near unk p m c vid hm hcl =
+  let t = region_timing p.region in
+  let own = pixel_own_address p in
+  let q = ppu_begin_dot p in
+  let eq-beg : ppu_begin_dot (with_ciram m p) ≡ with_ciram m q = begin-ciram p m in
+  let cp-beg : q.ciram ≡ p.ciram = ap (λ x. x.ciram) (begin-ciram p p.ciram) in
+  let hm-beg : NearCiram unk q.ciram m = subst (λ k. NearCiram unk k m) (sym cp-beg) hm in
+  let sline0 = line-near unk q m p.scanline p.dot t c vid hm-beg hcl in
+  let r1 = ppu_tick_line q p.scanline p.dot t c vid in
+  let r2 = ppu_tick_line (ppu_begin_dot (with_ciram m p)) p.scanline p.dot t c vid in
+  let sline : SamePair unk (r1.0, r1.1) (r2.0, r2.1) =
+    subst (λ x.
+        let rx = ppu_tick_line x p.scanline p.dot t c vid in
+        SamePair unk (r1.0, r1.1) (rx.0, rx.1))
+      (sym eq-beg) sline0 in
+  let send : SamePair unk (ppu_end_dot r1.0 p.oam_addr r1.1) (ppu_end_dot r2.0 p.oam_addr r2.1) =
+    pair-then unk (λ x k. ppu_end_dot x p.oam_addr k) (λ _ _. true)
+      (λ x m' k hm' _.
+        let e = end-ciram x m' p.oam_addr k in
+        let cp : (ppu_end_dot x p.oam_addr k).0.ciram ≡ x.ciram =
+          ap (λ (r : Ppu × Cart). r.0.ciram) (end-ciram x x.ciram p.oam_addr k) in
+        let cq : (ppu_end_dot (with_ciram m' x) p.oam_addr k).0.ciram ≡ m' =
+          ap (λ (r : Ppu × Cart). r.0.ciram) e in
+        ((ap (λ (r : Ppu × Cart). r.0) e ∙ ap (λ z. with_ciram z (ppu_end_dot x p.oam_addr k).0)
+            (sym cq),
+          subst (λ z. NearCiram unk z (ppu_end_dot (with_ciram m' x) p.oam_addr k).0.ciram) (sym cp)
+            (subst (λ z. NearCiram unk x.ciram z) (sym cq) hm')),
+         sym (ap (λ (r : Ppu × Cart). r.1) e)))
+      _ _ sline refl in
+  let sown = same-pair-map unk
+    (λ x. record x { pixel = record x.pixel { own = own } }) (λ _ _. refl) _ _ send in
+  let smask = pair-then unk ppu_tick_mask (λ _ _. true)
+    (λ _ _ _ hm' _. ((refl, hm'), refl)) _ _ sown refl in
+  same-pair-map unk (λ x. advance_dot_ppu x t) (λ x m'. beam-ciram x m' t) _ _ smask
+
+-- ---- The registers ----
+
+status-ciram :
+  (p : Ppu) (m : List ℕ) (mo : Moment) →
+  reg_read_status (with_ciram m p) mo ≡ (let r = reg_read_status p mo in (with_ciram m r.0, r.1))
+status-ciram p m mo =
+  let t = region_timing p.region in
+  let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
+  let at1 = window && reg_misses_set p mo in
+  let at23 = window && (eqb p.dot 2 || eqb p.dot 3) in
+  let one : Ppu → Ppu = λ q.
+    cond at1 (record q { suppress_vbl = true; suppress_nmi = true })
+      (cond at23 (record q { suppress_nmi = true }) q) in
+  let status : Ppu → ℕ = λ q.
+    let s0 = bit_and q.io_latch 31 in
+    let s1 = cond q.vblank (bit_or s0 128) s0 in
+    let s2 = cond q.sprite0_hit (bit_or s1 64) s1 in
+    cond q.sprite_overflow (bit_or s2 32) s2 in
+  let two : Ppu → (Ppu × ℕ) = λ q.
+    (reg_refresh_latch (record q { vblank = false; w = false }) (status q) 224, status q) in
+  let q = one p in
+  let e : one (with_ciram m p) ≡ with_ciram m q =
+    cond_out at1 _ _ (with_ciram m) _ _ refl (cond_out at23 _ _ (with_ciram m) _ _ refl refl) in
+  ap two e
+  ∙ (λ i. (refresh-ciram (record q { vblank = false; w = false }) m (status q) 224 i, status q))
+
+oam-data-ciram :
+  (p : Ppu) (m : List ℕ) (mo : Moment) →
+  reg_read_oam_data (with_ciram m p) mo
+  ≡ (let r = reg_read_oam_data p mo in (with_ciram m r.0, r.1))
+oam-data-ciram p m mo =
+  let renders = ppu_is_rendering p in
+  let first = eqb p.dot 0 && eqb p.scanline (region_timing p.region).pre_render_line in
+  let val = cond (renders && not first) p.spr.oam_read_latch (spr_primary_byte p p.oam_addr) in
+  let follows = cond renders (cond mo.follows 1 0) p.latch_follows in
+  λ i. (refresh-ciram (record p { latch_follows = follows }) m val 255 i, val)
+
+keep-instead-ciram :
+  (p : Ppu) (m : List ℕ) (dot byte : ℕ) →
+  bg_keep_instead (with_ciram m p) dot byte ≡ with_ciram m (bg_keep_instead p dot byte)
+keep-instead-ciram p m dot _ =
+  let step = bit_and dot 7 in
+  cond_out (eqb step 2) _ _ (with_ciram m) _ _ refl
+    (cond_out (eqb dot 0 || ltb 336 dot || (ltb 256 dot && leb dot 320)) _ _ (with_ciram m) _ _ refl
+      (cond_out (eqb step 4) _ _ (with_ciram m) _ _ refl
+        (cond_out (eqb step 6) _ _ (with_ciram m) _ _ refl refl)))
+
+last-dot-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (c : Cart) →
+  NearCiram unk p.ciram m → clear_last_dot unk p c ≡ true →
+  SamePair unk (bg_store_in_last_dot p c) (bg_store_in_last_dot (with_ciram m p) c)
+unfolding bg_last_dot_body
+last-dot-near unk p m c hm hcl =
+  let at = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let p1 = record p { ciram = cart_ppu_write_ciram c at p.addr_latch p.ciram } in
+  let m1 = cart_ppu_write_ciram c at p.addr_latch m in
+  let c1 = cart_ppu_write_cart c at p.addr_latch in
+  let hm1 : NearCiram unk p1.ciram m1 = cart-write-near unk c at p.addr_latch p.ciram m hm in
+  let byte1 = cart_ppu_read_val c1 at p1.ciram in
+  let byte2 = cart_ppu_read_val c1 at m1 in
+  let body : SamePair unk (bg_last_dot_body p c) (bg_last_dot_body (with_ciram m p) c) =
+    pair-if unk (eqb (bit_and p.dot 1) 1) _ true _ _ _ _ hcl
+      (λ h1.
+        let hbyte : byte1 ≡ byte2 = cart-read-near unk c1 at p1.ciram m1 hm1 h1 in
+        let s0 : SameExcept unk (bg_keep_instead (record p1 { bus_data = byte1 }) (p.dot - 1) byte1)
+            (bg_keep_instead (record (with_ciram m1 p1) { bus_data = byte1 }) (p.dot - 1) byte1) =
+          same-step unk (λ q. bg_keep_instead q (p.dot - 1) byte1)
+            (λ q k. keep-instead-ciram q k (p.dot - 1) byte1)
+            (record p1 { bus_data = byte1 }) (record (with_ciram m1 p1) { bus_data = byte1 })
+            (refl, hm1) in
+        (subst (λ b. SameExcept unk
+            (bg_keep_instead (record p1 { bus_data = byte1 }) (p.dot - 1) byte1)
+            (bg_keep_instead (record (with_ciram m1 p1) { bus_data = b }) (p.dot - 1) b))
+          hbyte s0,
+         refl))
+      (λ _. ((refl, hm1), refl)) in
+  same-pair-map unk (bus_only p) (λ _ _. refl) _ _ body
+
+begin-access-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (wait : ℕ) (mo : Moment) (c : Cart) →
+  NearCiram unk p.ciram m → clear_begin_access unk p wait mo c ≡ true →
+  SamePair unk (reg_begin_access p wait mo c) (reg_begin_access (with_ciram m p) wait mo c)
+unfolding reg_begin_body
+begin-access-near unk p m wait mo c hm hcl =
+  let first = p.ppudata_read_pending in
+  let same = cond (ltb 6 first) (ltb 6 wait) (not (ltb 6 wait)) in
+  let sooner = record p { ppudata_read_pending = first - 1 } in
+  let early = eqb first 8 && ppu_is_rendering p in
+  let queue : Ppu → Ppu = λ q. record q { bg = record q.bg { next_access = wait } } in
+  let body : SamePair unk (reg_begin_body p wait mo c)
+      (reg_begin_body (with_ciram m p) wait mo c) =
+    pair-if unk (eqb first 0) true _ _ _ _ _ hcl
+      (λ _. ((refl, hm), refl)) (λ h1.
+    pair-if unk (same && loses_second mo) true _ _ _ _ _ h1
+      (λ _. ((refl, hm), refl)) (λ h2.
+    pair-if unk (same && not (access_lands p)) _ true _ _ _ _ h2
+      (λ h3. same-pair-map unk queue (λ _ _. refl) _ _
+        (pair-if unk early _ true _ _ _ _ h3
+          (λ h4. last-dot-near unk sooner m c hm h4)
+          (λ _. ((refl, hm), refl))))
+      (λ _. ((refl, hm), refl)))) in
+  same-pair-map unk
+    (λ q. record p { ciram = q.ciram; bus_data = q.bus_data;
+      ppudata_read_pending = q.ppudata_read_pending; bg = q.bg })
+    (λ _ _. refl) _ _ body
+
+read-data-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (mo : Moment) (c : Cart) →
+  NearCiram unk p.ciram m → clear_begin_access unk p (access_wait mo) mo c ≡ true →
+  SameByte unk (reg_read_data p mo c) (reg_read_data (with_ciram m p) mo c)
+unfolding reg_read_data_body reg_port_body reg_port_byte
+read-data-near unk p m mo c hm hcl =
+  let shown = reg_port_at p mo.missed in
+  let taken_p = reg_port_at p (mo.missed + 1) in
+  let kept_p = reg_port_at p (cond (ltb mo.missed mo.starts) mo.starts mo.missed + 1) in
+  let buffer = reg_is_buffer shown || reg_is_buffer taken_p in
+  let high = bit_and (cond buffer p.read_buffer p.io_latch) 192 in
+  let value = reg_port_byte p kept_p high in
+  let mask = cond (buffer || reg_is_buffer kept_p) 255 63 in
+  let fin : Ppu → Ppu = λ q.
+    let follows = eqb mo.missed 0 && ltb 0 mo.starts && eqb q.ppudata_read_pending 1
+      && reg_is_buffer kept_p in
+    record (data_only p (reg_refresh_latch q value mask)) {
+      latch_follows = cond follows 4 p.latch_follows
+    } in
+  let fin-ciram : (q : Ppu) (k : List ℕ) → fin (with_ciram k q) ≡ with_ciram k (fin q) = λ q k.
+    ap (λ x. record (data_only p x) {
+      latch_follows = cond (eqb mo.missed 0 && ltb 0 mo.starts && eqb q.ppudata_read_pending 1
+        && reg_is_buffer kept_p) 4 p.latch_follows })
+      (refresh-ciram q k value mask) in
+  let s = begin-access-near unk p m (access_wait mo) mo c hm hcl in
+  (same-step unk fin fin-ciram _ _ s.0, s.1, refl)
+
+read-ciram-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (reg : ℕ) (mo : Moment) (c : Cart) →
+  NearCiram unk p.ciram m → clear_read unk p reg mo c ≡ true →
+  SameByte unk (reg_read p reg mo c) (reg_read (with_ciram m p) reg mo c)
+read-ciram-near unk p m reg mo c hm hcl =
+  let r = bit_and reg 7 in
+  let lift : (f : Ppu → (Ppu × ℕ)) →
+      ((q : Ppu) (k : List ℕ) → f (with_ciram k q) ≡ (let x = f q in (with_ciram k x.0, x.1))) →
+      SameByte unk ((f p).0, c, (f p).1) ((f (with_ciram m p)).0, c, (f (with_ciram m p)).1) =
+    λ f hf.
+      let e = hf p m in
+      let cp : (f p).0.ciram ≡ p.ciram = ap (λ (x : Ppu × ℕ). x.0.ciram) (hf p p.ciram) in
+      let cq : (f (with_ciram m p)).0.ciram ≡ m = ap (λ (x : Ppu × ℕ). x.0.ciram) e in
+      ((ap (λ (x : Ppu × ℕ). x.0) e ∙ ap (λ k. with_ciram k (f p).0) (sym cq),
+        subst (λ k. NearCiram unk k (f (with_ciram m p)).0.ciram) (sym cp)
+          (subst (λ k. NearCiram unk p.ciram k) (sym cq) hm)),
+       refl, sym (ap (λ (x : Ppu × ℕ). x.1) e)) in
+  elim_bool (eqb r 2)
+    (λ h2. rw h2 (lift (λ q. reg_read_status q mo) (λ q k. status-ciram q k mo)))
+    (λ hn2. rw hn2
+      (elim_bool (eqb r 4 && p.memories_readable)
+        (λ h4. rw h4 (lift (λ q. reg_read_oam_data q mo) (λ q k. oam-data-ciram q k mo)))
+        (λ hn4. rw hn4
+          (byte-if unk (eqb r 7) _ true _ _ _ _ hcl
+            (λ h7. read-data-near unk p m mo c hm h7)
+            (λ _. ((refl, hm), refl, refl))))))
+
+again-ciram :
+  (p : Ppu) (m : List ℕ) → reg_reload_again (with_ciram m p) ≡ with_ciram m (reg_reload_again p)
+again-ciram p m =
+  let t = region_timing p.region in
+  let pre = eqb p.scanline t.pre_render_line in
+  let on = p.bg.was_on && (ltb p.scanline t.visible_lines || pre) in
+  cond_out (on && eqb p.dot 258) (copy_horizontal p) _ (with_ciram m)
+    (copy_horizontal (with_ciram m p)) _ refl
+    (cond_out (on && eqb p.dot 305 && pre) (copy_vertical p) p (with_ciram m)
+      (copy_vertical (with_ciram m p)) (with_ciram m p) refl refl)
+
+write-ctrl-ciram :
+  (p : Ppu) (m : List ℕ) (byte before : ℕ) (mo : Moment) →
+  reg_write_ctrl (with_ciram m p) byte before mo ≡ with_ciram m (reg_write_ctrl p byte before mo)
+write-ctrl-ciram p m byte before mo =
+  let names = with_names p.t (reg_seen byte before mo p.slow_rise) in
+  let put : Ppu → Ppu = λ q. record (with_ciram m p) {
+    ctrl = byte;
+    suppress_nmi = p.suppress_nmi || p.warming_up;
+    out_wait = mask_wait mo;
+    late_wait = reg_late_wait p.region mo;
+    bg = record p.bg { early = ltb mo.middles mo.starts };
+    t = with_names names byte;
+    v = q.v;
+  } in
+  cond_out (reg_locked p mo) _ _ (with_ciram m) _ _ refl
+    (ap put (again-ciram (record p { t = names }) m))
+
+write-mask-ciram :
+  (p : Ppu) (m : List ℕ) (byte before : ℕ) (mo : Moment) →
+  reg_write_mask (with_ciram m p) byte before mo ≡ with_ciram m (reg_write_mask p byte before mo)
+write-mask-ciram p m _ _ mo = cond_out (reg_locked p mo) _ _ (with_ciram m) _ _ refl refl
+
+write-scroll-ciram :
+  (p : Ppu) (m : List ℕ) (byte before : ℕ) (mo : Moment) →
+  reg_write_scroll (with_ciram m p) byte before mo
+  ≡ with_ciram m (reg_write_scroll p byte before mo)
+write-scroll-ciram p m byte before mo =
+  let first = reg_seen byte before mo p.slow_rise in
+  let t1 = cond p.w (with_line p.t first) (with_column p.t first) in
+  let put : Ppu → Ppu = λ q. record (with_ciram m p) {
+    t = cond p.w (with_line t1 byte) (with_column t1 byte);
+    v = q.v;
+    fine_x = cond p.w p.fine_x (bit_and byte 7);
+    pixel = record p.pixel { fine_x = cond p.w p.pixel.fine_x (bit_and first 7) };
+    w = not p.w;
+  } in
+  cond_out (reg_locked p mo) _ _ (with_ciram m) _ _ refl
+    (ap put (again-ciram (record p { t = t1 }) m))
+
+write-addr-ciram :
+  (p : Ppu) (m : List ℕ) (byte before : ℕ) (mo : Moment) →
+  reg_write_addr (with_ciram m p) byte before mo ≡ with_ciram m (reg_write_addr p byte before mo)
+write-addr-ciram p m byte before mo =
+  let first = reg_seen byte before mo p.slow_rise in
+  let high = bit_or (bit_and p.t 255) ((bit_and first 63 * 256) % 65536) in
+  let low = bit_or (bit_and p.t 65280) first in
+  let one : Ppu → Ppu = λ q.
+    let again = reg_copy_again q mo in
+    record (with_ciram m p) {
+      t = bit_or (bit_and again.t 255) ((bit_and byte 63 * 256) % 65536);
+      v = again.v;
+      w = true;
+    } in
+  let two : Ppu → Ppu = λ q. record (with_ciram m p) {
+    t = bit_or (bit_and low 65280) byte;
+    v = q.v;
+    w = false;
+    v_copy_delay = mo.copies + 1;
+  } in
+  cond_out (reg_locked p mo) _ _ (with_ciram m) _ _ refl
+    (cond_out (not p.w) _ _ (with_ciram m) _ _
+      (ap one (again-ciram (record p { t = high }) m))
+      (ap two (again-ciram (record p { t = low }) m)))
+
+spoil-ciram :
+  (p : Ppu) (m : List ℕ) (byte before : ℕ) (mo : Moment) →
+  reg_spoil_rows (with_ciram m p) byte before mo ≡ with_ciram m (reg_spoil_rows p byte before mo)
+spoil-ciram p m byte before mo =
+  let one : Ppu → Ppu = λ q.
+    cond mo.open_at_rise (spr_copy_row q (spr_addr_at_rise q / 8) (before / 8)) q in
+  let two : Ppu → Ppu = λ q.
+    cond mo.open_at_value (spr_copy_row q (before / 8) (byte / 8)) q in
+  let put : Ppu → Ppu = λ q. record (with_ciram m p) {
+    oam = q.oam;
+    spr = record p.spr { secondary_oam = q.spr.secondary_oam };
+  } in
+  let q = one p in
+  let e1 : one (with_ciram m p) ≡ with_ciram m q =
+    cond_out mo.open_at_rise _ _ (with_ciram m) _ _ refl refl in
+  let e2 : two (with_ciram m q) ≡ with_ciram m (two q) =
+    cond_out mo.open_at_value _ _ (with_ciram m) _ _ refl refl in
+  ap (λ x. put (two x)) e1 ∙ ap put e2
+
+turn-again-ciram :
+  (p : Ppu) (m : List ℕ) (addr : ℕ) →
+  reg_turn_again (with_ciram m p) addr ≡ with_ciram m (reg_turn_again p addr)
+turn-again-ciram p m addr =
+  let t = region_timing p.region in
+  let ends = eqb p.scanline t.post_render_line in
+  cond_out (ends || eqb p.scanline t.pre_render_line) (spr_turn_rows p addr ends) p (with_ciram m)
+    (spr_turn_rows (with_ciram m p) addr ends) (with_ciram m p) (turn-rows-ciram p m addr ends) refl
+
+write-oam-addr-ciram :
+  (p : Ppu) (m : List ℕ) (byte before : ℕ) (mo : Moment) →
+  reg_write_oam_addr (with_ciram m p) byte before mo
+  ≡ with_ciram m (reg_write_oam_addr p byte before mo)
+unfolding reg_oam_addr_body
+write-oam-addr-ciram p m byte before mo =
+  let last = p.dot - 1 in
+  let old = spr_addr_at_rise p in
+  let turns = eqb p.dot 1 && p.rendering_active && not mo.open_at_rise in
+  let first = cond mo.open_at_value before byte in
+  let one : Ppu → Ppu = λ q. cond turns (reg_turn_again q first) q in
+  let two : Ppu → Ppu = λ q.
+    cond (q.spr.addr_copies && spr_shows_primary q) (reg_spoil_rows q byte before mo) q in
+  let shown = cond (mo.open_at_rise && not mo.open_at_value) before byte in
+  let odd = eqb (bit_and last 1) 1 in
+  let fin : Ppu → Ppu → Ppu = λ pre q.
+    let evaluates = spr_evaluates pre last in
+    let retained = cond (pre.spr.addr_copies && spr_shows_primary pre)
+      (reg_retained_oam_bits pre old before byte mo) 0 in
+    let p2 = record q { spr = record q.spr {
+      oam_read_latch = cond (evaluates && odd) (bit_or (spr_primary_byte q shown) retained) q.spr.oam_read_latch;
+    } } in
+    record (with_ciram m p) {
+      oam = q.oam;
+      oam_addr = byte;
+      spr = record p2.spr {
+        eval_from = cond (evaluates && odd)
+          (spr_settled_addr p2 old (mo.open_at_rise || eqb last 65))
+          (cond evaluates shown q.spr.eval_from);
+        addr_held = reg_holds_addr mo (evaluates && odd);
+      };
+    } in
+  let q = one p in
+  let e1 : one (with_ciram m p) ≡ with_ciram m q =
+    cond_out turns (reg_turn_again p first) p (with_ciram m)
+      (reg_turn_again (with_ciram m p) first) (with_ciram m p) (turn-again-ciram p m first) refl in
+  let e2 : two (with_ciram m q) ≡ with_ciram m (two q) =
+    cond_out (q.spr.addr_copies && spr_shows_primary q) (reg_spoil_rows q byte before mo) q
+      (with_ciram m) (reg_spoil_rows (with_ciram m q) byte before mo) (with_ciram m q)
+      (spoil-ciram q m byte before mo) refl in
+  ap (λ x. fin x (two x)) e1 ∙ ap (fin (with_ciram m q)) e2
+
+clear-begin-not-rendering :
+  (unk : ℕ → Bool) (p : Ppu) (wait : ℕ) (mo : Moment) (c : Cart) →
+  ppu_is_rendering p ≡ false → clear_begin_access unk p wait mo c ≡ true
+clear-begin-not-rendering unk p wait mo c hnr =
+  let first = p.ppudata_read_pending in
+  let same = cond (ltb 6 first) (ltb 6 wait) (not (ltb 6 wait)) in
+  let h8 : (eqb first 8 && ppu_is_rendering p) ≡ false =
+    rw hnr (bool-holds (λ b. (b && false) ≡ false) (eqb first 8) refl refl) in
+  let base :
+      cond (eqb first 0) true
+        (cond (same && loses_second mo) true
+          (cond (same && not (access_lands p))
+            (cond false (clear_last_dot unk p c) true) true)) ≡ true =
+    cond_holds (λ b. b ≡ true) (eqb first 0) true _ refl
+      (cond_holds (λ b. b ≡ true) _ true _ refl
+        (cond_holds (λ b. b ≡ true) _ true true refl refl)) in
+  subst (λ b.
+      cond (eqb first 0) true
+        (cond (same && loses_second mo) true
+          (cond (same && not (access_lands p))
+            (cond b (clear_last_dot unk p c) true) true)) ≡ true)
+    (sym h8) base
+
+write-data-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (byte : ℕ) (mo : Moment) (c : Cart) →
+  NearCiram unk p.ciram m → clear_begin_access unk p (6 + access_wait mo) mo c ≡ true →
+  SamePair unk (reg_write_data p byte mo c) (reg_write_data (with_ciram m p) byte mo c)
+unfolding reg_write_data_body
+write-data-near unk p m byte mo c hm hcl =
+  let addr = bit_and p.v 16383 in
+  let low = p.addr_latch in
+  let at = bit_or (bit_and addr 16128) low in
+  let wait = 6 + access_wait mo in
+  let p1 = record p { ciram = cart_ppu_write_ciram c at low p.ciram; addr_latch = byte } in
+  let m1 = cart_ppu_write_ciram c at low m in
+  let c1 = cart_ppu_write_cart c at low in
+  let body : SamePair unk (reg_write_data_body p byte mo c)
+      (reg_write_data_body (with_ciram m p) byte mo c) =
+    pair-cond unk
+      (leb 7 p.ppudata_read_pending && ltb addr 16128 && not (ppu_is_rendering p)) _ _ _ _
+      (λ hon.
+        let hnr : ppu_is_rendering p ≡ false = not-true (ppu_is_rendering p) (and-right _ _ hon) in
+        begin-access-near unk p1 m1 wait mo c1 (cart-write-near unk c at low p.ciram m hm)
+          (clear-begin-not-rendering unk p1 wait mo c1 hnr))
+      (λ _. begin-access-near unk p m wait mo c hm hcl) in
+  same-pair-map unk (data_only p) (λ _ _. refl) _ _ body
+
+write-ciram-near :
+  (unk : ℕ → Bool) (p : Ppu) (m : List ℕ) (reg byte before : ℕ) (mo : Moment) (c : Cart) →
+  NearCiram unk p.ciram m → clear_write unk p reg mo c ≡ true →
+  SamePair unk (reg_write_with_bus p reg byte before mo c)
+    (reg_write_with_bus (with_ciram m p) reg byte before mo c)
+write-ciram-near unk p m reg byte before mo c hm hcl =
+  let r = bit_and reg 7 in
+  let p1 = reg_refresh_latch p byte 255 in
+  let q1 = reg_refresh_latch (with_ciram m p) byte 255 in
+  let eq1 : q1 ≡ with_ciram m p1 = refresh-ciram p m byte 255 in
+  let body : Ppu → (Ppu × Cart) = λ q.
+    cond (eqb r 0) (reg_write_ctrl q byte before mo, c)
+    (cond (eqb r 1) (reg_write_mask q byte before mo, c)
+    (cond (eqb r 3) (reg_write_oam_addr q byte before mo, c)
+    (cond (eqb r 4) (reg_write_oam_data q byte mo, c)
+    (cond (eqb r 5) (reg_write_scroll q byte before mo, c)
+    (cond (eqb r 6) (reg_write_addr q byte before mo, c)
+    (cond (eqb r 7) (reg_write_data q byte mo c) (q, c))))))) in
+  let lift : (f : Ppu → Ppu) →
+      ((x : Ppu) (k : List ℕ) → f (with_ciram k x) ≡ with_ciram k (f x)) →
+      SamePair unk (f p1, c) (f (with_ciram m p1), c) =
+    λ f hf. (same-step unk f hf p1 (with_ciram m p1) (refl, hm), refl) in
+  let step : SamePair unk (body p1) (body (with_ciram m p1)) =
+    pair-cond unk (eqb r 0) _ _ _ _ (λ _. lift (λ q. reg_write_ctrl q byte before mo)
+      (λ q k. write-ctrl-ciram q k byte before mo)) (λ _.
+    pair-cond unk (eqb r 1) _ _ _ _ (λ _. lift (λ q. reg_write_mask q byte before mo)
+      (λ q k. write-mask-ciram q k byte before mo)) (λ _.
+    pair-cond unk (eqb r 3) _ _ _ _ (λ _. lift (λ q. reg_write_oam_addr q byte before mo)
+      (λ q k. write-oam-addr-ciram q k byte before mo)) (λ _.
+    pair-cond unk (eqb r 4) _ _ _ _
+      (λ _. lift (λ q. reg_write_oam_data q byte mo) (λ _ _. refl)) (λ _.
+    pair-cond unk (eqb r 5) _ _ _ _ (λ _. lift (λ q. reg_write_scroll q byte before mo)
+      (λ q k. write-scroll-ciram q k byte before mo)) (λ _.
+    pair-cond unk (eqb r 6) _ _ _ _ (λ _. lift (λ q. reg_write_addr q byte before mo)
+      (λ q k. write-addr-ciram q k byte before mo)) (λ _.
+    pair-if unk (eqb r 7) _ true _ _ _ _ hcl
+      (λ h7. write-data-near unk p1 m byte mo c hm h7)
+      (λ _. ((refl, hm), refl)))))))) in
+  subst (λ x. SamePair unk (body p1) (body x)) (sym eq1) step
+
+-- ---- Lifting `SameExcept` + `keyed` equality back to `Near` ----
+
+near-join :
+  (unk : ℕ → Bool) (a b d : Ppu) →
+  SameExcept unk a b → keyed b ≡ keyed d → Near unk a d
+near-join unk a b d hab hbd =
+  let s1 : stripped a ≡ stripped b = ap stripped (sym hab.0) in
+  let s2 : stripped b ≡ stripped d = ap (with_ciram []) hbd in
+  let cm : b.ciram ≡ d.ciram = ap (λ x. x.ciram) hbd in
+  let nc : NearCiram unk a.ciram d.ciram = subst (λ m. NearCiram unk a.ciram m) cm hab.1 in
+  (s1 ∙ s2, nc.0, nc.1, nc.2)
+
+-- ---- Main theorems ----
+
+-- One dot of two `Near open` PPUs leaves them `Near open` and produces the exact same cartridge,
+-- for any two video buffers `v` and `w`, provided `clear_dot open p c ≡ true`.
+-- https://www.nesdev.org/wiki/PPU_rendering
+pub near_tick :
+  (unk : ℕ → Bool) (p q : Ppu) (c : Cart) (v w : Video) →
+  Near unk p q → clear_dot unk p c ≡ true →
+  let r1 = ppu_tick p c v in
+  let r2 = ppu_tick q c w in
+  Near unk r1.0 r2.0 × (r1.1 ≡ r2.1)
+near_tick unk p q c v w h hcl =
+  let p1 = with_ciram q.ciram p in
+  let hm : NearCiram unk p.ciram q.ciram = (h.1, h.2, h.3) in
+  let sp = tick-ciram-near unk p q.ciram c v hm hcl in
+  let hk : keyed p1 ≡ keyed q = ap (with_ciram q.ciram) h.0 in
+  let sk = same_tick p1 q c v hk in
+  let sv = ppu_tick_indep_video q c v w in
+  let hkey : keyed (ppu_tick p1 c v).0 ≡ keyed (ppu_tick q c w).0 =
+    ap (λ (r : Ppu × Cart × Video). r.0) sk ∙ ap keyed sv.0 in
+  (near-join unk (ppu_tick p c v).0 (ppu_tick p1 c v).0 (ppu_tick q c w).0 sp.0 hkey,
+   sp.1 ∙ ap (λ (r : Ppu × Cart × Video). r.1) sk ∙ sv.1)
+
+-- A CPU register read (including late OAM store from the previous cycle) preserves `Near open` and
+-- returns the same cartridge and byte, provided `clear_read unk p reg m c ≡ true`.
+-- https://www.nesdev.org/wiki/PPU_registers
+pub near_read :
+  (unk : ℕ → Bool) (stored : Option ℕ) (p q : Ppu) (reg : ℕ) (m : Moment) (c : Cart) →
+  Near unk p q → clear_read unk p reg m c ≡ true →
+  let r1 = reg_read_after stored p reg m c in
+  let r2 = reg_read_after stored q reg m c in
+  Near unk r1.0 r2.0 × (r1.1 ≡ r2.1) × (r1.2 ≡ r2.2)
+unfolding reg_port_body reg_port_byte
+near_read unk stored p q reg m c h hcl =
+  let p1 = with_ciram q.ciram p in
+  let hm : NearCiram unk p.ciram q.ciram = (h.1, h.2, h.3) in
+  let s0 = read-ciram-near unk (reg_unstored stored p m) q.ciram reg m c hm hcl in
+  let sr : SameByte unk (reg_read_after stored p reg m c) (reg_read_after stored p1 reg m c) =
+    same-byte-map unk (reg_store_late stored (reg_left stored p reg m)) (λ _ _. refl) _ _ s0 in
+  let hk : keyed p1 ≡ keyed q = ap (with_ciram q.ciram) h.0 in
+  let sk : keyed_byte (reg_read_after stored p1 reg m c)
+      ≡ keyed_byte (reg_read_after stored q reg m c) =
+    sym (read_after_keyed stored p1 reg m c)
+    ∙ ap (λ x. reg_read_after stored x reg m c) hk
+    ∙ read_after_keyed stored q reg m c in
+  (near-join unk (reg_read_after stored p reg m c).0 (reg_read_after stored p1 reg m c).0
+     (reg_read_after stored q reg m c).0 sr.0 (ap (λ (r : Ppu × Cart × ℕ). r.0) sk),
+   sr.1 ∙ ap (λ (r : Ppu × Cart × ℕ). r.1) sk,
+   sr.2 ∙ ap (λ (r : Ppu × Cart × ℕ). r.2) sk)
+
+-- A CPU register write (including late OAM store from the previous cycle) preserves `Near open` and
+-- produces the same cartridge, provided `clear_write unk p reg m c ≡ true`.
+-- https://www.nesdev.org/wiki/PPU_registers
+pub near_write :
+  (unk : ℕ → Bool) (stored : Option ℕ) (p q : Ppu) (reg byte before : ℕ) (m : Moment) (c : Cart) →
+  Near unk p q → clear_write unk p reg m c ≡ true →
+  let r1 = reg_write_after stored p reg byte before m c in
+  let r2 = reg_write_after stored q reg byte before m c in
+  Near unk r1.0 r2.0 × (r1.1 ≡ r2.1)
+near_write unk stored p q reg byte before m c h hcl =
+  let p1 = with_ciram q.ciram p in
+  let hm : NearCiram unk p.ciram q.ciram = (h.1, h.2, h.3) in
+  let sw = write-ciram-near unk (reg_store_late stored byte (reg_take_back stored p))
+    q.ciram reg byte before m c hm hcl in
+  let hk : keyed p1 ≡ keyed q = ap (with_ciram q.ciram) h.0 in
+  let sk : keyed_pair (reg_write_after stored p1 reg byte before m c)
+      ≡ keyed_pair (reg_write_after stored q reg byte before m c) =
+    sym (write_after_keyed stored p1 reg byte before m c)
+    ∙ ap (λ x. reg_write_after stored x reg byte before m c) hk
+    ∙ write_after_keyed stored q reg byte before m c in
+  (near-join unk (reg_write_after stored p reg byte before m c).0
+     (reg_write_after stored p1 reg byte before m c).0
+     (reg_write_after stored q reg byte before m c).0 sw.0 (ap (λ (r : Ppu × Cart). r.0) sk),
+   sw.1 ∙ ap (λ (r : Ppu × Cart). r.1) sk)
+
+-- A direct register write without late OAM replay (used by OAM DMA to `$2004`, where `clear_write`
+-- reduces to `true`).
+-- https://www.nesdev.org/wiki/PPU_registers
+pub near_write_with_bus :
+  (unk : ℕ → Bool) (p q : Ppu) (reg byte before : ℕ) (m : Moment) (c : Cart) →
+  Near unk p q → clear_write unk p reg m c ≡ true →
+  let r1 = reg_write_with_bus p reg byte before m c in
+  let r2 = reg_write_with_bus q reg byte before m c in
+  Near unk r1.0 r2.0 × (r1.1 ≡ r2.1)
+near_write_with_bus unk p q reg byte before m c h hcl =
+  let p1 = with_ciram q.ciram p in
+  let hm : NearCiram unk p.ciram q.ciram = (h.1, h.2, h.3) in
+  let sw = write-ciram-near unk p q.ciram reg byte before m c hm hcl in
+  let hk : keyed p1 ≡ keyed q = ap (with_ciram q.ciram) h.0 in
+  let sk : keyed_pair (reg_write_with_bus p1 reg byte before m c)
+      ≡ keyed_pair (reg_write_with_bus q reg byte before m c) =
+    sym (write_keyed p1 reg byte before m c)
+    ∙ ap (λ x. reg_write_with_bus x reg byte before m c) hk
+    ∙ write_keyed q reg byte before m c in
+  (near-join unk (reg_write_with_bus p reg byte before m c).0
+     (reg_write_with_bus p1 reg byte before m c).0
+     (reg_write_with_bus q reg byte before m c).0 sw.0 (ap (λ (r : Ppu × Cart). r.0) sk),
+   sw.1 ∙ ap (λ (r : Ppu × Cart). r.1) sk)
+
+-- Sampling the PPU's pins never reads `ciram`, so it preserves `Near open` and returns the same
+-- byte unconditionally.
+-- https://www.nesdev.org/wiki/PPU_pinout
+pub near_pins :
+  (unk : ℕ → Bool) (p q : Ppu) (settled : Bool) →
+  Near unk p q →
+  let r1 = ppu_take_pins p settled in
+  let r2 = ppu_take_pins q settled in
+  Near unk r1.0 r2.0 × (r1.1 ≡ r2.1)
+near_pins unk p q settled h =
+  let p1 = with_ciram q.ciram p in
+  let hm : NearCiram unk p.ciram q.ciram = (h.1, h.2, h.3) in
+  let ep : ppu_take_pins p1 settled
+      ≡ (with_ciram q.ciram (ppu_take_pins p settled).0, (ppu_take_pins p settled).1) =
+    λ i. (refresh-ciram p q.ciram p.read_buffer 255 i, (ppu_take_pins p settled).1) in
+  let sp : SameExcept unk (ppu_take_pins p settled).0 (ppu_take_pins p1 settled).0 =
+    let cp : (ppu_take_pins p settled).0.ciram ≡ p.ciram =
+      ap (λ x. x.ciram) (refresh-ciram p p.ciram p.read_buffer 255) in
+    let cq : (ppu_take_pins p1 settled).0.ciram ≡ q.ciram =
+      ap (λ (r : Ppu × ℕ). r.0.ciram) ep in
+    (ap (λ (r : Ppu × ℕ). r.0) ep ∙ ap (λ k. with_ciram k (ppu_take_pins p settled).0) (sym cq),
+     subst (λ k. NearCiram unk k (ppu_take_pins p1 settled).0.ciram) (sym cp)
+       (subst (λ k. NearCiram unk p.ciram k) (sym cq) hm)) in
+  let hk : keyed p1 ≡ keyed q = ap (with_ciram q.ciram) h.0 in
+  let sk : (keyed (ppu_take_pins p1 settled).0, (ppu_take_pins p1 settled).1)
+      ≡ (keyed (ppu_take_pins q settled).0, (ppu_take_pins q settled).1) =
+    sym (take_pins_keyed p1 settled)
+    ∙ ap (λ x. ppu_take_pins x settled) hk
+    ∙ take_pins_keyed q settled in
+  (near-join unk (ppu_take_pins p settled).0 (ppu_take_pins p1 settled).0
+     (ppu_take_pins q settled).0 sp (ap (λ (r : Ppu × ℕ). r.0) sk),
+   ap (λ (r : Ppu × ℕ). r.1) sk)
+
+-- Resetting the PPU leaves `ciram` untouched and preserves `Near unk` unconditionally.
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+reset-ciram : (p : Ppu) (m : List ℕ) → ppu_reset (with_ciram m p) ≡ with_ciram m (ppu_reset p)
+reset-ciram p m =
+  cond_out p.reset_wired (ppu_restart p) p (with_ciram m)
+    (ppu_restart (with_ciram m p)) (with_ciram m p) refl refl
+
+pub near_reset :
+  (unk : ℕ → Bool) (p q : Ppu) → Near unk p q → Near unk (ppu_reset p) (ppu_reset q)
+near_reset unk p q h =
+  let p1 = with_ciram q.ciram p in
+  let hm : NearCiram unk p.ciram q.ciram = (h.1, h.2, h.3) in
+  let sp : SameExcept unk (ppu_reset p) (ppu_reset p1) =
+    same-step unk ppu_reset reset-ciram p p1 (refl, hm) in
+  let hk : keyed p1 ≡ keyed q = ap (with_ciram q.ciram) h.0 in
+  let sk : keyed (ppu_reset p1) ≡ keyed (ppu_reset q) =
+    sym (reset_keyed p1) ∙ ap ppu_reset hk ∙ reset_keyed q in
+  near-join unk (ppu_reset p) (ppu_reset p1) (ppu_reset q) sp sk
+
+-- Ending a late OAM store around dot 0 of the pre-render line touches only OAM and secondary OAM,
+-- never `ciram`, so it preserves `Near unk` unconditionally.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+end-body-ciram :
+  (stored : Bool) (place : Option Place) (byte : ℕ) (p : Ppu) (m : List ℕ) →
+  reg_end_body stored place byte (with_ciram m p)
+  ≡ with_ciram m (reg_end_body stored place byte p)
+unfolding reg_end_body
+end-body-ciram _ (Some _) _ p m = cond_out p.oam_prerender_copy _ _ (with_ciram m) _ _ refl refl
+end-body-ciram stored None _ p m =
+  cond_out (stored && reg_row_copied p) _ _ (with_ciram m) _ _
+    (turn-rows-ciram p m p.oam_addr false) refl
+
+end-store-ciram :
+  (stored : Bool) (place : Option Place) (byte : ℕ) (p : Ppu) (m : List ℕ) →
+  reg_end_store stored place byte (with_ciram m p)
+  ≡ with_ciram m (reg_end_store stored place byte p)
+end-store-ciram stored place byte p m =
+  ap (λ (q : Ppu). record (with_ciram m p) {
+      oam = q.oam;
+      spr = record p.spr { secondary_oam = q.spr.secondary_oam };
+    })
+    (end-body-ciram stored place byte p m)
+
+pub near_end_store :
+  (unk : ℕ → Bool) (stored : Bool) (place : Option Place) (byte : ℕ) (p q : Ppu) →
+  Near unk p q →
+  Near unk (reg_end_store stored place byte p) (reg_end_store stored place byte q)
+near_end_store unk stored place byte p q h =
+  let p1 = with_ciram q.ciram p in
+  let hm : NearCiram unk p.ciram q.ciram = (h.1, h.2, h.3) in
+  let sp : SameExcept unk (reg_end_store stored place byte p) (reg_end_store stored place byte p1) =
+    same-step unk (reg_end_store stored place byte) (end-store-ciram stored place byte)
+      p p1 (refl, hm) in
+  let hk : keyed p1 ≡ keyed q = ap (with_ciram q.ciram) h.0 in
+  let sk : keyed (reg_end_store stored place byte p1) ≡ keyed (reg_end_store stored place byte q) =
+    sym (end_store_keyed stored place byte p1)
+    ∙ ap (reg_end_store stored place byte) hk
+    ∙ end_store_keyed stored place byte q in
+  near-join unk (reg_end_store stored place byte p) (reg_end_store stored place byte p1)
+    (reg_end_store stored place byte q) sp sk
+
+-- What a following read leaves in the OAM cell of a pre-render dot-0 store never reads `ciram`.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+pub near_late_at :
+  (unk : ℕ → Bool) (p q : Ppu) (place : Option Place) (reg : ℕ) (m : Moment) →
+  Near unk p q → reg_late_at p place reg m ≡ reg_late_at q place reg m
+unfolding reg_port_body reg_port_byte
+near_late_at _ _ _ place reg m h = ap (λ x. reg_late_at x place reg m) h.0
+
+-- Queries of OAM store replacement, pre-render dot-0 placement, and back-to-back `$2007` reads
+-- never read `ciram`.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+-- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+pub near_replaced :
+  (unk : ℕ → Bool) (p q : Ppu) (m : Moment) → Near unk p q → reg_replaced p m ≡ reg_replaced q m
+near_replaced _ _ _ m h = ap (λ x. reg_replaced x m) h.0
+
+pub near_place :
+  (unk : ℕ → Bool) (p q : Ppu) (m : Moment) → Near unk p q → reg_place p m ≡ reg_place q m
+near_place _ _ _ m h = ap (λ x. reg_place x m) h.0
+
+pub near_second_read_waits :
+  (unk : ℕ → Bool) (p q : Ppu) → Near unk p q → ppu_second_read_waits p ≡ ppu_second_read_waits q
+near_second_read_waits _ _ _ h = ap ppu_second_read_waits h.0
+
+-- The PPU's observable status predicates do not depend on `ciram` or the key-omitted fields.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/NMI
+pub near_same :
+  (unk : ℕ → Bool) (p q : Ppu) → Near unk p q →
+  (ppu_nmi p ≡ ppu_nmi q)
+  × (ppu_blank_line p ≡ ppu_blank_line q)
+  × (ppu_is_rendering p ≡ ppu_is_rendering q)
+  × (ppu_vblank_ends_next p ≡ ppu_vblank_ends_next q)
+near_same _ _ _ h =
+  (ap ppu_nmi h.0, ap ppu_blank_line h.0, ap ppu_is_rendering h.0, ap ppu_vblank_ends_next h.0)

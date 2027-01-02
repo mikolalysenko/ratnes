@@ -526,7 +526,7 @@ fn mcacc_chip_cycles(nes: &Nes, b: &Mmc3) -> u32
 {
     if !b.is_mcacc()
         || b.irq_pending
-        || nes.ppu.scanline >= 240
+        || nes.ppu.scanline >= 240 && nes.ppu.scanline != ppu::timing::region_timing(nes.ppu.region).pre_render_line
         || !look::covers(&nes.cart)
     {
         return 0;
@@ -540,6 +540,11 @@ fn mcacc_chip_cycles(nes: &Nes, b: &Mmc3) -> u32
     let p = &nes.ppu;
     if line::starts(p) && p.dot == 1 && !p.sprite_overflow_pending {
         return mcacc_from_start(nes, b, rem);
+    }
+    let before = nes.ppu.scanline >= 240;
+    let far = mcacc_far(nes, b, rem, before);
+    if far != 0 || before {
+        return far;
     }
     mcacc_mid_line(nes, b)
 }
@@ -614,6 +619,58 @@ fn mcacc_from_start(nes: &Nes, b: &Mmc3, rem: u32) -> u32
     let whole = if avail < left { avail } else { left };
     let dots = 341 * whole + 256;
     mcacc_over_before(nes, dots)
+}
+
+/// Maximum number of PPU A12 falls remaining on a rendering line from `dot` (`2..=339`) onward:
+/// up to one per remaining sprite fetch, and when background tiles are in `$1000`, up to one
+/// per remaining tile fetch plus the two next-line prefetch tiles (and an entry margin).
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mcacc_rest(tiles: bool, dot: u32) -> u32
+    requires range { (2 ≤ dot) × (dot < 340) }
+    ensures sem { result ≡ specs.mcacc_rest_falls tiles dot }
+    ensures bounded { result ≤ 43 }
+{
+    let sprites: u32 = if dot <= 256 { 8 } else if dot <= 320 { (320 - dot) / 8 + 1 } else { 0 };
+    let others: u32 = if !tiles { 0 } else if dot <= 256 { 35 - (dot - 1) / 8 } else { 3 };
+    sprites + others
+}
+
+/// Cycles from a mid-line dot (`2..=339`) of a visible or pre-render scanline over the lines that
+/// follow, given `rem` falls of headroom after the entry fall.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+fn mcacc_far(nes: &Nes, b: &Mmc3, rem: u32, before: bool) -> u32
+    requires ready { specs.McAccFar b.now nes.now rem before }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let dot = p.dot as u32;
+    if dot < 2
+        || dot >= 340
+        || !p.rendering_active
+        || !ppu::many::settled(p)
+        || p.sprite_overflow_pending
+        || (dot > 320 && p.oam_addr != 0)
+    {
+        return 0;
+    }
+    let tiles = p.ctrl_out & 0x10 != 0;
+    let rest = mcacc_rest(tiles, dot);
+    if rem < rest {
+        return 0;
+    }
+    // The pre-render line may be a dot shorter on odd NTSC frames.
+    let end = 340 - dot;
+    let tail = mcacc_tail(tiles) + 1;
+    let left: u32 = if before { 240 } else { 239 - p.scanline as u32 };
+    if left == 0 || rem - rest < tail {
+        return mcacc_over_before(nes, end);
+    }
+    let avail = (rem - rest - tail) / mcacc_per_line(tiles);
+    let whole = if avail < left - 1 { avail } else { left - 1 };
+    mcacc_over_before(nes, end + 341 * whole + 256)
 }
 
 /// Cycles from a mid-line dot (2..=256) when background tiles are in `$0000`, where dots up to 256

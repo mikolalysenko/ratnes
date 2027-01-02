@@ -20,7 +20,7 @@ u32 rt_go_(Ctx *c) { return rt_go(c); }
 #if RT_PLAIN
 int rt_hand_in_(RtState *s, const u8 *from, size_t n) { return rt_hand_in(s, from, n); }
 #else
-void rt_hand_out_(const RtState *s, u8 *to) { rt_hand_out(s, to); }
+void rt_hand_out_(const RtState *s, i32 hits, u8 *to) { rt_hand_out(s, hits, to); }
 u32 rt_init_(Ctx *c, const RtRom *rom, RtState *s, const u8 *ram, u32 dot_offset, u32 get_first) { return rt_init(c, rom, s, ram, dot_offset, get_first); }
 #endif
 #endif

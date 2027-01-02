@@ -12,8 +12,8 @@ from tools.kit import image
 # mapper: (bus conflicts by submapper, as ratnes has them; bytes that the program can switch at once)
 BOARDS = {0: (lambda s: False, 0x8000), 1: (lambda s: False, 0x4000), 2: (lambda s: s != 1, 0x4000), 3: (lambda s: s != 1, 0x8000), 4: (lambda s: False, 0x2000), 7: (lambda s: s == 2, 0x8000),
           11: (lambda s: s == 2, 0x8000), 34: (lambda s: True, 0x8000), 66: (lambda s: True, 0x8000)}
-LOOK, POLL, STIR = 1, 2, 255   # the marks at waiting loops, as in machine.h
-COUNTED = dict(INX=3, DEX=4, INY=5, DEY=6) # the same for one that gives up when this instruction has brought a register to 0
+LOOK, POLL, COUNT, MIX, STIR = 1, 2, 3, 4, 255   # the marks at waiting loops, as in machine.h
+COUNTED = dict(INX=3, DEX=4, INY=5, DEY=6) # short codes for a loop that gives up when this instruction has brought a register to 0
 ALWAYS = 0x80                  # in a program that slice.h has changed: a branch that is always taken
 
 
@@ -111,7 +111,7 @@ class Game:
             if op == 0x4C and p - t == 6 and prg[t] == 0xA5 and prg[t + 2] == 0x65 and prg[t + 4] == 0x85 and prg[t + 3] == prg[t + 5] != prg[t + 1]:
                 out[p] = STIR
                 continue
-            out[p] = self.looks(t, p)
+            out[p] = self.counts(t, p) or self.looks(t, p) or self.mixes(t, p)
         self.waits_of = prg, bytes(out)
         return self.waits_of[1]
 
@@ -141,6 +141,87 @@ class Game:
             q += LEN[mode]
         return 0
 
+    def counts(self, t, end):
+        """COUNT, if the loop from t to the jump at `end` looks at $2002 and also counts its turns in X or Y, with a branch right
+        behind that asks whether the count is 0. In bits 3 to 7 how far before `end` the counting stands."""
+        q, wrote, needs, poll, where = t, set(), set(), 0, None
+        while q <= end:
+            d = self.decode(q)
+            if not d: return 0
+            op, mode, arg = d
+            what = OPS[op]
+            if what in COUNTING:
+                after = self.decode(q + 1)
+                if where is not None or not after or after[0] not in (0xD0, 0xF0): return 0
+                where, own = q, COUNTING[what]
+                q += 1
+                if q == end: break # the branch that closes the loop asks for it
+                q += 2
+                continue
+            if what not in EFFECT or (q != end and what == 'JMP'): return 0
+            if what in LOADS and mode == 'AB' and arg & 0xE007 == 0x2002: poll = POLL
+            elif what in LOADS and mode not in ('IMM', 'ZP') and not (mode == 'AB' and (arg < 0x2000 or arg >= 0x8000)): return 0
+            reads, writes = EFFECT[what] if what != 'BRANCH' else (FLAG_OF[op >> 6], '')
+            needs |= set(reads) - wrote
+            wrote |= set(writes)
+            q += LEN[mode]
+        if where is None or not poll or q < end: return 0
+        # nobody else has the register, and no flag of the turn before, or of the counting, is looked at
+        if needs & (wrote | {own, 'n', 'z'}) or own in wrote or (where + 1 != end and not self.flags_again(where + 3, end)): return 0
+        return COUNT | end - where << 3
+
+    def flags_again(self, q, end):
+        """Does an instruction from q on set N and Z before anything looks at them, and before the jump at `end`?"""
+        while q < end:
+            op, mode, arg = self.decode(q)
+            reads, writes = EFFECT[OPS[op]] if OPS[op] != 'BRANCH' else (FLAG_OF[op >> 6], '')
+            if set(reads) & {'n', 'z'} or OPS[op] == 'BRANCH': return False
+            if 'z' in writes: return True
+            q += LEN[mode]
+        return False
+
+    def mixes(self, t, end):
+        """MIX, if every turn of the loop from t to the jump at `end` changes one byte of the RAM, always the same, and the way
+        through the loop doesn't hang on that byte or on a register that counts: then the program goes round until somebody
+        else changes memory. With POLL if it looks at $2002, and in bits 3 to 7 how far before `end` the instruction
+        stands that changes the byte."""
+        loop, q = [], t
+        while q <= end:
+            d = self.decode(q)
+            if not d or OPS[d[0]] not in CHANGES or (q != end and OPS[d[0]] == 'JMP'): return 0
+            loop.append((q,) + d)
+            q += LEN[d[1]]
+        changes = [(q, arg) for q, op, mode, arg in loop if OPS[op] in STORES or OPS[op] in RMW and mode != 'ACC']
+        if q != end + LEN[loop[-1][2]] or len(changes) != 1 or changes[0][1] >= 0x2000: return 0
+        where, byte = changes[0][0], changes[0][1] % 0x800
+        poll, needs, wrote, steps, sure = 0, set(), set(), [], True
+        for q, op, mode, arg in loop:
+            what = OPS[op]
+            reads, writes = map(set, CHANGES[what] if what != 'BRANCH' else (FLAG_OF[op >> 6], ''))
+            if mode == 'ACC': reads.add('a'); writes.add('a')
+            if mode in ('ZX', 'AX'): reads.add('x')
+            if mode in ('ZY', 'AY'): reads.add('y')
+            hangs = q == where and what in RMW # does it read the byte?
+            if q == where and mode not in ('ZP', 'AB'): return 0
+            if what in LOADS and mode != 'IMM':
+                last = arg + (255 if mode in ('AX', 'AY') else 0)
+                if mode == 'AB' and arg & 0xE007 == 0x2002: poll = POLL
+                elif mode in ('IX', 'IY') or not (last < 0x2000 or 0x8000 <= arg and last < 0x10000): return 0
+                elif arg < 0x2000: hangs = mode not in ('ZP', 'AB') or arg % 0x800 == byte
+            steps.append((what, reads, writes, hangs, sure))
+            needs |= reads - wrote
+            if sure: wrote |= writes
+            if what == 'BRANCH' and q != end and t <= q + 2 + (arg ^ 0x80) - 0x80 <= end: sure = False # what follows may be left out
+        changed = set().union(*(writes for _, _, writes, _, _ in steps))
+        on = needs & changed # the registers and flags that hang on the byte, or on the turn before
+        for _ in range(2):
+            for what, reads, writes, hangs, sure in steps:
+                hangs = hangs or bool(reads & on)
+                if hangs and what == 'BRANCH': return 0
+                if hangs: on |= writes
+                elif sure: on -= writes
+        return MIX | poll | end - where << 3
+
     def spec(self):
         return ('#define RT_MAPPER %d\n#define RT_PRG 0x%X\n#define RT_CHR 0x%X\n#define RT_MIRROR %d\n#define RT_WRAM %d\n#define RT_CONFLICTS %d\n#define RT_RAM_CODE %d\n#define RT_DOT_OFFSET %d\n#define RT_GET_FIRST %d\n#define RT_SOUND %d\n#define RT_WRAM_LEFT_OUT %d\n#define RT_SLICED %d\n'
                 % ((self.mapper, len(self.prg), len(self.chr), self.vertical, self.wram, self.conflicts, self.ram_code) + self.phase + (self.sound, self.left_out > 0, self.sliced))) + m6502.table()
@@ -152,3 +233,7 @@ class Game:
 FLAG_OF = {0: 'n', 1: 'v', 2: 'c', 3: 'z'}
 EFFECT = dict(LDA=('', 'anz'), LDX=('', 'xnz'), LDY=('', 'ynz'), CMP=('a', 'cnz'), CPX=('x', 'cnz'), CPY=('y', 'cnz'), BIT=('a', 'nzv'), AND=('a', 'anz'), ORA=('a', 'anz'),
               EOR=('a', 'anz'), TAX=('a', 'xnz'), TAY=('a', 'ynz'), TXA=('x', 'anz'), TYA=('y', 'anz'), CLC=('', 'c'), SEC=('', 'c'), CLV=('', 'v'), NOP=('', ''), BRANCH=('', ''), JMP=('', ''))
+COUNTING = dict(INX='x', DEX='x', INY='y', DEY='y')
+# ... or a loop that changes a byte
+CHANGES = dict(EFFECT, STA=('a', ''), STX=('x', ''), STY=('y', ''), INC=('', 'nz'), DEC=('', 'nz'), ASL=('', 'cnz'), LSR=('', 'cnz'), ROL=('c', 'cnz'), ROR=('c', 'cnz'),
+               ADC=('ac', 'acnvz'), SBC=('ac', 'acnvz'), INX=('x', 'xnz'), INY=('y', 'ynz'), DEX=('x', 'xnz'), DEY=('y', 'ynz'))
