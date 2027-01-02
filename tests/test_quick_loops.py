@@ -41,3 +41,30 @@ class Loops(unittest.TestCase):
             for region in ("ntsc", "pal", "dendy"):
                 with self.subTest(delay=delay, region=region):
                     self.compare(image, region, frames=5)
+
+    def test_pic_wait(self):
+        # The first PIC settles into a short loop. The other two keep
+        # changing a file register even as the CPU repeats its reads.
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+        from test_board_pic import PORTB, op, rom_of
+
+        for name in ("MOVWF", "XORWF", "ADDWF"):
+            write = op("MOVWF", 12) if name == "MOVWF" else op(name, 12, 1)
+            program = rom_of([], [op("MOVF", PORTB, 0), write, op("GOTO", 0x100)])
+            prg = bytearray(32768)
+            code = [
+                0x78, 0x2C, 2, 0x20,               # Clear the old vblank flag
+                0x2C, 2, 0x20, 0x10, 0xFB,        # Wait for two new vblanks
+                0x2C, 2, 0x20, 0x10, 0xFB,
+                0xA9, 0x80, 0x8D, 0, 0x20,        # Enable NMI
+                0xA5, 0x10,                       # Load the current frame number
+                0xC5, 0x10, 0xF0, 0xFC,           # Wait for the NMI to change it
+                0xE6, 0x11, 0x4C, 19, 0x80,        # Write RAM and wait again
+            ]
+            prg[:len(code)] = bytes(code)
+            prg[0x100:0x103] = bytes([0xE6, 0x10, 0x40])
+            prg[-6:] = bytes([0, 0x81, 0, 0x80, 0, 0x81])
+            image = nes2(prg, b"", mapper=355, chr_ram_shift=7, misc=program)
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(program=name, region=region):
+                    self.compare(image, region)

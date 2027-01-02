@@ -7,6 +7,94 @@ use cpu::Pins;
 use nes::{Input, Nes, Output};
 use crate::{lag, quiet, Wiring};
 
+use std::lang::rust::native::PartialEq as CheckedEq;
+use cart::board::pic::Pic;
+use nes::dma::{Dma, DmcPhase, LastAccess};
+use nes::ports::Ports;
+
+// A mark contains the parts of a read-only stretch that may change.
+// The two cycle counters are advanced by the exact length of the stretch.
+struct Mark {
+    at: u32,
+    live: bool,
+    cpu: cpu::Cpu,
+    pic: Pic,
+    ports: Ports,
+    dma: Dma,
+    bus: u8,
+    internal: u8,
+}
+
+// A successful comparison is exact. Compare the inexpensive
+// discriminators before invoking the CPU's round-trip codec.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+{
+    CheckedEq::eq(&a, &b)
+}
+
+fn same_chip(a: &Pic, b: &Pic) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+{
+    a.pc == b.pc && a.phase == b.phase && a.idle == b.idle && a.w == b.w
+        && a.seen == b.seen && a.bus == b.bus && a.newer == b.newer && a.older == b.older
+        && a.tris_a == b.tris_a && a.tris_b == b.tris_b
+        && same_bytes(&a.low, &b.low) && same_bytes(&a.high, &b.high)
+}
+
+fn same_ports(a: &Ports, b: &Ports) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+{
+    a.strobe == b.strobe && a.out_strobe == b.out_strobe && a.oe == b.oe
+        && a.polled == b.polled && same_bytes(&a.shift, &b.shift)
+}
+
+fn same_dma(a: &Dma, b: &Dma) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+{
+    let idle = match (a.dmc_phase, b.dmc_phase) {
+        (DmcPhase::Idle, DmcPhase::Idle) => true,
+        _ => false,
+    };
+    let read = match (a.last_access, b.last_access) {
+        (LastAccess::Read(x), LastAccess::Read(y)) => x == y,
+        _ => false,
+    };
+    idle && read && a.oam_page == b.oam_page && a.oam_offset == b.oam_offset
+        && a.oam_pending == b.oam_pending && a.oam_active == b.oam_active
+        && a.oam_latch == b.oam_latch && a.oam_have_byte == b.oam_have_byte
+        && a.dmc_delay == b.dmc_delay && a.dmc_addr == b.dmc_addr && a.dmc_wait_get == b.dmc_wait_get
+        && a.dmc_enable_delay == b.dmc_enable_delay && a.dmc_disable_delay == b.dmc_disable_delay
+        && a.dmc_after_load == b.dmc_after_load && a.unexpected_dmc_reload == b.unexpected_dmc_reload
+}
+
+fn same_cpu(a: &cpu::Cpu, b: &cpu::Cpu) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+{
+    if a.p & 0x30 != 0x20 || b.p & 0x30 != 0x20 {
+        return false;
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    cpu::state::save(a, &mut left);
+    cpu::state::save(b, &mut right);
+    same_bytes(&left, &right)
+}
+
+fn returned(nes: &Nes, mark: &Mark) -> bool
+    ensures same { result ≡ true → specs.Marked nes.now mark.now }
+{
+    if nes.cpu.pc != mark.cpu.pc || nes.bus != mark.bus || nes.internal_bus != mark.internal {
+        return false;
+    }
+    let chip = match &nes.cart.board {
+        Board::Pic(b) => same_chip(b, &mark.pic),
+        _ => false,
+    };
+    chip && same_dma(&nes.dma, &mark.dma) && same_ports(&nes.ports, &mark.ports)
+        && same_cpu(&nes.cpu, &mark.cpu)
+}
+
 fn present(cart: &Cart) -> bool
     ensures sem { result ≡ true → specs.PicBoard cart.now }
 {
@@ -96,6 +184,81 @@ fn pass(nes: &mut Nes, p: Pins, input: Input, wiring: &Wiring, odd: bool)
     nes.cpu.clock(byte, cpu::Lines { irq, nmi, rdy: true, reset: false });
 }
 
+#[inline(always)]
+fn remember(nes: &Nes, k: u32) -> Mark
+    requires board { specs.PicBoard nes.now.cart }
+    ensures at { (result.at ≡ k) × (result.live ≡ true) }
+    ensures same { specs.Marked nes.now result }
+{
+    let pic = match &nes.cart.board {
+        Board::Pic(b) => *b,
+        _ => cart::board::pic::Pic::new(),
+    };
+    Mark {
+        at: k, live: true, cpu: nes.cpu, pic, dma: nes.dma, ports: nes.ports,
+        bus: nes.bus, internal: nes.internal_bus,
+    }
+}
+
+// Only sample at an even displacement. Check the whole saved state
+// before skipping anything. Sampling less often can only miss a loop.
+// https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+#[inline(always)]
+fn inspect(nes: &Nes, mark: &mut Mark, k: u32) -> bool
+    requires board { specs.PicBoard nes.now.cart }
+    ensures hit {
+        result ≡ true →
+        (mark.new ≡ mark.old)
+        × (mark.old.live ≡ true)
+        × (mark.old.at < k)
+        × (k % 2 ≡ 0)
+        × specs.Marked nes.now mark.old
+    }
+    ensures miss {
+        result ≡ false →
+        (mark.new ≡ mark.old)
+        ⊎ ((mark.new.at ≡ k) × (k % 2 ≡ 0) × specs.Marked nes.now mark.new)
+    }
+{
+    if k % 16 != 0 || k < 64 {
+        return false;
+    }
+    if mark.live && mark.at < k && returned(nes, mark) {
+        return true;
+    }
+    if k & (k - 1) == 0 {
+        *mark = remember(nes, k);
+    }
+    false
+}
+
+#[inline(always)]
+fn observe(mark: &mut Mark, pins: Pins)
+    ensures kept { mark.new.live ≡ true → (mark.new ≡ mark.old) × (pins.write ≡ false) }
+{
+    if pins.write {
+        mark.live = false;
+    }
+}
+
+fn repeat(nes: &mut Nes, at: u32, k: u32, cap: u32) -> u32
+    requires room { (at < k) × (k ≤ cap) }
+    ensures within { result ≤ cap }
+    ensures skipped {
+        (times : ℕ)
+        × (result ≡ k + times * (k - at))
+        × (nes.new ≡ specs.shifted (times * (k - at)) nes.old)
+    }
+{
+    let step = k - at;
+    let times = (cap - k) / step;
+    let extra = times * step;
+    let length = nes::clock::timing(nes.region).cpu_div;
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(extra as u64);
+    nes.counters.master = nes.counters.master.wrapping_add(extra as u64 * length);
+    k + extra
+}
+
 fn burst(nes: &mut Nes, input: Input, wiring: &Wiring, out: &Output, limit: u32, cap: u32) -> u32
     requires board { specs.PicBoard nes.old.cart }
     requires playing { (input.reset ≡ false) × (nes.old.reset_held ≡ false) }
@@ -108,13 +271,18 @@ fn burst(nes: &mut Nes, input: Input, wiring: &Wiring, out: &Output, limit: u32,
     ensures sem { specs.PicHeld wiring.now input nes.old out.now result nes.new }
 {
     let mut k = 0u32;
+    let mut mark = remember(nes, k);
     while k < cap {
+        if inspect(nes, &mut mark, k) {
+            return repeat(nes, mark.at, k, cap);
+        }
         let pins = nes.cpu.pins();
         if !supported(pins) {
             return k;
         }
         let odd = nes.apu.odd_cycle != (k % 2 == 1);
         pass(nes, pins, input, wiring, odd);
+        observe(&mut mark, pins);
         k += 1;
     }
     k

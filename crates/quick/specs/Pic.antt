@@ -2,6 +2,10 @@
 -- APU and PPU work can be deferred. PPU writes may still change either memory.
 -- https://www.nesdev.org/wiki/NES_2.0_Mapper_355
 
+from Rattle.quick.types use pic-Mark as Mark
+from Rattle.nes.specs.Blocks use counted
+from Rattle.apu.specs.Many use clocks-odd
+from native.Nat use suc-mul
 from native.List use get_or, set
 from Prim.Native.Nat use ◌%◌
 from Rattle.cart.specs.Boards use nrom_cpu_read
@@ -242,6 +246,11 @@ pic_access n b p input w board ok x h =
   access-plain (rest_as n x) p input w ok ∙ bare
   ∙ ap (λ (z : Nes × ℕ). (done (rest_as n x) z.0 (install (sampled b p)), z.1))
       (sym (access-plain n p input w ok))
+
+abbrev pub Marked : Nes → Mark → Type 0
+Marked n mark =
+  (n.cpu ≡ mark.cpu) × (n.ports ≡ mark.ports) × (n.dma ≡ mark.dma)
+  × (n.bus ≡ mark.bus) × (n.internal_bus ≡ mark.internal) × (n.cart.board ≡ Board.Pic mark.pic)
 
 abbrev pub PicBoard : Cart → Type 0
 PicBoard c = (b : Pic) × (c.board ≡ Board.Pic b)
@@ -566,3 +575,180 @@ pic_burst w input n0 out k limit cap n n1 p hv far reset silent sound small held
   , pic_more w input n0 out k limit s (settled (suc k) n1) p hv far reset silent held.2
       (omega (hk, small)) ok held.1 pins actual
   )
+
+-- The picture and sound chips stay at the beginning of the burst.
+-- A second run through a read-only loop differs only in elapsed time.
+
+abbrev pub shifted : ℕ → Nes → Nes
+shifted d n = record n { counters = record n.counters {
+    master = counted d (cpu_div n.region) n.counters.master;
+    cycles = counted d 1 n.counters.cycles;
+  } }
+
+abbrev recalled : Nes → Mark → Nes
+recalled n s = record n {
+  cpu = s.cpu;
+  cart = install s.pic n.cart;
+  ports = s.ports;
+  dma = s.dma;
+  bus = s.bus;
+  internal_bus = s.internal;
+}
+
+-- For any even displacement with room left in the same burst, the
+-- exact same pins and processor clocks can be applied again. Interval
+-- endpoints need only retain the CPU, the PIC and the two buses, DMA
+-- and the controller latches. No RAM write is allowed in between.
+abbrev pub Visit :
+  Wiring → Input → Nes → Output → ℕ → Mark → ℕ → Nes → Type 0
+Visit w input n0 out cap mark k n =
+  (mark.at ≤ k) × (mark.at % 2 ≡ 0) × (u : Nes)
+  × (recalled n mark ≡ shifted (k - mark.at) u)
+  × ((d : ℕ) → d % 2 ≡ 0 → k + d ≤ cap →
+      PicHeld w input n0 out (mark.at + d) (shifted d u) →
+      PicHeld w input n0 out (k + d) (shifted d n))
+
+recalled-is : (n : Nes) (s : Mark) → Marked n s → recalled n s ≡ n
+recalled-is n s h = λ i. record n {
+  cpu = sym h.0 i;
+  cart = record n.cart { board = sym h.5 i };
+  ports = sym h.1 i;
+  dma = sym h.2 i;
+  bus = sym h.3 i;
+  internal_bus = sym h.4 i;
+}
+
+pub begin-visit :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) (cap : ℕ) (mark : Mark) (k : ℕ) (n : Nes) →
+  mark.at ≡ k → k % 2 ≡ 0 → Marked n mark → Visit w input n0 out cap mark k n
+begin-visit w input n0 out cap mark k n at even same =
+  let zero-time : 0 ≡ k - mark.at = omega (at) in
+  (omega (at), omega (at, even), n, recalled-is n mark same ∙ ap (λ t. shifted t n) zero-time,
+   λ d _ _ held.
+     subst (λ t. PicHeld w input n0 out (t + d) (shifted d n)) at held)
+
+counted-sum : (a b step x : ℕ) → counted a step (counted b step x) ≡ counted (b + a) step x
+counted-sum zero b step x =
+  let e : b ≡ b + 0 = omega in ap (λ n. counted n step x) e
+counted-sum (suc a) b step x =
+  let e : suc (b + a) ≡ b + suc a = omega in
+  ap (λ y. (y + step) % 2 ^ 64) (counted-sum a b step x)
+  ∙ ap (λ n. counted n step x) e
+
+shifted-sum : (a b : ℕ) (n : Nes) → shifted a (shifted b n) ≡ shifted (b + a) n
+shifted-sum a b n = λ i. record n { counters = record n.counters {
+    master = counted-sum a b (cpu_div n.region) n.counters.master i;
+    cycles = counted-sum a b 1 n.counters.cycles i;
+  } }
+
+-- Releasing no port and taking no external input other than IRQ
+-- leaves the step independent of the microphone and open-bus pins.
+
+shift-pass :
+  (w : Wiring) (input : Input) (n n1 : Nes) (p : Pins) (d : ℕ) (odd : Bool) →
+  PicBoard n.cart → pic_pins p ≡ true → PicPass n n1 p input (wire_at w n) odd →
+  PicPass (shifted d n) (shifted d n1) p input (wire_at w (shifted d n)) odd
+shift-pass w input n n1 p d odd board ok (next, drive, step) =
+  let y = shifted d n in
+  let l = wire_at w n in
+  let r = wire_at w y in
+  let a = pic_pass n p input l odd next board ok in
+  let b = pic_pass y p input r odd next board ok in
+  let z = reacted n p input l odd next in
+  let irq = l.irq || (apu_irq n.apu || cart_irq n.cart) in
+  let one : 1 + d ≡ suc d = omega in
+  let commute : (inc x : ℕ) → counted d inc (counted 1 inc x) ≡ counted (suc d) inc x =
+    λ inc x. counted-sum d 1 inc x ∙ ap (λ u. counted u inc x) one in
+  let same : shifted d z ≡ reacted y p input r odd next =
+    λ i. record z { counters = record z.counters {
+      master = commute (cpu_div n.region) n.counters.master i;
+      cycles = commute 1 n.counters.cycles i;
+    } } in
+  (next,
+   subst (λ (x : Cpu × ℕ). CpuClockOf x.0 x.1
+            (record { irq = irq; nmi = ppu_nmi n.ppu; rdy = true; reset = false }) next)
+     (λ i. ((a.0 ∙ sym b.0) i, (a.1 ∙ sym b.1) i)) drive,
+   ap (shifted d) (step ∙ a.3) ∙ same ∙ sym b.3)
+
+-- The pulse only changes the board. A read leaves both RAMs alone.
+read-leaves :
+  (n n1 : Nes) (mark : Mark) (p : Pins) (input : Input) (w : Wires) (odd : Bool) →
+  PicBoard n.cart → pic_pins p ≡ true → p.write ≡ false → PicPass n n1 p input w odd →
+  recalled n1 mark ≡ shifted 1 (recalled n mark)
+read-leaves n n1 mark p input w odd board ok read (next, _, step) =
+  let z = reacted n p input w odd next in
+  let a = pic_pass n p input w odd next board ok in
+  let c : install mark.pic (pic_pulse n.cart p).0 ≡ install mark.pic n.cart =
+    ap (λ (k : Board). install mark.pic (pic_pulse (record n.cart { board = k }) p).0) board.1 in
+  let r : (pic_value n.ram n.cart n.bus p).0 ≡ n.ram = rw read refl in
+  ap (λ x. recalled x mark) (step ∙ a.3)
+    ∙ (λ i. record (recalled z mark) { ram = r i; cart = c i })
+
+pub extend-visit :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) (k limit cap : ℕ)
+  (mark : Mark) (n n1 : Nes) (p : Pins) →
+  n0.counters.vblanks < 2 ^ 64 →
+  Far (limit * (timing_spec n0.region).cpu_div) n0 →
+  input.reset ≡ false → out.want_audio ≡ false → PicSound cap n0 → cap ≤ limit →
+  PicBoard n.cart → pic_pins p ≡ true → CpuPinsOf n.cpu p → p.write ≡ false →
+  PicPass n n1 p input (wire_at w n) (apu_clocks k n.apu).odd_cycle →
+  Visit w input n0 out cap mark k n → Visit w input n0 out cap mark (suc k) n1
+extend-visit w input n0 out k limit cap mark n n1 p hv far reset silent sound small board ok pins read step h =
+  let u = h.2 in
+  let odd = (apu_clocks k n.apu).odd_cycle in
+  let after : recalled n1 mark ≡ shifted (suc k - mark.at) u =
+    let e : k - mark.at + 1 ≡ suc k - mark.at = omega (h.0) in
+    read-leaves n n1 mark p input (wire_at w n) odd board ok read step
+    ∙ ap (shifted 1) h.3 ∙ shifted-sum 1 (k - mark.at) u ∙ ap (λ d. shifted d u) e in
+  (omega (h.0), h.1, u, after,
+   λ d even fits he.
+     let prior = h.4 d even (omega (fits)) he in
+     let parity : (apu_clocks (k + d) n.apu).odd_cycle ≡ odd =
+       let eq : (k + d) % 2 ≡ k % 2 = omega (even) in
+       clocks-odd (k + d) n.apu
+       ∙ ap (λ r. cond (eqb r 1) (not n.apu.odd_cycle) n.apu.odd_cycle) eq
+       ∙ sym (clocks-odd k n.apu) in
+     let pass = subst (PicPass (shifted d n) (shifted d n1) p input (wire_at w (shifted d n)))
+                  (sym parity) (shift-pass w input n n1 p d odd board ok step) in
+     let full = pic_burst w input n0 out (k + d) limit cap (shifted d n) (shifted d n1) p
+                  hv far reset silent sound small prior (omega (fits)) ok pins pass in
+     subst (λ i. PicHeld w input n0 out i (shifted d n1)) omega full)
+
+-- Translate a closed path repeatedly. The displaced start is the
+-- previous run's end and the displacement preserves the APU parity.
+repeat-visit :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) (cap : ℕ) (mark : Mark)
+  (k : ℕ) (n : Nes) (times : ℕ) →
+  Visit w input n0 out cap mark k n → Marked n mark → k % 2 ≡ 0 →
+  PicHeld w input n0 out k n →
+  let more = times * (k - mark.at) in
+  (more % 2 ≡ 0) × (k + more ≤ cap → PicHeld w input n0 out (k + more) (shifted more n))
+repeat-visit w input n0 out cap mark k n zero h same even held =
+  let z : 0 * (k - mark.at) ≡ 0 = omega in
+  (omega (z), λ _. subst (λ d. PicHeld w input n0 out (k + d) (shifted d n)) (sym z)
+     (subst (λ i. PicHeld w input n0 out i n) omega held))
+repeat-visit w input n0 out cap mark k n (suc times) h same even held =
+  let len = k - mark.at in
+  let more = times * len in
+  let total = suc times * len in
+  let ih = repeat-visit w input n0 out cap mark k n times h same even held in
+  let next : total ≡ len + more = omega (suc-mul times len) in
+  let parity : total % 2 ≡ 0 = omega (h.0, h.1, even, ih.0, next) in
+  (parity, λ fits.
+    let here = ih.1 (omega (fits, next)) in
+    let at : k + more ≡ mark.at + total = omega (next, h.0) in
+    let shifted-end : shifted more n ≡ shifted total h.2 =
+      ap (shifted more) (sym (recalled-is n mark same) ∙ h.3)
+      ∙ shifted-sum more len h.2 ∙ ap (λ d. shifted d h.2) (sym next) in
+    h.4 total parity fits (subst (λ (x : ℕ × Nes). PicHeld w input n0 out x.0 x.1)
+                          (λ i. (at i, shifted-end i)) here))
+
+pub skip-visit :
+  (w : Wiring) (input : Input) (n0 : Nes) (out : Output) (cap : ℕ) (mark : Mark)
+  (k : ℕ) (n : Nes) (times extra : ℕ) →
+  Visit w input n0 out cap mark k n → Marked n mark → k % 2 ≡ 0 →
+  PicHeld w input n0 out k n → extra ≡ times * (k - mark.at) → k + extra ≤ cap →
+  PicHeld w input n0 out (k + extra) (shifted extra n)
+skip-visit w input n0 out cap mark k n times extra h same even held by fits =
+  subst (λ d. PicHeld w input n0 out (k + d) (shifted d n)) (sym by)
+    ((repeat-visit w input n0 out cap mark k n times h same even held).1 (omega (fits, by)))
