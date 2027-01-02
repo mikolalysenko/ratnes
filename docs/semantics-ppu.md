@@ -1499,6 +1499,24 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    gets is the byte there (`read_under_access`). A write drives /WR over the end of one dot and the start of the
    next, and stores at the addresses that the bus has then. With `v` in the palette's range the
    palette is neither read nor written while the PPU renders.
+
+   At **pre-render dot 0** the OAM unit is active, but the external bus still shows
+   `v`. A read or write ending here has the ordinary buffer or memory effect and
+   steps `v` by 1 or 32. An access ending one dot later overlaps the first
+   nametable address. On a read, memory answers the old address as ALE rises.
+   The external latch takes that reply for the new low byte. For instance, with
+   `v = $2185` and bytes `$86 $62` at that address, the CPU's read buffer gets
+   `$62` from `$2186`. On a write, /WR can go low half a dot before the
+   fetch. The old address receives its low byte, then the CPU's byte drives
+   both the low address and the data. At the same `v`, writing `$BF` can leave
+   `$85` at `$2185` and `$BF` at `$21BF`.
+
+   [Pre-render probes](../tests/test_ppu_crossing.py) cover both increments,
+   reads, writes, and a DMA from page `$2B` that reads mirrors of all eight
+   registers. The reference is the NTSC two-chip simulation with the memory
+   timing in [test_clock_edges](../tests/test_clock_edges.py). These overlaps
+   are unmeasured on consoles, including PAL and Dendy. The external memory
+   response time and mapper side effects during the double address remain open.
 4. **`$2007` twice in neighbouring cycles**, as in `INC $2007` or an indexed read. In position 3
    the second is lost. In the others both count; the first of two reads, or of two writes, ends one
    dot earlier than it would alone, and a read followed by a write keep their times
@@ -1791,7 +1809,6 @@ What is known about the values that differ, and what is not modelled:
 - **Rows that `$2003` copies outside rendering** (`--oam-addr-copies on`). The simulation agrees in
   the kind "`$2003` twice in the vertical blank", but blargg's `oam_read` shows more damage in two
   positions than its author's console did ([nondeterminism.md](nondeterminism.md)).
-- **An access to `$2007` that starts in the vertical blank and ends on the pre-render line.**
 - **The picture's own byte** in the dot in which the first of two writes stores.
 - **`$2002`'s low bits** right after a write of 0 to `$2001`. In positions 2 and 3 the simulation puts bits
   of the sprite unit's bus into the I/O latch as rendering ends. For less than half a dot two switches join

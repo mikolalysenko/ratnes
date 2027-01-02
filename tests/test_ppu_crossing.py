@@ -1,4 +1,4 @@
-"""A PPUDATA access submitted in vblank and completed at pre-render dot 0.
+"""A PPUDATA access submitted in vblank and completed around pre-render dot 0.
 
 Expected bytes from Quietust's 2A03 and 2C02 together with the same memories
 and delays as test_clock_edges. A register access must be neither dropped
@@ -60,8 +60,8 @@ def dma():
 
 
 # Three successive CPU cycles per row. Each group is nine bytes in RAM
-# at $0300..$0308. In the first group the bus access is entirely in
-# vertical blank. In the last the background is already fetching.
+# at $0300..$0308. Samples bracket the handover from the CPU to the
+# first nametable fetch. The crossing cycle depends on the alignment.
 RESPONSES = (
     (0x2185, 1, False, 0, 1707, "0086622fceb8598662 00862fceb859a28662 00002fceb859a28662"),
     (0x2185, 1, False, 1, 1707, "0086622fceb8598662 00622fceb859a28662 00f92fceb859a28662"),
