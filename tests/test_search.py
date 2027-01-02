@@ -91,7 +91,7 @@ def observed_search(tmp_dir):
     file = host / "search.rt"
     code = file.read_text(encoding="utf-8")
     start = "    for s in &report.layers {"
-    candidate = "let path_moves = tree.path(goal_node);"
+    candidate = "let path_moves = inputs(&tree.path(goal_node), opts.dual);"
     if code.count(start) != 1 or code.count(candidate) != 1:
         raise AssertionError("search root or held-path handoff moved")
     code = code.replace(start, """
@@ -101,10 +101,20 @@ def observed_search(tmp_dir):
         return ExitCode::FAILURE;
     }
 """ + start)
+    beam = "    let root = nes.clone();"
+    if code.count(beam) != 1:
+        raise AssertionError("beam search root moved")
+    code = code.replace(beam, """
+    let mut root_bytes = Vec::new();
+    nes.save(&mut root_bytes);
+    if std::fs::write("beam-root.bin", &root_bytes).is_err() {
+        return ExitCode::FAILURE;
+    }
+""" + beam)
     code = code.replace(candidate, """
-            let mut path_moves = tree.path(goal_node);
+            let mut path_moves = inputs(&tree.path(goal_node), opts.dual);
             if !path_moves.is_empty() {
-                path_moves[0] = 0;
+                path_moves[0] = [0, 0];
             }""")
     file.write_text(code, encoding="utf-8")
     out = Path(tmp_dir) / "observed"
@@ -207,6 +217,26 @@ fn collision_indices() -> bool {
         }
     }
     t.len() == 40
+}
+
+fn long_collisions() -> bool {
+    let mut t = SeenTable::new();
+    let mut data = [7u8; 16386];
+    let hash = (9, 17);
+    // Exercise both sides of block boundaries, equal bytes at different
+    // addresses, unequal lengths, and a difference at the very last byte.
+    for n in [1usize, 15, 16, 17, 255, 256, 257, 16384, 16385] {
+        if !t.insert_with_hash(&data[1..n + 1], hash) { return false; }
+        let slot = t.len() - 1;
+        let (fresh, found) = t.intern_with_hash(&data[..n], hash);
+        if fresh || found != slot { return false; }
+        data[n] = 8;
+        if t.contains_with_hash(&data[1..n + 1], hash) { return false; }
+        if !t.insert_with_hash(&data[1..n + 1], hash) { return false; }
+        data[n] = 7;
+        if !t.contains_with_hash(&data[1..n + 1], hash) { return false; }
+    }
+    t.len() == 18
 }
 
 // These graphs are structurally convincing, so each lie must make
@@ -688,6 +718,7 @@ fn main() -> ExitCode {
         return profile(&args.next().unwrap(), &args.next().unwrap());
     }
     let mut ok = inspect("hash collisions", collision_indices());
+    ok &= inspect("long key collisions", long_collisions());
     ok &= inspect("graph checker", certificate_checks());
     ok &= inspect("replay checker", replay_checks());
     ok &= inspect("input alphabet", alphabet_checks());
@@ -1091,6 +1122,28 @@ class SearchTests(unittest.TestCase):
         self.assertIn("peek 0010=03\n", r_out)
         self.assertIn("peek 0011=00\n", r_out)
 
+    def test_beam_starts_without_a_movie(self):
+        # Idle rows after power-on must be present in the written witness.
+        args = ["--buttons", "-,R", "--goal", "eq:0010:02", "--max-depth", 3,
+                "--beam", 4, "--score", "0010", "--start-frames", 3]
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region=region):
+                path = Path(self.tmp.name) / ("no-movie-" + region + ".rnm")
+                proc = harness.ratnes("search", self.rom, *args, "--region", region, "--write-movie", path)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                other = harness.ratnes("search", self.rom, *args, "--region", region, "--start-movie", self.start_movie)
+                self.assertEqual(other.returncode, 0, other.stderr)
+                self.assertEqual(proc.stdout, other.stdout)
+                self.assertIn("region " + region, path.read_text())
+                # Dendy reaches the first poll one picture later in this ROM.
+                self.assertEqual(count_rnm_frames(path), 5 if region == "dendy" else 4)
+                self.assertEqual([x for x in path.read_text().splitlines() if x.startswith("f ")][:3],
+                                 ["f . ........ -"] * 3)
+                replay = harness.ratnes("run", self.rom, "--movie", path, "--region", region, "--peek", "0010")
+                self.assertEqual(replay.returncode, 0, replay.stderr)
+                self.assertIn(b"peek 0010=02", replay.stdout)
+        self.assertNotEqual(harness.ratnes("search", self.rom, *args, "--start-movie", "").returncode, 0)
+
     def test_witness_long_button_list(self):
         # A move's position in the argument string need not fit in one byte.
         for flags in ([], ["--beam", 2, "--score", "0010"]):
@@ -1128,6 +1181,73 @@ class SearchTests(unittest.TestCase):
         replay = harness.ratnes("run", rom, "--movie", path, "--peek", "0010")
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertIn(b"peek 0010=02\n", replay.stdout)
+
+    def test_beam_chooses_both_pads_and_replays_partial_hold(self):
+        # The grid only watches pad 2. The witness must retain pad 1 too.
+        rom = Path(self.tmp.name) / "second.nes"
+        rom.write_bytes(build_grid_game(port=1))
+        for hold, depth in ((1, 2), (3, 1)):
+            traces = []
+            for workers in (1, 4):
+                path = Path(self.tmp.name) / f"both-{hold}-{workers}.rnm"
+                proc = harness.ratnes(
+                    "search", rom, "--start-movie", self.start_movie,
+                    "--buttons", "-,R,-/L,-/U,B/D,A/B,BA/A,-/B,U,U/LB,L,LA,LB,D,D/A,B",
+                    "--buttons", "BA/R,AB/R", "--goal", "eq:0010:03", "--max-depth", 2,
+                    "--hold", hold, "--beam", 24, "--score", "0010", "--threads", workers,
+                    "--write-movie", path)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn(f"depth {depth} frames 2 moves ".encode(), proc.stdout)
+                data = path.read_text()
+                self.assertIn("port1 gamepad\n", data)
+                self.assertEqual([s for s in data.splitlines() if s.startswith("f ")],
+                                 ["f . ........ ........"] * 3 + ["f . ......BA R......."] * 2)
+                replay = harness.ratnes("run", rom, "--movie", path, "--peek", "0010",
+                                        "--coverage", str(path) + ".txt")
+                self.assertEqual(replay.returncode, 0, replay.stderr)
+                self.assertIn(b"peek 0010=03", replay.stdout)
+                traces.append((proc.stdout, data))
+            self.assertEqual(traces[0], traces[1])
+
+    def test_beam_second_pad_past_byte_index(self):
+        rom = Path(self.tmp.name) / "many-second.nes"
+        rom.write_bytes(build_grid_game(port=1))
+        moves = ["".join(ch for i, ch in enumerate("ABSTUDLR") if n >> i & 1) or "-" for n in range(256)]
+        proc = harness.ratnes(
+            "search", rom, "--start-frames", 3, "--buttons", ",".join(moves),
+            "--buttons", "BA/R,AB/R", "--goal", "eq:0010:02", "--max-depth", 1,
+            "--beam", 2, "--score", "0010")
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn(b"moves BA/R\n", proc.stdout)
+
+    def test_beam_microphone_needs_no_strobe(self):
+        # The wired second controller can affect $4016 without a write.
+        # https://www.nesdev.org/wiki/Standard_controller#Famicom
+        rom = Path(self.tmp.name) / "listen.nes"
+        rom.write_bytes(make_rom(bytes.fromhex("78 AD 16 40 29 04 05 10 85 10 4C 01 80")))
+        start = Path(self.tmp.name) / "wired.rnm"
+        start.write_text(Path(self.start_movie).read_text().replace("port1 none", "port1 gamepad\nmicrophone 1")
+                         .replace("........ -", "........ ........"))
+        path = Path(self.tmp.name) / "blow.rnm"
+        proc = harness.ratnes(
+            "search", rom, "--start-movie", start, "--buttons", "-,-/A,-/T",
+            "--goal", "eq:0010:04", "--max-depth", 1, "--beam", 2, "--score", "0010",
+            "--write-movie", path)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn(b"moves -/T\n", proc.stdout)
+        replay = harness.ratnes("run", rom, "--movie", path, "--peek", "0010")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertIn(b"peek 0010=04", replay.stdout)
+
+    def test_two_pad_moves_require_beam_and_two_complete_sets(self):
+        args = ("search", self.rom, "--start-movie", self.start_movie,
+                "--goal", "eq:0010:02", "--max-depth", 1)
+        for more in (("--buttons", "R/A"), ("--buttons", "-/-", "--hold", 3),
+                     ("--buttons", "R", "--hint", "R/-")):
+            self.assertNotEqual(harness.ratnes(*args, *more).returncode, 0)
+        for bad in ("-/", "/-", "A/B/R", "A//B", "A/Q"):
+            proc = harness.ratnes(*args, "--buttons", bad, "--beam", 2, "--score", "0010")
+            self.assertNotEqual(proc.returncode, 0)
 
     def test_witness_power_before_flagged_frame(self):
         start = os.path.join(self.tmp.name, "power.rnm")
@@ -1242,14 +1362,27 @@ class SearchTests(unittest.TestCase):
                     self.assertEqual(b"host supplies the boot state" in result.stdout, fill != "fill:00")
                     root = folder / "root.bin"
                     self.assertEqual(root.read_bytes(), state.read_bytes())
+                    beam = subprocess.run(
+                        [search, "search", self.rom, "--start-movie", movie,
+                         "--start-frames", str(count), "--buttons", "-", "--max-depth", "0",
+                         "--beam", "1", "--score", "0010", "--goal", "eq:0010:00", "--goal", "eq:0010:01"],
+                        cwd=tmp, capture_output=True, timeout=60)
+                    self.assertEqual(beam.returncode, 1, beam.stderr + beam.stdout)
+                    beam_root = folder / "beam-root.bin"
+                    self.assertEqual(beam_root.read_bytes(), state.read_bytes())
+                    beam_root.unlink()
                     root.unlink()
                     state.unlink()
             out = folder / "must-not-exist.rnm"
-            for mode in (["--hold", "2"], ["--beam", "1", "--score", "0010"]):
-                with self.subTest(mode=mode):
+            second = folder / "second.nes"
+            second.write_bytes(build_grid_game(port=1))
+            beam = ["--beam", "1", "--score", "0010"]
+            for rom, moves, mode in ((self.rom, "-,R", ["--hold", "2"]),
+                                     (self.rom, "-,R", beam), (second, "-,-/R", beam)):
+                with self.subTest(mode=mode, moves=moves):
                     result = subprocess.run(
-                        [search, "search", self.rom, "--start-movie", self.start_movie,
-                         "--buttons", "-,R", "--goal", "eq:0010:02", "--max-depth", "1",
+                        [search, "search", rom, "--start-movie", self.start_movie,
+                         "--buttons", moves, "--goal", "eq:0010:02", "--max-depth", "1",
                          "--write-movie", out, *mode],
                         cwd=tmp, capture_output=True, timeout=60)
                     self.assertEqual(result.returncode, 3, result.stderr + result.stdout)
@@ -1623,6 +1756,97 @@ class SearchTests(unittest.TestCase):
         self.assertIn("peek 0010=04\n", r_out)
         self.assertIn("peek 0011=01\n", r_out)
         self.assertEqual(count_rnm_frames(out_movie), 3 + 5)
+
+    def test_beam_preserves_order_and_partial_holds_on_many_workers(self):
+        # Enough children to split the layer, including inputs that produce
+        # the same key, ties and a winner partway through a held move.
+        for hold, cap in ((1, 1000), (2, 1000), (3, 1000), (1, 3)):
+            traces = []
+            for threads in (1, 2, 5):
+                movie = Path(self.tmp.name) / f"workers-{hold}-{cap}-{threads}.rnm"
+                proc = harness.ratnes(
+                    "search", self.dead_end_rom, "--start-movie", self.start_movie,
+                    "--buttons", "-,R,D,A,B,L,U,RA,RB,DA,DB,LA,LB,UA,UB,AB",
+                    "--goal", "eq:0010:04", "--goal", "eq:0011:01",
+                    "--avoid", "eq:0010:07", "--beam", 12, "--score", "0012",
+                    "--max-depth", 7, "--hold", hold, "--max-states", cap,
+                    "--threads", threads, "--write-movie", movie)
+                self.assertIn(proc.returncode, (0, 1, 2), proc.stderr)
+                traces.append((proc.returncode, proc.stdout, proc.stderr,
+                               movie.read_bytes() if movie.exists() else None))
+            with self.subTest(hold=hold, cap=cap):
+                self.assertEqual(traces[0], traces[1])
+                self.assertEqual(traces[0], traces[2])
+                if cap == 3:
+                    self.assertEqual(traces[0][0], 2)
+                elif hold == 1:
+                    self.assertEqual(traces[0][0], 0)
+                    self.assertIsNotNone(traces[0][3])
+
+    def test_beam_workers_require_a_valid_count_and_a_beam(self):
+        args = ("search", self.rom, "--start-movie", self.start_movie, "--buttons", "-,R",
+                "--goal", "eq:0010:04", "--max-depth", 2)
+        for flags in (("--threads", 2), ("--threads", 0, "--beam", 2, "--score", "0010"),
+                      ("--threads", 65, "--beam", 2, "--score", "0010"),
+                      ("--threads", 1, "--threads", 2, "--beam", 2, "--score", "0010")):
+            proc = harness.ratnes(*args, *flags)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"--threads", proc.stderr)
+            self.assertNotIn(b"found depth", proc.stdout)
+
+    def test_beam_strobe_boundaries_match_independent_frames(self):
+        # With OUT0 low a read is of an earlier latch. With OUT0 high it
+        # sees the current input even if the frame never writes the strobe.
+        # https://www.nesdev.org/wiki/Controller_reading
+        for strobe, start, hold in ((0, 3, 1), (0, 0, 3), (1, 3, 2), (1, 0, 1)):
+            image = Path(self.tmp.name) / "latch.nes"
+            image.write_bytes(make_rom(bytes([
+                0x78, 0xA9, strobe, 0x8D, 0x16, 0x40,  # SEI, LDA #strobe, STA $4016
+                0xAD, 0x16, 0x40, 0x29, 1, 0x85, 0x10,  # $10 = $4016 & 1
+                0x4C, 6, 0x80,
+            ])))
+            args = ("search", image, "--start-movie", self.start_movie, "--start-frames", start,
+                    "--buttons", "-,R,L,D,U,B,RB,LB,UB,DB,A,RA,LA,UA,DA,AB", "--goal", "eq:0010:02",
+                    "--beam", 32, "--score", "0010", "--max-depth", 3, "--hold", hold)
+            one = harness.ratnes(*args, "--threads", 1)
+            many = harness.ratnes(*args, "--threads", 2)
+            with self.subTest(strobe=strobe, start=start, hold=hold):
+                self.assertEqual(one.returncode, 1, one.stderr)
+                self.assertEqual(many.returncode, 1, many.stderr)
+                self.assertEqual(one.stdout, many.stdout)
+                self.assertIn(b"depth 3 states", many.stdout)
+                self.assertIn(b"states 16" if strobe else b"states 1 kept", many.stdout)
+
+    def test_beam_first_layer_against_cycle_replays(self):
+        # The serial and threaded beam can both reuse work. Independently
+        # replay every choice from power-on, tracking coverage by CPU cycle.
+        d = Path(self.tmp.name)
+        candidate = d / "choice.rnm"
+        moves = "-,R,L,D,U,B,RB,LB,UB,DB,A,RA,LA,UA,DA,AB"
+        for rom, start, hold in ((self.rom, 3, 1), (self.dead_end_rom, 0, 4),
+                                 (self.dead_end_rom, 3, 2)):
+            keys, scores = set(), []
+            for move in moves.split(","):
+                write_empty_rnm(candidate, start)
+                row = "".join(c if c in move else "." for c in "RLDUTSBA")
+                with candidate.open("a", encoding="utf-8") as f:
+                    f.write(f"f . {row} -\n" * hold)
+                proc = harness.ratnes("run", rom, "--movie", candidate, "--frames", start + hold,
+                                      "--coverage", d / "seen", "--peek", "0010", "--save-key", d / "key")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                keys.add((d / "key").read_bytes())
+                scores.append(int(re.search(rb"peek 0010=(..)", proc.stdout)[1], 16))
+            for threads in (1, 2):
+                with self.subTest(rom=rom, start=start, threads=threads):
+                    proc = harness.ratnes("search", rom, "--start-movie", self.start_movie,
+                                          "--start-frames", start, "--buttons", moves,
+                                          "--goal", "eq:0000:00", "--goal", "eq:0000:01",
+                                          "--beam", 16, "--score", "0010", "--max-depth", 1,
+                                          "--hold", hold, "--threads", threads)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    expected = (f"depth 1 states {len(keys)} kept {len(keys)} best {max(scores):02X} "
+                                f"expanded {16 * hold} duplicates {16 - len(keys)} avoided 0")
+                    self.assertIn(expected, proc.stdout.decode())
 
     def test_beam_max_states_applies_before_selection(self):
         proc = harness.ratnes(

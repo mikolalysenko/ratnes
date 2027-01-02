@@ -1,0 +1,330 @@
+-- Layer 3 and 4 pure lemmas for `crates/lift/src/explore.rt`:
+-- `RunRaw` meter-shift invariance, `SafeWay` preservation across `Done`/`Tick`/`Split`/`Done`-end,
+-- `way_weight` and `stack_weight` termination bounds, and `StackInv`/`AllSafe`/list algebra.
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Range use byte_list_set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.lift.specs.Explore use
+    AllSafe, CallsBound, CellDiffers, Explored, RunRaw, SafeWay, SplitSound, StackInv, StepSound,
+    TwinValid, WayInv, WayOk, mask_fn, read_unk, stack_weight, step_point, unk_bits_byte, unk_fn,
+    way_weight
+from Rattle.lift.specs.Machine use input_start_held
+from Rattle.lift.specs.R1 use Meter, Point, changed, charge, root, unit, zero_meter
+from Rattle.lift.types use explore-Way as Way
+from Rattle.nes.specs.Blind use IsBit
+from Rattle.nes.specs.NesCycle use nes_cycle_post
+from Rattle.nes.types use Input, Nes, Output
+from Rattle.ppu.specs.Choice use elim_bool
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use bit_or-lt-two-pow, two-pow-lt-two-pow
+from native.Bool use eqb-eq-true_iff
+from native.List use get_elem?, get_or, length-set, set, take
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- `RunRaw` meter shift and `SafeWay` induction steps ----
+
+-- Replacing the starting meter in a `RunRaw` execution keeps the ending console and output
+-- identical and shifts `meter.ticks` by the exact difference of starting ticks.
+pub runraw_ticks :
+  (a b : Point) (xs : List Input) (m0 : Meter)
+  → RunRaw a xs b
+  → (b' : Point)
+    × RunRaw (record a { meter = m0 }) xs b'
+    × (b'.n ≡ b.n)
+    × (b'.out ≡ b.out)
+    × (b'.meter.ticks + a.meter.ticks ≡ b.meter.ticks + m0.ticks)
+runraw_ticks a _ [] m0 h =
+  ( record a { meter = m0 }
+  , refl
+  , ap (λ (p : Point). p.n) h
+  , ap (λ (p : Point). p.out) h
+  , omega only (ap (λ (p : Point). p.meter.ticks) h) )
+runraw_ticks a b (i ∷ xs) m0 (z, y, hpost, rest) =
+  let a1 = step_point a i z y in
+  let m1 = charge m0 (input_start_held i) (changed a.n z) in
+  let ih = runraw_ticks a1 b xs m1 rest in
+  (ih.0, (z, y, hpost, ih.1), ih.2, ih.3, omega only ih.4)
+
+-- A way that has cleared all `aim_ticks` frame ends satisfies `SafeWay` immediately, because
+-- every completed frame end already yields `meter.ticks + 1 ≥ 1 = aim_ticks + 1 - aim_ticks`.
+pub safe_way_done :
+  (nes : Nes) (rm wm : List ℕ) (names : List Bool) (ticks cell value aim_ticks : ℕ)
+  → ticks ≡ aim_ticks
+  → SafeWay nes rm wm names ticks cell value aim_ticks
+safe_way_done _ _ _ _ _ _ _ _ hticks _ _ _ _ _ _ _ _ _ _ _ _ _ hchg _ =
+  rw hchg (omega only hticks)
+
+-- Stepping one non-frame-end cycle (`changed ≡ false`) backward-preserves `SafeWay`.
+pub safe_way_step_done :
+  (old new : Nes) (rm0 wm0 rm1 wm1 : List ℕ) (names : List Bool)
+  (ticks cell value aim_ticks : ℕ)
+  → StepSound old new rm0 wm0 rm1 wm1 names
+  → changed old new ≡ false
+  → SafeWay new rm1 wm1 names ticks cell value aim_ticks
+  → SafeWay old rm0 wm0 names ticks cell value aim_ticks
+safe_way_step_done _ _ _ _ _ _ _ _ _ _ _ hstep hno _ n htv htw o [] b i z y _ hi hraw hpost
+    hchg _ =
+  let hbn : b.n ≡ n = sym (ap (λ (p : Point). p.n) hraw) in
+  let hbo : b.out ≡ o = sym (ap (λ (p : Point). p.out) hraw) in
+  let hpost' : nes_cycle_post n z o y i =
+    subst (λ (x : Nes × Output). nes_cycle_post x.0 z x.1 y i)
+      (λ t. (hbn t, hbo t)) hpost in
+  let r = hstep n z o y i htv htw hpost' hi.0 in
+  let hchg_n : changed n z ≡ true = ap (λ m. changed m z) (sym hbn) ∙ hchg in
+  absurd (true≢false (sym hchg_n ∙ r.2 ∙ hno))
+safe_way_step_done _ _ _ _ _ _ _ _ _ _ _ hstep hno hnext n htv htw o (i0 ∷ xs) b i z y hleg hi
+    (n1, o1, post0, rest) hpost hchg hgoal =
+  let r = hstep n n1 o o1 i0 htv htw post0 hleg.0.0 in
+  let hchg0 : changed n n1 ≡ false = r.2 ∙ hno in
+  let rr = runraw_ticks (step_point (root n o) i0 n1 o1) b xs zero_meter rest in
+  let b' = rr.0 in
+  let hpost' : nes_cycle_post b'.n z b'.out y i =
+    subst (λ (x : Nes × Output). nes_cycle_post x.0 z x.1 y i)
+      (λ t. (sym rr.2 t, sym rr.3 t)) hpost in
+  let hchg' : changed b'.n z ≡ true = ap (λ m. changed m z) rr.2 ∙ hchg in
+  let hbd = hnext n1 r.0 r.1 o1 xs b' i z y hleg.1 hi rr.1 hpost' hchg' hgoal in
+  let htk : b'.meter.ticks ≡ b.meter.ticks =
+    omega only (rr.4, ap unit hchg0) in
+  let hu : unit (changed b'.n z) ≡ unit (changed b.n z) = ap unit (hchg' ∙ sym hchg) in
+  omega only (hbd, htk, hu)
+
+-- Stepping one frame-end cycle (`changed ≡ true`) whose target cell differs on a known bit
+-- (`CellDiffers`) backward-preserves `SafeWay` from `ticks + 1` to `ticks`.
+pub safe_way_step_tick :
+  (old new : Nes) (rm0 wm0 rm1 wm1 : List ℕ) (names : List Bool)
+  (ticks cell value aim_ticks : ℕ)
+  → ticks < aim_ticks → cell < 2048
+  → StepSound old new rm0 wm0 rm1 wm1 names
+  → changed old new ≡ true
+  → CellDiffers new.ram rm1 cell value
+  → SafeWay new rm1 wm1 names (ticks + 1) cell value aim_ticks
+  → SafeWay old rm0 wm0 names ticks cell value aim_ticks
+safe_way_step_tick _ new _ _ rm1 _ _ _ cell value _ _ hcell hstep _ hdiff _ n htv htw o [] b i z
+    y _ hi hraw hpost _ hgoal =
+  let hbn : b.n ≡ n = sym (ap (λ (p : Point). p.n) hraw) in
+  let hbo : b.out ≡ o = sym (ap (λ (p : Point). p.out) hraw) in
+  let hpost' : nes_cycle_post n z o y i =
+    subst (λ (x : Nes × Output). nes_cycle_post x.0 z x.1 y i)
+      (λ t. (hbn t, hbo t)) hpost in
+  let r = hstep n z o y i htv htw hpost' hi.0 in
+  let hzv : get_or z.ram cell 0 ≡ value = (eqb-eq-true_iff (get_or z.ram cell 0) value).0 hgoal in
+  let heq : bit_and (get_or new.ram cell 0) (get_or rm1 cell 0)
+      ≡ bit_and value (get_or rm1 cell 0) =
+    sym (r.1.1 cell hcell) ∙ ap (λ v. bit_and v (get_or rm1 cell 0)) hzv in
+  absurd (hdiff heq)
+safe_way_step_tick _ _ _ _ _ _ _ ticks _ _ aim_ticks hlt _ hstep hyes _ hnext n htv htw o
+    (i0 ∷ xs) b i z y hleg hi (n1, o1, post0, rest) hpost hchg hgoal =
+  let r = hstep n n1 o o1 i0 htv htw post0 hleg.0.0 in
+  let hchg0 : changed n n1 ≡ true = r.2 ∙ hyes in
+  let rr = runraw_ticks (step_point (root n o) i0 n1 o1) b xs zero_meter rest in
+  let b' = rr.0 in
+  let hpost' : nes_cycle_post b'.n z b'.out y i =
+    subst (λ (x : Nes × Output). nes_cycle_post x.0 z x.1 y i)
+      (λ t. (sym rr.2 t, sym rr.3 t)) hpost in
+  let hchg' : changed b'.n z ≡ true = ap (λ m. changed m z) rr.2 ∙ hchg in
+  let hbd = hnext n1 r.0 r.1 o1 xs b' i z y hleg.1 hi rr.1 hpost' hchg' hgoal in
+  let htk : b'.meter.ticks + 1 ≡ b.meter.ticks =
+    omega only (rr.4, ap unit hchg0) in
+  let hu : unit (changed b'.n z) ≡ unit (changed b.n z) = ap unit (hchg' ∙ sym hchg) in
+  omega only (hlt, hbd, htk, hu)
+
+-- Splitting a way into cleared-bit and set-bit children backward-preserves `SafeWay`.
+pub safe_way_split :
+  (old left right : Nes) (rm0 wm0 rm1 wm1 : List ℕ) (names : List Bool)
+  (ticks cell value aim_ticks : ℕ)
+  → SplitSound old left right rm0 wm0 rm1 wm1 names
+  → SafeWay left rm1 wm1 names ticks cell value aim_ticks
+  → SafeWay right rm1 wm1 names ticks cell value aim_ticks
+  → SafeWay old rm0 wm0 names ticks cell value aim_ticks
+safe_way_split _ _ _ _ _ _ _ _ _ _ _ _ hsp hl hr n htv htw =
+  elim (hsp n htv htw) [ inl h ↦ hl n htv h | inr h ↦ hr n htv h ]
+
+-- `SafeWay` at `ticks = 0` immediately yields the top-level `Explored` contract.
+pub explored_of_safe_way :
+  (nes : Nes) (rm wm : List ℕ) (names : List Bool) (cell value aim_ticks : ℕ)
+  → SafeWay nes rm wm names 0 cell value aim_ticks
+  → Explored nes rm wm names cell value aim_ticks
+explored_of_safe_way _ _ _ _ cell value aim_ticks h n hwf hh hc hp tw =
+  let eq : aim_ticks + 1 - 0 ≡ aim_ticks + 1 = omega in
+  subst (λ k. CallsBound n (λ ram. eqb (get_or ram cell 0) value) k false) eq
+    (h n (hwf, hh, hc, hp) tw)
+
+-- ---- Termination weights: `way_weight` and `stack_weight` ----
+
+cond-01-le : (b : Bool) → cond b 1 0 ≤ 1
+cond-01-le true = omega
+cond-01-le false = omega
+
+pub unk_bits_byte_le_8 : (m : ℕ) → unk_bits_byte m ≤ 8
+unk_bits_byte_le_8 m =
+  omega only (cond-01-le (eqb (bit_and m 1) 0), cond-01-le (eqb (bit_and m 2) 0),
+    cond-01-le (eqb (bit_and m 4) 0), cond-01-le (eqb (bit_and m 8) 0),
+    cond-01-le (eqb (bit_and m 16) 0), cond-01-le (eqb (bit_and m 32) 0),
+    cond-01-le (eqb (bit_and m 64) 0), cond-01-le (eqb (bit_and m 128) 0))
+
+pub read_unk_le_8 : (nes : Nes) (rm wm : List ℕ) → read_unk nes rm wm ≤ 8
+read_unk_le_8 nes rm wm =
+  let pins = cpu_pins_fn nes.cpu in
+  elim_bool (not pins.write && ltb pins.addr 8192)
+    (λ h1. rw h1 (unk_bits_byte_le_8 (mask_fn rm (pins.addr % 2048))))
+    (λ h1. rw h1
+      (elim_bool (not pins.write && leb 24576 pins.addr && ltb pins.addr 32768)
+        (λ h2. rw h2 (unk_bits_byte_le_8 (mask_fn wm (pins.addr - 24576))))
+        (λ h2. rw h2 omega)))
+
+pow3-bounds : (k : ℕ) → k ≤ 8 → (1 ≤ 3 ^ k) × (3 ^ k ≤ 6561)
+pow3-bounds zero _ = (omega, omega)
+pow3-bounds (suc zero) _ = (omega, omega)
+pow3-bounds (suc (suc zero)) _ = (omega, omega)
+pow3-bounds (suc (suc (suc zero))) _ = (omega, omega)
+pow3-bounds (suc (suc (suc (suc zero)))) _ = (omega, omega)
+pow3-bounds (suc (suc (suc (suc (suc zero))))) _ = (omega, omega)
+pow3-bounds (suc (suc (suc (suc (suc (suc zero)))))) _ = (omega, omega)
+pow3-bounds (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = (omega, omega)
+pow3-bounds (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = (omega, omega)
+pow3-bounds (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))) h = absurd (omega only h)
+
+pow3-split : (a b : ℕ) → a + 1 ≡ b → b ≤ 8 → 3 ^ a + 3 ^ a < 3 ^ b
+pow3-split zero b eq _ = subst (λ n. 2 < 3 ^ n) eq omega
+pow3-split (suc zero) b eq _ = subst (λ n. 6 < 3 ^ n) eq omega
+pow3-split (suc (suc zero)) b eq _ = subst (λ n. 18 < 3 ^ n) eq omega
+pow3-split (suc (suc (suc zero))) b eq _ = subst (λ n. 54 < 3 ^ n) eq omega
+pow3-split (suc (suc (suc (suc zero)))) b eq _ = subst (λ n. 162 < 3 ^ n) eq omega
+pow3-split (suc (suc (suc (suc (suc zero))))) b eq _ = subst (λ n. 486 < 3 ^ n) eq omega
+pow3-split (suc (suc (suc (suc (suc (suc zero)))))) b eq _ = subst (λ n. 1458 < 3 ^ n) eq omega
+pow3-split (suc (suc (suc (suc (suc (suc (suc zero))))))) b eq _ = subst (λ n. 4374 < 3 ^ n) eq omega
+pow3-split (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) b eq h = absurd (omega only (eq, h))
+
+pub way_weight_pos : (nes : Nes) (rm wm : List ℕ) → 1 ≤ way_weight nes rm wm
+way_weight_pos nes rm wm = (pow3-bounds (read_unk nes rm wm) (read_unk_le_8 nes rm wm)).0
+
+pub way_weight_le : (nes : Nes) (rm wm : List ℕ) → way_weight nes rm wm ≤ 6561
+way_weight_le nes rm wm = (pow3-bounds (read_unk nes rm wm) (read_unk_le_8 nes rm wm)).1
+
+pub way_weight_split :
+  (old left right : Nes) (rm0 wm0 rm1 wm1 rm2 wm2 : List ℕ)
+  → read_unk left rm1 wm1 + 1 ≡ read_unk old rm0 wm0
+  → read_unk right rm2 wm2 + 1 ≡ read_unk old rm0 wm0
+  → way_weight left rm1 wm1 + way_weight right rm2 wm2 < way_weight old rm0 wm0
+way_weight_split old left right rm0 wm0 rm1 wm1 rm2 wm2 h1 h2 =
+  let heq : read_unk left rm1 wm1 ≡ read_unk right rm2 wm2 = omega only (h1, h2) in
+  subst (λ k. 3 ^ read_unk left rm1 wm1 + 3 ^ k < 3 ^ read_unk old rm0 wm0) heq
+    (pow3-split (read_unk left rm1 wm1) (read_unk old rm0 wm0) h1 (read_unk_le_8 old rm0 wm0))
+
+-- ---- List, `StackInv`, `AllSafe`, and `stack_weight` algebra ----
+
+pub list_app_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+list_app_nil [] = refl
+list_app_nil (x ∷ xs) = ap (λ ys. x ∷ ys) (list_app_nil xs)
+
+pub list_app_assoc : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+list_app_assoc [] _ _ = refl
+list_app_assoc (x ∷ xs) ys zs = ap (λ ws. x ∷ ws) (list_app_assoc xs ys zs)
+
+pub list_nil_of_len_0 : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+list_nil_of_len_0 [] _ = refl
+list_nil_of_len_0 (_ ∷ _) h = absurd (omega only h)
+
+take-more-list :
+  {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+  → get_elem? xs i ≡ Some x → take (i + 1) xs ≡ take i xs ++ (x ∷ [])
+take-more-list [] i _ at = absurd (omega only (at_bound [] i at))
+take-more-list (y ∷ _) zero x at = ap (λ z. z ∷ []) (grind_qf only at)
+take-more-list (y ∷ ys) (suc i) x at =
+  let same : suc i + 1 ≡ suc (i + 1) = omega in
+  ap (λ n. take n (y ∷ ys)) same ∙ ap (λ zs. y ∷ zs) (take-more-list ys i x at)
+
+take-all-list : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → take i xs ≡ xs
+take-all-list [] zero _ = refl
+take-all-list [] (suc _) _ = refl
+take-all-list (_ ∷ _) zero bad = absurd (omega only bad)
+take-all-list (y ∷ ys) (suc i) h = ap (λ zs. y ∷ zs) (take-all-list ys i (omega only h))
+
+pub list_snoc_of_pop :
+  {A : Type 0} (xs : List A) (x : A)
+  → 0 < length xs → get_elem? xs (length xs - 1) ≡ Some x
+  → xs ≡ take (length xs - 1) xs ++ (x ∷ [])
+list_snoc_of_pop xs x hpos hg =
+  let hlen : length xs ≡ (length xs - 1) + 1 = omega only hpos in
+  sym (take-all-list xs (length xs) omega)
+  ∙ ap (λ n. take n xs) hlen
+  ∙ take-more-list xs (length xs - 1) x hg
+
+pub stack_weight_app : (xs ys : List Way) → stack_weight (xs ++ ys) ≡ stack_weight xs + stack_weight ys
+stack_weight_app [] ys = omega
+stack_weight_app (w ∷ xs) ys = omega only (stack_weight_app xs ys)
+
+pub stack_weight_snoc :
+  (xs : List Way) (w : Way)
+  → stack_weight (xs ++ (w ∷ [])) ≡ stack_weight xs + way_weight w.nes w.known.ram w.known.work
+stack_weight_snoc xs w = stack_weight_app xs (w ∷ []) ∙ omega
+
+pub stack_inv_app :
+  (xs ys : List Way) (names : List Bool) (aim_ticks : ℕ)
+  → StackInv xs names aim_ticks → StackInv ys names aim_ticks
+  → StackInv (xs ++ ys) names aim_ticks
+stack_inv_app [] _ _ _ _ hys = hys
+stack_inv_app (_ ∷ xs) ys names aim_ticks (hw, hxs) hys =
+  (hw, stack_inv_app xs ys names aim_ticks hxs hys)
+
+pub stack_inv_of_app :
+  (xs ys : List Way) (names : List Bool) (aim_ticks : ℕ)
+  → StackInv (xs ++ ys) names aim_ticks
+  → StackInv xs names aim_ticks × StackInv ys names aim_ticks
+stack_inv_of_app [] _ _ _ h = (tt, h)
+stack_inv_of_app (_ ∷ xs) ys names aim_ticks (hw, hrest) =
+  let r = stack_inv_of_app xs ys names aim_ticks hrest in
+  ((hw, r.0), r.1)
+
+pub stack_inv_snoc :
+  (xs : List Way) (w : Way) (names : List Bool) (aim_ticks : ℕ)
+  → StackInv xs names aim_ticks → WayInv w names aim_ticks
+  → StackInv (xs ++ (w ∷ [])) names aim_ticks
+stack_inv_snoc xs w names aim_ticks hxs hw = stack_inv_app xs (w ∷ []) names aim_ticks hxs (hw, tt)
+
+pub all_safe_app :
+  (xs ys : List Way) (cell value aim_ticks : ℕ)
+  → AllSafe xs cell value aim_ticks → AllSafe ys cell value aim_ticks
+  → AllSafe (xs ++ ys) cell value aim_ticks
+all_safe_app [] _ _ _ _ _ hys = hys
+all_safe_app (_ ∷ xs) ys cell value aim_ticks (hw, hxs) hys =
+  (hw, all_safe_app xs ys cell value aim_ticks hxs hys)
+
+pub all_safe_of_app :
+  (xs ys : List Way) (cell value aim_ticks : ℕ)
+  → AllSafe (xs ++ ys) cell value aim_ticks
+  → AllSafe xs cell value aim_ticks × AllSafe ys cell value aim_ticks
+all_safe_of_app [] _ _ _ _ h = (tt, h)
+all_safe_of_app (_ ∷ xs) ys cell value aim_ticks (hw, hrest) =
+  let r = all_safe_of_app xs ys cell value aim_ticks hrest in
+  ((hw, r.0), r.1)
+
+pub all_safe_snoc :
+  (xs : List Way) (w : Way) (cell value aim_ticks : ℕ)
+  → AllSafe xs cell value aim_ticks
+  → SafeWay w.nes w.known.ram w.known.work w.known.names w.ticks cell value aim_ticks
+  → AllSafe (xs ++ (w ∷ [])) cell value aim_ticks
+all_safe_snoc xs w cell value aim_ticks hxs hw =
+  all_safe_app xs (w ∷ []) cell value aim_ticks hxs (hw, tt)
+
+-- Setting a single bit in internal RAM preserves `WayOk` (used in `check_frame_end`).
+pub way_ok_set_ram_bit :
+  (nes : Nes) (rm wm : List ℕ) (names : List Bool) (idx bit : ℕ)
+  → IsBit bit → WayOk nes rm wm names
+  → WayOk (record nes { ram = set nes.ram idx (bit_or (get_or nes.ram idx 0) bit) }) rm wm names
+way_ok_set_ram_bit nes rm wm names idx bit (b, hb, hbw) hok =
+  let hlt : bit < 256 = subst (λ v. v < 256) (sym hbw) (two-pow-lt-two-pow b 8 hb) in
+  let hbl = byte_list_set nes.ram idx _ hok.0.1
+    (bit_or-lt-two-pow 8 (get_or nes.ram idx 0) bit (hok.0.1 idx) hlt) in
+  ( (length-set nes.ram idx _ ∙ hok.0.0, hbl, hok.0.2, hok.0.3, hok.0.4)
+  , hok.1, hok.2, hok.3, hok.4, hok.5, hok.6, hok.7, hok.8, hok.9, hok.10, hok.11, hok.12 )

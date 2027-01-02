@@ -162,7 +162,10 @@ class PipeSession:
         return frames, cycles, video, audio
 
     def palette(self):
-        self.send("palette")
+        return self.binary("palette")
+
+    def binary(self, command):
+        self.send(command)
         header = self.readline()
         parts = header.split(" ")
         if parts[0] != "data" or len(parts) != 2:
@@ -314,6 +317,50 @@ class PipeTests(unittest.TestCase):
         self.assertEqual(p_batch, p_single)
         # Button byte 0x09 should be latched in $00 by pad_color_rom.
         self.assertTrue(p_single.startswith("ok peek 0000 09"), p_single)
+
+    def test_video_trials_equal_step_and_file_states(self):
+        rom = self.rom(pad_color_rom())
+        ref = self.open_pipe(rom)
+        branch = self.open_pipe(rom)
+        cold = branch.binary("snapshot 0")
+        self.assertEqual(branch.cmd("step_n 6 00 00"), ref.cmd("step_n 6 00 00"))
+        parent = branch.binary("snapshot 255")
+        path = os.path.join(self.dir.name, "parent")
+        self.assertEqual(ref.cmd("save " + path), f"ok saved {len(parent)}")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), parent)
+        branch.send("trial 255 41 82")
+        n, cycles, video, audio = branch._read_frame()
+        self.assertEqual((n, cycles, video), ref.step(0x41, 0x82)[:3])
+        self.assertEqual(audio, b"")
+        child = branch.binary("snapshot 1")
+        self.assertEqual(child, ref.binary("snapshot 1"))
+        # The same pictures can have different successors. A short reply
+        # must still run the frame, including all its controller reads.
+        self.assertEqual(branch.cmd("trial 255 41 82"), f"ok same {n} {cycles}")
+        self.assertEqual(branch.binary("snapshot 1"), child)
+        self.assertEqual(branch.cmd("recall 255"), ref.cmd("load " + path))
+        self.assertEqual(branch.binary("snapshot 1"), parent)
+        self.assertEqual(branch.step(0x19, 0x22), ref.step(0x19, 0x22))
+        self.assertEqual(branch.cmd("recall 0"), "ok loaded 0 0")
+        self.assertEqual(branch.binary("snapshot 1"), cold)
+        fresh = self.open_pipe(rom)
+        self.assertEqual(branch.step(), fresh.step())
+
+    def test_video_trial_errors_preserve_machine_and_recording(self):
+        rom = self.rom(pad_color_rom())
+        s = self.open_pipe(rom)
+        s.step()
+        state = s.binary("snapshot 255")
+        for bad in ("snapshot", "snapshot 256", "snapshot 0 1", "recall 256", "recall 254",
+                    "trial 0 00 00", "trial 255 00 GG", "trial", "trial 255 XX 00", "trial 1 2 3 4"):
+            with self.subTest(command=bad):
+                self.assertTrue(s.cmd(bad).startswith("err "))
+                self.assertEqual(s.binary("snapshot 1"), state)
+        recording = self.open_pipe(rom, ["--record", os.path.join(self.dir.name, "record.rnm")])
+        for command in ("snapshot 0", "recall 0", "trial 00 00"):
+            self.assertTrue(recording.cmd(command).startswith("err "))
+        self.assertEqual(recording.step()[0], 1)
 
     def test_malformed_commands_return_errors_and_continue(self):
         rom_path = self.rom(solid_color_rom(0x05))

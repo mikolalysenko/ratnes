@@ -317,6 +317,9 @@ small relational domains that would discharge them, tested on synthetic images o
 
 ## Tools
 
+- [The symbolic writer](../tools/lift/sym/README.md) groups states by
+  known bits and writes candidate RLFT tables. Its worked example runs
+  the separate checker on both an attainable bound and an overclaim.
 - `tools/lift/exact`, `tools/lift/gap`, `tools/lift/vsa`: the game as L runs it, generated
   from the image at run time. An exact interpreter (one NMI handler per step) checked against
   the console's own RAM on every step of twenty published runs; measurement and attack tools;
