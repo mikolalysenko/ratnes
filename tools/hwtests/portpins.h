@@ -50,26 +50,32 @@ static void strobes(void) {
     if (stores != 10) fail("missing $4016 store");
 }
 
-static void sample(int expected_port) {
+static void sample(int expected_port, int first_port) {
     for (int c = 0; c < 12000; c++) {
         int a, first, reads;
         cycle(&a, &first, &reads, rise);
         if (!reads || a < 0xC015 || a > 0xC017) continue;
         int pins = read_bits(outputs, 3), byte = read_bits(pcm, 8);
         printf("%d %04X ports=%d OUT=%d ROM=%02X PCM=%02X\n", c, a, selected, pins, mem[a], byte);
+        if (first_port) {
+            if (a != 0xC016) continue;
+            if (pins != 0 || selected != expected_port || byte != mem[a]) fail("unexpected $C016 sample");
+            return;
+        }
         if (a != 0xC017) continue;
         if (pins != 4 || selected != expected_port || byte != 0x5E) fail("unexpected DMA sample");
         return;
     }
-    fail("no $C017 sample");
+    fail("no controller sample");
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 && argc != 4) fail("usage: portpins NETLIST [PRG EXPECTED_PORT]");
+    if (argc != 2 && argc != 4 && argc != 5) fail("usage: portpins NETLIST [PRG EXPECTED_PORT [C016]]");
+    if (argc == 5 && strcmp(argv[4], "C016")) fail("expected C016");
     load_netlist(argv[1]);
-    if (argc == 4) load_image(argv[2]);
+    if (argc >= 4) load_image(argv[2]);
     power_on();
     if (argc == 2) strobes();
-    else sample(atoi(argv[3]));
+    else sample(atoi(argv[3]), argc == 5);
     return 0;
 }

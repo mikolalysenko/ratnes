@@ -635,6 +635,15 @@ put `$11` in the sample buffer in that version alone, identifies the collision e
 This checks the timing and the path from pins to buffer. The keyboard's outputs come from its published
 matrix, outside the simulated chip. The strength of opposing drivers remains unmeasured.
 
+For a fetch of `$C016` with the first port selected, the console's
+[unconnected lines](https://www.nesdev.org/wiki/Controller_reading#Unconnected_data_lines_and_open_bus)
+have a different source than during an ordinary pad read. The DMA memory
+drives D3 and D4 on Famicom and AV Famicom, and D2 on NES-101. The same
+two [pin tests](../tools/hwtests/README.md) put `$F8` or `$E4` in the PCM
+buffer while the previous bus value was `$40`. The controller wiring
+carries both that previous value and a mask so `dma_level` can substitute
+the new bits. The test avoids opposing drivers on the measured lines.
+
 #### Trace of Finding 5 (`advance_dmc_trigger` and `test_dmc_disable_on_delayed_load_halt_does_not_cancel`)
 
 Starting from `STX $4015` (`$10`) at `t = 0`:

@@ -16,6 +16,7 @@ import tempfile
 import unittest
 
 from harness import RATNES, ines, ratnes
+from test_dma_registers import image as sample_rom
 
 MODELS = ("nes-001", "nes-101", "av-famicom", "famicom")
 PAD_CHARS = "RLDUTSBA"
@@ -526,6 +527,28 @@ class ConsoleFastFrames(unittest.TestCase):
         # because M2-gated /OE clocks the pad on every repeated DMC-halted read cycle.
         self.assertNotEqual(states["famicom"], states["av-famicom"])
         self.assertNotEqual(hashes["famicom"], hashes["av-famicom"])
+
+    def test_one_sample_across_controller_wirings(self):
+        # One fetch of $C016 while the CPU is held at $4000. The three
+        # console layouts put different data in the sample buffer. They
+        # must remain different when a full frame runs in blocks.
+        rom = bytearray(sample_rom(1, 0xFF))
+        self.assertEqual(rom[16 + 11], 0x4F)  # LDA #$4F, STA $4010
+        rom[16 + 11] = 0x0F  # don't loop
+        path = self.write("one-sample.nes", rom)
+        waves = {}
+        for console in MODELS:
+            options = ("--power-on-get-first", 0, "--console", console, "--frames", 2)
+            blocks = self.run_it(path, "blocks", *options)
+            cycles = self.run_it(path, "cycles", "--coverage", self.path("trace.txt"), *options)
+            self.assertEqual(blocks[2], cycles[2], console)
+            self.assertEqual(blocks[1], cycles[1], console)
+            self.assertEqual(blocks[0], cycles[0], console)
+            waves[console] = blocks[1]
+        # AV Famicom and NES use different output circuits. NES-001 and
+        # NES-101 use the same one, so only the extra D2 can differ here.
+        self.assertNotEqual(waves["nes-001"], waves["nes-101"])
+        self.assertEqual(waves["famicom"], waves["av-famicom"])
 
     def test_famicom_microphone(self):
         rom = mic_rom()

@@ -52,26 +52,45 @@ def image(pad, at_c015, keyboard=False):
 
 
 class SampleFromRegisters(unittest.TestCase):
-    def channel(self, rom, folder, first, cycles):
+    def channel(self, rom, folder, first, cycles, *options):
         """The address of the next fetch, and the byte in the buffer."""
         state = os.path.join(folder, "state")
-        res = ratnes("run", rom, "--power-on-get-first", first, "--cycles", cycles, "--save-state", state)
+        res = ratnes("run", rom, "--power-on-get-first", first, "--cycles", cycles, "--save-state", state, *options)
         self.assertEqual(res.returncode, 0, res.stderr)
         with open(state, "rb") as f:
             data = f.read()
         dmc = data[data.index(b"APU\0") + 8 + DMC:]
         return int.from_bytes(dmc[12:14], "little"), dmc[17] if dmc[16] else None
 
-    def fetched(self, rom, folder, first, address):
+    def fetched(self, rom, folder, first, address, *options):
         """The byte that the buffer gets from the first fetch at `address`."""
         low, high = 60, 12000
         while low < high:
             middle = (low + high) // 2
-            if self.channel(rom, folder, first, middle)[0] > address:
+            if self.channel(rom, folder, first, middle, *options)[0] > address:
                 high = middle
             else:
                 low = middle + 1
-        return self.channel(rom, folder, first, low)[1]
+        return self.channel(rom, folder, first, low, *options)[1]
+
+    def test_open_lines_have_the_rom_byte_during_dma(self):
+        """The console has no driver on these lines, so the ROM drives them
+        during $C016. The last bus value ($40) would leave them all clear.
+        https://www.nesdev.org/wiki/Controller_reading#Unconnected_data_lines_and_open_bus
+        https://www.nesdev.org/wiki/DMA#Register_conflicts
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            rom = os.path.join(folder, "pins.nes")
+            for console, bits in (("famicom", 0x18), ("av-famicom", 0x18), ("nes-101", 4)):
+                with self.subTest(console=console):
+                    fetched = []
+                    for pad in range(4):
+                        program = bytearray(image(pad, 0xFF))
+                        program[16 + 0x4016] = 0xE0 | bits
+                        with open(rom, "wb") as f:
+                            f.write(program)
+                        fetched.append(self.fetched(rom, folder, 0, 0xC016, "--console", console) & 0xFE)
+                    self.assertEqual(fetched, [0xE0 | bits] * 4)
 
     def test_the_buffer_gets_what_the_registers_say(self):
         """Which place is the one of $C015 depends on where the sample's timer stood after the reset, which isn't

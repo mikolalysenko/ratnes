@@ -228,12 +228,19 @@ from sys import argv
 from test_dma_registers import image
 for i in range(4):
     (Path(argv[1]) / f'dma{i}.prg').write_bytes(image(i, 0xff, keyboard=True)[16:])
+for value in (0xF8, 0xE4):
+    program = bytearray(image(0, 0xff)[16:])
+    program[0x4016] = value
+    (Path(argv[1]) / f'open{value:02X}.prg').write_bytes(program)
 PY
 "$d/portpins" "$d/portpins.net"
 for i in 0 1 2 3; do
     port=0
     if [ "$i" = 1 ]; then port=2; fi
     "$d/portpins" "$d/portpins.net" "$d/dma$i.prg" "$port"
+done
+for byte in F8 E4; do
+    "$d/portpins" "$d/portpins.net" "$d/open$byte.prg" 1 C016
 done
 rm -r "$d"
 ```
@@ -248,6 +255,12 @@ Family BASIC keyboard would drive. The simulator samples the port enables,
 without modelling the external keyboard or competing drivers. Compare
 [`test_dma_registers.py`](../../tests/test_dma_registers.py), which runs
 the same program with a keyboard connected to ratnes.
+
+The last two runs select port 1 during the sample read of $C016 at
+cycle 10477. The buffer holds $F8 or $E4, respectively. Only the ROM
+drives the pins in this simulation. Those values keep the normally
+driven low bits zero and set just D3 and D4 for Famicom or D2 for
+NES-101, the lines [left open on each console](https://www.nesdev.org/wiki/Controller_reading#Unconnected_data_lines_and_open_bus).
 
 ## Credit
 
