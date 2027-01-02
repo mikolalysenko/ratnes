@@ -586,6 +586,26 @@ FN u32 lift_step(Ctx *c) {
 
 
 class RouteSourceTests(unittest.TestCase):
+    def test_frequent_branch_into_split_instruction(self):
+        """A high profile count cannot make the next bank known at translation time."""
+        with tempfile.TemporaryDirectory() as d:
+            rom = Path(d) / 'game.nes'
+            for target, load in ((0x1FFF, 'A9 01'), (0x1FFE, 'AD 00 02')):
+                code = bytearray(b'\xea' * 0x4000)
+                code[0x1FF0:0x1FF3] = bytes([0xD0, target - 0x1FF2, 0x60])
+                code[target:0x2001] = bytes.fromhex(load)
+                rom.write_bytes(harness.ines(code))
+                g = lift.Game(str(rom))
+                self.assertIsNone(g.decode(target))
+                pc = 0x8000 + target
+                seen = {(0x1FF0, 0x9FF0): 128, (0x1FF2, 0x9FF2): 1, (target, pc): 127}
+                for once in (False, True):
+                    t = translate.Translator(g, seen, once=once)
+                    t.run()
+                    block, _ = t.text[0x1FF0, 0x9FF0]
+                    self.assertIn("LEAVE(0x%04Xu);" % pc, " ".join(block))
+                    self.assertNotIn((target, pc), t.text)
+
     def test_fast_loop_scan_includes_every_possible_end(self):
         """Compare with decoding every byte, including operands and the ends of banks."""
         with tempfile.TemporaryDirectory() as d:
@@ -824,6 +844,7 @@ class RouteTests(unittest.TestCase):
         build("plain", "-DCOVER")
         out = subprocess.run([at("plain"), at("rom.bin"), at("g.pads"), "--compare", at("g.ram"), "--cover", at("cover")], capture_output=True, text=True, timeout=300)
         self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d" % seed)
+        self.assertIn(" 0.0 % of them translated", out.stdout)
         t = translate.Translator(g, translate.seen_in(at("cover"), len(g.prg)))
         t.run()
         t.write(at("blocks.inc"))
@@ -832,7 +853,9 @@ class RouteTests(unittest.TestCase):
         build("fast", "-DRT_LIFTED")
         out = subprocess.run([at("fast"), at("lifted.bin"), at("g.pads"), "--compare", at("g.ram"), "--forks", "3"], capture_output=True, text=True, timeout=300)
         self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d, translated" % seed)
-        self.assertGreater(float(re.search(r"([\d.]+) % of them", out.stdout).group(1)), 5.0)
+        share = float(re.search(r"([\d.]+) % of them", out.stdout).group(1))
+        self.assertGreater(share, 5.0)
+        self.assertLessEqual(share, 100.0)
         # the form for a graphics card, whose lanes wait for each other at some places
         subprocess.run([at("plain"), at("rom.bin"), at("one"), "--ways", at("way"), "--cover", at("cover"), "--once", at("once")], check=True, capture_output=True, timeout=300)
         t = translate.Translator(g, translate.seen_in(at("cover"), len(g.prg)), 200, once=True)
@@ -845,12 +868,21 @@ class RouteTests(unittest.TestCase):
         build("card", "-DRT_LIFTED", "-DRT_CARD=1", "-DRT_MEETS=%d" % t.meets, "-DRT_STORE=%d" % (len(t.text) + 1))
         out = subprocess.run([at("card"), at("card.bin"), at("g.pads"), "--compare", at("g.ram"), "--forks", "3"], capture_output=True, text=True, timeout=300)
         self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d, translated for a card" % seed)
+        self.assertLessEqual(float(re.search(r"([\d.]+) % of them", out.stdout).group(1)), 100.0)
         self.meets.append(t.meets)
         return g
 
     def test_the_clock_is_that_of_ratnes(self):
         for seed in range(4):
             self.machine(game(seed), seed, (seed % 3, seed // 2 % 2))
+
+    def test_replay_a_branch_into_the_last_byte_of_a_bank(self):
+        # BNE to $DFFF. Fetch the operand of LDA from $E000, then update RAM.
+        code = bytearray(b'\xea' * 0x4000)
+        code[0x1FF0:0x1FF5] = bytes.fromhex('78 A9 01 D0 0A')
+        code[0x1FFF:0x2006] = bytes.fromhex('A9 05 E6 07 4C F1 DF')
+        code[-6:] = bytes.fromhex('F0 DF F0 DF F0 DF')
+        self.machine(harness.ines(code), 0)
 
     def test_the_picture_is_that_of_ratnes(self):
         for seed in range(4):
