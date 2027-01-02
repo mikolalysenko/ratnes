@@ -186,6 +186,69 @@ def counted_game(seed, reads=False):
     return harness.ines(banks + bytes(last), bytes(rnd.randrange(256) if reads else rnd.choice([0, 0, 0x18, 0xFF]) for _ in range(0x2000)), mapper=4)
 
 
+TURNING = [ # loops that change memory until the interrupt comes, from their first instruction to the jump back, and their mark
+    ([h("A5 1A 65 34 85 34"), (0x4C, "again")], lift.STIR),
+    ([h("A5 34 05 1A 29 0F A8 B9 00 C2 85 34"), (0x4C, "again")], lift.MIX),
+    ([h("E6 34"), (0x4C, "again")], lift.MIX),
+    ([h("CE 34 00 A5 1A C5 1C"), (0xF0, "again")], lift.MIX),
+    ([h("A5 34 0A 45 1A 85 34"), (0x4C, "again")], lift.MIX),
+    ([h("26 34"), (0x4C, "again")], lift.MIX),
+    ([h("E8 86 34"), (0x4C, "again")], lift.MIX),
+    ([h("A5 1A 4A"), (0x90, "even"), h("E6 34"), ("even",), h("A5 34 A2 00"), (0x4C, "again")], lift.MIX),
+    ([h("2C 02 20 C6 34"), (0x4C, "again")], lift.MIX | lift.POLL),
+    ([h("E6 34 D0 02 E6 35"), (0x4C, "again")], 0), # two bytes
+    ([(0x20, "stir"), h("A5 1A C5 1C"), (0xF0, "again")], 0)] # a routine
+
+
+def turning_game(seed):
+    """A status bar: every frame waits until sprite 0 is hit, always in the same place, and goes on below it. $37 and $38 keep
+    how often these loops went round. The main loop is one of TURNING, and after 16 frames another. What it has made of $34
+    decides how long the NMI handler works, so every turn and every cycle of a frame shows. The buttons start and stop
+    samples, and Start makes the handler longer than a frame. $1C is what $1A was before the interrupt, for loops that wait
+    for a change; they then begin again."""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    on = lambda bit, name, code: [bytes([0xA5, 0x04, 0x29, bit]), (0xF0, name)] + code + [(name,)]
+    x, y, line = rnd.randrange(8, 240), rnd.randrange(16, 40), rnd.randrange(8)
+    named = lambda i, code: [("again%d" % i,)] + [part if isinstance(part, bytes) else part[:-1] + ((part[-1] + str(i)) if part[-1] != "stir" else "stir",) for part in code]
+    reset = link(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20 AA"), ("ram",), h("95 00 CA"), (0xD0, "ram"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        # every tile of the background is tile 1, whose lines are all full, wherever it is moved; sprite 0 is tile 2, with one line
+        lda_sta(0x20, 0x2006), lda_sta(0, 0x2006), h("A9 01 A0 10"), ("names",), h("8D 07 20 CA"), (0xD0, "names"), h("88"), (0xD0, "names"),
+        lda_sta(0, 0x2006), lda_sta(0, 0x2006), h("A9 F8"), ("oam",), h("9D 00 02 E8"), (0xD0, "oam"),
+        lda_sta(y, 0x0200), lda_sta(2, 0x0201), lda_sta(0, 0x0202), lda_sta(x, 0x0203),
+        lda_sta(0x40, 0x4017), lda_sta(0x1E, 0x2001), h("2C 02 20"), lda_sta(0x80, 0x2000),
+        ("next",), h("A5 1A 4A 4A 4A 29 1E AA"), (0xBD, "loops"), h("85 1E"), (0xBD, "loops", 1), h("85 1F"),
+        ("main",), h("A5 1A 85 1C 6C 1E 00"),
+        ("stir",), h("A5 34 0A 90 02 49 1D 85 34 60")] + sum((named(i, code) + [(0x4C, "main")] for i, (code, _) in enumerate(TURNING)), [])
+        + [("loops",)] + [(None, "again%d" % i) for i in rnd.sample(range(len(TURNING)), len(TURNING)) + [rnd.randrange(len(TURNING)) for _ in range(16 - len(TURNING))]])
+    busy = []
+    for i in range(3):
+        busy += [h("A6 34"), ("b%d" % i,), h("CA"), (0xD0, "b%d" % i), h("A5 34 69") + bytes([rnd.randrange(256)]) + h("85 34")]
+    again = 0xC000 + reset.index(h("A5 1A 4A 4A 4A 29 1E AA")) # "next"
+    nmi = asm(0xD000, [
+        h("08 48 8A 48 98 48 AD 02 20 A4 1B"), (0xF0, "first"), (0x4C, "nested"), ("first",), h("E6 1B E6 1A"),
+        lda_sta(0, 0x2003), lda_sta(2, 0x4014), h("A2 01 8E 16 40 CA 8E 16 40 A0 08"),
+        ("pad",), h("AD 16 40 4A 26 04 AD 17 40 4A 26 05 88"), (0xD0, "pad"),
+        lda_sta(0, 0x2005), lda_sta(0, 0x2005),
+        # the last hit is over, or X is 0; then the next one, and Y counts the turns
+        h("A6 34"), ("old",), h("E8"), (0xF0, "over"), h("AD 02 20 29 40"), (0xD0, "old"), ("over",), h("86 37 A4 34"),
+        ("hit",), h("2C 02 20"), (0x70, "seen"), h("88"), (0xD0, "hit"), h("E6 36"), (0x4C, "hit"), ("seen",), h("84 38 A5 1A 8D 05 20 8D 05 20")] + busy
+        + on(0x80, "a", [h("A5 34 29 0F 8D 10 40 A5 34 8D 12 40 29 03 8D 13 40"), lda_sta(0x0F, 0x4015), lda_sta(0x1F, 0x4015)])
+        + on(0x40, "b", [lda_sta(0x0F, 0x4015)])
+        + on(0x10, "s", [h("A0") + bytes([rnd.randrange(10, 24)]) + h("A2 00"), ("long",), h("CA"), (0xD0, "long"), h("88"), (0xD0, "long")])
+        + [h("A9 00 85 1B A5 1A 29 0F"), (0xD0, "out"), h("A2 FF 9A 4C") + bytes([again & 0xFF, again >> 8]),
+           ("nested",), h("E6 50"), ("out",), h("68 A8 68 AA 68 28 40")])
+    prg = bytearray(rnd.randrange(256) for _ in range(0x4000))
+    assert len(reset) <= 0x200
+    for at, code in ((0xC000, reset), (0xC200, bytes(rnd.randrange(256) for _ in range(16))), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        prg[at - 0xC000:at - 0xC000 + len(code)] = code
+    rows = bytearray(8)
+    rows[line] = rnd.randrange(1, 256)
+    return harness.ines(bytes(prg), (bytes(16) + b"\xFF" * 16 + bytes(rows) + bytes(8)).ljust(0x2000, bytes(1)))
+
+
 START = 12
 PIT, SLOPE, END, AIR, FAST = 8, 10, 12, 12, 0x3C
 LATE = 68   # from this frame of the program on, the slope is an ordinary place: only good runs see it, and hardly any random one
@@ -238,19 +301,20 @@ def odd_game():
     return harness.ines(bytes(prg), bytes(0x2000))
 
 
-def walker(long=False, wind=False, gate=False, rests=False, paints=False):
+def walker(long=False, wind=False, gate=False, rests=False, paints=False, draws=False):
     """`long`: in column 5 at full speed the program does so much that nobody needs that the frame doesn't end in time.
     `wind`: $14 changes in every frame by the place and the speed before it, whatever the input is, and helps in column 6.
     `gate`: a step takes TURNS[n] + $15 turns of a long loop, where n is the time - 6 * the place. For a run that is far
     ahead TURNS has -1. The routine for the sound, which comes first, sets $15 to 2 for it, and to 1 for all others.
     `rests`: it does nothing in every second frame, and doesn't read the pads there.
     `paints`: each frame reads a byte of the memory for tiles, of a nametable and of the cartridge's RAM, two of that, stirs $17 with them,
-    and then puts others there, which hang on the input. The tiles are in memory that can be written."""
+    and then puts others there, which hang on the input. The tiles are in memory that can be written.
+    `draws`: the main loop adds $1A to $34 until the interrupt comes, and one number in eight makes the player faster."""
     lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
     reset = asm(0xC000, [
         h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20 AA"), ("ram",), h("95 00 CA"), (0xD0, "ram"),
         ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
-        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000), ("idle",), (0x4C, "idle")])
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000), ("idle",), *draws * [h("A5 1A 65 34 85 34")], (0x4C, "idle")])
     there = lambda high: h("AD 02 20 A5 1A 29 03 09") + bytes([high]) + h("8D 06 20 A9 22 8D 06 20") # the same address for all inputs
     ahead = h("A5 11 0A 85 16 0A 65 16 85 16 A5 1A 38 E5 16 AA")
     far = [n < 5 or n > 247 for n in range(256)]
@@ -264,7 +328,7 @@ def walker(long=False, wind=False, gate=False, rests=False, paints=False):
         h("A5 20"), (0xD0, "done"),
         h("A5 04 29 01"), (0xF0, "slow"), h("A5 12 C9 40"), (0xB0, "step"), h("18 69 03 85 12"), (0x4C, "step"),
         ("slow",), h("A5 12"), (0xF0, "step"), h("C6 12"),
-        ("step",), h("18 A5 10 65 12 85 10 A5 11 69 00 85 11"),
+        ("step",), *draws * [h("A5 34 29 07"), (0xD0, "drawn"), h("E6 12"), ("drawn",)], h("18 A5 10 65 12 85 10 A5 11 69 00 85 11"),
         h("A5 13"), (0xF0, "ground"), h("C6 13"), (0x4C, "air"),
         ("ground",), h("A5 04"), (0x10, "air"), h("A9") + bytes([AIR]) + h("85 13 46 12"),
         ("air",), h("A5 11 C9") + bytes([PIT]), (0xD0, "done"), h("A5 13"), (0xD0, "done"), h("E6 20"),
@@ -285,6 +349,31 @@ def walker(long=False, wind=False, gate=False, rests=False, paints=False):
     for at, code in ((0xC000, reset), (0xD000, nmi), (0xD800, turns[0]), (0xD900, turns[1]), (0xFFFA, h("00 D0 00 C0 00 C0"))):
         prg[at - 0xC000:at - 0xC000 + len(code)] = code
     return harness.ines(bytes(prg), b"" if paints else bytes(0x2000))
+
+
+WALL, HIGH = 40, 20 # who comes to this place has to be so high, and only places 8 to 19 lead up
+
+
+def wall():
+    """Right and Left move by one place, A up by one step where there is a ladder. Without the height nobody gets past the wall, and
+    who stands there has to go back 20 places first. $12 and $14 are stirred by the pad, so that no two ways are the same."""
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20 AA"), ("ram",), h("95 00 CA"), (0xD0, "ram"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000), ("idle",), (0x4C, "idle")])
+    # $04 the pad, A in bit 7, Left and Right in bits 1 and 0; $10 the place, $13 the height
+    nmi = asm(0xD000, [
+        h("48 8A 48 98 48 AD 02 20 E6 1A"), lda_sta(0, 0x2003), lda_sta(2, 0x4014),
+        h("A2 01 8E 16 40 CA 8E 16 40 A0 08"), ("pad",), h("AD 16 40 4A 26 04 88"), (0xD0, "pad"),
+        h("A5 04"), (0x10, "walk"), h("A5 10 C9 08"), (0x90, "done"), h("C9 14"), (0xB0, "done"), h("A5 13 C9 3F"), (0xB0, "done"), h("E6 13"), (0x4C, "done"),
+        ("walk",), h("4A"), (0xB0, "right"), h("4A"), (0x90, "done"), h("A5 10"), (0xF0, "done"), h("C6 10"), (0x4C, "done"),
+        ("right",), h("A5 10 C9") + bytes([WALL]), (0xD0, "free"), h("A5 13 C9") + bytes([HIGH]), (0x90, "done"), ("free",), h("E6 10"),
+        ("done",), h("18 A5 12 65 04 2A 85 12 65 14 85 14 68 A8 68 AA 68 40")])
+    prg = bytearray(b"\xEA" * 0x4000)
+    for at, code in ((0xC000, reset), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        prg[at - 0xC000:at - 0xC000 + len(code)] = code
+    return harness.ines(bytes(prg), bytes(0x2000))
 
 
 def room(i):
@@ -502,11 +591,60 @@ class RouteSourceTests(unittest.TestCase):
         kept = "half quad complex imaginary generic pipe uniform read_only write_only read_write event_t sampler_t".split()
         kept += [t + n for t in "bool char uchar short ushort int uint long ulong half float double quad".split() for n in ("2", "3", "4", "8", "16")]
         spaces = "kernel global local constant private".split()
-        for name in ("machine.h", "plain.h", "mmc3.h", "layer.h", "lifted.h"):
+        for name in ("machine.h", "plain.h", "clock.h", "mmc3.h", "layer.h", "lifted.h"):
             with open(os.path.join(ROUTE, name)) as f:
                 code = re.sub(r'/\*.*?\*/|"[^"\n]*"', " ", f.read(), flags=re.S)
             code = "\n".join(line for line in code.split("\n") if not line.startswith("#"))
             self.assertEqual(sorted(set(re.findall(r"\w+", code)) & set(kept + spaces)), [], name)
+
+
+CHOICE = """/* layers of children by hand, through choose() in beam.c: "number width", then "score key niche" for each; prints who goes on */
+#define main beam_main
+#include "beam.c"
+#undef main
+int main(int argc, char **argv) {
+    enum { MOST = 20000 };
+    static Child child[MOST];
+    static Pick pick[MOST];
+    Choice q = {0};
+    unsigned n, width, score, key, niche, threads_ = (unsigned)atoi(argv[1]);
+    threads = threads_; inputs = 1;
+    q.child = child; q.quota = 2;
+    q.a = room(MOST * sizeof(Cand)); q.b = room(MOST * sizeof(Cand)); q.win = room(MOST);
+    q.place = room(2 * PARTS * sizeof(size_t)); q.to = room(2 * sizeof(size_t)); q.keys = room(MOST * 8);
+    q.had = room(HAD_SLOTS * sizeof(u64));
+    while (scanf("%u %u", &n, &width) == 2) {
+        for (unsigned i = 0; i < n; i++) {
+            if (scanf("%u %u %u", &score, &key, &niche) != 3) return 2;
+            child[i].key[0] = i; child[i].key[1] = key; child[i].score = (i32)score; child[i].info = niche & 0xFFFFu; child[i].niche = niche;
+        }
+        q.n = n;
+        const size_t m = choose(&q, pick, width);
+        for (size_t i = 0; i < m; i++) printf("%u ", pick[i].parent);
+        printf("\\n");
+    }
+    return 0;
+}
+"""
+
+
+def share_out(states, had, width, quota, share):
+    """Which of (score, key, niche) go on: layer.h says how. `had` counts the states of each niche in earlier layers."""
+    if len(states) <= width: return list(range(len(states)))
+    niches = {}
+    for i, s in enumerate(states): niches.setdefault(s[2] & 0xFFFF, []).append(i)
+    rank = lambda i: states[i][:2]
+    offered = lambda g, k: max(0, min(quota << k, (share << k) - max(had.get(states[i][2], 0) for i in g)))
+    def best(some, n):
+        """The best n of them, but none of several equal ones if not all fit."""
+        some = sorted(some, key=rank, reverse=True)
+        return some if len(some) <= n else [i for i in some[:n] if rank(i) > rank(some[n])]
+    level = next(k for k in range(32) if sum(min(len(g), offered(g, k)) for g in niches.values()) >= width)
+    first = [i for g in niches.values() for i in best(g, offered(g, level - 1) if level else 0)]
+    last = [i for g in niches.values() for i in best(g, offered(g, level)) if i not in first]
+    won = first
+    for more in (last, [i for i in range(len(states)) if i not in first + last]): won = won + best(more, width - len(won))
+    return sorted(won)
 
 
 class RouteTests(unittest.TestCase):
@@ -617,6 +755,57 @@ class RouteTests(unittest.TestCase):
         for seed in range(16):
             self.machine(counted_game(seed, reads=True), seed, (seed % 3, seed // 2 % 2))
 
+    def lift_with_a_clock(self, image, seed, begin=60):
+        """clock.h for one image, against `ratnes`: from the state of the whole machine after `begin` frames on, once with the
+        interpreter, once with the marks at waiting loops taken away, once with translated code and forks. The marks."""
+        given = inputs(seed)
+        name = "c%d" % len(os.listdir(self.dir.name))
+        with open(self.path(name + ".nes"), "wb") as f:
+            f.write(image)
+        ram = self.theirs(self.path(name + ".nes"), given)
+        for part, frames in (("start", given[:begin]), ("rest", given[begin:])):
+            with open(self.path("%s.%s.pads" % (name, part)), "w") as f:
+                f.write("".join("%02X %02X\n" % p for p in frames))
+        with open(self.path(name + ".ram"), "wb") as f:
+            f.write(ram[begin * 2048:])
+        with open(self.path(name + ".txt"), "w") as f:
+            f.write("rom = %s.nes\nstart = %s.start.pads\ninputs = A B ST - R/A\nscore = ram[0x34]\ngoal = 0\nlift = clock\n" % (name, name))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), unittest.mock.patch.dict(os.environ, ROUTE_CACHE=self.path("cache")):
+            q = route.Question(self.path(name + ".txt"))
+            try: b = route.Build(q)
+            except route.Needs as e: b = route.Build(q, **{str(e): True})
+            self.assertIn("lift with a clock: 3840 of 3840 frames", err.getvalue(), "seed %d" % seed)
+            rest = [self.path(name + ".rest.pads"), "--hand", b.hand, "--compare", self.path(name + ".ram")]
+            fast, b.translated = b.compile("clock", "replay.c", [], b.goal()), False
+            slow, marks = b.compile("clock", "replay.c", [], b.goal()), b.game.waits()
+        bare = self.path(name + ".bare")
+        with open(bare, "wb") as f:
+            f.write(b.game.image()[:-len(marks)] + bytes(len(marks)))
+        for how in ([slow, b.start, *rest], [slow, bare, *rest], [fast, b.image, *rest, "--forks", "3"]):
+            out = subprocess.run(how, capture_output=True, text=True, timeout=300)
+            self.assertIn("%d frames equal" % (FRAMES - begin), out.stdout, "seed %d" % seed)
+        return marks
+
+    def test_the_lift_s_clock_is_that_of_ratnes(self):
+        """Samples that disturb the reading of the pads, handlers longer than a frame, a number that every cycle changes."""
+        for seed in range(4):
+            self.lift_with_a_clock(game(seed), seed)
+
+    def test_the_lift_hears_the_sound_chip_s_counters(self):
+        for seed in range(4):
+            self.lift_with_a_clock(heard_game(seed), seed)
+
+    def test_loops_that_change_memory(self):
+        """All loops of TURNING, in a program that also waits for sprite 0. The planner sees which of them change a single
+        byte for as long as nobody stops them, and leaves out the turns that come again."""
+        for seed in range(2):
+            image = turning_game(seed)
+            self.machine(image, seed)
+            marks = [m if m == lift.STIR else m & 7 for m in self.lift_with_a_clock(image, seed)]
+            self.assertEqual(sorted(m for m in marks[:0x200] if m > lift.POLL), sorted(m for _, m in TURNING if m))
+            self.assertEqual([m for m in marks[0x1000:0x1060] if m], [lift.COUNT, lift.COUNT])
+
     def test_the_sound_chip_s_counters_are_those_of_the_chip(self):
         """The programs whose results a simulation of the 2A03's netlist has recorded: tests/test_apu_edges.py."""
         d, r = self.path("edges"), None
@@ -703,9 +892,10 @@ class RouteTests(unittest.TestCase):
         if first:
             self.assertEqual(r.stdout.count("goal after"), 1 + r.stdout.count("a narrow search"))
         # the run on `ratnes`: it gets there in its last frame and not before
+        rom = re.findall(r"^rom *= *(\S+)", QUESTION + more, re.M)[-1]
         pads = route.read_pads(out)
         self.assertEqual(len(pads), START + self.best)
-        ram = self.theirs(self.path("walker.nes"), pads)
+        ram = self.theirs(self.path(rom), pads)
         there = [f for f in range(len(pads)) if ram[f * 2048 + 0x11] >= END]
         self.assertEqual(there, [len(pads) - 1])
         return r.stdout + r.stderr
@@ -857,6 +1047,30 @@ class RouteTests(unittest.TestCase):
         self.assertIn("round 2", err.getvalue())
         self.assertEqual(len(route.read_pads(self.path("q.fm2"))), START + self.best)
 
+    def test_a_search_in_a_game_that_draws_numbers(self):
+        """The main loop adds up a number until the interrupt comes, and a run gets faster by it. `lift = plain` sees that
+        it needs the clock, and then finds what the whole machine finds, layer by layer. Without it nothing fits."""
+        with open(self.path("draws.nes"), "wb") as f: f.write(walker(draws=True))
+        more = "rom = draws.nes\nwidth = 300\nignore = 0x04 0x1A 0x70-0x7F 0x100-0x1FF\n"
+        best, self.best = self.best, None
+        try: whole, plain = self.search(more), self.search(more + "lift = plain\n")
+        finally: self.best = best
+        self.assertIn("lift: 0 of 0 frames", plain)
+        self.assertIn("lift with a clock: 3840 of 3840 frames", plain)
+        self.assertGreater(len(self.layers(whole)), 3)
+        self.assertEqual(self.layers(whole), self.layers(plain))
+
+    def test_work_that_the_interrupt_breaks_off(self):
+        """With `lift = clock` a frame ends where the interrupt comes, also in the middle of the work: nothing is given up."""
+        with open(self.path("long.nes"), "wb") as f: f.write(walker(long=True))
+        more = "rom = long.nes\nwidth = 300\nignore = auto\n"
+        best, self.best = self.best, None
+        try: whole, clock = self.search(more), self.search(more + "lift = clock\n")
+        finally: self.best = best
+        self.assertNotIn("doesn't fit into a frame", clock)
+        self.assertGreater(len(self.layers(whole)), 3)
+        self.assertEqual(self.layers(whole), self.layers(clock))
+
     def test_work_that_does_not_fit_into_a_frame(self):
         """The reduced program leaves the work out and would run through column 5. The search on the whole one can't."""
         with open(self.path("long.nes"), "wb") as f: f.write(walker(long=True))
@@ -872,6 +1086,73 @@ class RouteTests(unittest.TestCase):
         """A niche of several things, and at most two states in each: a narrow search keeps its variety."""
         text = self.search("width = 60\nniche = x // 64, ram[0x12] // 8, ram[0x13]\nquota = 2\nignore = 0x04 0x1A 0x70-0x7F 0x100-0x1FF\n")
         self.assertIn("checked on the whole game", text)
+
+    def test_a_niche_over_all_layers(self):
+        """`share`: the same states go on with any number of threads, with a niche that is the whole layer's or several things."""
+        for niche in ("ram[0x13]", "score // 512, ram[0x12] // 16, ram[0x13]"):
+            more = "width = 200\nignore = 0x04 0x1A 0x70-0x7F 0x100-0x1FF\nniche = %s\nquota = 2\nshare = 5\n" % niche
+            best, self.best = self.best, None # so narrow a search may take a longer way, but always the same
+            try:
+                one, five = self.layers(self.search(more, "--threads", "1")), self.layers(self.search(more, "--threads", "5"))
+                self.assertGreater(len(one), 3)
+                self.assertEqual(one, five)
+                self.assertEqual(one, self.layers(self.search(more + "lift = plain\n")))
+            finally:
+                self.best = best
+
+    def test_what_a_niche_offers(self):
+        """The rule of `share` in layer.h, and the choice between children made by hand, against the same rule in Python."""
+        self.write("width = 10\nniche = score, ram[0x13]\nquota = 2\nshare = 5\n")
+        with contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.dict(os.environ, ROUTE_CACHE=self.path("cache")):
+            q = route.Question(self.path("q.txt"))
+            q.numbers["quota"] = 2
+            b = route.Build(q, False)
+            where = b.goal()
+        with open(self.path("choice.c"), "w") as f: f.write(CHOICE)
+        subprocess.run(["cc", "-O1", "-w", "-I" + where, "-I" + b.dir, "-I" + ROUTE, "-o", self.path("choice"), self.path("choice.c"), "-lm", "-ldl", "-lpthread"], check=True)
+        rnd = random.Random(1)
+        had, text, want = {}, [], []
+        for layer in range(60):
+            n, width = rnd.choice([12, 60, 300]), rnd.choice([5, 20, 50])
+            if layer % 20 == 19: n, width = 20000, 3000 # so many that the threads share the work
+            if layer % 7 == 0: some = [rnd.randrange(1 << 32) for _ in range(rnd.choice([2, 8, 30]))]
+            # (score, upper half of the key, niche), few scores and few keys, so that many ranks are equal
+            states = sorted({(rnd.randrange(4), rnd.randrange(1, 40 if layer % 2 else 1 << 20), rnd.choice(some)) for _ in range(n)})
+            rnd.shuffle(states)
+            won = share_out(states, had, width, 2, 5)
+            for i in won: had[states[i][2]] = had.get(states[i][2], 0) + 1
+            text.append("%d %d\n" % (len(states), width) + "".join("%d %d %d\n" % s for s in states))
+            want.append(" ".join(map(str, won)))
+        for threads in ("1", "4"):
+            r = subprocess.run([self.path("choice"), threads], input="".join(text), capture_output=True, text=True, timeout=60)
+            self.assertEqual([l.strip() for l in r.stdout.splitlines()], want)
+
+    def test_a_beam_that_goes_back(self):
+        """A narrow beam stands at the wall for good. With `share` the places there are full after a while, and it goes back."""
+        with open(self.path("wall.nes"), "wb") as f: f.write(wall())
+        with open(self.path("start.pads"), "w") as f: f.write("00 00\n" * START)
+        def search(more):
+            with open(self.path("w.txt"), "w") as f:
+                f.write("rom = wall.nes\nstart = start.pads\ninputs = R L A -\nscore = ram[0x10]\ngoal = ram[0x10] >= %d\nignore = 0x04 0x1A 0x100-0x1FF\n"
+                        "width = 60\nframes = 400\n" % (WALL + 8) + more)
+            r = subprocess.run([sys.executable, "-B", os.path.join(ROUTE, "route.py"), "search", self.path("w.txt"), "-o", self.path("w.fm2")],
+                               env=dict(os.environ, ROUTE_CACHE=self.path("cache")), capture_output=True, text=True, timeout=600)
+            return r.returncode, r.stdout + r.stderr
+        for niche in ("niche = score // 3, ram[0x13] // 6\n", "niche = auto\n"):
+            code, text = search(niche)
+            self.assertEqual(code, 1, text)
+            self.assertIn("no goal in 400 layers", text)
+            code, text = search(niche + "share = 30\n")
+            self.assertEqual(code, 0, text)
+            ram = self.theirs(self.path("wall.nes"), route.read_pads(self.path("w.fm2")))
+            self.assertGreaterEqual(ram[-2048 + 0x10], WALL + 8)
+        self.assertRegex(text, r"niche: the score in steps of \d+ and byte 0013 in steps of \d")
+
+    def test_a_share_without_a_niche(self):
+        self.write("share = 5\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err, unittest.mock.patch.object(sys, "argv", ["route.py", "search", self.path("q.txt")]):
+            self.assertEqual(route.main(), 2)
+        self.assertIn("share needs a niche", err.getvalue())
 
     def test_a_niche_that_is_found(self):
         """`niche = auto`: the score hangs on the place, the speed and the air, on no byte that the sound or the pad leaves."""

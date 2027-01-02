@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import ctypes as ct
 from hashlib import sha256
-import os
 from pathlib import Path
 import subprocess
+import sys
 
 from .capture import digest
 from .game_lift import profile
@@ -29,18 +29,29 @@ def check_rom(rom):
         raise ValueError("SMB recovery requires the exact ROM in tools/sentar/lifts/smb.json")
 
 
+def library(folder):
+    """Use the release's shared library or build a temporary one in a checkout."""
+    suffix = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+    tools = Path(__file__).resolve().parents[1]
+    bundled = tools.parent / ("sentar-lift" + suffix)
+    if tools.parent.name == "app" and bundled.is_file():
+        return bundled
+    root = tools / "lift" / "exact"
+    so = Path(folder, "sentar-lift" + suffix).resolve()
+    subprocess.run(["cc", "-std=gnu11", "-O3", "-shared", "-fPIC", "-I", str(root),
+                    "-o", str(so), str(root / "lift.c"), "-x", "c", "-"], input=SIZES, check=True)
+    return so
+
+
 class Lift:
     def __init__(self, rom, folder):
         check_rom(rom)
-        root = Path(__file__).resolve().parents[1] / "lift" / "exact"
-        so = Path(folder, "sentar-lift.so").resolve()
-        subprocess.run(["cc", "-std=gnu11", "-O3", "-shared", "-fPIC", "-I", str(root),
-                        "-o", str(so), str(root / "lift.c"), "-x", "c", "-"], input=SIZES, check=True)
-        lib = self.lib = ct.CDLL(str(so))
+        lib = self.lib = ct.CDLL(str(library(folder)))
         self.rom = ct.create_string_buffer(lib.rom_size())
         self.state = ct.create_string_buffer(lib.state_size())
         error = ct.create_string_buffer(1024)
-        if lib.lift_load_rom(os.fsencode(rom), self.rom, error, len(error)):
+        data = Path(rom).read_bytes()
+        if lib.lift_load_rom_mem(data, ct.c_size_t(len(data)), self.rom, error, ct.c_size_t(len(error))):
             raise ValueError(error.value.decode("utf-8", "replace"))
         if lib.lift_init(self.rom, None, self.state, None):
             raise ValueError("SMB lift failed to reach its reset boundary")

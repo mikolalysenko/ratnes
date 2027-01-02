@@ -44,6 +44,8 @@ typedef struct {
     uint64_t cut;     /* the cycle in which the flag rises: `ratnes` ends its frame after it */
     uint64_t see;     /* the first cycle in which the processor can see its NMI: `cut` or one later */
     uint64_t nmi_at;  /* the cycle in which an NMI was seen already, or CK_NEVER */
+    uint8_t masked;   /* the processor doesn't listen to interrupts */
+    uint8_t sound;    /* $4015 was just read */
     CkError err;
 } Ctx;
 
@@ -203,7 +205,7 @@ static void draw9(const CkRom *rom, CkState *s, int32_t to) {
 
 /* Follows the picture up to dot `to`, counted from the start of line 0. */
 static void draw_to(const CkRom *rom, CkState *s, int32_t to) {
-    if (to <= s->drawn) return;
+    if (s->blind || to <= s->drawn) return;
     if (rom->mapper == 9) { draw9(rom, s, to); return; }
     if (!(s->mask & 0x18u) || to <= -(int32_t)LINE) { s->drawn = to; return; }
     if (s->drawn < -(int32_t)LINE) s->drawn = -(int32_t)LINE;
@@ -249,7 +251,7 @@ static uint8_t *video(CkState *s, uint32_t a) {
 static int may_use(Ctx *c, uint16_t a) {
     CkState *s = c->s;
     int off = !(s->mask & 0x18u) || s->drawn < -(int32_t)LINE;
-    if (off && s->known) return 1;
+    if (off && s->known && !s->blind) return 1;
     c->err = CK_UNMODELLED;
     c->r->err_addr = a;
     return 0;
@@ -274,6 +276,7 @@ static uint8_t read_data(Ctx *c, uint64_t cyc) {
 
 static void write_picture(Ctx *c, uint32_t reg, uint8_t v, uint64_t cyc) {
     CkState *s = c->s;
+    if (s->blind) return;
     draw(c->rom, s, 12u * cyc + 7u);
     if (reg == 3u) s->oam_at = v;
     else if (reg == 4u) { c->err = CK_UNMODELLED; c->r->err_addr = 0x2004u; }
@@ -297,6 +300,58 @@ static void write_picture(Ctx *c, uint32_t reg, uint8_t v, uint64_t cyc) {
 }
 #endif
 
+/* ---- the MMC5's line counter. The board finds the start of a line in the picture chip's reads: the third of one
+ * nametable address, then any other, which comes in dot 4. The first line it finds is number 0. It loses count
+ * when the picture goes off, at a sprite DMA and when the processor fetches the NMI vector.
+ * https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ */
+
+static uint64_t line_dot(const CkState *s, uint32_t n) { return s->vbl - (241u - n) * LINE + 3u; }
+
+/* How many of the lines have dot `ahead` dots before their start done by master clock `m`. */
+static uint32_t lines_begun(const CkState *s, uint64_t m, uint32_t ahead) {
+    uint64_t first = done_at(line_dot(s, 0) - ahead);
+    if (!(s->seen & 2u) || m < first) return 0;
+    uint64_t n = (m - first) / (4u * LINE) + 1u;
+    return n > 240u ? 240u : (uint32_t)n;
+}
+
+static void lose_count(CkState *s) { s->in_frame = s->counter = 0; }
+
+/* Whether the last read before the picture goes off is of a nametable, so that the board still holds the address
+ * with which the chip goes on. Then two more equal reads are enough to find a line, not three.
+ * The first of the two dots is tested. UNPINNED: the second, and the same beside the visible part of a line. */
+static uint8_t keeps_read(const CkState *s, uint64_t m) {
+    uint64_t first = done_at(line_dot(s, 0));
+    if (!(s->seen & 2u) || m < first) return 0;
+    uint64_t dot = (m - first) / 4u;
+    return dot / LINE < 240u && dot % LINE < 254u && (dot % LINE & 6u) == 4u;
+}
+
+/* Does what the lines begun by master clock `m` do. */
+static void lines_to(CkState *s, uint64_t m) {
+    if (!s->frame) return;
+    dots_to(s, m);
+    uint32_t to = lines_begun(s, m, 0), from = s->mmc5_line > s->resume ? s->mmc5_line : s->resume;
+    if ((s->mask & 0x18u) && from < to) {
+        if (!s->in_frame) { s->in_frame = 1; s->counter = 0; s->asked = CK_NEVER; from++; }
+        if (s->target > s->counter && s->target <= s->counter + (to - from) && s->asked == CK_NEVER)
+            s->asked = cycle_of(line_dot(s, from + s->target - s->counter - 1u), 7u);
+        s->counter = (uint8_t)(s->counter + (to - from));
+    }
+    if (to > s->mmc5_line) s->mmc5_line = (uint8_t)to;
+    /* The flag falls three cycles after the last read of line 239. UNPINNED to the dot. */
+    if (s->in_frame && to == 240u && m >= done_at(line_dot(s, 240) + 4u)) lose_count(s);
+}
+
+/* The cycle since or from which the board pulls the interrupt line, if nobody writes to it. */
+static uint64_t board_asks(const CkState *s) {
+    if (!s->enabled) return CK_NEVER;
+    if (s->asked != CK_NEVER) return s->asked;
+    if (!(s->mask & 0x18u) || !s->target || !s->frame || !(s->seen & 2u) || (s->in_frame && s->target <= s->counter)) return CK_NEVER;
+    uint32_t from = s->mmc5_line > s->resume ? s->mmc5_line : s->resume, n = from + s->target - (s->in_frame ? s->counter + 1u : 0u);
+    return n < 240u ? cycle_of(line_dot(s, n), 7u) : CK_NEVER;
+}
+
 static void plan(Ctx *c) {
     c->cut = cycle_of(c->s->vbl, 12u);
     c->see = cycle_of(c->s->vbl, 7u);
@@ -307,6 +362,7 @@ static uint64_t quiet_until(const Ctx *c) {
     const CkState *s = c->s;
     uint64_t t = c->cut;
     if (s->frame && !(s->seen & 2u)) t = cycle_of(s->vbl - FRAME_DOTS + SKIP_AT, 7u);
+    if (c->rom->mapper == 5 && !c->masked) { uint64_t irq = board_asks(s); if (irq < t) t = irq; }
     return c->nmi_at < t ? c->nmi_at : t;
 }
 
@@ -412,15 +468,17 @@ static uint32_t sprite_dma(CkState *s, uint64_t at) {
 }
 
 /* The sample channel stops the processor inside an instruction of `n` cycles that began at `at`, in
- * one of its first `upto` cycles: how many cycles that adds, and in `*from` the cycle that waits. */
-static uint32_t stall(CkState *s, uint8_t op, uint64_t at, uint32_t n, uint32_t upto, uint64_t *from) {
-    dmc_ticks(s, at + upto - 1u);
+ * one of its first `upto` cycles: how many cycles that adds, and in `*from` the cycle that waits.
+ * `added` of the `n` have been added so already: a sample of one byte can be used up before the instruction ends. */
+static uint32_t stall(CkState *s, uint8_t op, uint64_t at, uint32_t n, uint32_t upto, uint32_t added, uint64_t *from) {
+    /* not past a byte that is already asked for: the timer can run out in the very cycle in which it comes */
+    if (s->request == CK_NEVER) dmc_ticks(s, at + upto - 1u);
     uint64_t t = s->request;
     if (t < at) t = at;
     for (;; t++) {
         uint32_t k = (uint32_t)(t - at);
         if (t - at >= upto) return 0; /* only writes were left: the next instruction waits */
-        int writes = op == 0x20 ? (k == 3 || k == 4) : op == 0x00 ? (k >= 2 && k <= 4) : k + TAIL[op] >= n;
+        int writes = op == 0x20 ? (k - added == 3 || k - added == 4) : op == 0x00 ? (k - added >= 2 && k - added <= 4) : k + TAIL[op] >= n;
         if (s->kind == 2) { /* broken off: it takes one cycle or none */
             s->request = CK_NEVER;
             *from = t;
@@ -438,12 +496,81 @@ static uint32_t stall(CkState *s, uint8_t op, uint64_t at, uint32_t n, uint32_t 
     }
 }
 
+/* The same for the whole of an instruction, or of an interrupt's first seven cycles, up to the cycle before `cyc`: the
+ * cycles added in all. The `nw` writes at `w_cyc` come later by what was added before them. */
+static uint32_t stalls(CkState *s, uint8_t op, uint64_t at, uint64_t cyc, uint64_t *w_cyc, uint32_t nw, uint32_t *late) {
+    uint32_t added = 0, more;
+    do {
+        uint64_t from = 0, end = cyc + added;
+        uint32_t len = (uint32_t)(end - at);
+        if (s->request == CK_NEVER) dmc_ticks(s, end - 1u);
+        more = s->request < end ? stall(s, op, at, len, len, added, &from) : 0;
+        for (uint32_t i = 0; i < nw; i++) if (more && w_cyc[i] >= from) w_cyc[i] += more;
+        /* A branch in the same page polls before the final read. Waiting on that
+         * read delays completion, but cannot change which interrupt was seen. */
+        if (late && more && from == at + added + 2u) *late += more;
+        added += more;
+    } while (more);
+    return added;
+}
+
 /* ---- memory */
 
 /* Where the program at 8000 and at C000 stands in the image. */
 static uint32_t low_at(const CkRom *rom, const CkState *s) { return (uint32_t)s->bank * (rom->mapper == 7 ? 0x8000u : 0x4000u) % rom->prg_len; }
 static uint32_t high_at(const CkRom *rom, const CkState *s) { return rom->mapper == 7 ? low_at(rom, s) + 0x4000u : rom->prg_len - 0x4000u; }
-static uint32_t place(const CkRom *rom, const CkState *s, uint16_t pc) { return (pc >= 0xC000u ? high_at(rom, s) : low_at(rom, s)) + (pc & 0x3FFFu); }
+
+/* The same for each of the four windows of 8 KiB. An MMC5 has four registers and four ways to use them.
+ * https://www.nesdev.org/wiki/MMC5#PRG_mode_.28.245100.29 */
+static uint32_t window_at(const CkRom *rom, const CkState *s, uint32_t w) {
+    static const uint8_t REG[4][4] = {{3, 3, 3, 3}, {1, 1, 3, 3}, {1, 1, 2, 3}, {0, 1, 2, 3}};
+    static const uint8_t OWN[4][4] = {{3, 3, 3, 3}, {1, 1, 1, 1}, {1, 1, 0, 0}, {0, 0, 0, 0}}; /* address lines that come from the processor */
+    if (rom->mapper != 5) return (w >= 2u ? high_at(rom, s) : low_at(rom, s)) + (w & 1u) * 0x2000u;
+    uint32_t own = OWN[s->mode][w];
+    /* the same rule: bit 7 of the first three registers tells ROM from RAM */
+    return ((s->page[REG[s->mode][w]] & 0x7Fu & ~own) | (w & own)) * 0x2000u % rom->prg_len;
+}
+static uint32_t place(const CkRom *rom, const CkState *s, uint16_t pc) { return window_at(rom, s, pc >> 13 & 3u) + (pc & 0x1FFFu); }
+uint32_t ck_place(const CkRom *rom, const CkState *s, uint16_t pc) { return place(rom, s, pc); }
+static void windows(const CkRom *rom, const CkState *s, const uint8_t *win[4]) { for (uint32_t w = 0; w < 4u; w++) win[w] = rom->prg + window_at(rom, s, w); }
+
+/* The windows into which an MMC5 has put RAM, which isn't here, one bit each. */
+static uint32_t gaps(const CkRom *rom, const CkState *s) {
+    static const uint8_t USERS[4][3] = {{0, 0, 0}, {0, 3, 0}, {0, 3, 4}, {1, 2, 4}};
+    uint32_t g = 0;
+    if (rom->mapper == 5) for (uint32_t k = 0; k < 3u; k++) if (!(s->page[k] & 0x80u)) g |= USERS[s->mode][k];
+    return g;
+}
+
+/* The registers of an MMC5 that matter here: https://www.nesdev.org/wiki/MMC5#Registers */
+static void write_board(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
+    CkState *s = c->s;
+    if (a == 0x5100u) s->mode = v & 3u;
+    else if (a >= 0x5114u && a <= 0x5117u) s->page[a - 0x5114u] = v;
+    else if (a == 0x5203u) {
+        lines_to(s, 12u * cyc + 7u);
+        s->target = v;
+    } else if (a == 0x5204u) {
+        lines_to(s, 12u * cyc + 7u);
+        if ((v & 0x80u) && !s->enabled && s->asked != CK_NEVER) s->asked = cyc;
+        s->enabled = v >> 7;
+    } else if (a == 0x5205u || a == 0x5206u) s->factor[a - 0x5205u] = v;
+    else if ((a == 0x5010u && (v & 0x80u)) || (a >= 0x6000u && a < 0x8000u)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+}
+
+static uint8_t read_board(Ctx *c, uint16_t a, uint64_t cyc) {
+    CkState *s = c->s;
+    if (a == 0x5204u) {
+        lines_to(s, 12u * cyc + 7u);
+        uint8_t v = (uint8_t)((s->asked != CK_NEVER) << 7 | s->in_frame << 6);
+        s->asked = CK_NEVER;
+        return v;
+    }
+    if (a == 0x5205u || a == 0x5206u) return (uint8_t)(s->factor[0] * s->factor[1] >> (a == 0x5206u ? 8 : 0));
+    c->err = CK_UNMODELLED;
+    c->r->err_addr = a;
+    return 0;
+}
 
 static uint8_t read_status(Ctx *c, uint64_t cyc) {
     CkState *s = c->s;
@@ -476,7 +603,14 @@ static uint8_t rd(Ctx *c, uint16_t a, uint64_t cyc) {
     CkState *s = c->s;
     if (a < 0x2000u) return s->ram[a & 0x7FFu];
     if (a >= 0x8000u) return c->rom->prg[place(c->rom, s, a)];
+    if (a >= 0x2000u && a < 0x4000u && (a & 7u) == 7u) c->s->kept = 0; /* the chip's address moves */
     if (a < 0x4000u && (a & 7u) == 2u) return read_status(c, cyc);
+    if (a >= 0x5000u && c->rom->mapper == 5) return read_board(c, a, cyc);
+    if (a == 0x4015u) { /* only whether a sample plays; `run` makes sure that nothing else is asked */
+        dmc_ticks(s, cyc - 1u);
+        c->sound = 1;
+        return s->left ? 0x10 : 0;
+    }
     if (a == 0x4016u || a == 0x4017u) {
         uint32_t k = a & 1u;
         if (s->strobe) return (uint8_t)(0x40u | (c->pad[k] & 1u));
@@ -520,6 +654,11 @@ static void write_ctrl(Ctx *c, uint8_t v, uint64_t cyc) {
 
 static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
     CkState *s = c->s;
+    if (c->rom->mapper == 5) {
+        if (a >= 0x5000u) { write_board(c, a, v, cyc); return; }
+        if ((a & 0xE007u) == 0x2001u || a == 0x4014u) lines_to(s, 12u * cyc + 7u);
+        if (a == 0x4014u) lose_count(s);
+    }
     if (a >= 0x8000u) {
         /* Most boards have no protection from bus conflicts: https://www.nesdev.org/wiki/Bus_conflict */
         if (c->rom->conflicts) v &= rd(c, a, cyc);
@@ -543,13 +682,22 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
 #ifdef CK_PICTURE
         s->bus = v;
 #endif
+        if ((a & 7u) >= 6u) s->kept = 0; /* the chip's address moves */
         if ((a & 7u) == 0u) write_ctrl(c, v, cyc);
         else if ((a & 7u) == 1u) {
             dots_to(s, 12u * cyc + 7u);
 #ifdef CK_PICTURE
             draw(c->rom, s, 12u * cyc + 7u);
 #endif
-            if (s->frame > 1 || (s->seen & 1u)) s->mask = v;
+            if (s->frame > 1 || (s->seen & 1u)) {
+                if (!(v & 0x18u)) {
+                    if (s->mask & 0x18u) s->kept = keeps_read(s, 12u * cyc + 7u);
+                    lose_count(s);
+                }
+                /* the reads that tell a line begin in dot 337 of the one before */
+                else if (!(s->mask & 0x18u)) s->resume = (uint8_t)lines_begun(s, 12u * cyc + 7u, s->kept ? 8 : 9);
+                s->mask = v;
+            }
         }
 #ifdef CK_PICTURE
         else if (s->frame > 1 || (s->seen & 1u)) write_picture(c, a & 7u, v, cyc);
@@ -594,14 +742,17 @@ static const uint8_t UNOFFICIAL[256] = {KIT_OPS(ODD_ROW)};
 
 #define RAMAT(ad) s->ram[(ad) & 0x7FFu]
 /* The sample channel can stop the processor before the cycle that touches a register. */
-#define WAITS do { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = 0, w_; \
-        while (ask < cyc - 1u && (w_ = stall(s, op, start + m_, n_, n_ - 1u, &f_))) m_ += w_, cyc += w_, ask = dmc_next(s); \
-        ask = dmc_next(s); } while (0)
-#define RD(ad, out) do { uint16_t t_ = (ad); (out) = t_ < 0x2000u ? ram[t_ & 0x7FFu] : t_ >= 0xC000u ? high[t_ & 0x3FFFu] : t_ >= 0x8000u ? low[t_ & 0x3FFFu] : 0; \
-        if (t_ >= 0x2000u && t_ < 0x8000u) { WAITS; (out) = rd(c, t_, cyc - 1u); io = 1; } } while (0)
+/* A sample that stops the processor in the cycle of a read makes it read once more after the byte has come, and the
+ * first read has let go of the MMC5's interrupt already. The byte may be the sample's last one, which the second read of
+ * $4015 then knows: https://www.nesdev.org/wiki/DMA#Register_conflicts */
+#define AGAIN(out, addr) do { if (ask < cyc) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = stall(s, op, start, n_, n_, 0, &f_); if (m_) { cyc += m_; (out) = rd(c, addr, cyc - 1u); } ask = dmc_next(s); } } while (0)
+#define WAITS do { while (ask < cyc - 1u) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = stall(s, op, start, n_, n_ - 1u, 0, &f_); cyc += m_; ask = dmc_next(s); if (!m_) break; } } while (0)
+#define RD(ad, out) do { uint16_t t_ = (ad); (out) = t_ < 0x2000u ? ram[t_ & 0x7FFu] : t_ >= 0x8000u ? win[t_ >> 13 & 3u][t_ & 0x1FFFu] : 0; \
+        if (gap && t_ >= 0x8000u && (gap >> (t_ >> 13 & 3u) & 1u)) { c->err = CK_UNMODELLED; r->err_addr = t_; } \
+        if (t_ >= 0x2000u && t_ < 0x8000u) { WAITS; (out) = rd(c, t_, cyc - 1u); if (t_ == 0x4015u || (five && t_ == 0x5204u)) AGAIN(out, t_); io = 1; } } while (0)
 #define WR(ad, val) do { uint16_t t_ = (ad); uint8_t v_ = (val); \
         if (t_ < 0x2000u) { t_ &= 0x7FFu; NOTE(t_, cyc - 1u); if (r->watch && t_ >= r->watch_lo && t_ <= r->watch_hi) { SAVE; r->watch(r->user, s, at, t_, ram[t_], v_); } ram[t_] = v_; } \
-        else { if (t_ < 0x8000u) WAITS; wr_io(c, t_, v_, cyc - 1u); low = rom->prg + low_at(rom, s); high = rom->prg + high_at(rom, s); io = 1; } } while (0)
+        else { if (t_ < 0x8000u) WAITS; wr_io(c, t_, v_, cyc - 1u); windows(rom, s, win); gap = gaps(rom, s); io = 1; } } while (0)
 #define NOTE(ad, when) do { w_at[nw] = (ad); w_old[nw] = ram[ad]; w_cyc[nw++] = (when); } while (0)
 #define SAVE do { s->a = a; s->x = x; s->y = y; s->s = sp; s->p = FLAGS; s->pc = pc; s->cyc = cyc; } while (0)
 #define NZ(val) (ng = zr = (val))
@@ -677,6 +828,14 @@ static void stir(uint32_t f, uint8_t *r, uint8_t *cf, uint64_t k) {
     sum = v + f;
     *r = (uint8_t)sum;
     *cf = (uint8_t)(sum >> 8);
+}
+
+/* INC r; CLC; LDA r; ADC f; STA r; JMP back, `k` times over. */
+static void stir_more(uint32_t f, uint8_t *r, uint8_t *cf, uint64_t k) {
+    if (!k) return;
+    uint32_t v = (uint32_t)((*r + (k - 1u) * (f + 1u) + 1u) & 255u) + f;
+    *r = (uint8_t)v;
+    *cf = (uint8_t)(v >> 8);
 }
 
 /* ---- code where nothing is connected. Every read there finds the byte that the bus carried in the
@@ -835,25 +994,37 @@ static int open_step(Ctx *c, uint8_t *bus) {
     return early;
 }
 
+#define TOOK_IRQ 0x02 /* stands for the opcode, which this one can't be: it stops the processor */
+
 /* Runs until an NMI is to be taken (1), the vertical blank has begun without one (0), or an error. */
 static int run(Ctx *c) {
     const CkRom *rom = c->rom;
     CkState *s = c->s;
     CkRun *r = c->r;
     uint8_t *ram = s->ram;
-    const uint8_t *high = rom->prg + high_at(rom, s), *low = rom->prg + low_at(rom, s);
+    const uint8_t *win[4];
     uint8_t a = s->a, x = s->x, y = s->y, sp = s->s, m, op, ng, zr, vf, cf, pid, io = 0, early;
     uint32_t late = 0; /* cycles that a taken branch waited after it had looked for interrupts */
     uint16_t pc = s->pc, ad = 0, at, w_at[4], opened = 0;
     uint8_t w_old[4], ramcode[3], bus = 0;
-    uint32_t nw;
+    uint32_t nw, gap;
     int taken = 0;
-    uint64_t cyc = s->cyc, n = 0, ask = dmc_next(s), start, stop = quiet_until(c), w_cyc[4];
+    uint64_t cyc = s->cyc, n = 0, ask = dmc_next(s), start, stop, w_cyc[4], irq = CK_NEVER, irq_was;
+    const int five = rom->mapper == 5;
     SETFLAGS(s->p);
+    windows(rom, s, win);
+    gap = gaps(rom, s);
+    c->masked = pid & I;
+    stop = quiet_until(c);
+    if (five) irq = board_asks(s);
     for (;;) {
         const uint8_t *code;
-        if (pc >= 0xC000u) code = high + (pc & 0x3FFFu);
-        else if (pc >= 0x8000u) code = low + (pc & 0x3FFFu);
+        const uint8_t listened = pid;
+        irq_was = irq;
+        if (pc >= 0x8000u) {
+            code = win[pc >> 13 & 3u] + (pc & 0x1FFFu);
+            if (gap >> (pc >> 13 & 3u) & 1u) { c->err = CK_PC_OPEN; r->err_pc = pc; break; }
+        }
         else {
             if (r->open_bus && pc >= 0x4020u) { /* rare, so it has a slow way of its own */
                 if (s->oam) { cyc += sprite_dma(s, cyc); s->oam = 0; }
@@ -864,7 +1035,8 @@ static int run(Ctx *c) {
                 late = 0;
                 a = s->a, x = s->x, y = s->y, sp = s->s, pc = opened = s->pc, cyc = s->cyc;
                 SETFLAGS(s->p);
-                low = rom->prg + low_at(rom, s), high = rom->prg + high_at(rom, s);
+                windows(rom, s, win);
+                gap = gaps(rom, s);
                 nw = 0, op = 0xEA, n++;
                 if (c->err) { r->err_pc = at; break; }
                 ask = dmc_next(s);
@@ -874,7 +1046,7 @@ static int run(Ctx *c) {
             if (!(r->allow_ram_code && pc < 0x2000u)) { c->err = CK_PC_OPEN; r->err_pc = pc; break; }
             code = 0;
         }
-        if (!code || (pc & 0x3FFFu) > 0x3FFDu) {
+        if (!code || (pc & 0x1FFFu) > 0x1FFDu) {
             if (r->exec_ram && !code) r->exec_ram[pc & 0x7FFu]++;
             for (uint32_t i = 0; i < 3; i++) ramcode[i] = rd(c, (uint16_t)(pc + i), cyc);
             code = ramcode;
@@ -886,7 +1058,7 @@ static int run(Ctx *c) {
         uint8_t cost = CYC[op];
         if (!cost && !(r->unofficial && (cost = UNOFFICIAL[op]))) { c->err = CK_BAD_OPCODE; r->err_pc = pc; r->err_addr = op; break; }
         n++;
-        if (r->exec && pc >= 0x8000u) r->exec[place(rom, s, pc)]++;
+        if (r->exec && pc >= 0x8000u) { uint32_t p = place(rom, s, pc); r->exec[p]++; if (r->exec_page) r->exec_page[p] = (uint8_t)(pc >> 13); }
         cyc += cost;
         early = 0;
         late = 0;
@@ -933,7 +1105,9 @@ static int run(Ctx *c) {
             case 0x88: y--; NZ(y); pc++; break;
             case 0x18: cf = 0; pc++; break;
             case 0x38: cf = 1; pc++; break;
-            case 0x58: c->err = CK_UNMODELLED; r->err_pc = pc; break; /* there are no IRQs here */
+            case 0x58: /* only the MMC5 has an interrupt here */
+                if (!five) { c->err = CK_UNMODELLED; r->err_pc = pc; break; }
+                pid &= (uint8_t)~I; io = 1; pc++; break;
             case 0x78: pid |= I; pc++; break;
             case 0xB8: vf = 0; pc++; break;
             case 0xD8: pid &= (uint8_t)~D; pc++; break;
@@ -942,7 +1116,7 @@ static int run(Ctx *c) {
             case 0x48: PUSH(a, cyc - 1u); pc++; break;
             case 0x08: PUSH(FLAGS | B, cyc - 1u); pc++; break;
             case 0x68: a = PULL; NZ(a); pc++; break;
-            case 0x28: { uint8_t f = PULL; SETFLAGS(f); pc++; break; }
+            case 0x28: { uint8_t f = PULL; SETFLAGS(f); io |= (uint8_t)five; pc++; break; }
             BRANCH(0x10, !(ng & 0x80u)) BRANCH(0x30, ng & 0x80u) BRANCH(0x50, !vf) BRANCH(0x70, vf)
             BRANCH(0x90, !cf) BRANCH(0xB0, cf) BRANCH(0xD0, zr) BRANCH(0xF0, !zr)
             case 0x4C: {
@@ -950,25 +1124,26 @@ static int run(Ctx *c) {
                 if (at < 0x8000u) break;
                 uint8_t loop = rom->stirs[place(rom, s, at)];
                 uint64_t till = stop < ask ? stop : ask;
-                if (loop && till != CK_NEVER && till > cyc + 64u) {
-                    uint32_t turn = loop == 1 ? 12u : 3u;
-                    uint64_t k = (till - cyc - 40u) / turn;
+                if (loop && till != CK_NEVER && till > cyc + 64u && !((pc ^ at) & 0xE000u)) {
+                    static const uint8_t TURN[4] = {0, 12, 3, 19}, LONG[4] = {0, 4, 1, 6}, BACK[6] = {0, 2, 4, 6, 7, 9};
+                    uint64_t k = (till - cyc - 40u) / TURN[loop];
                     if (loop == 1) stir(ram[code[-5]], &ram[code[-3]], &cf, k);
-                    cyc += turn * k;
-                    n += (loop == 1 ? 4u : 1u) * k;
-                    if (r->exec) for (uint32_t i = 0, p = place(rom, s, at); i < (loop == 1 ? 4u : 1u); i++) r->exec[p - 2u * i] += (uint32_t)k;
+                    if (loop == 3) stir_more(ram[code[-3]], &ram[code[-1]], &cf, k);
+                    cyc += TURN[loop] * k;
+                    n += LONG[loop] * k;
+                    if (r->exec) for (uint32_t i = 0, p = place(rom, s, at); i < LONG[loop]; i++) r->exec[p - BACK[i]] += (uint32_t)k;
                 }
                 break;
             }
             case 0x6C: { uint8_t lo, hi; ad = ABS16; RD(ad, lo); RD((uint16_t)((ad & 0xFF00u) | ((ad + 1u) & 0xFFu)), hi); pc = (uint16_t)(lo | hi << 8); break; }
             case 0x20: { uint16_t ret = (uint16_t)(pc + 2u); ad = ABS16; PUSH(ret >> 8, start + 3u); PUSH((uint8_t)ret, start + 4u); pc = ad; break; }
             case 0x60: { uint8_t lo = PULL; uint8_t hi = PULL; pc = (uint16_t)((lo | hi << 8) + 1u); break; }
-            case 0x40: { uint8_t f = PULL; SETFLAGS(f); uint8_t lo = PULL; uint8_t hi = PULL; pc = (uint16_t)(lo | hi << 8); break; }
+            case 0x40: { uint8_t f = PULL; SETFLAGS(f); io |= (uint8_t)five; uint8_t lo = PULL; uint8_t hi = PULL; pc = (uint16_t)(lo | hi << 8); break; }
             case 0x00: {
                 uint16_t ret = (uint16_t)(pc + 2u);
                 PUSH(ret >> 8, start + 2u); PUSH((uint8_t)ret, start + 3u); PUSH(FLAGS | B, start + 4u);
                 pid |= I;
-                pc = (uint16_t)(high[0x3FFEu] | high[0x3FFFu] << 8);
+                pc = (uint16_t)(win[3][0x1FFEu] | win[3][0x1FFFu] << 8);
                 break;
             }
             /* unofficial, reached only if the caller allows them */
@@ -990,32 +1165,54 @@ static int run(Ctx *c) {
         }
         if (c->err) { r->err_pc = at; break; }
         if (cyc > ask) {
-            uint64_t from = 0;
-            uint32_t len = (uint32_t)(cyc - start), more = 0, add;
-            for (;;) { /* a byte that is used up at once lets the next one stop the same instruction again */
-                dmc_ticks(s, cyc - 1u);
-                if (s->request >= cyc || !(add = stall(s, op, start + more, len, len, &from))) break;
-                for (uint32_t i = 0; i < nw; i++) if (w_cyc[i] >= from) w_cyc[i] += add;
-                cyc += add;
-                if (early && from == start + more + 2u) late = add; /* it had polled before it waited */
-                more += add;
-            }
+            cyc += stalls(s, op, start, cyc, w_cyc, nw, early ? &late : NULL);
             ask = dmc_next(s);
         }
         if (io) {
             io = 0;
+            if (c->sound) { /* AND #$10 or AND #0 has to follow */
+                const uint8_t *next = win[pc >> 13 & 3u] + (pc & 0x1FFFu);
+                c->sound = 0;
+                if (op != 0xAD || pc < 0x8000u || (pc & 0x1FFFu) == 0x1FFFu || next[0] != 0x29 || (next[1] & ~0x10u)) { c->err = CK_UNMODELLED; r->err_addr = 0x4015u; }
+            }
             if (c->err) { r->err_pc = at; break; }
             ask = dmc_next(s);
+            c->masked = pid & I;
             stop = quiet_until(c);
+            if (five) irq = board_asks(s);
         }
     done:
         if (cyc <= stop) continue;
         if (s->frame && !(s->seen & 2u)) { dots_to(s, 12u * (cyc - 1u) + 7u); plan(c); }
+        if (five) { lines_to(s, 12u * (cyc - 1u) + 7u); irq = board_asks(s); }
         for (uint32_t i = 0; i < nw; i++)
             if (w_cyc[i] > c->cut && r->late < 8) { r->late_at[r->late] = w_at[i]; r->late_old[r->late++] = w_old[i]; }
         uint64_t seen = nmi_seen(c);
-        if (seen != CK_NEVER && seen + 2u + early + late <= cyc) { taken = 1; break; }
+        if (seen != CK_NEVER && seen + 2u + early + late <= cyc) {
+            if (op == TOOK_IRQ) { c->err = CK_UNMODELLED; r->err_pc = at; r->err_addr = 0xFFFEu; break; } /* one could take the other's vector */
+            taken = 1;
+            break;
+        }
+        if (five && op != TOOK_IRQ) {
+            /* The line is looked at before the last cycle, so an instruction that lets go of it there comes too late,
+             * and one that changes the flag still goes by the old one. https://www.nesdev.org/wiki/CPU_interrupts */
+            uint8_t flag = op == 0x58 || op == 0x78 || op == 0x28 ? listened : pid;
+            if (!(flag & I) && ((irq_was != CK_NEVER && irq_was + 2u + early + late <= cyc) || (irq != CK_NEVER && irq + 2u + early + late <= cyc))) {
+                if (s->oam) { cyc += sprite_dma(s, cyc); s->oam = 0; }
+                at = pc, start = cyc, nw = 0, early = 0, late = 0, op = TOOK_IRQ;
+                PUSH(pc >> 8, start + 2u); PUSH((uint8_t)pc, start + 3u); PUSH(FLAGS, start + 4u);
+                pid |= I;
+                pc = (uint16_t)(win[3][0x1FFEu] | win[3][0x1FFFu] << 8);
+                cyc += 7u;
+                cyc += stalls(s, 0x00, start, cyc, w_cyc, nw, NULL);
+                ask = dmc_next(s);
+                c->masked = 1;
+                stop = quiet_until(c);
+                goto done;
+            }
+        }
         if (seen > cyc - 1u && c->see <= cyc - 1u) break;
+        c->masked = pid & I;
         stop = quiet_until(c);
     }
     SAVE;
@@ -1025,19 +1222,17 @@ static int run(Ctx *c) {
 
 static void take_nmi(Ctx *c) {
     CkState *s = c->s;
-    uint64_t at, from;
+    uint64_t at;
     if (s->oam) { s->cyc += sprite_dma(s, s->cyc); s->oam = 0; }
     at = s->cyc;
+    if (c->rom->mapper == 5) { lines_to(s, 12u * at + 7u); lose_count(s); }
     s->ram[0x100u | s->s--] = (uint8_t)(s->pc >> 8);
     s->ram[0x100u | s->s--] = (uint8_t)s->pc;
     s->ram[0x100u | s->s--] = (uint8_t)((s->p & ~B) | U);
     s->p |= I;
     s->pc = (uint16_t)(rd(c, 0xFFFAu, at) | rd(c, 0xFFFBu, at) << 8);
     s->cyc += 7u;
-    for (uint32_t add = 1; add; s->cyc += add, at += add) {
-        dmc_ticks(s, s->cyc - 1u);
-        add = s->request < s->cyc ? stall(s, 0x00, at, 7u, 7u, &from) : 0;
-    }
+    s->cyc += stalls(s, 0x00, at, s->cyc, NULL, 0, NULL);
 }
 
 /* The program up to the next vertical blank. */
@@ -1060,6 +1255,8 @@ static CkError finish(Ctx *c) {
     s->fetched = -2;
     s->past = 0;
 #endif
+    if (c->rom->mapper == 5) lines_to(s, done_at(s->vbl));
+    s->mmc5_line = s->resume = s->in_frame = s->counter = 0;
     s->flag = !c->gone;
     s->vbl += FRAME_DOTS;
     s->seen = 0;
@@ -1088,7 +1285,11 @@ CkError ck_init(const CkRom *rom, CkRun *r, CkState *s, CkPhase phase, const uin
     s->begin = s->next = 0xC000u;
     s->bits = 8;
     s->request = CK_NEVER;
+    s->asked = CK_NEVER;
+    s->mode = 3; /* the last page stands at the top, whatever the mode: https://www.nesdev.org/wiki/MMC5#Mapper_state */
+    memset(s->page, 0xFF, sizeof s->page);
 #ifdef CK_PICTURE
+    s->blind = rom->mapper == 5;
     s->wires = rom->mapper == 7 ? 0 : (uint8_t)(1u + rom->wires);
     s->fixed = rom->chr_len != 0;
     memset(s->found, 0xFF, sizeof s->found);
@@ -1112,6 +1313,7 @@ void ck_rebase(CkState *s) {
     s->vbl -= 3u * by;
     if (s->tick >= by) s->tick -= by; else { dmc_ticks(s, by); s->tick -= by; }
     if (s->request != CK_NEVER) s->request = s->request >= by ? s->request - by : 0;
+    if (s->asked != CK_NEVER) s->asked = s->asked >= by ? s->asked - by : 0;
     s->starts = s->starts > by ? s->starts - by : 0;
     s->stops = s->stops > by ? s->stops - by : 0;
     s->loaded = s->loaded > by ? s->loaded - by : 0;
@@ -1124,7 +1326,7 @@ int ck_load(const char *path, CkRom *rom, char *err, size_t errlen) {
     const char *why;
     uint8_t *d = kit_load(path, &im, &why);
     if (!d) { snprintf(err, errlen, "%s", why); return -1; }
-    int ok = im.mapper == 0 || im.mapper == 2 || im.mapper == 3;
+    int ok = im.mapper == 0 || im.mapper == 2 || im.mapper == 3 || im.mapper == 5;
 #ifdef CK_PICTURE
     ok = (ok && im.wires != KIT_FOUR) || (im.mapper == 7 && im.prg_len >= 0x8000u) || (im.mapper == 9 && im.prg_len == 0x20000u && im.chr_len);
 #endif
@@ -1147,16 +1349,21 @@ int ck_load(const char *path, CkRom *rom, char *err, size_t errlen) {
         rom->wires = im.wires;
         rom->open = im.mapper == 7 || (im.nes2 && !im.prg_ram && !im.prg_nvram);
         /* Submapper 0 is taken as `ratnes` does: AxROM without conflicts, the others with them. */
-        rom->conflicts = im.mapper == 7 ? im.submapper == 2 : im.mapper && im.mapper != 9 && im.submapper != 1;
+        rom->conflicts = im.mapper == 7 ? im.submapper == 2 : im.mapper && im.mapper != 9 && im.mapper != 5 && im.submapper != 1;
     } else snprintf(err, errlen, "mapper %u with %llu bytes of PRG is not supported", im.mapper, (unsigned long long)im.prg_len);
     free(d);
     if (!ok) return -1;
-    for (uint32_t p = 6; p + 2u < rom->prg_len; p++) {
+    for (uint32_t p = 9; p + 2u < rom->prg_len; p++) {
+        /* An MMC5 can put a page into any window: there only the place in the page is compared, and `run` looks at the rest. */
         const uint8_t *q = rom->prg + p - 6;
+        uint32_t in = rom->mapper == 5 ? 0x1FFFu : 0x3FFFu;
         int high = rom->mapper == 7 ? (p & 0x4000u) != 0 : p >= rom->prg_len - 0x4000u;
-        uint32_t cpu = (p & 0x3FFFu) + (high ? 0xC000u : 0x8000u) - 6u;
-        if ((p & 0x3FFFu) < 0x3FFEu && q[6] == 0x4C && (q[7] | q[8] << 8) == (int)cpu + 6) { rom->stirs[p] = 2; continue; }
-        rom->stirs[p] = (p & 0x3FFFu) >= 6u && q[0] == 0xA5 && q[2] == 0x65 && q[4] == 0x85 && q[3] == q[5] && q[1] != q[3] && q[6] == 0x4C && (q[7] | q[8] << 8) == (int)cpu;
+        uint32_t cpu = rom->mapper == 5 ? p & in : (p & in) + (high ? 0xC000u : 0x8000u), to = q[7] | (uint32_t)q[8] << 8;
+        if (rom->mapper == 5) to &= in;
+        if ((p & in) > in - 2u || q[6] != 0x4C) continue;
+        if (to == cpu) rom->stirs[p] = 2;
+        else if ((p & in) >= 6u && q[0] == 0xA5 && q[2] == 0x65 && q[4] == 0x85 && q[3] == q[5] && q[1] != q[3] && to + 6u == cpu) rom->stirs[p] = 1;
+        else if ((p & in) >= 9u && q[-3] == 0xE6 && q[-1] == 0x18 && q[0] == 0xA5 && q[2] == 0x65 && q[4] == 0x85 && q[-2] == q[1] && q[1] == q[5] && q[3] != q[5] && to + 9u == cpu) rom->stirs[p] = 3;
     }
     return 0;
 }

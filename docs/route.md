@@ -46,8 +46,9 @@ Formulas have Python's grammar and 32-bit whole numbers. They know `ram[a]`, `wr
 | `goal`, `dead` | When the search has arrived, and which states are given up |
 | `stage` | A place to come by before the goal. There may be up to 30 such lines, and their order counts: see below |
 | `niche`, `quota` | At most `quota` states (3) of a layer are in the same niche, as long as other niches have some. A niche is a number below 65,536, or several things with commas, which must all agree, or `auto` or `learn`: see below |
+| `share` | With a niche: count its states over all layers too, and let a niche that has had this many go behind newer ones (0: off). Only 30 was measured: see below |
 | `ignore` | Memory in which two states may differ and still count as the same: addresses and ranges, and `auto` |
-| `lift` | `no`, `plain`, or the name of a C file: how a frame is played, below |
+| `lift` | `no`, `plain`, `clock`, or the name of a C file: how a frame is played, below |
 | `reduce` | `no`, `safe` or `bold`: leave out calls of the game that the question doesn't need, below |
 | `learn` | Movies from the same start that show more of the game, for `ignore = auto`, `reduce` and the translation |
 | `width` | How many states of a layer go on (10,000) |
@@ -136,6 +137,36 @@ Bros. 3* 812, 812 and 796 against 809, 812 and 796.
 A learned score in place of the question's, and a table of the layers still to go on a known way, were tried as well. They helped in one
 game and did harm in others, so they are not in the planner. To learn from the states of a beam is the idea of
 [Learning Beam Search](https://www.ac.tuwien.ac.at/files/pub/huber-21.pdf). It learns a score, from small searches that begin at such states.
+
+
+**`share` helps where the beam stands still.** The score alone drives all states to the same place in front of an obstacle, and
+those a little behind, which could still go round it, are pushed out. `share = 30` counts how many states each niche has given to
+all layers so far. A niche that has had its share goes behind those that haven't. After a while the places at the obstacle are
+full, and the beam goes back and tries others. With `share`, `niche = auto` looks for another kind of niche, few and wide: the
+score in steps of what a good run gains in 8 frames, and one byte that differs between states with the same score, changes by
+small steps and has a wide range. In a game seen from the side that is the height.
+
+Six searches for each game and rule, at widths 310 to 313, 1,010 and 1,011, because a single search is partly luck: how many reached the
+goal, and with how many inputs. The last column is the niche of `share` without the counting. Only ways that hold on the whole
+machine count.
+
+| Game | `niche = auto` | with `share = 30` | that niche alone |
+|---|---:|---:|---:|
+| Ninja Gaiden | 0 | 4: 822 to 825 | 0 |
+| Batman | 0 | 5: 712 to 845 | 3: 1,166 to 1,492 |
+| Super Mario Bros. 3 | 0 | 4: 917 to 1,051 | 6: 1,113 to 1,218 |
+| Contra | 6: 1,369 | 6: 1,363 to 1,378 | |
+| Castlevania | 6: 650 | 6: 650 | |
+| Super Mario Bros. | 6: 1,262 to 1,335 | 6: 1,263 to 1,317 | |
+| Mega Man 2 | 0 | 0 | |
+
+The six searches took about the same number of frames with and without it, or fewer with it; only in Super Mario Bros. 3 they took 25 million
+instead of 10, since all states of the other beam were soon lost.
+
+It doesn't always help. In Super Mario Bros. three of the six found 1,262 without it and none with it. In Mega Man 2 all states still
+fall into a gap. In Super Mario Bros. 3 the present rule finds 1,220 to 1,427 in four of six with the niche of its first, narrow search, so
+much of the gain there comes from the niche. The rule was worked out on these seven games, though not at these widths; others may
+behave differently.
 
 **The score has to look ahead.** Place alone rewards a jump into a wall. Place plus some frames' worth of speed is a
 good beginning.
@@ -254,9 +285,34 @@ The whole machine plays every cycle of processor, picture and sound. Most questi
 
 **`lift = plain`** plays only the program: from the interrupt of the vertical blank until the program waits for the next
 one. There is no clock, no picture and no sound. A hit of sprite 0 comes when the program waits for it. Cycles are still
-counted, and a frame whose work would not fit into a frame is given up. Some games can't be played like that, such as those
-that draw random numbers from a loop that runs until the interrupt; the planner says so. It first plays 16 random
-runs of 240 frames on both machines, prints how many frames have the same memory, and stops if most of them differ.
+counted, and a frame whose work would not fit into a frame is given up. The planner first plays 16 random runs of 240 frames
+on both machines, prints how many frames have the same memory, and stops if most of them differ.
+
+**With a clock.** In some games the memory depends on the time to the cycle. One draws random numbers in a loop that runs until the
+interrupt; another plays samples, whose DMA disturbs the reading of the pads. If a byte differs in the first comparison, `lift = plain`
+makes a second one with the console's clock, and keeps the clock if that fits better. It then prints "lift with a clock".
+The cycles, the vertical blank, the interrupts and the sample channel are those of the whole machine; only the picture is
+left out. `lift = clock` always takes the clock. A frame may then take longer than a frame, as on the console. Without the clock
+such frames are given up, and random runs may not show that there are any: the search says at its end how many it dropped.
+
+- Sprite 0 is taken to be hit always at the same distance from its corner, where the whole machine saw it last on the way
+  to the start. That is right for a status bar that stands still. If the start has no hit yet, there never is one.
+- There is no clock for the MMC3, whose counter follows the picture.
+- With `reduce` only calls are left out, no single instructions, because every one takes time.
+- `niche = auto` may choose other bytes than with `lift = no`: it tries states that the game never makes.
+
+What a frame costs, in thousands of processor cycles, on one thread of a Mac mini, in the first 100 or 120 layers at width 300:
+
+| Game | `lift = no` | Without the clock | With the clock |
+|---|---:|---:|---:|
+| adds up a number while it waits | 19.1 | impossible | 14.2 |
+| the same, and counts while it waits for sprite 0 | 8.5 | impossible | 7.0 |
+| plays samples | 42.6 | 5.8, but wrong pads in some frames | 33.1 |
+| has work that is longer than a frame | 21.2 | 11.6, but gives such frames up | 14.4 |
+
+So the clock saves a sixth to a third of the work, but costs much more than a lift without it. In whole searches at width 300,
+with 1,368, 649, 1,500 and 1,500 layers, every layer had the same number of states, of equal children and the same best score as
+with `lift = no`.
 
 **`reduce`** leaves out parts of the game. First come calls: those for sound, for drawing, for enemies far away. It replaces one call after
 another by nothing and plays some runs again. With `safe` all memory that isn't ignored has to stay the same, with `bold`
@@ -397,6 +453,7 @@ many sprites.
 
 `lift = plain` knows the MMC3's interrupts as well. It lets them come one after another while the program waits. Some games
 read `$2007` in the middle of the picture only to move the chip's address, and don't use the byte. Such reads are left out of the lift.
+The clock lift does not support MMC3.
 
 ## How it works
 
@@ -411,11 +468,15 @@ read `$2007` in the middle of the picture only to move the chip's address, and d
   goal in the same game compiles only the search itself again.
 - **Forks.** The pads don't matter until the program reads them. The machine runs up to that point once and goes on
   from there for each input.
-- **Two passes.** A layer first gives 16 bytes for each child: a hash, the score, the niche. The best are chosen, and only
+- **Two passes.** A layer first gives 16 bytes for each child: a hash, the score, the niche. With `share` it is 20. The best are chosen, and only
   those are played again for their full state. With `reduce` the second pass is played by the whole program.
 - **Choosing on the card.** Equal children are found with a table that many lanes fill at once, and the edge of the beam with
   histograms of the score. Children with equal scores at the edge go out together, so the result doesn't depend on the order
   of the work, on the number of threads, or on whether a processor or a card did it.
+- **Niches over all layers.** With `share` a niche offers its best states in levels: up to level *k* at most `quota` · 2^*k* in this
+  layer and `share` · 2^*k* in all layers together. The levels are taken one after another until the layer is full, and within the
+  last one the score decides. So a full niche is not shut, it only waits longer. One table counts up to 2 million niches. When it is
+  full, new niches are no longer noted and stay new.
 - **Keeping the card busy.** It gets as many states at once as its number of compute units asks for, always a multiple of 256 but
   for a small rest: with a prime number of them it ran ten times slower. Its lanes meet again where the pads are latched. Between
   siblings only those lines of RAM are put back that a child has written. Siblings stay side by side in the next layer; in the
@@ -433,14 +494,18 @@ read `$2007` in the middle of the picture only to move the chip's address, and d
 - **Fewer registers for a lane.** With at most 64 registers more lanes of an NVIDIA card run at the same time. That makes whole
   machines 1.1 to 1.4 times as fast, and is left out for `lift = plain`, where it can cost more than it brings. `ROUTE_REGISTERS`
   sets another limit, 0 none.
-- **Waiting loops** are skipped after a check at run time that a turn changes nothing, or nothing but the register in which a
-  program counts how long it has waited.
+- **Waiting loops** are skipped after a check at run time that a turn changes nothing. A loop may also count its turns in a
+  register, or change one byte of memory. Such a byte comes back to a value that it had before, and from then on whole
+  rounds are left out ([Brent 1980](https://doi.org/10.1007/BF01933190)).
 
 The ideas come from the literature on beam search and on emulators for graphics cards:
 [beam-stack search](https://cdn.aaai.org/ICAPS/2005/ICAPS05-010.pdf),
 [rectangle search](https://arxiv.org/pdf/2312.12554),
 [monotonic beam search](https://ar5iv.labs.arxiv.org/html/2204.02929),
 [CuLE](https://arxiv.org/abs/1907.08467) and [NeSLE](https://github.com/hbofz/NeSLE).
+Putting what is new first comes from [planning with novelty on Atari games](https://ijcai.org/proceedings/2015/230) and
+[best-first width search](https://doi.org/10.1609/aaai.v31i1.11027), and coarse cells that count visits from
+[Go-Explore](https://arxiv.org/abs/2004.12919). The levels are our own.
 
 ## Tests
 
@@ -449,8 +514,10 @@ interpreted, translated and forked: the clock, sprite 0 and too many sprites, th
 addresses where nothing answers, and reads of video memory in the middle of the picture. The sound chip's counters are also held against 308 programs whose results a simulation
 of the chip's netlist has recorded. It searches a small game whose shortest run a model in Python knows, on
 one and on several threads, with every kind of lift, with a reduction that is wrong at first and with a lift that is wrong. It
-makes a slow run of that game as short as possible, goes on with one that ends before the pit, and begins with none. A
+makes a slow run of that game as short as possible, goes on with one that ends before the pit, and begins with none. The
+lift with a clock is compared in games with samples, with work longer than a frame, and with eleven loops that change memory. A
 reduced search has to agree with a whole one in every layer, in a game where memory changes whatever the input is.
+With `share` the choice is held against the same rule in Python, and in a small game with a wall a narrow beam has to go back 20 places.
 Every run found there is played on `ratnes`. The hosted machines have no graphics card. The translated code in its form for a
 card runs there on the processor: it is compared with `ratnes` in every frame too, and a search with it has to find the same
 layers. The kernels around it have no test there.
