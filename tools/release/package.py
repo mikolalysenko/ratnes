@@ -91,8 +91,15 @@ def contents(args):
             "The notices directory and app/numpy-*.dist-info contain third-party licenses.", ""]
     if linux:
         info.append("Checked artifact SHA-256 " + digest(args.checked))
+        pin = (ROOT / "tools/rattle-source.sh").read_text(encoding="utf-8")
+        revision, = re.findall(r"^ref=([0-9a-f]{40})$", pin, re.MULTILINE)
+        info.append("Rattle source https://github.com/anthropics/rattle/tree/" + revision)
     elif args.pgo:
         info.append("Native ratnes uses full LTO and profile-guided optimization on synthetic programs.")
+    if args.rust_version:
+        info.append("Native programs built with " + args.rust_version)
+    if args.cc_version:
+        info.append("SMB library built with " + args.cc_version)
     for src in ASSETS[args.target].values():
         info.extend([src["url"], "SHA-256 " + src["sha256"]])
     yield "BUILD.txt", ("\n".join(info) + "\n").encode()
@@ -152,6 +159,8 @@ def main():
     p.add_argument("--assets", type=Path, required=True, help="local runtime archives")
     p.add_argument("--download", action="store_true", help="fetch any missing pinned assets")
     p.add_argument("--rust-doc", required=True, type=Path, help="Rust toolchain's share/doc/rust")
+    p.add_argument("--rust-version", help="version of the native Rust compiler")
+    p.add_argument("--cc-version", help="version of the C compiler")
     p.add_argument("--mingw", type=Path, help="LLVM-MinGW root for Windows license notices")
     p.add_argument("--msvc", action="store_true", help="Windows programs built with the Microsoft toolchain")
     p.add_argument("--pgo", action="store_true", help="native ratnes was trained with profile_native.py")

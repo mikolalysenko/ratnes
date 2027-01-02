@@ -77,7 +77,10 @@ def main():
     if args.out.exists() and any(args.out.iterdir()):
         p.error("use an empty output directory")
     rustc = os.environ.get("RUSTC", "rustc")
-    print(platform.platform(), subprocess.check_output([rustc, "-V"], text=True).strip(), flush=True)
+    rust_version = subprocess.check_output([rustc, "-V"], text=True).strip()
+    cc = "clang" if os.name == "nt" else "cc"
+    cc_version = subprocess.check_output([cc, "--version"], text=True).splitlines()[0]
+    print(platform.platform(), rust_version, cc_version, flush=True)
     docs = Path(subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip()) / "share/doc/rust"
     folder = args.work / args.target
     build(args.target, folder, rustc)
@@ -87,7 +90,8 @@ def main():
     if not args.target.startswith("linux"):
         flags.append("--pgo")
     run("package.py", args.target, "--revision", args.revision, "--out", args.out, "--bin", folder,
-        "--assets", args.work / "assets", "--download", "--rust-doc", docs, *flags)
+        "--assets", args.work / "assets", "--download", "--rust-doc", docs,
+        "--rust-version", rust_version, "--cc-version", cc_version, *flags)
     archive, = args.out.iterdir()
     check(archive, args.out / (args.target + ".json"))
 

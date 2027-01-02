@@ -1101,6 +1101,28 @@ class SearchTests(unittest.TestCase):
         self.assertIn("peek 0010=03\n", r_out)
         self.assertIn("peek 0011=00\n", r_out)
 
+    def test_beam_starts_without_a_movie(self):
+        # Idle rows after power-on must be present in the written witness.
+        args = ["--buttons", "-,R", "--goal", "eq:0010:02", "--max-depth", 3,
+                "--beam", 4, "--score", "0010", "--start-frames", 3]
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region=region):
+                path = Path(self.tmp.name) / ("no-movie-" + region + ".rnm")
+                proc = harness.ratnes("search", self.rom, *args, "--region", region, "--write-movie", path)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                other = harness.ratnes("search", self.rom, *args, "--region", region, "--start-movie", self.start_movie)
+                self.assertEqual(other.returncode, 0, other.stderr)
+                self.assertEqual(proc.stdout, other.stdout)
+                self.assertIn("region " + region, path.read_text())
+                # Dendy reaches the first poll one picture later in this ROM.
+                self.assertEqual(count_rnm_frames(path), 5 if region == "dendy" else 4)
+                self.assertEqual([x for x in path.read_text().splitlines() if x.startswith("f ")][:3],
+                                 ["f . ........ -"] * 3)
+                replay = harness.ratnes("run", self.rom, "--movie", path, "--region", region, "--peek", "0010")
+                self.assertEqual(replay.returncode, 0, replay.stderr)
+                self.assertIn(b"peek 0010=02", replay.stdout)
+        self.assertNotEqual(harness.ratnes("search", self.rom, *args, "--start-movie", "").returncode, 0)
+
     def test_witness_long_button_list(self):
         # A move's position in the argument string need not fit in one byte.
         for flags in ([], ["--beam", 2, "--score", "0010"]):
@@ -1702,6 +1724,37 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(one.stdout, many.stdout)
                 self.assertIn(b"depth 3 states", many.stdout)
                 self.assertIn(b"states 16" if strobe else b"states 1 kept", many.stdout)
+
+    def test_beam_first_layer_against_cycle_replays(self):
+        # The serial and threaded beam can both reuse work. Independently
+        # replay every choice from power-on, tracking coverage by CPU cycle.
+        d = Path(self.tmp.name)
+        candidate = d / "choice.rnm"
+        moves = "-,R,L,D,U,B,RB,LB,UB,DB,A,RA,LA,UA,DA,AB"
+        for rom, start, hold in ((self.rom, 3, 1), (self.dead_end_rom, 0, 4),
+                                 (self.dead_end_rom, 3, 2)):
+            keys, scores = set(), []
+            for move in moves.split(","):
+                write_empty_rnm(candidate, start)
+                row = "".join(c if c in move else "." for c in "RLDUTSBA")
+                with candidate.open("a", encoding="utf-8") as f:
+                    f.write(f"f . {row} -\n" * hold)
+                proc = harness.ratnes("run", rom, "--movie", candidate, "--frames", start + hold,
+                                      "--coverage", d / "seen", "--peek", "0010", "--save-key", d / "key")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                keys.add((d / "key").read_bytes())
+                scores.append(int(re.search(rb"peek 0010=(..)", proc.stdout)[1], 16))
+            for threads in (1, 2):
+                with self.subTest(rom=rom, start=start, threads=threads):
+                    proc = harness.ratnes("search", rom, "--start-movie", self.start_movie,
+                                          "--start-frames", start, "--buttons", moves,
+                                          "--goal", "eq:0000:00", "--goal", "eq:0000:01",
+                                          "--beam", 16, "--score", "0010", "--max-depth", 1,
+                                          "--hold", hold, "--threads", threads)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    expected = (f"depth 1 states {len(keys)} kept {len(keys)} best {max(scores):02X} "
+                                f"expanded {16 * hold} duplicates {16 - len(keys)} avoided 0")
+                    self.assertIn(expected, proc.stdout.decode())
 
     def test_beam_max_states_applies_before_selection(self):
         proc = harness.ratnes(

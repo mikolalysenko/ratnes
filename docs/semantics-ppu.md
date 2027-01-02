@@ -106,6 +106,29 @@ already quantify through `(region_timing r).vblank_start_line`, so moving Dendy 
 required no theorem-statement change (`DendyPreRenderToVbl` evaluates to `291 * 341 + 341 =
 99,572` dots). Pinned by `tests/test_ppu_regions.py` and `tests/test_region_timing.py`.
 
+## Choosing whether to copy pixels
+
+`Video::new()` and `Output::new()` enable pictures. Callers that construct a
+`Video` literal need the new field `blind: false`. A caller interested only
+in the machine, its sound and the frame count can set `out.video.blind = true`.
+The field belongs to the output, so a savestate or search key never records
+it. The chip still fetches tiles, evaluates sprites and signals the cartridge.
+The old pixel buffer stays untouched. Clear the flag before a complete frame
+to get a fresh picture. Switching halfway through a frame leaves the earlier
+pixels as they were.
+
+[`emit_pixel`](../crates/ppu/specs/Pixel.antt) specifies the write at a dot.
+[`silent_dots`](../crates/ppu/specs/Shown.antt) describes the effect of a run
+of dots on a hidden picture. The accelerated renderer uses the same choice
+for [whole rows and spans](../crates/quick/specs/Draw.antt), including the PAL
+border. [The output tests](../tests/test_video_output.py) set every old pixel
+to a sentinel, alternate between both settings and compare the machine and
+the next visible frame against single-cycle execution.
+
+`ratnes run` makes the choice automatically. A PNG, picture hashes, plugged
+devices such as a Zapper, or a Vs. cabinet keep drawing enabled. Beam search
+can discard pictures because it checks RAM conditions with standard pads.
+
 ## Lines at once
 
 `Ppu::tick` stays the reference. These theorems say what many ticks amount to, so that a faster way can

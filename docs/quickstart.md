@@ -19,13 +19,18 @@ cartridge images in the download.
 | Intel Mac | `macos-x86_64.tar.gz` | `./ratnes --version` and `./sentar --version` |
 | Windows on x64 | `windows-x86_64.zip` | `.\ratnes.exe --version` and `.\sentar.exe --version` |
 
-Use a recent x86-64 Linux system with glibc 2.28 or newer and an x86-64-v3
+Use a recent x86-64 Linux system with glibc 2.34 or newer and an x86-64-v3
 CPU, macOS 11 or newer, or Windows 10/11 on x64. The Mac builds have no
 Apple notarization and the Windows build has no publisher signature.
 Check the archive against the release's `SHA256SUMS` before opening it.
 Use `sha256sum FILE` on Linux, `shasum -a 256 FILE` on macOS, or
 `Get-FileHash FILE -Algorithm SHA256` in PowerShell. Compare the full hash
 beside the same filename. The inner `SHA256SUMS` covers the extracted files.
+
+For a self-test from the extracted directory, run
+`./python/bin/python3.13 -I -B -X utf8 app/smoke.py .` on Linux or macOS, or
+`.\python\python.exe -I -B -X utf8 app\smoke.py .` in PowerShell. It checks
+the files, runs both commands and tests a replay in a temporary directory.
 
 ## Reconstruct twelve pictures
 
@@ -93,6 +98,30 @@ The search reports `found depth 1 moves A`. Replay prints `peek 0000=01`.
 The result is about this start, allowed moves and RAM test. See the
 [search guide](https://github.com/mikolalysenko/ratnes/blob/main/docs/search.md)
 for multi-byte conditions, avoiding states and the limits of beam search.
+
+## Plan a longer route
+
+For larger problems, try a beam. It keeps the highest-scoring states at
+each depth. This example starts from power-on, waits seven frames with no
+buttons pressed and tries sixteen possible inputs on two CPU threads.
+
+```sh
+./ratnes search example/dots.nes --start-frames 7 --buttons "-,R,L,U,D,B,RB,LB,UB,DB,RA,LA,UA,DA,AB,A" --goal eq:0000:01 --max-depth 2 --beam 8 --score 0000 --threads 2 --write-movie example/beam.rnm
+./ratnes run example/dots.nes --movie example/beam.rnm --peek 0000
+```
+
+In PowerShell use `.\ratnes.exe` for `./ratnes`. The expected answer is
+`found depth 1 frames 1 moves A`. A beam can miss a valid or shorter route.
+Use an existing `--start-movie` to skip setup such as a title screen. Omit
+`--threads` to use up to 16 available CPUs.
+
+On a different game, first identify the RAM bytes that track your goal.
+Compare `--peek` readings before and after making progress. For example,
+if `0011` and `0010` are the high and low bytes of a distance, use
+`--score 0011+0010 --goal ge:0011+0010:0100` to seek a distance of at
+least 256. Addresses and values are hexadecimal. Try a small button set,
+then widen the beam. Increase `--max-states` if a layer reaches the cap
+before the best states are selected. Replay any movie you plan to use.
 
 ## Use your own cartridge and recording
 

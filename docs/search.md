@@ -1,4 +1,4 @@
-# Exhaustive Breadth-First Search (`ratnes search`)
+# Find a route with `ratnes search`
 
 `ratnes search` starts from a fixed console state and looks for a sequence
 of controller-1 inputs that satisfies a RAM test. Its default mode checks
@@ -10,7 +10,7 @@ no lower bound.
 ## Command
 
 ```sh
-ratnes search ROM --start-movie FILE [--start-frames N] \
+ratnes search ROM [--start-movie FILE] [--start-frames N] \
     [--region ntsc|pal|dendy] [--board-revision NAME] [--power-on-palette zero|blargg-nes] \
     --buttons SET[,SET...] --goal COND [--goal COND ...] [--avoid COND ...] \
     --max-depth D [--max-states N] \
@@ -21,10 +21,10 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 | Option | Meaning |
 |---|---|
 | `ROM` | Path to the iNES / NES 2.0 ROM image. |
-| `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Any supplied ROM hashes are verified. |
+| `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Required for exhaustive search. With `--beam` you can omit the file to start from power-on with default settings and the cartridge's region. Any supplied ROM hashes are verified. |
 | `--board-revision NAME` | Use `sharp-b`, `alt`, `nec-a`, `nec-b`, `mmc6` or `mc-acc` for an ambiguous mapper 4 image, as in `run`. An explicit NES 2.0 submapper takes precedence. |
 | `--power-on-palette NAME` | Use `zero` (default) or `blargg-nes` for initial PPU palette RAM, overriding the start movie's `power-on.palette` header; written to `--write-movie`. |
-| `--start-frames N` | Number of frames of `--start-movie` to play before starting the search (defaults to the entire movie). `0` starts at power-on. |
+| `--start-frames N` | Number of frames to play before starting the search. Defaults to the whole movie, or zero without a movie. Missing frames have both pads released. |
 | `--region ntsc\|pal\|dendy` | Same rule as `run`. This option overrides the movie and ROM. Otherwise the movie selects the region and a conflicting explicit ROM region is an error. |
 | `--buttons SET[,SET...]` | Allowed controller-1 button sets, one held for each frame. Each `SET` is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). Controller 2 is released. |
 | `--goal COND` | Repeatable. A state is a goal when **every** `--goal` condition holds (and no `--avoid` condition holds). |
@@ -47,7 +47,14 @@ frame count, the rest is played with both pads and reset released.
 The root is the state **after** that prefix, including its precise
 clock phase. Avoid rules apply from there onward.
 
-Search supports frame inputs on standard pads. It refuses raw input in
+The beam uses the cartridge loader and console wiring of `ratnes run`,
+including games identified as requiring a Famicom and supported OneBus
+boards. Exhaustive search refuses those two cases because its model
+assumes the standard console. Both modes require cartridge images and
+standard pad inputs. Vs. System, FDS and peripheral controls such as the
+Zapper are outside this search. Check your image with `ratnes info ROM`.
+
+Search refuses raw input in
 the prefix, unsupported commands, savestate starts, unsupported devices
 and unknown RNM or FM2 header extensions. The replayable extension
 `binary 0` is allowed.
@@ -194,7 +201,7 @@ For the [generated example](quickstart.md), this also works with the installed
 commands in PowerShell after replacing `./ratnes` with `.\ratnes.exe`.
 
 ```sh
-./ratnes search example/dots.nes --start-movie example/guess.rnm --start-frames 7 --buttons "-,R,L,U,D,B,RB,LB,UB,DB,RA,LA,UA,DA,AB,A" --goal eq:0000:01 --max-depth 2 --beam 8 --score 0000 --threads 2 --write-movie example/beam.rnm
+./ratnes search example/dots.nes --start-frames 7 --buttons "-,R,L,U,D,B,RB,LB,UB,DB,RA,LA,UA,DA,AB,A" --goal eq:0000:01 --max-depth 2 --beam 8 --score 0000 --threads 2 --write-movie example/beam.rnm
 ```
 
 The answer is `found depth 1 frames 1 moves A`. Try `--threads 1` to check

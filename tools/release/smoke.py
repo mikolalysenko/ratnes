@@ -71,6 +71,10 @@ def example(folder, ratnes, sentar, env, lifted=False, video=False):
     parallel = run([*beam, "--threads", "2", "--write-movie", "beam.rnm"], dest, env)
     require(serial == parallel and "found depth 1 frames 1 moves A" in parallel, "beam search differs")
     require((dest / "beam.rnm").read_bytes() == (dest / "press.rnm").read_bytes(), "wrong beam witness")
+    idle = run([*beam[:3], *beam[5:], "--threads", "2", "--write-movie", "idle.rnm"], dest, env)
+    require(serial == idle, "starting from power-on changed the search")
+    verify = run([ratnes, "run", "dots.nes", "--movie", "idle.rnm", "--peek", "0000"], dest, env)
+    require("peek 0000=01" in verify, "the movie from power-on did not replay")
 
 
 def verify_files(root):

@@ -105,6 +105,10 @@ def sources(folder, crates):
     for crate in crates:
         root = programs.get(crate, ROOT / "crates" / crate / "src")
         for src in sorted(root.rglob("*.rt")):
+            # macOS stores Finder metadata in AppleDouble files on some
+            # network volumes. These are binary sidecars, even for .rt files.
+            if src.name.startswith("._"):
+                continue
             target = folder / crate / src.relative_to(root).with_suffix(".rs")
             target.parent.mkdir(parents=True, exist_ok=True)
             try:

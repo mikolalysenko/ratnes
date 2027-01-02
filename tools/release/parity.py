@@ -35,15 +35,21 @@ def programs():
 
 def replay(exe, image, opts, folder):
     (folder / "program.nes").write_bytes(image)
-    args = [exe, "run", "program.nes", *opts, "--frames", "24", "--hash-every", "1",
+    args = [exe, "run", "program.nes", *opts, "--frames", "24",
             "--save-state", "state", "--save-key", "key", "--wav", "audio.wav"]
-    result = subprocess.run(args, cwd=folder, stdout=subprocess.PIPE, check=True, timeout=120)
+    result = subprocess.run([*args, "--hash-every", "1"], cwd=folder, stdout=subprocess.PIPE, check=True, timeout=120)
     if result.stdout.count(b"sha256=") != 24:
         raise ValueError("missing picture hashes")
     hashes = {"program": sha256(image).hexdigest(), "pictures": sha256(result.stdout).hexdigest()}
     for name in ("state", "key", "audio.wav"):
         file = folder / name
         hashes[name] = sha256(file.read_bytes()).hexdigest()
+        file.unlink()
+    subprocess.run(args, cwd=folder, stdout=subprocess.PIPE, check=True, timeout=120)
+    for name in ("state", "key", "audio.wav"):
+        file = folder / name
+        if sha256(file.read_bytes()).hexdigest() != hashes[name]:
+            raise ValueError(f"running without pictures changed {name} for {hashes['program']}")
         file.unlink()
     return hashes
 

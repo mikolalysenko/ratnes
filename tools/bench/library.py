@@ -48,13 +48,22 @@ def check(args, row):
         h.update(info)
         fields = dict(line.split(": ", 1) for line in info.decode().splitlines())
         (d / "start.rnm").write_bytes(movie(fields["region"], args.frames).encode())
-        output = run(args.exe, tmp, "run", "game.nes", "--movie", "start.rnm", "--hash-every", "60",
-                     "--time", "--wav", "audio.wav", "--save-state", "state", "--save-key", "key")
+        replay = ["run", "game.nes", "--movie", "start.rnm", "--time",
+                  "--wav", "audio.wav", "--save-state", "state", "--save-key", "key"]
+        output = run(args.exe, tmp, *replay, "--hash-every", "60")
         if output.count(b"sha256=") != args.frames // 60:
             raise ValueError("missing picture hashes")
         h.update(output)
-        for name in ("audio.wav", "key", "state"):
-            h.update((d / name).read_bytes())
+        files = {name: (d / name).read_bytes() for name in ("audio.wav", "key", "state")}
+        for name, data in files.items():
+            h.update(data)
+            (d / name).unlink()
+        timing = run(args.exe, tmp, *replay)
+        if timing.splitlines() != [line for line in output.splitlines() if b"sha256=" not in line]:
+            raise ValueError("running without pictures changed timing")
+        for name, data in files.items():
+            if (d / name).read_bytes() != data:
+                raise ValueError(f"running without pictures changed {name}")
         # An impossible pair of goals forces the same amount of search in
         # every game. Two layers exercise state restoration and tie breaking.
         beam = ["search", "game.nes", "--start-movie", "start.rnm", "--start-frames", "60",

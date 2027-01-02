@@ -171,6 +171,7 @@ fn beam_prefix(nes: &mut Nes, out: &mut Output, movie: &Movie, count: usize, opt
         if fr.power {
             *nes = boot.clone();
             *out = Output::new();
+            out.video.blind = true;
             fast = Fast::new(opts.pads());
         }
         let input = Input { pads: fr.pads, reset: fr.reset };
@@ -211,6 +212,7 @@ fn build_start_state(
     crate::run::apply_power_on_palette(&mut nes, palette);
     let mut out = Output::new();
     if let Some(model) = opts.console {
+        out.video.blind = true;
         // Match run and pipe, including the delayed CPU start and reset wiring
         // of a Famicom. https://www.nesdev.org/wiki/PPU_power_up_state
         crate::run::apply_ppu_warmup(&mut nes, model.warmup);
@@ -277,9 +279,12 @@ struct Batch {
     data: Vec<u8>,
 }
 
-/// Both encoders append to a byte arena. Even candidates with the same hash
-/// have their entire keys compared, in order, when the batches come back.
-fn record(nes: &Nes, played: Played, data: &mut Vec<u8>, opts: &Options) -> Candidate {
+/// Both encoders append to a byte arena. Compare adjacent keys here, before
+/// hashing or encoding a second savestate. Within a batch each live candidate
+/// has played the same number of frames. The first key wins every tie.
+fn record(
+    nes: &Nes, played: Played, data: &mut Vec<u8>, rows: &[Candidate], opts: &Options,
+) -> Candidate {
     let key = data.len();
     let mut state = key;
     let mut hash = (0, 0);
@@ -287,6 +292,13 @@ fn record(nes: &Nes, played: Played, data: &mut Vec<u8>, opts: &Options) -> Cand
     if let End::Live = played.end {
         nes.key(data);
         state = data.len();
+        if !rows.is_empty() {
+            let prev = rows[rows.len() - 1];
+            if state - key == prev.state - prev.key && data[prev.key..prev.state] == data[key..state] {
+                data.truncate(key);
+                return prev;
+            }
+        }
         hash = hash::murmur3::hash128(&data[key..state]);
         nes.save(data);
         score = eval_addrs(&nes.ram, &opts.score_addrs);
@@ -348,6 +360,7 @@ fn candidates(root: &Nes, cur: &Layer, opts: &Options, first: usize, end: usize,
     let mut nes = root.clone();
     let mut fast = Fast::new(opts.pads());
     let mut out = Output::new();
+    out.video.blind = true;
     let mut fork = Vec::new();
     let mut data = Vec::with_capacity(2 * cur.state(0).len() * (end - first));
     let mut rows = Vec::with_capacity(end - first);
@@ -367,7 +380,7 @@ fn candidates(root: &Nes, cur: &Layer, opts: &Options, first: usize, end: usize,
                 _ => true,
             };
             if complete {
-                let row = record(&nes, prefix, &mut data, opts);
+                let row = record(&nes, prefix, &mut data, &rows, opts);
                 while i < stop {
                     rows.push(row);
                     i += 1;
@@ -380,7 +393,8 @@ fn candidates(root: &Nes, cur: &Layer, opts: &Options, first: usize, end: usize,
             let pad = opts.moves[i % moves].bits;
             let mut played = play(&mut nes, &mut fast, &mut out, start, pad, limit - done, opts);
             played.frames += done;
-            rows.push(record(&nes, played, &mut data, opts));
+            let row = record(&nes, played, &mut data, &rows, opts);
+            rows.push(row);
             i += 1;
         }
     }
@@ -420,6 +434,7 @@ fn add_batch(
     opts: &Options, stats: &mut LayerStats,
 ) -> bool {
     let mut i = batch.first;
+    let mut prior = None;
     for row in &batch.rows {
         let parent = cur.node_ids[i / opts.moves.len()];
         let pad = opts.moves[i % opts.moves.len()].bits;
@@ -444,7 +459,11 @@ fn add_batch(
             End::Avoid => stats.avoided += 1,
             End::Live => {
                 if stats.found_node.is_some() { continue; }
-                if !seen.insert_with_hash(&batch.data[row.key..row.state], row.hash) {
+                // Reusing the preceding slice means its complete bytes are
+                // already in the table. All hash hits still compare full keys.
+                let same = prior == Some(row.key);
+                prior = Some(row.key);
+                if same || !seen.insert_with_hash(&batch.data[row.key..row.state], row.hash) {
                     stats.duplicates += 1;
                     continue;
                 }
@@ -856,7 +875,7 @@ fn finish_found(
 
 /// Entry point for `ratnes search ...`.
 pub fn command(args: &[String]) -> ExitCode {
-    let mut opts = match parse_args(args) {
+    let opts = match parse_args(args) {
         Some(o) => o,
         None => {
             crate::say("ratnes: invalid search arguments\n");
@@ -870,7 +889,7 @@ pub fn command(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut rom = match crate::image::parse(&image) {
+    let rom = match crate::image::parse(&image) {
         Ok(r) => r,
         Err(_) => {
             crate::say("ratnes: not a ROM image that ratnes can read\n");
@@ -900,9 +919,20 @@ pub fn command(args: &[String]) -> ExitCode {
         crate::say("ratnes: search: images for a console with one bus are not supported\n");
         return ExitCode::FAILURE;
     }
-    let mut start_movie = match crate::run::load_movie_path(&opts.start_movie, false, &image, &rom) {
-        Ok(m) => m,
-        Err(()) => return ExitCode::FAILURE,
+    configure_search(rom, &image, opts)
+}
+
+fn configure_search(mut rom: cart::Rom, image: &[u8], mut opts: Options) -> ExitCode {
+    let mut start_movie = if opts.start_movie.is_empty() {
+        // A beam can start at power-on without an artificial NTSC header.
+        let mut empty = Movie::new();
+        empty.header.region = crate::run::to_movie_region(rom.header.region);
+        empty
+    } else {
+        match crate::run::load_movie_path(&opts.start_movie, false, image, &rom) {
+            Ok(m) => m,
+            Err(()) => return ExitCode::FAILURE,
+        }
     };
     // --power-on-get-first and --power-on-dot-offset override the start movie's
     // header, so the search, its replay and any movie it writes share one phase.
@@ -923,7 +953,7 @@ pub fn command(args: &[String]) -> ExitCode {
         Ok(r) => r,
         Err(()) => return ExitCode::FAILURE,
     };
-    rom.header.region = match crate::run::resolve_region(cli, Some(start_movie.header.region), &image, &rom) {
+    rom.header.region = match crate::run::resolve_region(cli, Some(start_movie.header.region), image, &rom) {
         Ok(r) => r,
         Err(()) => return ExitCode::FAILURE,
     };
@@ -933,7 +963,7 @@ pub fn command(args: &[String]) -> ExitCode {
     };
     if opts.beam.is_some() {
         let microphone = opts.start_frames != Some(0) && start_movie.header.microphone;
-        opts.console = match crate::run::parse_reset_overrides(&image, None, microphone, None, None) {
+        opts.console = match crate::run::parse_reset_overrides(image, None, microphone, None, None) {
             Ok(model) => Some(model),
             Err(()) => return ExitCode::FAILURE,
         };
@@ -951,7 +981,7 @@ pub fn command(args: &[String]) -> ExitCode {
         Err(()) => return ExitCode::FAILURE,
     };
     let palette = crate::run::resolve_power_on_palette(palette_cli, Some(start_movie.header.power_on.palette));
-    run_search(rom, &image, revision, palette, start_movie, start_frames, opts)
+    run_search(rom, image, revision, palette, start_movie, start_frames, opts)
 }
 
 fn run_search(
@@ -1162,8 +1192,8 @@ fn run_bfs(
     let mut depth: u64 = 1;
     while depth <= max_depth {
         let edges = cur.len().saturating_mul(opts.moves.len());
-        let count = workers.min(edges / 8);
-        let mut stats = if count > 1 && opts.hold <= 64 {
+        let count = workers.min((edges / 8).max(1));
+        let mut stats = if opts.beam.is_some() && opts.hold <= 64 {
             expand_parallel(&root, &cur, &mut next, &mut seen, &mut tree, opts, count, edges)
         } else {
             expand_layer(
