@@ -611,6 +611,27 @@ class Boards(Compared):
     def test_single_boards(self):
         self.each(SINGLE)
 
+    def test_standalone_pages(self):
+        # The low two slots on 553 return $3A. Read them as data, but
+        # call the test subroutines only in the upper two slots.
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_553
+        # https://www.nesdev.org/wiki/INES_Mapper_233
+        boards = (51, 53, 55, 170, 204, 233, 283, 329, 352, 354, 360, 400, 418,
+                  428, 433, 474, 500, 501, 502, 517, 551, 553)
+        writes = anywhere(0x80, 0xFF, 8, 0xFF) + anywhere(0x44, 0x7F, 4, 0xFF)
+        for mapper in boards:
+            for sub in ((0, 1) if mapper in (51, 354, 474) else (0,)):
+                with self.subTest(mapper=mapper, submapper=sub):
+                    calls = (0x20, 0xC0) if mapper == 553 else (0x60, 0x80)
+                    rom = board_rom(mapper, sub, 128, 64, writes, calls=calls)
+                    self.both(rom)
+                    done = ratnes("run", self.path("board.nes"), "--frames", "90",
+                                  "--save-state", self.path("silent.state"))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    with open(self.path("silent.state"), "rb") as silent:
+                        with open(self.path("cycles.state"), "rb") as cycles:
+                            self.assertEqual(silent.read(), cycles.read(), "headless replay")
+
     def test_latches(self):
         self.each(LATCHES)
 
