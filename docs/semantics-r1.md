@@ -1180,9 +1180,9 @@ hold the CPU at any time, and nothing in the machine's state says when. So
 the lower number then counts the accesses of the program alone, and the
 upper one what they can cost with the most that the channel takes:
 
-* a tick fits when the upper number passes 28,287 instead of 29,780;
-* a sprite DMA costs up to 1,558 more than its access, and a store to
-  `$4015` up to 16 more;
+* a tick fits when the upper number passes 29,482 instead of 29,780;
+* a sprite DMA costs up to 518 more than its access, and a store to
+  `$4015` up to 4 more;
 * a tick can come while the CPU is held between two instructions, also
   without a sprite DMA.
 
