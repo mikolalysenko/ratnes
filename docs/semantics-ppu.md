@@ -1830,7 +1830,7 @@ start of the line, and OAMADDR was read off the chip's own nodes.
 
 | *h*, the dot in which M2 falls | OAMADDR |
 | --- | --- |
-| even, 66 to 256 | one higher than before the dot. The byte is still judged and stored |
+| even, 66 to 256 | one higher than before the dot. The byte is judged. It can be stored only on a late stop |
 | odd, 67 to 255, early | the step of the dot before stands, and its low two bits count up as well |
 | odd, 65 to 255, late, and 65 early | the step of the dot before stands |
 | 257 | 0; the first step of the sprite fetches happens |
@@ -1848,3 +1848,23 @@ comes back.
 - Test: `tests/test_ppu_eval_stop.py`, which holds the readings, and `tests/test_clock_edges.py`.
 - The game that showed it is *Time Lord*, whose DMA in the middle of a frame starts from such an
   OAMADDR.
+
+### The last write to secondary OAM
+
+The step of the counters and the write to the cell have different enables. An early stop
+inhibits the write, both during clear (dots 1 to 64) and during evaluation (65 to 256).
+The cell retains its previous contents. A late stop permits the same write as continued
+rendering. A separate CPU write pulse on node 157 has already taken effect at this point.
+
+For example, with the initial state of `tests/test_clock_edges.py`, stop rendering at CPU cycle
+1848 in position 2. On dot 66 secondary OAM byte 0 received `01`. On dot 68 the sprite unit
+sees `08` and advances. In the [2C02G netlist](https://www.nesdev.org/wiki/Visual_2C02),
+node 261 stays low and node 334 (write disable) stays high through the second half. Byte 0
+still holds `01`. Stopping on the same dot at cycle 1845 in position 0 permits the pulse
+and byte 0 becomes `08`.
+
+`sprites::visible_step` and `spr_visible_step` preserve the array across the inhibited step.
+The grouped clear in `line::clear_some` defers a pending change to the individual dot stepper.
+`tests/test_ppu_secondary_gate.py` compares clear prefixes on two scanlines and CPU reads
+of `$2004` and `$2002` after resuming rendering. UNPINNED on physical consoles, including
+the corresponding write window on a 2C07 or UA6538.

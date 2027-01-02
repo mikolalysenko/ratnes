@@ -284,6 +284,30 @@ is visible on internal nodes. No console measurement is available for
 these programs. The comparison includes differences in boot timing
 and OAM behaviour between the machines.
 
+#### Reading secondary OAM after a stop
+
+I ran [these programs](../tests/test_ppu_secondary_gate.py) in the
+same two Mesen configurations. Store zero in `$2001` at each cycle
+from 1843 through 1914, resume with `$18` at cycle 1929 or 1933, and
+read `$2004`, `$2002`, `$2004`, `$2002`. Save each byte to CPU RAM
+before the next read. The two Mesen configurations agreed throughout.
+For 4 of 72 stops at the first resume time and 25 of 72 at the second,
+the four bytes differed from all four clock positions of the coupled
+simulation. Examples below give the first two bytes in hex. The last
+two were `FF 1F` in each of these examples.
+
+| Stop | Resume | Position 0 | 1 | 2 | 3 | Mesen 2.1.1 |
+| ---: | ---: | --- | --- | --- | --- | --- |
+| 1911 | 1929 | E3 03 | E0 00 | E0 00 | 00 03 | FF 1F |
+| 1912 | 1929 | 39 19 | 00 00 | 00 00 | 39 00 | FF 1F |
+| 1859 | 1933 | FF 1F | FF 1F | FF 1F | FF 1F | 77 17 |
+| 1860 | 1933 | FF 1F | FF 1F | FF 1F | FF 1F | 82 02 |
+
+The low bits of the status read can reflect a later OAM bus value in
+position 3. The [write pulse](semantics-ppu.md#the-last-write-to-secondary-oam)
+also depends on clock position. These are end-to-end comparisons.
+They do not isolate a cause in Mesen. Physical readings are outstanding.
+
 ### 5. `p05_nmi_enable_delay` — `$2000` NMI enable/disable and 1-instruction delay
 
 Docs: <https://www.nesdev.org/wiki/NMI>
