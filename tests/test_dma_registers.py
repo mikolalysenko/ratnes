@@ -26,10 +26,14 @@ WAITS = {0: (True, False, True), 2: (False, True, False), 1: (False,) * 3, 3: (F
 DMC = 97        # where the sample channel begins in the state's part `APU` (docs/savestate-format.md)
 
 
-def image(pad, at_c015):
+def image(pad, at_c015, keyboard=False):
     """A looped sample of 33 bytes at $C000 at the fastest rate, a pulse, and nothing but loads of $4000."""
     code = [0xA9, 0x01, 0x8D, 0x15, 0x40, 0xA9, 0x08, 0x8D, 0x03, 0x40]
     code += [0xA9, 0x4F, 0x8D, 0x10, 0x40, 0xA9, 0, 0x8D, 0x12, 0x40, 0xA9, 2, 0x8D, 0x13, 0x40]
+    if keyboard:
+        # Energize row 0 of a Family BASIC keyboard, then let the lines settle
+        # for thousands of cycles. NOP keeps the offset a multiple of four.
+        code += [0xA9, 4, 0x8D, 0x16, 0x40, 0xEA]
     code += PADS[pad] + [0xA9, 0x11, 0x8D, 0x15, 0x40]
     loop = 0x8000 + len(code)
     code += [0xAD, 0x00, 0x40] * 7 + [0x4C, loop & 0xFF, loop >> 8]
@@ -37,6 +41,13 @@ def image(pad, at_c015):
     prg[:len(code)] = bytes(code)
     prg[0x4014:0x4018] = bytes([0x00, at_c015, 0xFF, 0x5A])
     prg[0x7FFA:] = b"\0\x80\0\x80\0\x80"
+    if keyboard:
+        # D0 = 0 and D1-D4 = 1 from the keyboard with every key up. Have
+        # the ROM agree on all five bits so no driver strength is assumed.
+        prg[0x4017] = 0x5E
+        rom = bytearray(ines(prg))
+        rom[7], rom[11], rom[15] = 8, 7, 0x23
+        return bytes(rom)
     return ines(prg)
 
 
@@ -83,6 +94,25 @@ class SampleFromRegisters(unittest.TestCase):
                         answers = ((0x11,), (0xE0, 0xE1), (0x40, 0x41))
                         for i in range(3):
                             self.assertIn(got[place][i], answers[i] if waits[i] else (memory[i],), (place, i))
+
+    def test_sample_hears_the_expansion_port(self):
+        """A read of $C017 that selects $4017 must sample the actual data pins.
+        https://www.nesdev.org/wiki/Family_BASIC_Keyboard
+        https://www.nesdev.org/wiki/DMA#Register_conflicts
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            rom = os.path.join(folder, "keyboard.nes")
+            for first in (0, 1):
+                status, samples = [], []
+                for pad in range(4):
+                    with open(rom, "wb") as f:
+                        f.write(image(pad, 0xFF, keyboard=True))
+                    status.append(self.fetched(rom, folder, first, 0xC015))
+                    samples.append(self.fetched(rom, folder, first, 0xC017))
+                # $C015 identifies the phase that really selected $4017, even
+                # if the power-on phase of the timer changes in the future.
+                self.assertEqual(sorted(status), [0x11, 0xFF, 0xFF, 0xFF])
+                self.assertEqual(samples, [0x5E] * 4, (first, status, samples))
 
 
 if __name__ == "__main__":

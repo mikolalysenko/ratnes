@@ -178,6 +178,14 @@ pub const FIRST: u16 = 0x200;
 /// In `Wires::ports`: something drives all of D1-D7.
 pub const DRIVEN: u16 = 0x100;
 
+/// Pick a device by the low address bit when DMA selects a controller port.
+fn dma_line(lines: Wires, port: usize) -> u16
+    requires { port < 2 }
+    ensures sem { result ≡ specs.dma_line lines port }
+{
+    lines.ports[port]
+}
+
 /// A byte read from a port, with the port's `line` (see `Wires::ports`) on it.
 fn with_line(line: u16, value: u8) -> u8
     ensures sem { result ≡ specs.with_line line value }
@@ -949,12 +957,11 @@ impl Nes {
                 v
             }
             BusOwner::OamRead(addr) => {
-                let (read, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, false);
-                let v = self.drive_lines(read, oe, lines);
+                let (read, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, false, lines);
                 new_oe = oe;
                 self.dma.record_bus(bus_addr, false);
-                self.dma.finish_oam_read(v);
-                v
+                self.dma.finish_oam_read(read);
+                read
             }
             BusOwner::OamWrite(byte) => {
                 let moment = clock::moment(clock::timing(self.region), self.clock.ppu_wait);
@@ -970,13 +977,12 @@ impl Nes {
                 byte
             }
             BusOwner::DmcRead(addr) => {
-                let (read, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, true);
-                let v = self.drive_lines(read, oe, lines);
+                let (read, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, true, lines);
                 new_oe = oe;
                 self.dma.finish_dmc_read();
                 self.dma.record_bus(bus_addr, false);
                 self.dma.end_late(is_dendy_region(self.region));
-                v
+                read
             }
         };
         self.ports.finish_bus(new_oe, input.pads);
@@ -1150,6 +1156,7 @@ impl Nes {
         cpu_addr: u16,
         input: Input,
         is_dmc: bool,
+        lines: Wires,
     ) -> (u8, u8, u16)
         ensures { result.1 ≤ 3 }
         ensures keeps_pos {
@@ -1163,7 +1170,7 @@ impl Nes {
             × (self.new.cart.rom ≡ self.old.cart.rom)
             × (self.new.ram ≡ self.old.ram)
         }
-        ensures sem { (self.new, result.0, result.1, result.2) ≡ specs.read_dma_bus_spec self.old dma_addr cpu_addr input is_dmc }
+        ensures sem { (self.new, result.0, result.1, result.2) ≡ specs.read_dma_bus_lines self.old dma_addr cpu_addr input is_dmc lines }
     {
         let ext = self.read_external(dma_addr);
         let apu_active = cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
@@ -1186,11 +1193,12 @@ impl Nes {
         if apu_active && (reg == 0x16 || reg == 0x17) {
             let port = (reg - 0x16) as usize;
             let bit = self.ports.read_port(port, input.pads);
-            let val = (ext & 0xE0) | bit;
+            // Both DMA units take the byte on the pins, including any device on
+            // D1-D4 or in place of the standard pad. Resolve it before the DMC
+            // loads its buffer. https://www.nesdev.org/wiki/DMA#Register_conflicts
+            let val = with_line(dma_line(lines, port), (ext & 0xE0) | bit);
             self.bus = val;
             if is_dmc {
-                // The sample is the byte on the pins, with the pad's bits in it.
-                // https://www.nesdev.org/wiki/DMA#Register_conflicts
                 self.internal_bus = val;
                 self.apu.dmc_supply(val, self.dma.loads_early());
             }
