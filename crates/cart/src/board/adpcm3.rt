@@ -1,0 +1,350 @@
+//! The three-bit ADPCM in NJ-YUYIN0106 and Taikee TK-8007.
+//! https://www.nesdev.org/wiki/INES_Mapper_163
+//! https://www.nesdev.org/wiki/NES_2.0_Mapper_419
+//! Pin routing, signed saturation and ACK hold time from NintendulatorNRS.
+//! https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/Hardware/Sound/s_ADPCM3Bit.cpp
+#![dialect(Rust)]
+
+use super::sound::{Sound, SoundChip, chip_byte, set_chip_byte, set_vram_word, vram_word};
+use crate::Region;
+
+// Byte offsets relative to the sound area, word offsets absolute.
+const DATA: usize = 0;
+const CLOCK: usize = 1;
+const HIGH: usize = 2;
+const ESCAPE: usize = 3;
+const COMMAND: usize = 4;
+const HEAD: usize = 5;
+const SIZE: usize = 6;
+const POSITION: usize = 7;
+const INDEX: usize = 8;
+const SIGNAL: usize = 9;
+const PLAY: usize = 10;
+const LOW: usize = 11;
+const PERIOD: usize = 4108;
+const ELAPSED: usize = 4110;
+const PHASE: usize = 4112;
+const EXTRA: usize = 18;
+const HOLD: usize = 4115;
+const PORT: usize = 21;
+const MUTED: usize = 22;
+const FIFO: usize = 24;
+pub const STORAGE: usize = 4216;
+
+const STEPS: [u8; 84] = [
+    0, 1, 1, 1, 1, 1, 2, 2, 2, 3,  3,  4,  5,  5,  6,  7,  8, 10, 11, 13,  15,
+    1, 3, 3, 3, 4, 4, 6, 6, 7, 9, 10, 12, 15, 16, 19, 22, 25, 30, 34, 40,  46,
+    3, 5, 5, 6, 7, 8,10,11,13,16, 18, 21, 25, 28, 32, 38, 43, 51, 58, 68,  78,
+    4, 7, 7, 8,10,11,14,15,18,22, 25, 29, 35, 39, 45, 53, 60, 71, 81, 95, 109,
+];
+
+/// All three-bit codes have a sign bit and a two-bit magnitude.
+fn adjust(i: u8, magnitude: u8) -> u8
+    requires small { i ≤ 20 }
+    ensures bound { result ≤ 20 }
+    ensures sem { result ≡ specs.ad3_adjust i magnitude }
+{
+    if magnitude < 2 {
+        return if i == 0 { 0 } else { i - 1 };
+    }
+    let next = i + if magnitude == 2 { 2 } else { 4 };
+    if next > 20 { 20 } else { next }
+}
+
+fn delta(i: u8, magnitude: u8) -> usize
+    requires small { i ≤ 20 }
+    requires row { magnitude < 4 }
+    ensures bound { result < 256 }
+    ensures sem { result ≡ specs.ad3_delta i magnitude }
+{
+    STEPS[(magnitude as usize) * 21 + i as usize] as usize
+}
+
+fn advance(v: usize, change: usize, negative: bool) -> usize
+    requires small { v < 256 }
+    requires amount { change < 256 }
+    ensures bound { result < 256 }
+    ensures sem { result ≡ specs.ad3_advance v change negative }
+{
+    if negative {
+        if change > v { 0 } else { v - change }
+    } else if v + change > 255 {
+        255
+    } else {
+        v + change
+    }
+}
+
+fn decode(v: &mut [u8], code: u8)
+    ensures sem { v.new ≡ specs.ad3_decode v.old code }
+{
+    let index = chip_byte(v, INDEX);
+    let i = if index > 20 { 20 } else { index };
+    let magnitude = code & 3;
+    let level = (chip_byte(v, SIGNAL) as usize + 128) % 256;
+    let next = advance(level, delta(i, magnitude), code & 4 != 0);
+    set_chip_byte(v, INDEX, adjust(i, magnitude));
+    set_chip_byte(v, SIGNAL, ((next + 128) % 256) as u8);
+}
+
+/// A frame occupies one of twelve aligned slots. Bits are packed from
+/// the low end, including codes straddling bytes 0/1, 1/2, etc.
+fn digit(v: &[u8], base: usize, pos: usize) -> u8
+    requires slot { base ≤ 88 }
+    requires sample { pos < 21 }
+    ensures bound { result < 8 }
+    ensures sem { result ≡ specs.ad3_digit v.now base pos }
+{
+    let bit = pos * 3;
+    let pair = vram_word(v, 4096 + FIFO + base + bit / 8);
+    ((pair >> (bit % 8)) & 7) as u8
+}
+
+/// D63 mutes all 21 samples. UNPINNED whether the predictor is held
+/// during a silent frame and on exhaustion of the buffer.
+fn sample(v: &mut [u8])
+    ensures sem { v.new ≡ specs.ad3_sample v.old }
+{
+    let count = chip_byte(v, SIZE);
+    if count < 8 {
+        set_chip_byte(v, PLAY, 0);
+        set_chip_byte(v, MUTED, 1);
+        return;
+    }
+    let base = (chip_byte(v, HEAD) as usize % 12) * 8;
+    let pos = chip_byte(v, POSITION) as usize % 21;
+    let silent = chip_byte(v, FIFO + base + 7) / 128;
+    let code = digit(v, base, pos);
+    set_chip_byte(v, MUTED, silent);
+    if silent == 0 { decode(v, code); }
+    if pos == 20 {
+        set_chip_byte(v, POSITION, 0);
+        set_chip_byte(v, SIZE, count - 8);
+        set_chip_byte(v, HEAD, ((base / 8 + 1) % 12) as u8);
+    } else {
+        set_chip_byte(v, POSITION, (pos + 1) as u8);
+    }
+}
+
+/// Power-on divider 512 and a 16,384-tick pause in acknowledging the
+/// next command after a stream has filled the FIFO are UNPINNED.
+fn tick(v: &mut [u8])
+    ensures sem { v.new ≡ specs.ad3_tick v.old }
+{
+    let hold = vram_word(v, HOLD);
+    if hold > 0 { set_vram_word(v, HOLD, hold - 1); }
+    if chip_byte(v, PLAY) == 0 { return; }
+    let divider = vram_word(v, PERIOD);
+    let period = if divider == 0 { 512 } else { divider };
+    let elapsed = vram_word(v, ELAPSED) + 1;
+    if elapsed < period {
+        set_vram_word(v, ELAPSED, elapsed);
+    } else {
+        set_vram_word(v, ELAPSED, 0);
+        sample(v);
+    }
+}
+
+/// 45/11 MHz. In one CPU cycle there are two chip clocks and a
+/// fraction of a third. Use the exact ratios from the master clocks.
+/// https://www.nesdev.org/wiki/Clock_rate
+pub fn clock(v: &mut [u8], region: Region)
+    ensures sem { v.new ≡ specs.ad3_clock v.old region }
+{
+    if chip_byte(v, PLAY) == 0 && vram_word(v, HOLD) == 0 { return; }
+    let divisor: usize = match region { Region::Ntsc => 7, _ => 7803169 };
+    let add: usize = match region {
+        Region::Ntsc => 2,
+        Region::Pal => 3593662,
+        Region::Dendy => 2393662,
+    };
+    let phase = vram_word(v, PHASE) + (chip_byte(v, EXTRA) as usize) * 65536;
+    let sum = phase + add;
+    let next = sum % divisor;
+    set_vram_word(v, PHASE, next);
+    set_chip_byte(v, EXTRA, (next / 65536) as u8);
+    tick(v);
+    tick(v);
+    if sum >= divisor { tick(v); }
+}
+
+pub fn sound(v: &[u8]) -> Sound
+    ensures sem { result ≡ specs.ad3_sound v.now }
+{
+    let level = if chip_byte(v, MUTED) == 0 { chip_byte(v, SIGNAL).wrapping_add(128) } else { 128 };
+    Sound {
+        chip: SoundChip::Adpcm3,
+        level: level as u16,
+        second: chip_byte(v, INDEX) as u16,
+        third: chip_byte(v, SIZE) as u16,
+    }
+}
+
+/// Abort a transfer without changing the programmed playback rate.
+pub fn stop(v: &mut [u8])
+    ensures sem { v.new ≡ specs.ad3_stop v.old }
+{
+    set_chip_byte(v, COMMAND, 0);
+    set_chip_byte(v, HEAD, 0);
+    set_chip_byte(v, SIZE, 0);
+    set_chip_byte(v, POSITION, 0);
+    set_chip_byte(v, INDEX, 0);
+    set_chip_byte(v, SIGNAL, 0);
+    set_chip_byte(v, PLAY, 0);
+    set_chip_byte(v, MUTED, 0);
+    set_vram_word(v, ELAPSED, 0);
+    set_vram_word(v, PHASE, 0);
+    set_chip_byte(v, EXTRA, 0);
+    set_vram_word(v, HOLD, 0);
+}
+
+fn append(v: &mut [u8], byte: u8, streaming: bool)
+    ensures sem { v.new ≡ specs.ad3_append v.old byte streaming }
+{
+    let size = chip_byte(v, SIZE);
+    if size >= 96 { return; }
+    let head = (chip_byte(v, HEAD) as usize) * 8;
+    let end = (head + size as usize) % 96;
+    set_chip_byte(v, FIFO + end, byte);
+    set_chip_byte(v, SIZE, size + 1);
+    if size == 95 {
+        set_chip_byte(v, COMMAND, 0);
+        set_chip_byte(v, PLAY, 1);
+        if streaming { set_vram_word(v, HOLD, 16384); }
+    }
+}
+
+/// 03 ll hh sets the playback period. 04 starts a fresh twelve-frame
+/// message. 06 accepts complete frames until full. 07 stops the chip.
+fn receive(v: &mut [u8], byte: u8)
+    ensures sem { v.new ≡ specs.ad3_receive v.old byte }
+{
+    match chip_byte(v, COMMAND) {
+        3 => {
+            set_chip_byte(v, LOW, byte);
+            set_chip_byte(v, COMMAND, 0x83);
+        }
+        0x83 => {
+            let p = chip_byte(v, LOW) as usize + byte as usize * 256;
+            set_vram_word(v, PERIOD, if p == 0 { 1 } else { p });
+            set_chip_byte(v, COMMAND, 0);
+        }
+        4 => append(v, byte, false),
+        6 => append(v, byte, true),
+        _ => match byte {
+            3 => set_chip_byte(v, COMMAND, 3),
+            4 => {
+                stop(v);
+                set_chip_byte(v, COMMAND, 4);
+            }
+            6 => if chip_byte(v, SIZE) < 96 { set_chip_byte(v, COMMAND, 6); },
+            7 => stop(v),
+            _ => {}
+        },
+    }
+}
+
+/// The reset sequence is recognised even in a data frame.
+fn transfer(v: &mut [u8], byte: u8)
+    ensures sem { v.new ≡ specs.ad3_transfer v.old byte }
+{
+    let reset = chip_byte(v, ESCAPE) != 0 && byte == 0xAA;
+    set_chip_byte(v, ESCAPE, if byte == 0x55 { 1 } else { 0 });
+    if reset {
+        stop(v);
+        set_vram_word(v, PERIOD, 0);
+    } else {
+        receive(v, byte);
+    }
+}
+
+pub fn ack(v: &[u8]) -> bool
+    ensures sem { result ≡ specs.ad3_ack v.now }
+{
+    chip_byte(v, CLOCK) == 0 || vram_word(v, HOLD) > 0
+}
+
+/// Only defined when the game has requested space with a 06 command
+/// or just finished sending a group of eight bytes.
+pub fn ready(v: &[u8]) -> bool
+    ensures sem { result ≡ specs.ad3_ready v.now }
+{
+    chip_byte(v, COMMAND) == 6
+}
+
+/// Latch the upper nibble on the rising edge, finish on the falling edge.
+/// A clock held high while the chip is busy keeps its original nibble.
+fn edge(v: &mut [u8], high: bool)
+    ensures sem { v.new ≡ specs.ad3_edge v.old high }
+{
+    let old = chip_byte(v, CLOCK) != 0;
+    let data = chip_byte(v, DATA) & 15;
+    let byte = (chip_byte(v, HIGH) & 0xF0) + data;
+    let accepted = vram_word(v, HOLD) == 0;
+    set_chip_byte(v, CLOCK, if high { 1 } else { 0 });
+    if high && !old {
+        set_chip_byte(v, HIGH, data << 4);
+    } else if !high && old && accepted {
+        transfer(v, byte);
+    }
+}
+
+/// The FC-001 exposes the low four ASIC data bits and bit 2 of its
+/// high register. The D0/D1 swap has already taken effect in the ASIC.
+/// https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/iNES/mapper163.cpp
+pub fn nanjing(v: &mut [u8], addr: u16, low: u8, upper: u8)
+    ensures sem { v.new ≡ specs.ad3_nanjing v.old addr low upper }
+{
+    match addr & 0xFF00 {
+        0x5000 => set_chip_byte(v, DATA, low & 15),
+        0x5200 => edge(v, upper & 4 != 0),
+        _ => {}
+    }
+}
+
+/// The VT03 general purpose port drives the data bus when set to output.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_419
+pub fn taikee(v: &mut [u8], addr: u16, byte: u8)
+    ensures sem { v.new ≡ specs.ad3_taikee v.old addr byte }
+{
+    match addr {
+        0x4016 => edge(v, byte & 4 != 0),
+        0x410D => set_chip_byte(v, PORT, byte & 0x30),
+        0x410F => if chip_byte(v, PORT) == 0x30 { set_chip_byte(v, DATA, byte & 15); },
+        _ => {}
+    }
+}
+
+/// The $4017 pins have active-high READY and active-low acknowledgement.
+/// $410F.5 and $410F.4 see the inverted pair on TK-8007.
+/// https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/iNES/OneBus/mapper419.cpp
+pub fn pins(v: &[u8]) -> u16
+    ensures sem { result ≡ specs.ad3_pins v.now }
+{
+    let room = if ready(v) { 16 } else { 0 };
+    let handshake = if ack(v) { 8 } else { 0 };
+    room + handshake
+}
+
+pub fn port(v: &[u8]) -> u8
+    ensures sem { result ≡ specs.ad3_port v.now }
+{
+    let room = if ready(v) { 0 } else { 32 };
+    let handshake = if ack(v) { 0 } else { 16 };
+    room + handshake
+}
+
+/// UNPINNED active reset on the console reset line. GPIO direction
+/// returns to input. The byte contents of the empty ring cannot be read.
+pub fn reset(v: &mut [u8])
+    ensures sem { v.new ≡ specs.ad3_reset v.old }
+{
+    stop(v);
+    set_vram_word(v, PERIOD, 0);
+    set_chip_byte(v, DATA, 0);
+    set_chip_byte(v, CLOCK, 0);
+    set_chip_byte(v, HIGH, 0);
+    set_chip_byte(v, ESCAPE, 0);
+    set_chip_byte(v, LOW, 0);
+    set_chip_byte(v, PORT, 0);
+}

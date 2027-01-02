@@ -1,0 +1,180 @@
+-- A 96-byte ring, three-bit codes and a fractional clock.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_419
+-- https://www.nesdev.org/wiki/INES_Mapper_163
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.cart.specs.Sound use chip_byte, set_chip_byte, set_vram_word, vram_word
+from Rattle.cart.types use Region, board-sound-Sound as Sound, board-sound-SoundChip as SoundChip
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌
+from native.List use get_or
+
+abbrev ad3_steps : List ℕ
+ad3_steps = [
+    0, 1, 1, 1, 1, 1, 2, 2, 2, 3,  3,  4,  5,  5,  6,  7,  8, 10, 11, 13,  15,
+    1, 3, 3, 3, 4, 4, 6, 6, 7, 9, 10, 12, 15, 16, 19, 22, 25, 30, 34, 40,  46,
+    3, 5, 5, 6, 7, 8,10,11,13,16, 18, 21, 25, 28, 32, 38, 43, 51, 58, 68,  78,
+    4, 7, 7, 8,10,11,14,15,18,22, 25, 29, 35, 39, 45, 53, 60, 71, 81, 95, 109
+]
+
+abbrev pub ad3_adjust : ℕ → ℕ → ℕ
+ad3_adjust i m =
+    let n = i + cond (eqb m 2) 2 4 in
+    cond (ltb m 2) (cond (eqb i 0) 0 (i - 1)) (cond (ltb 20 n) 20 n)
+
+abbrev pub ad3_delta : ℕ → ℕ → ℕ
+ad3_delta i m = get_or ad3_steps (m * 21 + i) 0
+
+abbrev pub ad3_advance : ℕ → ℕ → Bool → ℕ
+ad3_advance v d negative =
+    cond negative (cond (ltb v d) 0 (v - d)) (cond (ltb 255 (v + d)) 255 (v + d))
+
+abbrev pub ad3_decode : List ℕ → ℕ → List ℕ
+ad3_decode v code =
+    let index = chip_byte v 8 in
+    let i = cond (ltb 20 index) 20 index in
+    let m = bit_and code 3 in
+    let level = (chip_byte v 9 + 128) % 256 in
+    let next = ad3_advance level (ad3_delta i m) (not (eqb (bit_and code 4) 0)) in
+    set_chip_byte (set_chip_byte v 8 (ad3_adjust i m)) 9 ((next + 128) % 256)
+
+abbrev pub ad3_digit : List ℕ → ℕ → ℕ → ℕ
+ad3_digit v base pos =
+    let bit = pos * 3 in
+    bit_and (vram_word v (4120 + base + bit / 8) / 2 ^ (bit % 8)) 7 % 256
+
+abbrev pub ad3_sample : List ℕ → List ℕ
+ad3_sample v =
+    let size = chip_byte v 6 in
+    let base = (chip_byte v 5 % 12) * 8 in
+    let pos = chip_byte v 7 % 21 in
+    let silent = chip_byte v (24 + base + 7) / 128 in
+    let gate = set_chip_byte v 22 silent in
+    let next = cond (eqb silent 0) (ad3_decode gate (ad3_digit v base pos)) gate in
+    cond (ltb size 8) (set_chip_byte (set_chip_byte v 10 0) 22 1)
+      (cond (eqb pos 20)
+        (set_chip_byte (set_chip_byte (set_chip_byte next 7 0) 6 (size - 8)) 5 ((base / 8 + 1) % 12 % 256))
+        (set_chip_byte next 7 ((pos + 1) % 256)))
+
+abbrev pub ad3_tick : List ℕ → List ℕ
+ad3_tick v =
+    let hold = vram_word v 4115 in
+    let a = cond (ltb 0 hold) (set_vram_word v 4115 (hold - 1)) v in
+    let divider = vram_word a 4108 in
+    let period = cond (eqb divider 0) 512 divider in
+    let n = vram_word a 4110 + 1 in
+    cond (eqb (chip_byte a 10) 0) a
+      (cond (ltb n period) (set_vram_word a 4110 n) (ad3_sample (set_vram_word a 4110 0)))
+
+abbrev pub ad3_clock : List ℕ → Region → List ℕ
+ad3_clock v region =
+    let divisor : ℕ = elim region [ Region.Ntsc ↦ 7 | _ ↦ 7803169 ] in
+    let increment : ℕ = elim region [ Region.Ntsc ↦ 2 | Region.Pal ↦ 3593662 | Region.Dendy ↦ 2393662 ] in
+    let sum = vram_word v 4112 + chip_byte v 18 * 65536 + increment in
+    let phase = sum % divisor in
+    let loaded = set_chip_byte (set_vram_word v 4112 phase) 18 (phase / 65536 % 256) in
+    let twice = ad3_tick (ad3_tick loaded) in
+    cond (eqb (chip_byte v 10) 0 && eqb (vram_word v 4115) 0) v
+      (cond (leb divisor sum) (ad3_tick twice) twice)
+
+abbrev pub ad3_sound : List ℕ → Sound
+ad3_sound v = record {
+    chip = SoundChip.Adpcm3;
+    level = cond (eqb (chip_byte v 22) 0) ((chip_byte v 9 + 128) % 256) 128;
+    second = chip_byte v 8;
+    third = chip_byte v 6
+}
+
+abbrev pub ad3_stop : List ℕ → List ℕ
+ad3_stop v =
+    let queue = set_chip_byte (set_chip_byte (set_chip_byte v 4 0) 5 0) 6 0 in
+    let filter = set_chip_byte (set_chip_byte (set_chip_byte queue 7 0) 8 0) 9 0 in
+    let off = set_chip_byte (set_chip_byte filter 10 0) 22 0 in
+    let phase = set_vram_word (set_vram_word off 4110 0) 4112 0 in
+    set_vram_word (set_chip_byte phase 18 0) 4115 0
+
+abbrev pub ad3_append : List ℕ → ℕ → Bool → List ℕ
+ad3_append v byte streaming =
+    let size = chip_byte v 6 in
+    let tail = (chip_byte v 5 * 8 + size) % 96 in
+    let stored = set_chip_byte (set_chip_byte v (24 + tail) byte) 6 (size + 1) in
+    let play = set_chip_byte (set_chip_byte stored 4 0) 10 1 in
+    cond (leb 96 size) v (cond (eqb size 95) (cond streaming (set_vram_word play 4115 16384) play) stored)
+
+abbrev pub ad3_receive : List ℕ → ℕ → List ℕ
+ad3_receive v byte =
+    let cmd = chip_byte v 4 in
+    let period = chip_byte v 11 + byte * 256 in
+    cond (eqb cmd 3) (set_chip_byte (set_chip_byte v 11 byte) 4 131)
+    (cond (eqb cmd 131) (set_chip_byte (set_vram_word v 4108 (cond (eqb period 0) 1 period)) 4 0)
+    (cond (eqb cmd 4) (ad3_append v byte false)
+    (cond (eqb cmd 6) (ad3_append v byte true)
+    (cond (eqb byte 3) (set_chip_byte v 4 3)
+    (cond (eqb byte 4) (set_chip_byte (ad3_stop v) 4 4)
+    (cond (eqb byte 6) (cond (ltb (chip_byte v 6) 96) (set_chip_byte v 4 6) v)
+    (cond (eqb byte 7) (ad3_stop v) v)))))))
+
+abbrev pub ad3_transfer : List ℕ → ℕ → List ℕ
+ad3_transfer v byte =
+    let saved = set_chip_byte v 3 (cond (eqb byte 85) 1 0) in
+    cond (not (eqb (chip_byte v 3) 0) && eqb byte 170)
+      (set_vram_word (ad3_stop saved) 4108 0) (ad3_receive saved byte)
+
+abbrev pub ad3_ack : List ℕ → Bool
+ad3_ack v = eqb (chip_byte v 1) 0 || ltb 0 (vram_word v 4115)
+
+abbrev pub ad3_ready : List ℕ → Bool
+ad3_ready v = eqb (chip_byte v 4) 6
+
+abbrev pub ad3_edge : List ℕ → Bool → List ℕ
+ad3_edge v high =
+    let old = not (eqb (chip_byte v 1) 0) in
+    let low = bit_and (chip_byte v 0) 15 in
+    let byte = bit_and (chip_byte v 2) 240 + low in
+    let latched = set_chip_byte v 1 (cond high 1 0) in
+    cond (high && not old) (set_chip_byte latched 2 (low * 16 % 256))
+        (cond (not high && old && eqb (vram_word v 4115) 0) (ad3_transfer latched byte) latched)
+
+abbrev pub ad3_nanjing : List ℕ → ℕ → ℕ → ℕ → List ℕ
+ad3_nanjing v addr low high =
+    let port = bit_and addr 65280 in
+    cond (eqb port 20480) (set_chip_byte v 0 (bit_and low 15))
+      (cond (eqb port 20992) (ad3_edge v (not (eqb (bit_and high 4) 0))) v)
+
+abbrev pub ad3_taikee : List ℕ → ℕ → ℕ → List ℕ
+ad3_taikee v addr byte =
+    cond (eqb addr 16406) (ad3_edge v (not (eqb (bit_and byte 4) 0)))
+      (cond (eqb addr 16653) (set_chip_byte v 21 (bit_and byte 48))
+      (cond (eqb addr 16655)
+        (cond (eqb (chip_byte v 21) 48) (set_chip_byte v 0 (bit_and byte 15)) v) v))
+
+-- Exactly 21 three-bit codes precede the mute bit. Even the last code
+-- starts below bit 61 and ends below bit 63.
+pub ad3_code_bits : (i : ℕ) → i < 21 → 3 * i + 2 < 63
+ad3_code_bits i h = omega h
+
+pub ad3_held : (v : List ℕ) (region : Region) →
+  chip_byte v 10 ≡ 0 → vram_word v 4115 ≡ 0 → ad3_clock v region ≡ v
+ad3_held v region off free = rw (off, free) refl
+
+abbrev pub ad3_pins : List ℕ → ℕ
+ad3_pins v = cond (ad3_ready v) 16 0 + cond (ad3_ack v) 8 0
+
+abbrev pub ad3_port : List ℕ → ℕ
+ad3_port v = cond (ad3_ready v) 0 32 + cond (ad3_ack v) 0 16
+
+pin-complements : (r a : Bool) →
+  (cond r 16 0 + cond a 8 0) * 2 + (cond r 0 32 + cond a 0 16) ≡ 48
+pin-complements true true = refl
+pin-complements true false = refl
+pin-complements false true = refl
+pin-complements false false = refl
+
+pub ad3_same_pins : (v : List ℕ) → ad3_pins v * 2 + ad3_port v ≡ 48
+ad3_same_pins v = pin-complements (ad3_ready v) (ad3_ack v)
+
+abbrev pub ad3_reset : List ℕ → List ℕ
+ad3_reset v =
+    let stopped = set_vram_word (ad3_stop v) 4108 0 in
+    let pins = set_chip_byte (set_chip_byte (set_chip_byte stopped 0 0) 1 0) 2 0 in
+    set_chip_byte (set_chip_byte (set_chip_byte pins 3 0) 11 0) 21 0

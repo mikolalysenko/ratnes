@@ -239,12 +239,22 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `50` Jaleco latch with speech — same fields as tag 20
    - `51` Jaleco SS88006 with speech — same fields as tag 21
 
-   Both speech boards store 26 more bytes after the first 4096 bytes of `vram`.
+   - `52` NJ-YUYIN0106 — same fields as tag 37
+   - `53` TK-8007 — same fields as tag 48, family 7
+
+   The Jaleco speech boards store 26 more bytes after the first 4096 bytes of `vram`.
    The NEC decoder saves the pins, selector, reset age, message, state, configuration,
    predictor, index, divider, nibble count, read position, delay, loop address, repeat
    count, header flag and two 24-bit counters for oscillator phase and idle time.
    UM5100 saves the message, active flag, integrator, bit history, rate, step,
    bit position and cycles left to the next bit in that area.
+
+   Tags 52 and 53 use 4216 bytes of `vram`. Starting at offset 4096 the first
+   twelve bytes give data, clock, high nibble, escape, command, head slot,
+   fill, position, ADPCM index, signed predictor, play flag and divider low
+   latch. Then come the divider and elapsed ticks (two bytes each), fractional
+   phase (three bytes), ACK hold (two bytes), GPIO direction, mute, a reserved
+   byte and the 96-byte circular queue at offset 4120.
    The mask ROM stays in the image.
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes

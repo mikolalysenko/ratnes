@@ -119,6 +119,42 @@ wake delays, time between blocks, short reset pulses, accumulator overflow,
 the choice of message on a held START (last selector here, possibly live bus
 pins), UM5100 divider and analogue response, and gain and filtering in the mixer.
 
+### Nanjing and Taikee speech
+
+[Mapper 163](https://www.nesdev.org/wiki/INES_Mapper_163) submapper 1 and
+[mapper 419](https://www.nesdev.org/wiki/NES_2.0_Mapper_419) share a three-bit
+ADPCM decoder. A rising clock edge transfers the high nibble of a byte and a
+falling edge the low nibble. On the NJ-YUYIN0106, writes to `$5000` and
+`$5200` also select PRG banks. The feedback port returns inverted ACK on D2.
+On the TK-8007, set `$410D` to `$30`, put the nibble on `$410F` and strobe
+OUT2 at `$4016`. ACK and READY appear on `$4017` bits 3 and 4 and inverted
+on `$410F` bits 4 and 5. Other bits of the cartridge ports float.
+
+The speech clock runs at 45/11 MHz with a programmable divider. Command `$04`
+loads twelve frames and resets the predictor. Command `$06` requests a refill
+in groups of eight bytes. `$07` aborts. `$55 $AA` resets the chip even in a
+partial transfer. Each frame produces 21 samples, least significant bit first.
+Bit 63 mutes a whole frame. `tests/test_adpcm3.py` checks a complete message
+against a separate decoder at each sample boundary for all three regions,
+as well as the FIFO, bus timing, per-board pins, WAV and state round trips.
+
+One short probe distinguishes three transfers. Send `$04`, `$06` or
+`$06 $55 $AA $06`, each followed by `$03` and 95 zero bytes. After 224 NTSC
+CPU cycles the first signed sample should be +4 in each case. Running the
+[NRS decoder](https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/Hardware/Sound/s_ADPCM3Bit.cpp)
+with a 16/7 clock ratio and its output filter bypassed gave 0, +4 and −1.
+Its `$04` path discards the buffer and its reset check only recognizes
+`$55` in command position. The test follows the protocol on the wiki.
+
+`UNPINNED` on hardware are the signed clamps, predictor retention during silence
+and underrun, the initial divider (512), zero divider (one clock), phase at
+start, pause after streaming 96 bytes (16,384 ticks), reset wiring, the 163
+port mask and how its bit swap affects speech, the inverted GPIO pins, READY
+outside a refill, and mixer gain. The pause and pin assignments follow
+[NintendulatorNRS](https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/Hardware/Sound/s_ADPCM3Bit.cpp).
+The shared VT video, opcode and extra sound restrictions below still apply
+to mapper 419. The wireless sports controllers are separate peripherals.
+
 ## Register-file boards (`crates/cart/src/board/paged.rt`)
 
 Boards made of a chip that latches bank numbers, a nametable wiring and perhaps an interrupt
@@ -739,7 +775,8 @@ The 93C66 is a serial EEPROM of 512 bytes (`microwire.rt`, `specs/Microwire.antt
 [CAT93C66 data sheet](https://www.onsemi.com/pdf/datasheet/cat93c66-d.pdf). Its contents and state are in `Cart::vram`.
 What the header calls saved RAM is this chip, always on 164 and at 512 bytes on 558, so it is not mapped at `$6000`.
 
-- Not modelled: the speech chips of 163's submapper 1 and of 518 (its port reads as ready and at the end of a message),
+- Mapper 163 submapper 1 adds [speech](#nanjing-and-taikee-speech) and uses its ACK in place of the feedback bit.
+- Not modelled: 518's speech chip (its port reads as ready and at the end of a message),
   518's disk drive and its 128 KiB of further RAM; the tape recorder of 257 and 371, whose input stays low; and 371's
   guard, which resets the console when a program reads `$D100-$D1FF` of the ROM's first half.
 - The page of 257 has no registers for its submapper 1, the Russian computer, so `ratnes` refuses it.
@@ -1494,6 +1531,7 @@ An image of such a game needs that console, not a board. `ratnes` has the part t
 | 256 | The console by itself; the submappers exchange the bank registers | The wiki's pages for its [registers](https://www.nesdev.org/wiki/VT02%2B_Registers), its [PRG](https://www.nesdev.org/wiki/VT02%2B_PRG-ROM_Bankswitching) and [CHR banks](https://www.nesdev.org/wiki/VT02%2B_CHR-ROM_Bankswitching) and [the mapper](https://www.nesdev.org/wiki/NES_2.0_Mapper_256); FCEUmm for submapper 5 |
 | 270 | With outer banks of 16 MiB, by `$412C` | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_270); FCEUmm for how each submapper wires them |
 | 408 | Konami's *Arcade Advanced*: 16 MiB by `$4139` or, with a serial ROM, by `$410F` | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_408); FCEUmm for the MMC1, the UNROM and the serial ROM |
+| 419 | Taikee TK-8007 with [three-bit ADPCM](#nanjing-and-taikee-speech) and 256's register permutations | [Mapper 419](https://www.nesdev.org/wiki/NES_2.0_Mapper_419) |
 | 436 | ZLX-08 | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_436); FCEUmm for submapper 1 |
 
 - The registers are an MMC3's twice over: at `$8000-$FFFF`, unless bit 3 of `$410B` turns those off, and at `$2012-$2017` (CHR) and
