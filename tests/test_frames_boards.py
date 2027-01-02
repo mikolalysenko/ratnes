@@ -746,6 +746,17 @@ class Boards(Compared):
                 with self.subTest(mapper=mapper, sub=sub, switch=switch, region=region):
                     self.both(rom, "--region", region, headless=True)
 
+    def test_vram_pages(self):
+        """Change the pattern RAM and nametable selection with MMC3 IRQs active."""
+        for mapper, switch, mask in (
+            (269, 0x5000, 0xFF), (356, 0x6000, 0x7F), (512, 0x4100, 3), (555, 0x5800, 15),
+        ):
+            rom = board_rom(mapper, 0, 256, 256, mmc3x_regs(switch, mask), TXSROM_ENDS,
+                            first=TXSROM_FIRST, chr_ram=7)
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(mapper=mapper, region=region):
+                    self.both(rom, "--region", region, headless=True)
+
     def test_mmc3x(self):
         """Board::Mmc3x: TQROM (119, mixed CHR ROM/RAM), mappers 37/47, and PRG/WRAM/port variants."""
         for name, (mapper, sub, prg, chr_, regs, ends, ram, first, chr_ram) in MMC3X_BOARDS.items():

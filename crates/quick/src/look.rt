@@ -5,6 +5,7 @@ use cart::board::counted::{Counted, CountedKind};
 use cart::board::latch::{Latch, LatchKind};
 use cart::board::mmc1::Mmc1;
 use cart::board::mmc3x::{Mmc3x, Mmc3xKind};
+use cart::board::mmc3vram::{Mmc3Vram, Mmc3VramKind};
 use cart::board::ntbank::{ciram_at, Ntbank, NtbankKind};
 use cart::board::paged::{Paged, PagedKind};
 use cart::board::{bank_offset, ciram_index, Arrangement};
@@ -73,6 +74,10 @@ fn ram_ok(cart: &Cart) -> bool
             let len = cart.chr_ram.len();
             !mmc3x_uses_chr_ram(b) || (len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF)
         }
+        Board::Mmc3Vram(b) => {
+            let len = cart.chr_ram.len();
+            !vram_may_use(b) || (len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF)
+        }
         Board::Latch(b) => match b.kind {
             LatchKind::M77 => {
                 let len = cart.chr_ram.len();
@@ -104,6 +109,7 @@ fn tabled(board: &Board) -> bool
         Board::Outer(_) => true,
         Board::MultiChip(b) => crate::pages::multichip_paged(b),
         Board::Counted(b) => counted_tabled(b),
+        Board::Mmc3Vram(b) => vram_tabled(b),
         _ => false,
     }
 }
@@ -182,6 +188,7 @@ fn names_in_vram(cart: &Cart) -> bool
 {
     match &cart.board {
         Board::Ntbank(_) => false,
+        Board::Mmc3Vram(b) => vram_tables(b) && cart.vram.len() >= 4096,
         _ => four_screens(cart) && cart.vram.len() >= 4096,
     }
 }
@@ -349,6 +356,7 @@ fn chr_in_ram(board: &Board, addr: u16) -> bool
 {
     match board {
         Board::Mmc3x(b) => b.in_chr_ram(b.mmc3.chr_bank(b.wired_ppu(addr))),
+        Board::Mmc3Vram(b) => vram_ram(b, addr),
         Board::Latch(b) => match b.kind {
             LatchKind::M77 => addr >= 0x0800,
             _ => false,
@@ -397,6 +405,7 @@ fn name_page(cart: &Cart, way: Arrangement, vram: bool, addr: u16) -> u32
         Board::Ntbank(b) => chosen_page(b, pattern_length(cart), addr),
         Board::Paged(b) => b.ciram_index(cart.rom.header.mirroring, addr),
         Board::Txsrom(b) => b.ciram_index(addr),
+        Board::Mmc3Vram(b) => ciram_index(b.arrangement(), addr),
         Board::Lone(b) => b.ciram_index(addr),
         _ => ciram_index(way, addr),
     };
@@ -432,6 +441,13 @@ fn slot_length(cart: &Cart, addr: u16) -> usize
     match &cart.board {
         Board::Mmc3x(b) => {
             if b.in_chr_ram(b.mmc3.chr_bank(b.wired_ppu(addr))) {
+                cart.chr_ram.len()
+            } else {
+                pattern_length(cart)
+            }
+        }
+        Board::Mmc3Vram(b) => {
+            if vram_ram(b, addr) {
                 cart.chr_ram.len()
             } else {
                 pattern_length(cart)
@@ -503,6 +519,7 @@ fn bank_size(board: &Board) -> usize
         Board::Mmc3x(b) => if b.plain_chr_ram() && b.in_chr_ram(0) { 0x2000 } else { 0x400 },
         Board::MultiChip(_) => 0x400,
         Board::Counted(_) => 0x400,
+        Board::Mmc3Vram(b) => if vram_plain(b) { 0x2000 } else { 0x400 },
         Board::Latch(b) => latch_unit(b),
         Board::Outer(_) => 0x0800,
         Board::Fcg(b) => if b.plain_chr() { 0x2000 } else { 0x400 },
@@ -560,6 +577,7 @@ fn bank(board: &Board, addr: u16) -> usize
         Board::Mmc3x(b) => mmc3x_bank(b, addr),
         Board::MultiChip(b) => b.chr_page(addr),
         Board::Counted(b) => counted_bank(b, addr),
+        Board::Mmc3Vram(b) => vram_bank(b, addr),
         Board::Lone(b) => b.chr_page(((addr as usize) >> 12) & 0x01),
         _ => 0,
     }
@@ -715,5 +733,88 @@ fn counted_bank(b: &Counted, addr: u16) -> usize
     match b.kind {
         CountedKind::M168 => if page < 4 { page } else { ((b.reg(0) & 15) << 2) + (page & 3) },
         _ => b.bank_byte(page) as usize,
+    }
+}
+
+/// 269 rearranges the bits in each fetched byte and needs the full decoder.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_269
+fn vram_tabled(b: &Mmc3Vram) -> bool
+    ensures sem { result ≡ specs.vram_tabled b.now }
+{
+    match b.kind {
+        Mmc3VramKind::M269 => false,
+        _ => true,
+    }
+}
+
+/// The RAM for patterns, when connected directly to the PPU.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_356
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_512
+fn vram_plain(b: &Mmc3Vram) -> bool
+    ensures sem { result ≡ specs.mmc3vram_in_chr_ram b.now }
+{
+    match b.kind {
+        Mmc3VramKind::M356 => b.byte(2) & 0x20 == 0,
+        Mmc3VramKind::M512 => b.byte(0) & 2 != 0,
+        _ => false,
+    }
+}
+
+/// The same boards can substitute 4 KiB of nametable RAM for CIRAM.
+fn vram_tables(b: &Mmc3Vram) -> bool
+    ensures sem { result ≡ specs.mmc3vram_own_tables b.now }
+{
+    match b.kind {
+        Mmc3VramKind::M356 => b.byte(2) & 0x40 != 0,
+        Mmc3VramKind::M512 => b.byte(0) & 3 == 1,
+        _ => false,
+    }
+}
+
+/// The tournament cartridge has a mode with banked pattern RAM alongside ROM.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_555
+fn vram_may_use(b: &Mmc3Vram) -> bool
+    ensures sem { result ≡ specs.vram_may_use b.now }
+{
+    match b.kind {
+        Mmc3VramKind::M555 => b.byte(0) & 6 == 2,
+        _ => vram_plain(b),
+    }
+}
+
+fn vram_ram(b: &Mmc3Vram, addr: u16) -> bool
+    ensures sem { result ≡ specs.vram_chr_ram b.now addr }
+{
+    match b.kind {
+        Mmc3VramKind::M555 => b.byte(0) & 6 == 2 && b.mmc3.chr_bank(addr) & 0x40 != 0,
+        _ => vram_plain(b),
+    }
+}
+
+fn vram_lines(b: &Mmc3Vram) -> usize
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.mmc3vram_chr_lines b.now }
+{
+    let count = b.reg(2) & 15;
+    if count >= 8 { 255 >> (15 - count) } else { 0 }
+}
+
+fn vram_bank(b: &Mmc3Vram, addr: u16) -> usize
+    ensures sem { result ≡ specs.vram_table_bank b.now addr }
+{
+    if vram_plain(b) {
+        return 0;
+    }
+    let page = b.mmc3.chr_bank(addr);
+    let lines = vram_lines(b);
+    let outer = b.reg(0);
+    match b.kind {
+        Mmc3VramKind::M269 => {
+            let wide = outer + (b.reg(2) & 0xF0) * 16 + (b.reg(3) & 0xC0) * 64;
+            (page & lines) | (wide & (lines ^ 0x3FFF))
+        }
+        Mmc3VramKind::M356 => (page & lines) | outer | ((b.reg(2) & 0x10) * 16),
+        Mmc3VramKind::M512 => page,
+        Mmc3VramKind::M555 => b.chr_555(page),
     }
 }

@@ -70,6 +70,8 @@ from Rattle.cart.specs.ManyParts use
 from Rattle.cart.specs.ManyRambo use
     kept_rambo, one_enabled, paged_rambo, rambo_clock_regs_unheard, rambo_clocks, rambo_clocks_is,
     rambo_clocks_none, rambo_rest, rest_clock_rambo
+from Rattle.cart.specs.ManyMmc3vram use vram_apart_is, vram_own
+from Rattle.cart.specs.Mmc3vram use mmc3vram_ppu_addr, mmc3vram_ppu_write_chr, mmc3vram_ppu_write_vram
 from Rattle.cart.specs.Mmc5 use mmc5_ppu_write_chr, mmc5_ppu_write_nt_vram
 from Rattle.cart.specs.Multi use multi_cpu_read_ack
 from Rattle.cart.specs.Multichip use multichip_chip, multichip_joined
@@ -88,6 +90,7 @@ from Rattle.cart.types use
     board-mmc1-Mmc1 as Mmc1, board-mmc1multi-Mmc1Multi as Mmc1Multi, board-mmc3-Mmc3 as Mmc3,
     board-mmc5-Mmc5 as Mmc5, board-multi-Multi as Multi, board-multi-MultiKind as MultiKind,
     board-multichip-Chip as Chip, board-multichip-MultiChip as MultiChip,
+    board-mmc3vram-Mmc3Vram as Mmc3Vram,
     board-ntbank-Ntbank as Ntbank, board-ntbank-NtbankKind as NtbankKind,
     board-paged-Paged as Paged, board-paged-PagedKind as PagedKind, board-txsrom-Txsrom as Txsrom,
     board-vrc5-Vrc5 as Vrc5
@@ -275,6 +278,7 @@ two_sided board =
         | Board.Lone b ↦ lone_sided b.kind
         | Board.Event b ↦ event_whole b
         | Board.Counted b ↦ counted_sided b.kind
+        | Board.Mmc3Vram _ ↦ true
         | Board.Vrc5 _ ↦ true
         | _ ↦ false
     ]
@@ -291,6 +295,7 @@ uncounted board =
         | Board.Mmc5 _ ↦ false
         | Board.Event _ ↦ false
         | Board.Counted _ ↦ false
+        | Board.Mmc3Vram _ ↦ false
         | Board.Vrc5 _ ↦ false
         | other ↦ two_sided other
     ]
@@ -305,6 +310,7 @@ uncounted_sided b u =
         | Board.Mmc5 _ ↦ λ bad. absurd (cc only (bad))
         | Board.Event _ ↦ λ bad. absurd (cc only (bad))
         | Board.Counted _ ↦ λ bad. absurd (cc only (bad))
+        | Board.Mmc3Vram _ ↦ λ bad. absurd (cc only (bad))
         | Board.Vrc5 _ ↦ λ bad. absurd (cc only (bad))
         | _ ↦ λ s. cc only (s)
     ] u
@@ -620,6 +626,7 @@ unheard board =
         | Board.Mmc3x b ↦ Board.Mmc3x (record b { mmc3 = mmc3_unheard b.mmc3 })
         | Board.MultiChip b ↦ Board.MultiChip (record b { mmc3 = mmc3_unheard b.mmc3 })
         | Board.Counted b ↦ Board.Counted (record b { mmc3 = mmc3_unheard b.mmc3 })
+        | Board.Mmc3Vram b ↦ Board.Mmc3Vram (record b { mmc3 = mmc3_unheard b.mmc3 })
         | Board.Lone b ↦ Board.Lone (record b { a12 = false })
         | Board.Event b ↦ Board.Event (record b { mmc1 = record b.mmc1 { ppu_a12 = false } })
         | Board.Vrc5 b ↦ Board.Vrc5 (vrc5_unheard b)
@@ -958,9 +965,12 @@ twice true x = refl
 twice false x = refl
 
 -- A VRC5 writes QTRAM (`Cart::vram`) at nametable addresses when bit 0 of register 10 is set.
+-- 356 and 512 also decode their own nametable RAM independently of the header.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_356
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_512
 -- https://www.nesdev.org/wiki/NES_2.0_Mapper_547
 abbrev pub qtram_write : Board → Bool
-qtram_write b = elim b as (λ _. Bool) [ Board.Vrc5 _ ↦ true | _ ↦ false ]
+qtram_write b = elim b as (λ _. Bool) [ Board.Vrc5 _ ↦ true | Board.Mmc3Vram _ ↦ true | _ ↦ false ]
 
 pub write_is : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → fetches c.board ≡ false
     → qtram_write c.board ≡ false
@@ -986,6 +996,7 @@ write_is c a v t plain nq =
         | Board.Event _ ↦ λ _ _ _. refl
         | Board.Mmc5 _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.Vrc5 _ ↦ λ _ _ bad. absurd (cc only (bad))
+        | Board.Mmc3Vram _ ↦ λ _ _ bad. absurd (cc only (bad))
         | _ ↦ λ s _ _. cc only (s)
     ] t plain nq
 
@@ -1011,10 +1022,29 @@ vrc5_written c b a v =
         (vrc5_ppu_write_chr b c.chr_ram (bit_and a 16383) v)
         (vrc5_ppu_write_vram b (bit_and a 16383) v c.vram)
 
-by_qtram : (P : Board → Type 0) (b : Board) → ((u : Vrc5) → P (Board.Vrc5 u)) → (qtram_write b ≡ false → P b) → P b
-by_qtram P b own others =
+-- The MMC3 clone sees the address before the write to either memory.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_512
+abbrev vram_stores : Mmc3Vram → (a v : ℕ) → Cart → Cart
+vram_stores b a v c =
+    let at = bit_and a 16383 in
+    let next = mmc3vram_ppu_addr b at in
+    record c {
+        board = Board.Mmc3Vram next;
+        chr_ram = cond (in_patterns a) (mmc3vram_ppu_write_chr next c.rom.chr c.chr_ram at v) c.chr_ram;
+        vram = cond (in_patterns a) c.vram (mmc3vram_ppu_write_vram next at v c.vram);
+    }
+
+vram_written : (c : Cart) (b : Mmc3Vram) (a v : ℕ)
+    → cart_ppu_write_cart (record c { board = Board.Mmc3Vram b }) a v ≡ vram_stores b a v c
+vram_written c b a v =
+    elim (either (in_patterns a)) [ inl s ↦ rw (s) refl | inr s ↦ rw (s) refl ]
+
+by_qtram : (P : Board → Type 0) (b : Board) → ((u : Vrc5) → P (Board.Vrc5 u))
+    → ((u : Mmc3Vram) → P (Board.Mmc3Vram u)) → (qtram_write b ≡ false → P b) → P b
+by_qtram P b own tables others =
     elim b as (λ (k : Board). (qtram_write k ≡ false → P k) → P k) [
         Board.Vrc5 u ↦ λ _. own u
+        | Board.Mmc3Vram u ↦ λ _. tables u
         | _ ↦ λ plain. plain refl
     ] others
 
@@ -1076,6 +1106,7 @@ written_board c a v t =
                 ≡ (cart_ppu_addr (record c { board = k }) (bit_and a 16383)).board)
         c.board
         (λ u. ap (λ (z : Cart). z.board) (vrc5_written c u a v))
+        (λ u. ap (λ (z : Cart). z.board) (vram_written c u a v))
         (λ nq. by_fetches
             (λ (k : Board).
                 (cart_ppu_write_cart (record c { board = k }) a v).board
@@ -1140,6 +1171,8 @@ worked_write_cart x work c a v t =
         c.board
         (λ u. vrc5_written (record c { prg_ram = work }) u a v
             ∙ sym (ap (worked x work) (vrc5_written c u a v)))
+        (λ u. vram_written (record c { prg_ram = work }) u a v
+            ∙ sym (ap (worked x work) (vram_written c u a v)))
         (λ nq. by_fetches
             (λ (k : Board).
                 cart_ppu_write_cart (worked x work (record c { board = k })) a v
@@ -1350,6 +1383,8 @@ kept_addr c a t =
               ap (λ (m : Mmc3). Board.Txsrom (record b { mmc3 = m })) (addr_unheard b.mmc3 a)
           | Board.Mmc3x b ↦ λ _.
               ap (λ (m : Mmc3). Board.Mmc3x (record b { mmc3 = m })) (addr_unheard b.mmc3 a)
+          | Board.Mmc3Vram b ↦ λ _.
+              ap (λ (m : Mmc3). Board.Mmc3Vram (record b { mmc3 = m })) (addr_unheard b.mmc3 a)
           | Board.MultiChip b ↦ λ s. rw (selected_mmc3 b s)
               (ap (λ (m : Mmc3). Board.MultiChip (record b { mmc3 = m })) (addr_unheard b.mmc3 a))
           | Board.Counted b ↦ λ s. rw (counted_addressed b a s)
@@ -1403,6 +1438,8 @@ kept_read_state c a t =
               ap (λ (m : Mmc3). Board.Txsrom (record b { mmc3 = m })) (addr_unheard b.mmc3 a)
           | Board.Mmc3x b ↦ λ _.
               ap (λ (m : Mmc3). Board.Mmc3x (record b { mmc3 = m })) (addr_unheard b.mmc3 a)
+          | Board.Mmc3Vram b ↦ λ _.
+              ap (λ (m : Mmc3). Board.Mmc3Vram (record b { mmc3 = m })) (addr_unheard b.mmc3 a)
           | Board.MultiChip b ↦ λ s. rw (selected_mmc3 b s)
               (ap (λ (m : Mmc3). Board.MultiChip (record b { mmc3 = m })) (addr_unheard b.mmc3 a))
           | Board.Counted b ↦ λ s. rw (counted_addressed b a s)
@@ -1455,6 +1492,8 @@ kept_beside c t =
               ap (λ (m : Mmc3). Board.Txsrom (record b { mmc3 = m })) (clock_unheard b.mmc3)
           | Board.Mmc3x b ↦ λ _.
               ap (λ (m : Mmc3). Board.Mmc3x (record b { mmc3 = m })) (clock_unheard b.mmc3)
+          | Board.Mmc3Vram b ↦ λ _.
+              ap (λ (m : Mmc3). Board.Mmc3Vram (record b { mmc3 = m })) (clock_unheard b.mmc3)
           | Board.MultiChip b ↦ λ s. rw (s)
               (ap (λ (m : Mmc3). Board.MultiChip (record b { mmc3 = m })) (clock_unheard b.mmc3))
           | Board.Counted b ↦ λ _.
@@ -1622,6 +1661,9 @@ kept_write_cart c a v t =
         c.board
         (λ u. subst (Kept (record c { board = Board.Vrc5 u })) (sym (vrc5_written c u a v))
             (refl, refl, refl, refl, refl, refl, refl))
+        (λ u. subst (Kept (record c { board = Board.Mmc3Vram u })) (sym (vram_written c u a v))
+            ( ap (λ (m : Mmc3). Board.Mmc3Vram (record u { mmc3 = m })) (addr_unheard u.mmc3 (bit_and a 16383))
+            , refl, refl, refl, refl, refl, refl))
         (λ nq. by_fetches
             (λ (k : Board). Kept (record c { board = k }) (cart_ppu_write_cart (record c { board = k }) a v))
             c.board
@@ -1769,6 +1811,11 @@ apart_unheard n b =
         | Board.Paged m ↦ ap Board.Paged (paged_apart_unheard n m)
         | Board.Event e ↦ ap Board.Event (event_clocks_addressed n e 0)
         | Board.Counted b ↦ ap Board.Counted (counted_move n mmc3_unheard b)
+        | Board.Mmc3Vram b ↦
+            let quiet = λ (u : Mmc3Vram). record u { mmc3 = mmc3_unheard u.mmc3 } in
+            ap Board.Mmc3Vram (ap quiet (vram_apart_is n b)
+                ∙ iterate_along vram_own vram_own quiet (λ _. refl) n b
+                ∙ sym (vram_apart_is n (quiet b)))
         | Board.Vrc5 m ↦ ap Board.Vrc5 (vrc5_apart_unheard n m)
         | _ ↦ refl
     ]
@@ -2338,6 +2385,7 @@ board_mmc3 board =
         | Board.Mmc3x b ↦ b.mmc3
         | Board.MultiChip b ↦ b.mmc3
         | Board.Counted b ↦ b.mmc3
+        | Board.Mmc3Vram b ↦ b.mmc3
         | _ ↦ mmc3_new
     ]
 
@@ -2349,6 +2397,7 @@ with_mmc3 board m =
         | Board.Mmc3x b ↦ Board.Mmc3x (record b { mmc3 = m })
         | Board.MultiChip b ↦ Board.MultiChip (record b { mmc3 = m })
         | Board.Counted b ↦ Board.Counted (record b { mmc3 = m })
+        | Board.Mmc3Vram b ↦ Board.Mmc3Vram (record b { mmc3 = m })
         | other ↦ other
     ]
 
@@ -2390,6 +2439,7 @@ with_mmc3_twice b m x =
         | Board.Mmc3x _ ↦ refl
         | Board.MultiChip _ ↦ refl
         | Board.Counted _ ↦ refl
+        | Board.Mmc3Vram _ ↦ refl
         | _ ↦ refl
     ]
 
@@ -2486,34 +2536,39 @@ hosted_irq c h =
 abbrev pub mmc3_watched : Board → Bool
 mmc3_watched board = elim board [
     Board.Counted b ↦ counted_sided b.kind
+    | Board.Mmc3Vram _ ↦ true
     | k ↦ mmc3_hosted k
 ]
 
 pub hosted_watched : (b : Board) → mmc3_hosted b ≡ true → mmc3_watched b ≡ true
 hosted_watched b =
     elim b as (λ k. mmc3_hosted k ≡ true → mmc3_watched k ≡ true) [
-        Board.Counted _ ↦ λ bad. absurd (cc only (bad))
+        Board.Mmc3Vram _ ↦ λ bad. absurd (cc only (bad))
+        | Board.Counted _ ↦ λ bad. absurd (cc only (bad))
         | _ ↦ λ s. s
     ]
 
 pub watched_with : (b : Board) (m : Mmc3) → mmc3_watched b ≡ true → mmc3_watched (with_mmc3 b m) ≡ true
 watched_with b m =
     elim b as (λ k. mmc3_watched k ≡ true → mmc3_watched (with_mmc3 k m) ≡ true) [
-        Board.Counted _ ↦ λ s. s
+        Board.Mmc3Vram _ ↦ λ _. refl
+        | Board.Counted _ ↦ λ s. s
         | other ↦ hosted_with other m
     ]
 
 pub watched_self : (b : Board) → mmc3_watched b ≡ true → with_mmc3 b (board_mmc3 b) ≡ b
 watched_self b =
     elim b as (λ k. mmc3_watched k ≡ true → with_mmc3 k (board_mmc3 k) ≡ k) [
-        Board.Counted _ ↦ λ _. refl
+        Board.Mmc3Vram _ ↦ λ _. refl
+        | Board.Counted _ ↦ λ _. refl
         | other ↦ hosted_self other
     ]
 
 pub watched_chip : (b : Board) (m : Mmc3) → mmc3_watched b ≡ true → board_mmc3 (with_mmc3 b m) ≡ m
 watched_chip b m =
     elim b as (λ k. mmc3_watched k ≡ true → board_mmc3 (with_mmc3 k m) ≡ m) [
-        Board.Counted _ ↦ λ _. refl
+        Board.Mmc3Vram _ ↦ λ _. refl
+        | Board.Counted _ ↦ λ _. refl
         | other ↦ board_mmc3_with other m
     ]
 
@@ -2524,7 +2579,8 @@ watched_addr c m a =
     elim c.board as (λ k. mmc3_watched k ≡ true
         → cart_ppu_addr (record c { board = with_mmc3 k m }) a
             ≡ record c { board = with_mmc3 k (mmc3_ppu_addr m a) }) [
-        Board.Counted b ↦ λ s.
+        Board.Mmc3Vram _ ↦ λ _. refl
+        | Board.Counted b ↦ λ s.
             ap (λ v. record c { board = Board.Counted v }) (counted_addressed (record b { mmc3 = m }) a s)
         | other ↦ hosted_addr (record c { board = other }) m a
     ]
@@ -2536,7 +2592,8 @@ watched_read_state c m a =
     elim c.board as (λ k. mmc3_watched k ≡ true
         → cart_ppu_read_state (record c { board = with_mmc3 k m }) a
             ≡ record c { board = with_mmc3 k (mmc3_ppu_addr m a) }) [
-        Board.Counted b ↦ λ s.
+        Board.Mmc3Vram _ ↦ λ _. refl
+        | Board.Counted b ↦ λ s.
             ap (λ v. record c { board = Board.Counted v }) (counted_addressed (record b { mmc3 = m }) a s)
         | other ↦ hosted_read_state (record c { board = other }) m a
     ]
@@ -2548,6 +2605,7 @@ watched_beside n c m =
     elim c.board as (λ k. mmc3_watched k ≡ true
         → cart_beside n (record c { board = with_mmc3 k m })
             ≡ record c { board = with_mmc3 k (mmc3_clocks n m) }) [
-        Board.Counted _ ↦ λ _. refl
+        Board.Mmc3Vram _ ↦ λ _. refl
+        | Board.Counted _ ↦ λ _. refl
         | other ↦ hosted_beside n (record c { board = other }) m
     ]
