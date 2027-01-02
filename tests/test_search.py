@@ -604,6 +604,94 @@ fn alphabet_checks() -> bool {
     ok
 }
 
+// Drop an unobserved Start even before the clock begins. The
+// first sampled Start occurs in frame two. Wrap all counters.
+fn cheaper_cycles() -> bool {
+    let file = std::env::args().skip(2).next().unwrap();
+    let rom = cart::parse(&std::fs::read(&file).unwrap()).unwrap();
+    let mut a = Nes::power_on(rom, PowerOn::default()).unwrap();
+    a.counters.master = !0u64;
+    a.counters.cycles = !0u64;
+    a.counters.frames = !0u64;
+    a.counters.vblanks = !0u64;
+    a.ppu.frame = !0u64;
+    a.ppu.vblanks = !0u64;
+    let mut b = a.clone();
+    let mut source = Output::new();
+    let mut reduced = Output::new();
+    let mut probe = Output::new();
+    let mut on = false;
+    let mut later = false;
+    let mut paid = 0;
+    let mut less = 0;
+    for n in 0..70000u32 {
+        let before = a.frames();
+        let k = if b.ports.out_strobe {
+            let mut trial = b.clone();
+            trial.cycle(Input::none(), &mut probe);
+            sample(true, trial.ports.out_strobe, trial.ports.oe)
+        } else { Sample::Silent };
+        let mut x = [(n * 37) as u8 & 247, (n * 55 + 1) as u8 & 247];
+        if n == 0 { x[1] |= 8; }
+        if before == 0 && k == Sample::Latch { x[0] |= 8; }
+        let y = input(k, true, index(k, true, x));
+        on = started(on, x);
+        later = started(later, y);
+        if later && !on { return false; }
+        a.cycle(Input { pads: x, reset: false }, &mut source);
+        b.cycle(Input { pads: y, reset: false }, &mut reduced);
+        if a.frames() != b.frames() { return false; }
+        if n < 2048 || a.frames() != before {
+            let mut check = b.clone();
+            if check.ports.out_strobe { check.ports.shift = a.ports.shift; }
+            if a != check { return false; }
+        }
+        if a.frames() != before {
+            if on { paid += 1; }
+            if later { less += 1; }
+            if a.frames() == 1 { return paid == 2 && less == 1; }
+        }
+    }
+    false
+}
+
+// Locate the last call by running the synthetic ROM. The affirmative
+// check covers arbitrary pads, including any Start press on that call.
+fn first_guard() -> bool {
+    let file = std::env::args().skip(2).next().unwrap();
+    let rom = cart::parse(&std::fs::read(&file).unwrap()).unwrap();
+    let mut n = Nes::power_on(rom, PowerOn::default()).unwrap();
+    n.counters.vblanks = !0u64;
+    n.ppu.vblanks = !0u64;
+    let mut out = Output::new();
+    let mut probe = Output::new();
+    let never = [
+        Cond { op: CmpOp::Eq, addrs: vec![7], value: 0 },
+        Cond { op: CmpOp::Eq, addrs: vec![7], value: 1 },
+    ];
+    let mut short = n.clone();
+    if exact::silent::exclude(&mut short, &mut probe, &never, 0, 0) { return false; }
+    if exact::silent::exclude(&mut short, &mut probe, &never, 50000, 50000) { return false; }
+    while n.frames() == !0u64 {
+        if n.ppu.scanline == 240 || n.ppu.scanline == 241 {
+            let mut next = n.clone();
+            next.cycle(Input::none(), &mut probe);
+            if next.frames() == 0 {
+                n.ports.out_strobe = false;
+                let mut direct = n.clone();
+                let mut empty = n.clone();
+                let mut silent = n.clone();
+                return exact::silent::exclude(&mut direct, &mut probe, &never, 0, 0)
+                    && !exact::silent::exclude(&mut empty, &mut probe, &[], 0, 0)
+                    && exact::silent::exclude(&mut silent, &mut probe, &never, 1, 0)
+                    && silent.frames() == 0;
+            }
+        }
+        n.cycle(Input::none(), &mut out);
+    }
+    false
+}
+
 fn cycle_checks() -> bool {
     let file = std::env::args().skip(2).next().unwrap();
     let rom = cart::parse(&std::fs::read(&file).unwrap()).unwrap();
@@ -726,6 +814,8 @@ fn main() -> ExitCode {
     ok &= inspect("replay checker", replay_checks());
     ok &= inspect("input alphabet", alphabet_checks());
     ok &= inspect("cycle replay", cycle_checks());
+    ok &= inspect("cheaper replay", cheaper_cycles());
+    ok &= inspect("first closing sample", first_guard());
     let s1 = [10u64, 50, 30, 40, 20];
     ok &= check(&select(&s1, 3, Order::Max), &[1, 2, 3], "max best 3");
     ok &= check(&select(&s1, 2, Order::Min), &[0, 4], "min best 2");
