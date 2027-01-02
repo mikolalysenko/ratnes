@@ -11,7 +11,7 @@ ghost { from native.List use get_elem?, set };
 ghost { from std.Option use some };
 
 use crate::block::{Map, Regs};
-use crate::block_ops::{implied, load, shift};
+use crate::block_ops::{implied, load, modify, shift};
 use crate::decode;
 
 /// Called where a program has just jumped back to `r.pc`, in a run that goes
@@ -36,6 +36,8 @@ pub(crate) fn stir(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], map: &Map, st
         let fifth = prg[at + 4];
         if third == 0x18 {
             count(r, ram, prg, at, stop);
+        } else if third == 0x4C {
+            tally(r, ram, prg, at, stop);
         } else if fifth == 0xC9 {
             spin(r, ram, prg, at, stop);
         } else {
@@ -83,6 +85,68 @@ fn four(prg: &[u8], at: usize, i: usize, word: u32) -> bool
     let low = prg[at + i] as u32 + prg[at + (i + 1)] as u32 * 0x100;
     let high = prg[at + (i + 2)] as u32 + prg[at + (i + 3)] as u32 * 0x100;
     low + high * 0x1_0000 == word
+}
+
+fn tallies(prg: &[u8], at: usize, pc: u32, x: u32) -> bool
+    requires { (at + 35 < length prg.now) × (pc < 65536) × (x < 256) }
+    ensures {
+        result ≡ true →
+        (get_elem? prg.now at ≡ some 230)
+        × specs.block_stir.Four prg.now at 1 (19456 + x + pc * 65536)
+    }
+{
+    if prg[at] != 0xE6 {
+        return false;
+    }
+    four(prg, at, 1, 0x4C00 + x + pc * 0x1_0000)
+}
+
+/// A counter incremented while waiting in "inc x; jmp back". The
+/// zero-page byte may wrap any number of times. Only the last INC
+/// sets the flags seen by the next instruction.
+/// https://www.nesdev.org/wiki/Instruction_reference#INC
+/// https://www.nesdev.org/wiki/Instruction_reference#JMP
+fn tally(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32)
+    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
+    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }
+    requires inside { at + 35 < length prg.now }
+    ensures {
+        specs.block_stir.StirredAt prg.now at stop r.old ram.old r.new ram.new
+    }
+{
+    let x = prg[at + 1] as u32;
+    if r.t > stop || !tallies(prg, at, r.pc, x) {
+        return;
+    }
+    let rounds = (stop - r.t) / 8;
+    if rounds == 0 {
+        return;
+    }
+    tally_on(r, ram, x, rounds - 1);
+}
+
+fn tally_on(r: &mut Regs, ram: &mut [u8; 2048], x: u32, more: u32)
+    requires fine { specs.block_stage.Fine r.old }
+    requires small { (x < 256) × (r.old.t + (more + 1) * 8 < 2 ^ 32) }
+    ensures {
+        (v : ℕ)
+        → get_elem? ram.old x ≡ some v
+        → let b = (v + (more + 1)) % 256 in
+          (r.new ≡ specs.block_stir.tallied r.old b (r.old.t + (more + 1) * 8))
+          × (ram.new ≡ set ram.old x b)
+    }
+{
+    let before = (ram[x as usize] as u32 + more % 256) % 256;
+    let last = r.pc + 4;
+    let t = r.t + (more + 1) * 8;
+    let value = modify(r, decode::OP_INC, before);
+    ram[x as usize] = value as u8;
+    r.data = value;
+    r.addr_lo = r.pc % 256;
+    r.code = 0x4C;
+    r.last = last;
+    r.t = t;
+    r.changed = true;
 }
 
 /// Whether a round of `count` is at `at`.
