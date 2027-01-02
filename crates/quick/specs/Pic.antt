@@ -2,6 +2,14 @@
 -- APU and PPU work can be deferred. PPU writes may still change either memory.
 -- https://www.nesdev.org/wiki/NES_2.0_Mapper_355
 
+from native.List use get_or, set
+from Prim.Native.Nat use ◌%◌
+from Rattle.cart.specs.Boards use nrom_cpu_read
+from Rattle.cart.specs.Pic use pic_irq
+from Rattle.nes.specs.Clock use cpu_div
+from Rattle.nes.specs.Dma use dma_record_bus
+from Rattle.nes.specs.Ports use ports_end, ports_finish_bus
+from RattleGenerated.Prelude use Some
 from Rattle.apu.specs use apu_irq, apu_dmc_request
 from Rattle.apu.specs.Many use Quiet, apu_clocks, apu_clocks-suc
 from Rattle.apu.types use Apu
@@ -237,6 +245,82 @@ pic_access n b p input w board ok x h =
 
 abbrev pub PicBoard : Cart → Type 0
 PicBoard c = (b : Pic) × (c.board ≡ Board.Pic b)
+
+abbrev pub pic_value : List ℕ → Cart → ℕ → Pins → (List ℕ × ℕ)
+pic_value ram c bus p =
+  let i = p.addr % 2048 in
+  cond p.write (set ram i p.«data», p.«data»)
+    (ram, cond (ltb p.addr 8192) (get_or ram i 0)
+      (elim (nrom_cpu_read c.rom.prg c.prg_ram p.addr) [ Some v ↦ v | None ↦ bus ]))
+
+abbrev pub pic_pulse : Cart → Pins → (Cart × Bool)
+pic_pulse c p = elim c.board [
+  Board.Pic b ↦ (install (pic_cpu_clock (sampled b p) c.rom.misc) c, pic_irq b)
+  | _ ↦ (c, false)
+]
+
+abbrev pub PicPass : Nes → Nes → Pins → Input → Wires → Bool → Type 0
+PicPass n t p input w odd =
+  SilentLines n t p input w odd (w.irq || (apu_irq n.apu || cart_irq n.cart))
+
+abbrev pub reacted : Nes → Pins → Input → Wires → Bool → Cpu → Nes
+reacted n p input w odd next =
+  let r = pic_value n.ram n.cart n.bus p in
+  record n {
+    ram = r.0;
+    bus = r.1;
+    internal_bus = r.1;
+    dma = dma_record_bus n.dma p.addr p.write;
+    ports = ports_end (ports_finish_bus n.ports 0 input.pads) w.gated odd input.pads;
+    cart = (pic_pulse n.cart p).0;
+    cpu = next;
+    counters = record n.counters {
+      master = (n.counters.master + cpu_div n.region) % 2 ^ 64;
+      cycles = (n.counters.cycles + 1) % 2 ^ 64;
+    };
+  }
+
+pub pic_pass :
+  (n : Nes) (p : Pins) (input : Input) (w : Wires) (odd : Bool) (next : Cpu) →
+  PicBoard n.cart → pic_pins p ≡ true →
+  let r = access_lines n p input w in
+  (r.0.cpu ≡ n.cpu) × (r.1 ≡ (pic_value n.ram n.cart n.bus p).1)
+    × (cart_irq n.cart ≡ (pic_pulse n.cart p).1)
+    × (passed_lines r.0 next odd input w ≡ reacted n p input w odd next)
+pic_pass n p input w odd next board ok =
+  let a = p.addr in
+  let b = board.0 in
+  let t = record n { cart = install b n.cart } in
+  let same : t ≡ n = λ i. record n { cart = record n.cart { board = sym board.1 i } } in
+  let P = λ (x : Nes) (r : Nes × ℕ).
+    (r.0.cpu ≡ x.cpu) × (r.1 ≡ (pic_value x.ram x.cart x.bus p).1)
+    × (cart_irq x.cart ≡ (pic_pulse x.cart p).1)
+    × (passed_lines r.0 next odd input w ≡ reacted x p input w odd next) in
+  let n5 : eqb a 16405 ≡ false = grind (ok) in
+  let n6 : eqb a 16406 ≡ false = grind (ok) in
+  let n7 : eqb a 16407 ≡ false = grind (ok) in
+  let clocked : (d : Pic) → own_clock (install d n.cart) ≡ install (pic_cpu_clock d n.cart.rom.misc) n.cart =
+    λ d. ap (λ (u : Pic). install u n.cart) (iterate_one (λ (x : Pic). pic_cpu_clock x n.cart.rom.misc) d) in
+  let z = access t p input in
+  let finish = reacted t p input w odd next in
+  let here :
+      (z.0.cpu ≡ t.cpu) × (z.1 ≡ (pic_value t.ram t.cart t.bus p).1)
+        × (cart_irq t.cart ≡ (pic_pulse t.cart p).1)
+        × (passed_lines z.0 next odd input w ≡ record finish { cart = own_clock (install (sampled b p) n.cart) }) =
+    elim (either (ltb a 8192)) [
+      inl low ↦ elim (either p.write) [
+          inl put ↦ rw (put, n5, n6, low) (refl, refl, refl, refl)
+          | inr get ↦ rw (get, n5, n6, n7, low) (refl, refl, refl, refl)
+        ]
+      | inr high ↦
+          let get : p.write ≡ false = grind (ok, high) in
+          let past : ltb a 16384 ≡ false = grind (ok, high) in
+          let bus : ltb a 16416 ≡ false = grind (ok, high) in
+          rw (get, n5, n6, n7, high, past, bus)
+            (refl, refl, refl, refl)
+    ] in
+  subst (P n) (sym (access-plain n p input w ok)) (subst (λ (x : Nes). P x (access x p input)) same
+    (here.0, here.1, here.2, here.3 ∙ (λ i. record finish { cart = clocked (sampled b p) i })))
 
 abbrev pub PicReady : Nes → Nes → Type 0
 PicReady n x =

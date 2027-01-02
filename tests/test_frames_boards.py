@@ -811,6 +811,21 @@ class Boards(Compared):
             with self.subTest(region=region):
                 self.both(rom + program, "--region", region, headless=True)
 
+    def test_pic_bus(self):
+        """Use RAM mirrors, live I/O, open bus and PRG in the same inner loop."""
+        # https://www.nesdev.org/wiki/CPU_memory_map
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+        from test_board_pic import PORTB, op, rom_of
+
+        program = rom_of([], [op("MOVF", PORTB, 0), op("XORWF", 12, 1), op("GOTO", 0x100)])
+        # STA $1FFF, then EOR each read into a byte that changes the next iteration.
+        accesses = NUMBER + [0x8D, 0xFF, 0x1F]
+        for addr in (0x07FF, 0x0FFF, 0x17FF, 0x1FFF, 0x4017, 0x401F, 0x4020, 0x5FFF, 0x6000, 0x7FFF, 0x8000, 0xFFFF):
+            accesses += [0x4D, addr & 0xFF, addr >> 8]
+        rom = bytearray(board_rom(355, 0, 32, 0, anywhere(), ram=0, more=accesses + MIX))
+        rom[14] = 1
+        self.both(rom + program, headless=True)
+
     def test_pic_sample(self):
         """Keep the PIC on the live bus during a repeating DMC sample, including the wrap through $FFFF."""
         # https://www.nesdev.org/wiki/APU_DMC
