@@ -457,23 +457,6 @@ reg_begin_access ppu wait moment c =
      bg = r.0.bg;
    }, r.1)
 
--- A write of `byte` to `$2007`. If one from the CPU cycle before is still under way with rendering off,
--- /WR is low for that one while ALE is high: the low half of the address goes to the address, and
--- the latch outside takes `byte` as the low half of the next one. /WR stays high for the palette.
--- https://www.nesdev.org/wiki/PPU_pinout
--- https://github.com/100thCoin/NES-INC2007Alignment
-unfoldable pub reg_write_data_body : Ppu → ℕ → Moment → Cart → (Ppu × Cart)
-reg_write_data_body ppu byte moment c =
-  let addr = bit_and ppu.v 16383 in
-  let low = ppu.addr_latch in
-  let at = bit_or (bit_and addr 16128) low in
-  let wait = 6 + access_wait moment in
-  cond (leb 7 ppu.ppudata_read_pending && ltb addr 16128 && not (ppu_is_rendering ppu))
-    (reg_begin_access
-      (record ppu { ciram = cart_ppu_write_ciram c at low ppu.ciram; addr_latch = byte })
-      wait moment (cart_ppu_write_cart c at low))
-    (reg_begin_access ppu wait moment c)
-
 -- Advances `v` after a `$2007` access outside rendering: `+1` or `+32` from PPUCTRL bit 2. The new
 -- address shows on the bus, and the latch outside keeps the one of the access.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
@@ -605,11 +588,6 @@ reg_read_data ppu moment c =
   let r = reg_read_data_body ppu moment c in
   (record (data_only ppu r.0) { latch_follows = r.0.latch_follows }, r.1, r.2)
 
-abbrev pub reg_write_data : Ppu → ℕ → Moment → Cart → (Ppu × Cart)
-reg_write_data ppu byte moment c =
-  let r = reg_write_data_body ppu byte moment c in
-  (data_only ppu r.0, r.1)
-
 -- Stores a byte in the palette or in the memory outside the PPU.
 -- https://www.nesdev.org/wiki/PPU_memory_map
 abbrev pub reg_store : Ppu → ℕ → ℕ → Cart → (Ppu × Cart)
@@ -646,6 +624,58 @@ reg_finish_body ppu c =
 abbrev pub reg_finish_access : Ppu → Cart → (Ppu × Cart)
 reg_finish_access ppu c =
   let r = reg_finish_body ppu c in
+  (data_only ppu r.0, r.1)
+
+-- Attribute address feedback on a pair of writes. X2..4 and Y2..4
+-- share the six low address pins during the attribute fetch.
+-- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+abbrev pub reg_attribute_collision : ℕ → ℕ → ℕ → ℕ → Moment → ℕ
+reg_attribute_collision v byte dot first m =
+  let span = cond (ltb 7 first) (first - 7) 0 in
+  let early = ltb 0 span && not (loses_second m) in
+  let distance = cond early (span - 1) span in
+  let at = (dot + distance) % 65536 in
+  let phase = bit_and at 7 in
+  let x = (bit_and byte 7 * 4) % 65536 in
+  let y = (bit_and byte 56 * 16) % 65536 in
+  cond (ltb 336 at || (ltb 256 at && leb at 320)) v
+    (cond (not (eqb phase 3) && not (eqb phase 4)) v
+      (bit_and v (bit_or (bit_or 64611 x) y)))
+
+abbrev pub reg_write_feedback : Ppu → ℕ → Moment → Ppu
+reg_write_feedback p byte m =
+  record p { v = cond (leb 7 p.ppudata_read_pending && ppu_is_rendering p)
+    (reg_attribute_collision p.v byte p.dot p.ppudata_read_pending m) p.v }
+
+abbrev pub reg_pre_render_store : Ppu → Moment → Bool
+reg_pre_render_store p m =
+  eqb p.ppudata_read_pending 7 && eqb p.dot 1
+    && eqb p.scanline (region_timing p.region).pre_render_line
+    && ppu_is_rendering p && not (loses_second m)
+
+-- A write of `byte` to `$2007`. If one from the CPU cycle before is still under way with rendering off,
+-- /WR is low for that one while ALE is high: the low half of the address goes to the address, and
+-- the latch outside takes `byte` as the low half of the next one. /WR stays high for the palette.
+-- https://www.nesdev.org/wiki/PPU_pinout
+-- https://github.com/100thCoin/NES-INC2007Alignment
+unfoldable pub reg_write_data_body : Ppu → ℕ → Moment → Cart → (Ppu × Cart)
+reg_write_data_body ppu byte moment c =
+  let addr = bit_and ppu.v 16383 in
+  let low = ppu.addr_latch in
+  let at = bit_or (bit_and addr 16128) low in
+  let wait = 6 + access_wait moment in
+  cond (leb 7 ppu.ppudata_read_pending && ltb addr 16128 && not (ppu_is_rendering ppu))
+    (reg_begin_access
+      (record ppu { ciram = cart_ppu_write_ciram c at low ppu.ciram; addr_latch = byte })
+      wait moment (cart_ppu_write_cart c at low))
+    (cond (reg_pre_render_store ppu moment)
+      (let r = reg_finish_access ppu c in
+        (record r.0 { ppudata_read_pending = wait }, r.1))
+      (reg_begin_access (reg_write_feedback ppu byte moment) wait moment c))
+
+abbrev pub reg_write_data : Ppu → ℕ → Moment → Cart → (Ppu × Cart)
+reg_write_data ppu byte moment c =
+  let r = reg_write_data_body ppu byte moment c in
   (data_only ppu r.0, r.1)
 
 -- What a write to `$2003` does to OAM: when OAMADDR changes while the PPU has the row at OAMADDR

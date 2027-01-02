@@ -52,7 +52,7 @@ from Rattle.ppu.specs.Choice use cond_holds, elim_bool
 from Rattle.ppu.specs.Lookalikes use LooksAlike, tick-alike
 from Rattle.ppu.specs.Pixel use pixel_own_address, pixel_step
 from Rattle.ppu.specs.Ppu use
-    ppu_pre_render_bus,
+    ppu_pre_render_addr, ppu_pre_render_bus, ppu_pre_render_reads, ppu_pre_render_writes,
     ppu_begin_dot, ppu_blank_line, ppu_clear_flags, ppu_end_dot, ppu_finish, ppu_line_body,
     ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body, ppu_reload_v,
     ppu_sprite_fetch_body, ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask,
@@ -60,6 +60,7 @@ from Rattle.ppu.specs.Ppu use
     ppu_tick_sprite_latch, ppu_tick_visible, ppu_tick_visible_d0, ppu_vblank_ends_next,
     ppu_visible_body, ppu_visible_d0_body
 from Rattle.ppu.specs.Registers use
+    reg_pre_render_store, reg_write_feedback,
     access_wait, address_step, decay_steps, loses_second, refresh_age_steps, reg_begin_access,
     reg_begin_body, reg_end_store, reg_finish_body, reg_left, reg_locked, reg_misses_set,
     reg_read_after, reg_read_data_body, reg_read_oam_data, reg_read_status, reg_refresh_latch,
@@ -646,22 +647,28 @@ tick-visible-safe unk p dot c v hs =
             (λ h320. rw h320 (tick-sprite-fetch-safe unk f.0 dot c hs))
             (λ h320. rw h320 (tick-prefetch-safe unk p dot c hs))))))
 
+pre-render-bus-safe :
+  (unk : ℕ → Bool) (p : Ppu) (dot : ℕ) (c : Cart) → SafeCart unk c
+  → SafeCart unk (ppu_pre_render_bus p dot c).1
+pre-render-bus-safe unk p dot c hs =
+  let at = ppu_pre_render_addr p in
+  cond_holds (SafeCart unk) (ppu_pre_render_reads p dot) _ _
+    (safe-cart-ppu-read-state unk c (bit_and at 16383) hs)
+    (cond_holds (SafeCart unk) (ppu_pre_render_writes p dot) _ _
+      (safe-cart-ppu-write unk c at (p.v % 256) hs) hs)
+
 tick-pre-render-safe :
   (unk : ℕ → Bool) (p : Ppu) (dot : ℕ) (c : Cart) → SafeCart unk c
   → SafeCart unk (ppu_tick_pre_render p dot c).1
 unfolding ppu_pre_render_body
 tick-pre-render-safe unk p dot c hs =
   let p0 = ppu_clear_flags p dot in
-  let at = bit_or (bit_and p0.v 16128) p0.addr_latch in
-  let bus : SafeCart unk (ppu_pre_render_bus p0 c).1 =
-    cond_holds (SafeCart unk) (eqb p0.ppudata_read_pending 2) _ _
-      (safe-cart-ppu-read-state unk c (bit_and at 16383) hs)
-      (cond_holds (SafeCart unk) (eqb p0.ppudata_read_pending 8) _ _
-        (safe-cart-ppu-write unk c at (p0.v % 256) hs) hs) in
+  let b = ppu_pre_render_bus p0 dot c in
+  let bus = pre-render-bus-safe unk p0 dot c hs in
   elim_bool (not p0.rendering_active) (λ hr. rw hr hs) (λ hr. rw hr
     (elim_bool (eqb dot 0) (λ h0. rw h0 bus) (λ h0. rw h0
       (elim_bool (leb dot 256)
-        (λ h256. rw h256 (bg-fetch-step-safe unk (bg_shift p0) dot c hs))
+        (λ h256. rw h256 (bg-fetch-step-safe unk (bg_shift b.0) dot b.1 bus))
         (λ h256. rw h256
           (elim_bool (leb dot 320)
             (λ h320. rw h320 (tick-sprite-fetch-safe unk p0 dot c hs))
@@ -738,15 +745,16 @@ clear-dot-of-safe unk p c hs =
                       (λ h336. rw h336 (clear-fetch-step-safe unk q dot c hs))
                       (λ h336. rw h336 (clear-unused-safe unk q dot c hs))))
                   (λ hr. rw hr refl))))))) in
+  let pre = ppu_pre_render_bus q dot c in
+  let safe-pre = pre-render-bus-safe unk q dot c hs in
+  let read-ok : cond (ppu_pre_render_reads q dot) (clear_addr unk c (ppu_pre_render_addr q)) true ≡ true =
+    cond_holds (λ x. x ≡ true) (ppu_pre_render_reads q dot) _ _ (hs.1 (ppu_pre_render_addr q)) refl in
   let hv_pre : clear_pre_render unk q dot c ≡ true =
-    elim_bool (not q.rendering_active) (λ hr. rw hr refl) (λ hr. rw hr
+    elim_bool (not q.rendering_active) (λ hr. rw hr refl) (λ hr. rw (hr, read-ok)
       (elim_bool (eqb dot 0)
-        (λ h0. rw h0
-          (elim_bool (eqb q.ppudata_read_pending 2)
-            (λ h2. rw h2 (hs.1 (bit_or (bit_and q.v 16128) q.addr_latch)))
-            (λ h2. rw h2 refl))) (λ h0. rw h0
+        (λ h0. rw h0 refl) (λ h0. rw h0
         (elim_bool (leb dot 256)
-          (λ h256. rw h256 (clear-fetch-step-safe unk q dot c hs))
+          (λ h256. rw h256 (clear-fetch-step-safe unk pre.0 dot pre.1 safe-pre))
           (λ h256. rw h256
             (elim_bool (leb dot 320)
               (λ h320. rw h320
@@ -907,7 +915,10 @@ reg-write-after-safe unk stored p reg byte _ m c hs =
       (elim_bool (leb 7 p1.ppudata_read_pending && ltb addr 16128 && not (ppu_is_rendering p1))
         (λ hw. rw hw (reg-begin-safe unk p2 wait m (cart_ppu_write_cart c at low)
           (safe-cart-ppu-write unk c at low hs)))
-        (λ hw. rw hw (reg-begin-safe unk p1 wait m c hs))))
+        (λ hw. rw hw
+          (elim_bool (reg_pre_render_store p1 m)
+            (λ hs0. rw hs0 (ppu-finish-safe unk true p1 c hs))
+            (λ hs0. rw hs0 (reg-begin-safe unk (reg_write_feedback p1 byte m) wait m c hs))))))
     (λ h7. rw h7 hs)))))))))))))
 
 mmc1-snoop-keeps :
