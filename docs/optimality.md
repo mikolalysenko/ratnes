@@ -815,6 +815,59 @@ Both the requirements and the minimal selections can grow exponentially.
 These projections guide scheduling. Each chosen replacement still needs
 its incoming masks, prices, proof body and final assembly checked.
 
+### How far can the current gate prices rise?
+
+[`gateprices.py`](../tools/liftcheck/gateprices.py) finds the largest simultaneous
+increase at every gate row for a fixed routing, up to a cap. All amounts are
+in **price units**. For example, with the [2,319-frame packet](../wip/smb-1-1/checkpoints/2319.json)
+in a separate directory from the output, run
+
+```sh
+python3 -B tools/liftcheck/gateprices.py --limit 1000000 \
+  --members "$PACKET/chain.rlft" --gates "$PACKET/slim.rlg" "$PACKET"/book-*.rltj \
+  --request 0:0=23 --request 2:0=23 --save prices.rgp --write-gates candidate.rlg
+python3 -B tools/liftcheck/gateprices.py --limit 1000000 --index prices.rgp \
+  --request 0:0=143 --request 2:0=143 --trace 0:0
+```
+
+The first price is 260,138 units. The strict entrance test for 2,168
+remaining frames needs 260,161. The planner finds 142 units available
+at each root. Asking for 143 would require another 103 units at member
+112346. The trace gives a limiting path as rows of
+`[source, exit, spare, available, destination]`. Add `--gain 112346=103`
+to examine that hypothetical improvement. Neither a hypothetical gain
+nor an index can be used with `--write-gates`.
+
+The reader accepts RLTG v1, RLFT v3 and RLTJ versions 2, 3, 6 and 7.
+Supply one table's books, with one bond per gate row and starting prices
+that work before whole-frame rounding. The index freezes the inequalities
+from the declarations and exits. Regenerate it on any change. For 2,319,
+1,697,688 exits give 965,710 distinct constraints on 54,246 rows.
+For the same source and destination only the smallest spare amount can
+bind. Tied exits keep the first exit number.
+
+Write `U` for the original claim less the row's own charge. An exit with
+spare `s` to a destination gaining `x` can pay `U + s + x`.
+For a termless row with a positive offer, round this up to a multiple
+of the step, leaving exact multiples unchanged. This is the inverse
+of the [whole-frame test](semantics-lift.md#gates). Otherwise keep the offer.
+Subtracting `U` gives a ceiling on the increase at the source.
+
+This ceiling is monotone in `x` and at least `x`. This is the
+[FIFO condition for time-dependent shortest paths](https://people.csail.mit.edu/bdean/tdsp.pdf).
+Start at the fixed members and propagate ceilings backward in increasing
+order. A later, larger label cannot tighten a settled one. Every feasible
+increase is bounded by the cap and by every propagated ceiling. At termination
+the labels meet every inequality, so they give the greatest solution.
+A cycle with no tighter bound keeps the cap. In the forward direction the
+solver sends only the unpaid part of a request to each destination and
+takes the largest request at a shared row.
+
+The program writes **candidate** gate prices. It keeps the books, member
+bounds and routes fixed. It does not check machine steps. Rebuild the
+segment if its bound changes and run the full `liftcheck` command on the
+resulting files. A limiting path may have no corresponding controller sequence.
+
 ### Reusing spare credit along a route
 
 A shortfall at an exit may be smaller at the next row. To account for
