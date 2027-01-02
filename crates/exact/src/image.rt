@@ -117,3 +117,106 @@ pub fn guided(
     let report = crate::guided(saved(&start), q, hint);
     Ok(Run { start, prefix, report })
 }
+
+/// Result at the checkpoint following the supplied controller pairs.
+pub struct Checkpoint {
+    pub cycles: u64,
+    pub excluded: bool,
+}
+
+fn replay(nes: &mut Nes, out: &mut Output, pairs: &[[u8; 2]], goals: &[Cond]) -> bool
+    ensures frames {
+        result ≡ true → specs.checkpoint.Frames goals.now nes.old out.old pairs.now (length pairs.now) nes.new out.new
+    }
+{
+    let mut i = 0usize;
+    while i < pairs.len() {
+        nes.run_frame(nes::Input { pads: pairs[i], reset: false }, out);
+        if crate::rules::is_goal(&nes.ram, goals) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn valid_ports(nes: &Nes) -> bool
+    ensures mask { result ≡ true → specs.checkpoint.Valid nes.now }
+{
+    nes.ports.oe <= 3
+}
+
+fn check_next(nes: &mut Nes, out: &mut Output, goals: &[Cond], hint: usize, limit: usize) -> bool
+    ensures clear { result ≡ true → specs.checkpoint.Clear nes.old goals.now }
+{
+    if !valid_ports(nes) {
+        return false;
+    }
+    crate::silent::exclude(nes, out, goals, hint, limit)
+}
+
+/// From cold power-on, hold each supplied pair for one frame. From
+/// this exact checkpoint allow new inputs on every cycle. A positive
+/// exclusion covers the fixed prefix and the next frame.
+pub fn after(
+    image: &[u8], region: Region, p: PowerOn, pairs: &[[u8; 2]],
+    goals: &[Cond], hint: usize, limit: usize,
+) -> Result<Checkpoint, Reject>
+    ensures answer {
+        elim result [
+          Ok r ↦ r.excluded ≡ true →
+            specs.checkpoint.After image.now region p pairs.now goals.now r.cycles
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut nes = match boot(image, region, p) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    let mut out = Output::new();
+    if !replay(&mut nes, &mut out, pairs, goals) {
+        return Ok(Checkpoint { cycles: nes.counters.cycles, excluded: false });
+    }
+    let cycles = nes.counters.cycles;
+    let excluded = check_next(&mut nes, &mut out, goals, hint, limit);
+    Ok(Checkpoint { cycles, excluded })
+}
+
+/// A positive result certifies that the initial serial register
+/// contents cannot affect the bill or any closing RAM test.
+fn awake(nes: &mut Nes, out: &mut Output, limit: usize) -> bool
+    ensures high { result ≡ true → specs.cold.Reached (nes.old, out.old) }
+{
+    let mut i = 0usize;
+    while i < limit {
+        if nes.ports.out_strobe {
+            return true;
+        }
+        nes.cycle(nes::Input { pads: [0, 0], reset: false }, out);
+        if nes.ports.oe != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    nes.ports.out_strobe
+}
+
+/// Check whether all pairs of initial controller shift registers
+/// give identical costs and closing RAM tests for equal inputs.
+pub fn shifts(image: &[u8], region: Region, p: PowerOn, limit: usize) -> Result<bool, Reject>
+    ensures check {
+        elim result [
+          Ok accepted ↦ accepted ≡ true → specs.cold.Checked image.now region p
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut nes = match boot(image, region, p) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    let mut out = Output::new();
+    let independent = awake(&mut nes, &mut out, limit);
+    Ok(independent)
+}

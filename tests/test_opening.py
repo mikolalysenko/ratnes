@@ -39,6 +39,69 @@ class OpeningTests(unittest.TestCase):
         run = harness.ratnes("run", str(self.rom), "--cycles", cycles, "--peek", "0010")
         return re.search(rb"peek 0010=(..)", run.stdout)[1]
 
+    def checkpoint(self, data, silent, goal, limit=32000, status=0):
+        pairs = self.rom.with_suffix(".pairs")
+        pairs.write_bytes(data)
+        run = harness.ratnes("opening", str(self.rom), "--goal", goal,
+                             "--after-pairs", str(pairs), "--silent", silent, "--cycles", limit)
+        self.assertEqual(run.returncode, status, run.stderr + run.stdout)
+        if status:
+            self.assertNotIn(b"excluded", run.stdout)
+        else:
+            first, *words = run.stdout.decode().strip().split()
+            self.assertEqual(first, "excluded")
+            values = dict(word.split("=", 1) for word in words)
+            self.assertEqual(int(values["frame"]), len(data) // 2)
+            self.assertEqual(int(values["silent"]), silent)
+            self.assertEqual(int(values["tail"]), limit)
+            self.assertEqual(int(values["cycles_mod64"]) == 0, len(data) == 0)
+
+    def test_exclusion_after_a_fixed_prefix(self):
+        # A silent loop and a stopped CPU outside the instruction monitor.
+        for body in ("4c0080", "02"):
+            with self.subTest(code=body):
+                self.image(body)
+                pairs = bytes([0, 8, 0xff, 0xff])
+                self.checkpoint(pairs, 0, "eq:0010:01")
+                self.checkpoint(pairs, 0, "eq:0010:00", status=3)
+                self.checkpoint(pairs, 0, "eq:0010:01", limit=0, status=3)
+        self.checkpoint(bytes([8]), 0, "eq:0010:01", status=1)
+        for flag, value in (("--after-pairs", self.rom), ("--silent", 0)):
+            bad = harness.ratnes("opening", str(self.rom), "--goal", "eq:0010:01", flag, str(value))
+            self.assertEqual(bad.returncode, 1)
+
+    def test_exclusion_at_one_high_read(self):
+        # Write either pad's live A bit into $10 and leave it there.
+        for port in ("16", "17"):
+            hint, _, why = self.opening(f"a901 8d1640 ea ad{port}40 2901 8510 4c0d80")
+            self.assertEqual(why, PADS)
+            self.checkpoint(b"", hint, "eq:0010:02")
+            self.checkpoint(b"", hint, "eq:0010:01", status=3)
+            self.checkpoint(b"", hint, "eq:0010:00", status=3)
+            self.checkpoint(b"", hint + 1, "eq:0010:02", status=3)
+            self.checkpoint(b"", hint - 1, "eq:0010:02", status=3)
+        hint, _, _ = self.opening("a901 8d1640 ea ad1640 ad1740 4c0c80")
+        self.checkpoint(b"", hint, "eq:0010:02", status=3)
+
+    def test_independent_initial_shift_registers(self):
+        def check(code, limit, status):
+            self.image(code)
+            result = harness.ratnes("opening", str(self.rom), "--initial-shifts", "--cycles", limit)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+            if status:
+                self.assertEqual(result.stdout, b"")
+            else:
+                self.assertIn(b"independent pairs=65536", result.stdout)
+
+        high = "a901 8d1640 ea ad1640 4c0980"
+        check(high, 100, 0)
+        check(high, 0, 3)
+        check("4c0080", 100, 3)
+        for port in ("16", "17"):
+            check(f"ad{port}40 " + high, 100, 3)
+        bad = harness.ratnes("opening", str(self.rom), "--initial-shifts", "--goal", "eq:0010:00")
+        self.assertEqual(bad.returncode, 1)
+
     def test_stops_before_the_pads_are_latched(self):
         # The strobe falls with the second write, on its cycle or the next.
         write = RESET + 2 + 4 + 2 + 4
