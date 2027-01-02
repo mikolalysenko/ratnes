@@ -1,4 +1,5 @@
 """Compare prices with all assignments on small cyclic graphs and with liftcheck."""
+import copy
 import io
 import itertools
 import json
@@ -153,6 +154,33 @@ class PriceBookTests(gate.ThreeBooks):
                 self.assertEqual(g.solve(9).extra, {A: 2, B: 2, C: 2})
                 self.assertEqual(g.demands({A: 3})[gate.END], 3)
                 self.assertEqual(gates.change({A: 0, B: 0, C: 0}), gates.data)
+
+    def test_reuse_exit_prices(self):
+        self.prepare()
+        book = self.books[0]
+        first = book.sides[0].contracts[0].exits[0]
+        exits = [copy.deepcopy(first) for _ in range(5)]
+        for price, row in zip((700, 0, 1, 0xffff, 44), exits):
+            row.g = price
+        book.sides[0].contracts[0].exits = exits
+        # Bond A cancels every price term. Bond C needs the first two exits
+        # and the second is relative to the first. Reuse the final three.
+        book.bonds = [(A, [0], [B] * 5), (C, [0], [B, C, B, B, B])]
+        packed = compact(gate.pack_joint(book))
+        gates = pricegraph.Gates(gate.pack_gates(self.gates))
+        gates.gates[1].terms = pricegraph.header(pricegraph.bookstats.Reader(packed))[0]
+        gates.gates[2].terms = ((17, tuple(range(256))),)
+
+        def read(tables):
+            return list(pricegraph.header(pricegraph.bookstats.Reader(packed), tables)[2])
+        full = read(None)
+        quick = read(gates)
+        self.assertEqual(len(full), 2)
+        for original, fast in zip(full, quick):
+            self.assertEqual(original[:3], fast[:3])
+            self.assertEqual(original[3][:2], fast[3][:2])
+            self.assertEqual([r.price for r in original[3]], [r.price for r in fast[3]])
+            self.assertTrue(all(isinstance(x, pricegraph.Price) for x in fast[3][2:]))
 
     def test_differences(self):
         # Two opposite tables of the same cell add to a constant.

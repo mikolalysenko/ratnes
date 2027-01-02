@@ -16,6 +16,18 @@ from tools.liftcheck import bookstats
 
 
 class BookStats(unittest.TestCase):
+    def test_signed_changes(self):
+        for v in (0, 191, 192, 16319, 16320, 0xffffffff):
+            for flags, change in ((4, v), (8, -v)):
+                data = bytes([flags]) + number(v) + b"\0"
+                reader = bookstats.Reader(data)
+                self.assertEqual(reader.row(False), change)
+                self.assertEqual(reader.row(True), 0)
+                self.assertEqual(reader.pos, len(data))
+        for flags, sums in ((12, True), (64, False), (128, True)):
+            with self.assertRaises(ValueError):
+                bookstats.Reader(bytes([flags, 0, 0])).row(sums)
+
     def test_change_skips_match_all_tag_widths(self):
         for width in (1, 2):
             values = [0, 191, 192, 447, 16319, 16320, 0xFFFFFFFF]
