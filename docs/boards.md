@@ -82,10 +82,42 @@ table every game tests a wrong value against a right one whose low two bits diff
 what the image doesn't say, and is `UNPINNED` for the games not tried here. While the ROM is off the PPU reads the address's low byte with bit 0 set, for a pull-up resistor that one
 cartridge is known to have.
 
-Mapper 232 submapper 1 (Aladdin Deck Enhancer) swaps the outer bank's two bits. The speech chips
-of 72, 86 and 92 (uPD7756C) and of 241 (LPC) are not modelled. `tests/test_board_latch.py` checks
-the wiring against the wiki's register diagrams on synthetic images; no test from hardware covers
-these boards.
+Mapper 232 submapper 1 (Aladdin Deck Enhancer) swaps the outer bank's two bits.
+Mapper 241's LPC chip is still missing. `tests/test_board_latch.py` checks
+the wiring against the wiki's register diagrams on synthetic images. The measurements
+below do not come from a console.
+
+### Jaleco speech
+
+A [NES 2.0 miscellaneous ROM](https://www.nesdev.org/wiki/NES_2.0#Miscellaneous_ROM_Area)
+of 32 KiB provides the µPD7756C's mask data. Mapper 18 also accepts a 12 KiB
+µPD7755C. Without that ROM the board keeps the same banks and interrupt timing
+and has no speech output.
+
+| Board | Pins |
+| --- | --- |
+| [SS88006](https://www.nesdev.org/wiki/INES_Mapper_018) | Writes matching `$F003` with mask `$F003` send D7–D2 to the message selector. D1 asserts START and D0 asserts RESET. |
+| [JF-17](https://www.nesdev.org/wiki/INES_Mapper_072) and [JF-19](https://www.nesdev.org/wiki/INES_Mapper_092) | A4–A0 select the message. D5 and D4 after the bus conflict drive active-low RESET and START. |
+| [JF-13](https://www.nesdev.org/wiki/INES_Mapper_086) | Writes at `$7000–$7FFF` and `$F000–$FFFF` select a message on D3–D0 and use the same active-low controls. |
+| [Bootleg JF-13](https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/iNES/mapper086.cpp) | Mapper 86 submapper 1 has a [UM5100](https://datasheet.octopart.com/UM5100-United-Microelectronics-Corp-datasheet-181464117.pdf). D4 low at `$7000–$7FFF` starts one of sixteen 2 KiB CVSD messages. D7 at `$5000–$5FFF` selects a slower bit clock. |
+
+The [NEC manual](https://bitsavers.trailing-edge.com/components/nec/speech/uPD7755_uPD7756_Users_Manual.pdf)
+gives a 640 kHz clock, nine converter bits and a minimum reset width. The
+decoder reads a big-endian directory, skips a dummy byte and handles silence,
+repeat and fixed or counted ADPCM blocks. The delta table and block timings
+follow [MAME](https://github.com/mamedev/mame/blob/master/src/devices/sound/upd7759.cpp).
+Use `--board-revision upd7756-word` for the word offsets used by
+[NintendulatorNRS](https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/Hardware/Sound/s_upd7756.cpp).
+The default is byte offsets. `upd7756-awake` and `upd7756-word-awake` skip
+the power ramp and oscillator restart. These switches leave the bootleg board alone.
+
+`tests/test_board_voice.py` exercises the message directory, bus conflicts,
+simultaneous IRQ counting, all 64 dividers, the decoder, a held START, the reset
+window, CVSD playback, WAV output and state restoration on synthetic images.
+`UNPINNED` on hardware are the pointer convention of each dump, oscillator phase,
+wake delays, time between blocks, short reset pulses, accumulator overflow,
+the choice of message on a held START (last selector here, possibly live bus
+pins), UM5100 divider and analogue response, and gain and filtering in the mixer.
 
 ## Register-file boards (`crates/cart/src/board/paged.rt`)
 
@@ -151,7 +183,7 @@ bits of the MMC3's registers, which changes nothing for images the chip can hold
   run in `tests/test_board_rambo.py`. `UNPINNED`: the A12 filter's state at power-on, which the study
   found between 0 and 10. Mapper 158's wiring comes from the wiki alone.
 - Not modelled: mapper 156's interrupt line, which its page says is always asserted and never used;
-  the X1-017 pulling down reads of the console's own registers; the ADPCM chip on some mapper 18 boards, and the extra CHR EPROM of one mapper 173 game.
+  the X1-017 pulling down reads of the console's own registers and the extra CHR EPROM of one mapper 173 game.
 - `tests/test_board_paged.py` checks the wiring against the register diagrams on synthetic images; no
   test from hardware covers these boards, mapper 64 apart.
 
