@@ -79,6 +79,20 @@ class Devices(unittest.TestCase):
         want = [24, 24, 24, 0, 0, 24, 0, 0, 8, 16, 0, 8, 0]
         self.check(body, want, "power-pad1:2+4+9", "power-pad2:1+12")
 
+    def test_rmw_pulse_can_disappear(self):
+        # Shift out the two controllers so that each next bit is 1.
+        # DEC $4016 now reads $41 and writes $41 followed by $40.
+        # See the two INCs in tools/hwtests/portpins.h for the OUT timing.
+        # https://www.nesdev.org/wiki/Controller_reading
+        body = latch() + bytes.fromhex("AD 16 40") * 8 + bytes.fromhex("AD 17 40") * 16
+        body += bytes.fromhex("CE 16 40") + read(P2, 2)
+        # Stop here. Looping the program would change its parity.
+        body += b"\x4C" + (0x8004 + len(body)).to_bytes(2, "little")
+        # Write cycles 125 and 126, counting from zero. Only a GET
+        # first write reaches the pins, loading both released buttons.
+        for phase, expected in (("0", [0, 0]), ("1", [1, 1])):
+            self.check(body, expected, "snes2", mask=1, options=("--power-on-get-first", phase))
+
     def test_family_trainer_row_selects_and_rollover(self):
         # https://www.nesdev.org/wiki/Power_Pad#Family_Trainer_Mat
         body = b"".join(store(i) + wait(120) + read(P2) for i in range(8))
