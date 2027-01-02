@@ -42,6 +42,36 @@ class Loops(unittest.TestCase):
                 with self.subTest(delay=delay, region=region):
                     self.compare(image, region, frames=5)
 
+    def test_indexed_lookup(self):
+        # The NMI changes the key on every frame. Exercise different loop
+        # phases and the last safe page offset. Also compare nearby cases
+        # where the indexed read can cross a page or the operands alias.
+        # https://www.nesdev.org/wiki/Instruction_reference#LDA
+        # https://www.nesdev.org/wiki/Instruction_reference#TAY
+        for delay in range(20):
+            prg = bytearray(32768)
+            a = 0xFF
+            b = a if delay == 17 else 0
+            mask = (15, 3, 10, 0)[delay % 4] if delay < 16 else (31, 15, 15, 15)[delay - 16]
+            pos = 0x1E1 if delay < 16 else (0x130, 0x130, 0x1E2, 0xFF0)[delay - 16]
+            pc = 0x8000 + pos
+            table = pc + 15
+            code = [0x78, 0xA9, 0x80, 0x8D, 0, 0x20, 0xA9, 0xFF, 0x85, a, 0x38]
+            code += [0xEA] * (delay // 2) + [0x24, b] * (delay & 1)
+            code += [0x4C, pc & 255, pc >> 8]
+            prg[:len(code)] = bytes(code)
+            prg[pos:pos + 15] = bytes([
+                0xA5, a, 0x05, b, 0x29, mask, 0xA8, 0xB9, table & 255, table >> 8,
+                0x85, a, 0x4C, pc & 255, pc >> 8,
+            ])
+            prg[pos + 15:pos + 47] = bytes((i * 131 + 1) & 255 for i in range(32))
+            prg[0x100:0x103] = bytes([0xE6, b, 0x40])
+            prg[-6:] = bytes([0, 0x81, 0, 0x80, 0, 0x80])
+            image = nes2(prg, bytes(8192), mapper=0)
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(delay=delay, region=region):
+                    self.compare(image, region, frames=5)
+
     def test_pic_wait(self):
         # The first PIC settles into a short loop. The other two keep
         # changing a file register even as the CPU repeats its reads.
