@@ -1,0 +1,317 @@
+//! NEC µPD7755/7756 internal speech ROM. No synthesis without the ROM.
+//! https://www.nesdev.org/wiki/INES_Mapper_018#Expansion_sound_.28.24F003-.24FFFF.29
+//! https://www.nesdev.org/wiki/INES_Mapper_072
+//! https://www.nesdev.org/wiki/INES_Mapper_086
+//! https://bitsavers.trailing-edge.com/components/nec/speech/uPD7755_uPD7756_Users_Manual.pdf
+//! The mask-ROM command set and delta table follow the NEC family in
+//! https://github.com/mamedev/mame/blob/master/src/devices/sound/upd7759.cpp
+#![dialect(Rust)]
+
+use super::mmc5::vram_byte;
+use super::sound::{Sound, SoundChip, chip_byte, set_chip_byte, set_vram_word, vram_word};
+
+// Bytes in the chip area of Cart::vram. Word addresses are absolute.
+const PINS: usize = 0;
+const SELECT: usize = 1;
+const RESET: usize = 2;
+const TRACK: usize = 3;
+const STATE: usize = 4;
+const CONFIG: usize = 5;
+const SIGNAL: usize = 4102;
+const INDEX: usize = 8;
+const DIVIDER: usize = 9;
+const LEFT: usize = 4106;
+const ADDR: usize = 4108;
+const WAIT: usize = 4110;
+const LOOP_ADDR: usize = 4112;
+const REPEAT: usize = 18;
+const HEADER: usize = 19;
+const PHASE: usize = 4116;
+const IDLE: usize = 4119;
+
+const DELTA: [u8; 128] = [
+    0, 0, 1, 2, 3, 5, 7, 10,     0, 1, 2, 3, 4, 6, 8, 13,
+    0, 1, 2, 4, 5, 7, 10, 15,    0, 1, 3, 4, 6, 9, 13, 19,
+    0, 2, 3, 5, 8, 11, 15, 23,   0, 2, 4, 7, 10, 14, 19, 29,
+    0, 3, 5, 8, 12, 16, 22, 33,  1, 4, 7, 10, 15, 20, 29, 43,
+    1, 4, 8, 13, 18, 25, 35, 53, 1, 6, 10, 16, 22, 31, 43, 64,
+    2, 7, 12, 19, 27, 37, 51, 76, 2, 9, 16, 24, 34, 46, 64, 96,
+    3, 11, 19, 29, 41, 57, 79, 117, 4, 13, 24, 36, 50, 69, 96, 143,
+    4, 16, 29, 44, 62, 85, 118, 175, 6, 20, 36, 54, 76, 104, 144, 214,
+];
+
+fn change(index: u8, code: u8) -> usize
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.nec_change index code }
+{
+    let row = (index & 15) as usize * 8;
+    DELTA[row + (code & 7) as usize] as usize
+}
+
+fn adapt(index: u8, code: u8) -> u8
+    ensures small { result < 16 }
+    ensures sem { result ≡ specs.nec_adapt index code }
+{
+    let i = index & 15;
+    let m = code & 7;
+    if m < 2 {
+        return if i == 0 { 0 } else { i - 1 };
+    }
+    let step = match m {
+        2 | 3 => 0,
+        4 => 1,
+        5 | 6 => 2,
+        _ => 3,
+    };
+    let sum = i + step;
+    if sum > 15 { 15 } else { sum }
+}
+
+/// The converter takes nine bits. UNPINNED wrap on a malformed stream
+/// that takes the speech accumulator outside its intended range.
+fn decode(v: &mut [u8], code: u8)
+    ensures sem { v.new ≡ specs.nec_decode v.old code }
+{
+    let index = chip_byte(v, INDEX);
+    let d = change(index, code);
+    let old = vram_word(v, SIGNAL);
+    let value = if code & 8 == 0 { old + d } else { old + 512 - d };
+    set_vram_word(v, SIGNAL, value % 512);
+    set_chip_byte(v, INDEX, adapt(index, code));
+}
+
+fn silence(v: &mut [u8])
+    ensures sem { v.new ≡ specs.nec_silence v.old }
+{
+    set_vram_word(v, SIGNAL, 0);
+    set_chip_byte(v, INDEX, 0);
+}
+
+/// A timer of n clocks is stored as n-1. A zero header after a
+/// nonzero one ends playback. Leading silence is legal.
+fn header(v: &mut [u8], op: u8, next: usize)
+    ensures sem { v.new ≡ specs.nec_header v.old op next }
+{
+    let arg = (op & 63) as usize + 1;
+    let done = op == 0 && chip_byte(v, HEADER) != 0;
+    if op != 0 {
+        set_chip_byte(v, HEADER, 1);
+    }
+    if op < 64 {
+        silence(v);
+        if done {
+            set_chip_byte(v, STATE, 0);
+        } else {
+            set_vram_word(v, WAIT, 1024 * arg - 1);
+        }
+    } else {
+        // UNPINNED 36 oscillator periods to fetch a count or payload byte.
+        set_vram_word(v, WAIT, 35);
+        if op >= 192 {
+            set_chip_byte(v, REPEAT, (op & 7) + 1);
+            set_vram_word(v, LOOP_ADDR, next);
+        } else {
+            set_chip_byte(v, DIVIDER, arg as u8);
+            if op >= 128 {
+                set_chip_byte(v, STATE, 2);
+            } else {
+                set_vram_word(v, LEFT, 256);
+                set_chip_byte(v, STATE, 3);
+            }
+        }
+    }
+}
+
+/// Upper nibble first. Even an odd-length block ends at a byte boundary.
+fn nibble(v: &mut [u8], op: u8, low: bool, next: usize)
+    ensures sem { v.new ≡ specs.nec_nibble v.old op low next }
+{
+    let left = vram_word(v, LEFT);
+    let divider = chip_byte(v, DIVIDER) as usize;
+    decode(v, if low { op & 15 } else { op / 16 });
+    set_vram_word(v, WAIT, if divider == 0 { 0 } else { divider * 4 - 1 });
+    if low || left <= 1 {
+        set_vram_word(v, ADDR, next);
+    }
+    if left <= 1 {
+        set_chip_byte(v, STATE, 1);
+    } else {
+        set_vram_word(v, LEFT, left - 1);
+        set_chip_byte(v, STATE, if low { 3 } else { 4 });
+    }
+}
+
+fn fetch(v: &mut [u8], rom: &[u8])
+    ensures sem { v.new ≡ specs.nec_fetch v.old rom.now }
+{
+    let state = chip_byte(v, STATE);
+    let repeats = chip_byte(v, REPEAT);
+    let mut addr = vram_word(v, ADDR);
+    if state == 1 && repeats != 0 {
+        addr = vram_word(v, LOOP_ADDR);
+        set_chip_byte(v, REPEAT, repeats - 1);
+    }
+    if addr >= rom.len() {
+        silence(v);
+        set_chip_byte(v, STATE, 0);
+        return;
+    }
+    let op = vram_byte(rom, addr);
+    if state == 1 {
+        set_vram_word(v, ADDR, addr + 1);
+        header(v, op, addr + 1);
+    } else if state == 2 {
+        set_vram_word(v, ADDR, addr + 1);
+        set_vram_word(v, LEFT, op as usize + 1);
+        set_vram_word(v, WAIT, 35);
+        set_chip_byte(v, STATE, 3);
+    } else {
+        nibble(v, op, state == 4, addr + 1);
+    }
+}
+
+/// Power-up and wake time before the first speech output. Section 3.4
+/// gives a range. UNPINNED 46.5 ms ramp and 4 ms oscillator restart.
+/// CONFIG bit 1 selects an already biased, running converter.
+fn warmup(idle: usize, settings: u8) -> usize
+    requires small { idle < 16777216 }
+    ensures fits { result ≤ 32320 }
+    ensures sem { result ≡ specs.nec_warmup idle settings }
+{
+    if settings & 2 != 0 {
+        0
+    } else if idle >= 1_920_000 {
+        32_320
+    } else if idle < 29_760 {
+        29_760 - idle
+    } else {
+        0
+    }
+}
+
+/// 24-bit counters, low byte first.
+fn counter(v: &[u8], at: usize) -> usize
+    requires inside { at < 65536 }
+    ensures size { result < 16777216 }
+    ensures sem { result ≡ specs.nec_counter v.now at }
+{
+    vram_word(v, at) + vram_byte(v, at + 2) as usize * 65536
+}
+
+fn count(v: &mut [u8], at: usize, value: usize)
+    requires inside { at < 65536 }
+    ensures sem { v.new ≡ specs.nec_count v.old at value }
+{
+    set_vram_word(v, at, value);
+    super::mmc5::set_vram_flag(v, at + 2, (value / 65536) as u8);
+}
+
+/// A message number indexes a big-endian pointer after the five-byte
+/// directory header. Skip one dummy byte. CONFIG bit 0 selects word
+/// offsets for streams packed like a µPD7759 cartridge.
+fn start(v: &mut [u8], rom: &[u8])
+    ensures sem { v.new ≡ specs.nec_start v.old rom.now }
+{
+    let track = chip_byte(v, SELECT);
+    let base = track as usize * 2 + 5;
+    let raw = vram_byte(rom, base) as usize * 256 + vram_byte(rom, base + 1) as usize;
+    let settings = chip_byte(v, CONFIG);
+    let addr = if settings & 1 == 0 { raw + 1 } else { raw * 2 + 1 };
+    if track > vram_byte(rom, 0) || addr >= rom.len() || addr >= 65536 {
+        return;
+    }
+    let extra = warmup(counter(v, IDLE), settings);
+    count(v, IDLE, 29760);
+    set_chip_byte(v, TRACK, track);
+    set_chip_byte(v, STATE, 1);
+    set_chip_byte(v, HEADER, 0);
+    set_chip_byte(v, REPEAT, 0);
+    set_vram_word(v, ADDR, addr);
+    // UNPINNED first output at 2.1 ms for a normal fixed-length block.
+    set_vram_word(v, WAIT, 1307 + extra);
+}
+
+fn oscillator(v: &mut [u8], rom: &[u8])
+    ensures sem { v.new ≡ specs.nec_oscillator v.old rom.now }
+{
+    if chip_byte(v, STATE) == 0 {
+        let idle = counter(v, IDLE);
+        if idle < 1_920_000 {
+            count(v, IDLE, idle + 1);
+        }
+    } else {
+        let delay = vram_word(v, WAIT);
+        if delay == 0 {
+            fetch(v, rom);
+        } else {
+            set_vram_word(v, WAIT, delay - 1);
+        }
+    }
+}
+
+pub fn configure(v: &mut [u8], flags: u8)
+    ensures sem { v.new ≡ specs.set_chip_byte v.old 5 flags }
+{
+    set_chip_byte(v, CONFIG, flags);
+}
+
+pub fn pins(v: &mut [u8], ctrl: u8, track: u8)
+    ensures sem { v.new ≡ specs.nec_pins v.old ctrl track }
+{
+    let old = chip_byte(v, PINS);
+    set_chip_byte(v, SELECT, track);
+    set_chip_byte(v, PINS, ctrl);
+    if (old & 1) != (ctrl & 1) {
+        set_chip_byte(v, RESET, if ctrl & 1 != 0 { 0 } else { 23 });
+    }
+}
+
+/// Pins are active low on the chip. Bit 0 here means RESET asserted
+/// and bit 1 means START asserted. A held START repeats at end of speech.
+/// https://www.nesdev.org/wiki/INES_Mapper_018
+/// UNPINNED effect of a reset shorter than the guaranteed minimum of
+/// twelve oscillator clocks, 34 NTSC CPU cycles.
+fn controls(v: &mut [u8], rom: &[u8])
+    ensures sem { v.new ≡ specs.nec_controls v.old rom.now }
+{
+    let age = chip_byte(v, RESET);
+    let pins = chip_byte(v, PINS);
+    if pins & 1 != 0 {
+        if age < 34 {
+            set_chip_byte(v, RESET, age + 1);
+            if age == 33 {
+                silence(v);
+                set_chip_byte(v, STATE, 0);
+                count(v, IDLE, 0);
+            }
+        }
+    } else if age != 0 {
+        set_chip_byte(v, RESET, age - 1);
+    } else if pins & 2 != 0 && chip_byte(v, STATE) == 0 {
+        start(v, rom);
+    }
+}
+
+pub fn clock(v: &mut [u8], rom: &[u8])
+    ensures sem { v.new ≡ specs.nec_clock v.old rom.now }
+{
+    controls(v, rom);
+    let phase = counter(v, PHASE) + 640_000;
+    if phase >= 1_789_773 {
+        count(v, PHASE, phase - 1_789_773);
+        oscillator(v, rom);
+    } else {
+        count(v, PHASE, phase);
+    }
+}
+
+pub fn sound(v: &[u8]) -> Sound
+    ensures sem { result ≡ specs.nec_sound v.now }
+{
+    Sound {
+        chip: SoundChip::Upd7756,
+        level: ((vram_word(v, SIGNAL) + 256) % 512) as u16,
+        second: if chip_byte(v, STATE) == 0 { 0 } else { 1 },
+        third: chip_byte(v, TRACK) as u16,
+    }
+}

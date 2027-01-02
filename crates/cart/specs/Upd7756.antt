@@ -1,0 +1,159 @@
+-- NEC µPD7755 and µPD7756 speech synthesis.
+-- https://bitsavers.trailing-edge.com/components/nec/speech/uPD7755_uPD7756_Users_Manual.pdf
+-- https://www.nesdev.org/wiki/INES_Mapper_018
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Sound use chip_byte, set_chip_byte, set_vram_word, vram_word
+from Rattle.cart.types use board-sound-Sound as Sound, board-sound-SoundChip as SoundChip
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌
+from native.List use get_or
+
+abbrev nec_steps : List ℕ
+nec_steps = [
+    0, 0, 1, 2, 3, 5, 7, 10,     0, 1, 2, 3, 4, 6, 8, 13,
+    0, 1, 2, 4, 5, 7, 10, 15,    0, 1, 3, 4, 6, 9, 13, 19,
+    0, 2, 3, 5, 8, 11, 15, 23,   0, 2, 4, 7, 10, 14, 19, 29,
+    0, 3, 5, 8, 12, 16, 22, 33,  1, 4, 7, 10, 15, 20, 29, 43,
+    1, 4, 8, 13, 18, 25, 35, 53, 1, 6, 10, 16, 22, 31, 43, 64,
+    2, 7, 12, 19, 27, 37, 51, 76, 2, 9, 16, 24, 34, 46, 64, 96,
+    3, 11, 19, 29, 41, 57, 79, 117, 4, 13, 24, 36, 50, 69, 96, 143,
+    4, 16, 29, 44, 62, 85, 118, 175, 6, 20, 36, 54, 76, 104, 144, 214
+]
+
+abbrev pub nec_change : ℕ → ℕ → ℕ
+nec_change index code = get_or nec_steps (bit_and index 15 * 8 + bit_and code 7) 0
+
+abbrev pub nec_adapt : ℕ → ℕ → ℕ
+nec_adapt index code =
+    let i = bit_and index 15 in
+    let m = bit_and code 7 in
+    let step = cond (eqb m 2 || eqb m 3) 0 (cond (eqb m 4) 1 (cond (eqb m 5 || eqb m 6) 2 3)) in
+    let sum = i + step in
+    cond (ltb m 2) (cond (eqb i 0) 0 (i - 1)) (cond (ltb 15 sum) 15 sum)
+
+abbrev pub nec_decode : List ℕ → ℕ → List ℕ
+nec_decode v code =
+    let index = chip_byte v 8 in
+    let d = nec_change index code in
+    let old = vram_word v 4102 in
+    let value = cond (eqb (bit_and code 8) 0) (old + d) (old + 512 - d) in
+    set_chip_byte (set_vram_word v 4102 (value % 512)) 8 (nec_adapt index code)
+
+abbrev pub nec_silence : List ℕ → List ℕ
+nec_silence v = set_chip_byte (set_vram_word v 4102 0) 8 0
+
+abbrev pub nec_header : List ℕ → ℕ → ℕ → List ℕ
+nec_header v op next =
+    let arg = bit_and op 63 + 1 in
+    let done = eqb op 0 && not (eqb (chip_byte v 19) 0) in
+    let seen = cond (not (eqb op 0)) (set_chip_byte v 19 1) v in
+    let quiet = nec_silence seen in
+    let delay = set_vram_word seen 4110 35 in
+    let run = set_chip_byte delay 9 (arg % 256) in
+    cond (ltb op 64)
+        (cond done (set_chip_byte quiet 4 0) (set_vram_word quiet 4110 (1024 * arg - 1)))
+        (cond (leb 192 op)
+            (set_vram_word (set_chip_byte delay 18 (bit_and op 7 + 1)) 4112 next)
+            (cond (leb 128 op) (set_chip_byte run 4 2) (set_chip_byte (set_vram_word run 4106 256) 4 3)))
+
+abbrev pub nec_nibble : List ℕ → ℕ → Bool → ℕ → List ℕ
+nec_nibble v op low next =
+    let left = vram_word v 4106 in
+    let divider = chip_byte v 9 in
+    let decoded = nec_decode v (cond low (bit_and op 15) (op / 16)) in
+    let timed = set_vram_word decoded 4110 (cond (eqb divider 0) 0 (divider * 4 - 1)) in
+    let advanced = cond (low || leb left 1) (set_vram_word timed 4108 next) timed in
+    cond (leb left 1) (set_chip_byte advanced 4 1)
+        (set_chip_byte (set_vram_word advanced 4106 (left - 1)) 4 (cond low 3 4))
+
+abbrev pub nec_fetch : List ℕ → List ℕ → List ℕ
+nec_fetch v rom =
+    let state = chip_byte v 4 in
+    let repeats = chip_byte v 18 in
+    let again = eqb state 1 && not (eqb repeats 0) in
+    let addr = cond again (vram_word v 4112) (vram_word v 4108) in
+    let jumped = cond again (set_chip_byte v 18 (repeats - 1)) v in
+    let op = mmc5_vram_byte rom addr in
+    let advance = set_vram_word jumped 4108 (addr + 1) in
+    let counted = set_vram_word advance 4106 (op + 1) in
+    cond (leb (length rom) addr) (set_chip_byte (nec_silence jumped) 4 0)
+        (cond (eqb state 1) (nec_header advance op (addr + 1))
+        (cond (eqb state 2) (set_chip_byte (set_vram_word counted 4110 35) 4 3)
+            (nec_nibble jumped op (eqb state 4) (addr + 1))))
+
+abbrev pub nec_warmup : ℕ → ℕ → ℕ
+nec_warmup idle settings =
+    cond (not (eqb (bit_and settings 2) 0)) 0
+        (cond (leb 1920000 idle) 32320 (cond (ltb idle 29760) (29760 - idle) 0))
+
+abbrev pub nec_counter : List ℕ → ℕ → ℕ
+nec_counter v at = vram_word v at + mmc5_vram_byte v (at + 2) * 65536
+
+abbrev pub nec_count : List ℕ → ℕ → ℕ → List ℕ
+nec_count v at value = mmc5_set_vram_flag (set_vram_word v at value) (at + 2) (value / 65536 % 256)
+
+abbrev pub nec_start : List ℕ → List ℕ → List ℕ
+nec_start v rom =
+    let track = chip_byte v 1 in
+    let base = track * 2 + 5 in
+    let raw = mmc5_vram_byte rom base * 256 + mmc5_vram_byte rom (base + 1) in
+    let settings = chip_byte v 5 in
+    let addr = cond (eqb (bit_and settings 1) 0) (raw + 1) (raw * 2 + 1) in
+    let extra = nec_warmup (nec_counter v 4119) settings in
+    let active = set_chip_byte (set_chip_byte (nec_count v 4119 29760) 3 track) 4 1 in
+    let clear = set_chip_byte (set_chip_byte active 19 0) 18 0 in
+    cond (ltb (mmc5_vram_byte rom 0) track || leb (length rom) addr || leb 65536 addr) v
+        (set_vram_word (set_vram_word clear 4108 addr) 4110 (1307 + extra))
+
+abbrev pub nec_oscillator : List ℕ → List ℕ → List ℕ
+nec_oscillator v rom =
+    let idle = nec_counter v 4119 in
+    let delay = vram_word v 4110 in
+    cond (eqb (chip_byte v 4) 0)
+        (cond (ltb idle 1920000) (nec_count v 4119 (idle + 1)) v)
+        (cond (eqb delay 0) (nec_fetch v rom) (set_vram_word v 4110 (delay - 1)))
+
+abbrev pub nec_pins : List ℕ → ℕ → ℕ → List ℕ
+nec_pins v ctrl track =
+    let old = chip_byte v 0 in
+    let after = set_chip_byte (set_chip_byte v 1 track) 0 ctrl in
+    cond (not (eqb (bit_and old 1) (bit_and ctrl 1)))
+        (set_chip_byte after 2 (cond (not (eqb (bit_and ctrl 1) 0)) 0 23)) after
+
+abbrev pub nec_controls : List ℕ → List ℕ → List ℕ
+nec_controls v rom =
+    let age = chip_byte v 2 in
+    let pins = chip_byte v 0 in
+    let waited = set_chip_byte v 2 (age + 1) in
+    let cleared = nec_count (set_chip_byte (nec_silence waited) 4 0) 4119 0 in
+    let trigger = not (eqb (bit_and pins 2) 0) && eqb (chip_byte v 4) 0 in
+    cond (not (eqb (bit_and pins 1) 0))
+        (cond (ltb age 34) (cond (eqb age 33) cleared waited) v)
+        (cond (not (eqb age 0)) (set_chip_byte v 2 (age - 1)) (cond trigger (nec_start v rom) v))
+
+abbrev pub nec_clock : List ℕ → List ℕ → List ℕ
+nec_clock v rom =
+    let u = nec_controls v rom in
+    let phase = nec_counter u 4116 + 640000 in
+    cond (leb 1789773 phase)
+        (nec_oscillator (nec_count u 4116 (phase - 1789773)) rom)
+        (nec_count u 4116 phase)
+
+abbrev pub nec_sound : List ℕ → Sound
+nec_sound v = record {
+    chip = SoundChip.Upd7756;
+    level = (vram_word v 4102 + 256) % 512 % 65536;
+    second = cond (eqb (chip_byte v 4) 0) 0 1;
+    third = chip_byte v 3
+}
+
+-- START cannot replace the active message while BUSY is low.
+pub nec_busy : (v rom : List ℕ) → bit_and (chip_byte v 0) 1 ≡ 0 →
+    chip_byte v 2 ≡ 0 → eqb (chip_byte v 4) 0 ≡ false → nec_controls v rom ≡ v
+nec_busy v rom enabled ready busy =
+    let no : not (eqb (bit_and (chip_byte v 0) 2) 0) && eqb (chip_byte v 4) 0 ≡ false =
+        grind only busy in
+    rw (no, enabled, ready) refl

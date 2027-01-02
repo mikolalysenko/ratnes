@@ -1,0 +1,123 @@
+//! Bootleg JF-13, mapper 86 submapper 1. Sixteen 2 KiB CVSD messages.
+//! https://www.nesdev.org/wiki/NES_2.0#Miscellaneous_ROM_Area
+//! https://www.nesdev.org/wiki/NES_2.0_submappers/Proposals
+//! https://datasheet.octopart.com/UM5100-United-Microelectronics-Corp-datasheet-181464117.pdf
+//! Register decode and order from NintendulatorNRS.
+//! https://github.com/gmestanley/NintendulatorNRS-DBG/blob/b685625310ec026afa844340d94503f9767b72df/src-mappers/src/iNES/mapper086.cpp
+#![dialect(Rust)]
+
+use super::mmc5::vram_byte;
+use super::sound::{Sound, SoundChip, chip_byte, set_chip_byte, set_vram_word, vram_word};
+
+const TRACK: usize = 3;
+const ACTIVE: usize = 4;
+const SIGNAL: usize = 4102;
+const HISTORY: usize = 8;
+const SLOW: usize = 9;
+const STEP: usize = 4106;
+const POSITION: usize = 4108;
+const WAIT: usize = 14;
+
+/// UNPINNED board RC network. The UM5100 has an external envelope and
+/// filter. Approximate with the 4 ms adaptation and 1 ms integrator
+/// time constants of the HC55516 model used for this board.
+/// Voltage is Q11. Coefficients are round(exp(-period/tau) * 65536).
+fn step_size(step: usize, history: u8, slow: bool) -> usize
+    requires inside { step ≤ 2243 }
+    ensures small { result ≤ 2243 }
+    ensures sem { result ≡ specs.um_step step history slow }
+{
+    let decay: usize = if slow { 63944 } else { 64735 };
+    if history == 0 || history == 7 {
+        2243 - (2243 - step) * decay / 65536
+    } else {
+        let next = step * decay / 65536;
+        if next < 85 { 85 } else { next }
+    }
+}
+
+/// One bit moves the integrator up or down. Leak toward the midpoint
+/// with equal rounding in both directions.
+fn integrate(value: usize, step: usize, high: bool, slow: bool) -> usize
+    requires inside { value < 65536 }
+    requires delta { step ≤ 2243 }
+    ensures small { result < 65536 }
+    ensures sem { result ≡ specs.um_integrate value step high slow }
+{
+    let leak: usize = if slow { 59398 } else { 62392 };
+    let sum = if high { value + 2243 + step } else { value + 2243 - step };
+    if sum < 35011 {
+        let below = (35011 - sum) * leak / 65536;
+        if below > 32768 { 0 } else { 32768 - below }
+    } else {
+        let above = (sum - 35011) * leak / 65536;
+        if above > 32767 { 65535 } else { 32768 + above }
+    }
+}
+
+fn digit(v: &mut [u8], bit: u8, slow: bool)
+    ensures sem { v.new ≡ specs.um_digit v.old bit slow }
+{
+    let old = vram_word(v, STEP);
+    let step = if old > 2243 { 2243 } else { old };
+    let history = (chip_byte(v, HISTORY) & 3) * 2 + (bit & 1);
+    let value = (vram_word(v, SIGNAL) + 32768) % 65536;
+    let next = integrate(value, step, bit != 0, slow);
+    set_chip_byte(v, HISTORY, history);
+    set_vram_word(v, STEP, step_size(step, history, slow));
+    set_vram_word(v, SIGNAL, (next + 32768) % 65536);
+}
+
+pub fn write(v: &mut [u8], addr: u16, data: u8)
+    ensures sem { v.new ≡ specs.um_write v.old addr «data» }
+{
+    if addr & 0xF000 == 0x5000 {
+        set_chip_byte(v, SLOW, data / 128);
+    } else if addr & 0xF000 == 0x7000 && data & 16 == 0 {
+        set_chip_byte(v, TRACK, data & 15);
+        set_chip_byte(v, ACTIVE, 1);
+        set_chip_byte(v, WAIT, 0);
+        set_chip_byte(v, HISTORY, 0);
+        set_vram_word(v, POSITION, 0);
+        set_vram_word(v, SIGNAL, 0);
+        set_vram_word(v, STEP, 85);
+    }
+}
+
+/// UNPINNED oscillator and the delay of the first bit. The two rates
+/// correspond to approximately 20.34 and 10.17 kbit/s on NTSC.
+pub fn clock(v: &mut [u8], rom: &[u8])
+    ensures sem { v.new ≡ specs.um_clock v.old rom.now }
+{
+    if chip_byte(v, ACTIVE) == 0 {
+        return;
+    }
+    let wait = chip_byte(v, WAIT);
+    if wait != 0 {
+        set_chip_byte(v, WAIT, wait - 1);
+        return;
+    }
+    let pos = vram_word(v, POSITION);
+    if pos >= 16384 {
+        set_chip_byte(v, ACTIVE, 0);
+        set_vram_word(v, SIGNAL, 0);
+        return;
+    }
+    let slow = chip_byte(v, SLOW) != 0;
+    let offset = (chip_byte(v, TRACK) & 15) as usize * 2048 + pos / 8;
+    let bit = (vram_byte(rom, offset) >> (7 - pos % 8)) & 1;
+    digit(v, bit, slow);
+    set_vram_word(v, POSITION, pos + 1);
+    set_chip_byte(v, WAIT, if slow { 175 } else { 87 });
+}
+
+pub fn sound(v: &[u8]) -> Sound
+    ensures sem { result ≡ specs.um_sound v.now }
+{
+    Sound {
+        chip: SoundChip::Um5100,
+        level: ((vram_word(v, SIGNAL) + 32768) % 65536) as u16,
+        second: chip_byte(v, ACTIVE) as u16,
+        third: chip_byte(v, TRACK) as u16,
+    }
+}
