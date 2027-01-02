@@ -112,6 +112,59 @@ insensitive). Bit assignments match `crates/nes/src/lib.rt` and `crates/movie/sr
 
 ## Commands
 
+### Branching a video search
+
+These optional v1 commands let a client try many inputs from one frame.
+They are unavailable with `--record`. A pipe returning `err unknown command`
+for `snapshot 0` supports the original file-based `save`, `load` and `step` path.
+
+| Command | Effect and reply |
+|---|---|
+| `snapshot <slot>` | Save the current machine in a numbered slot. The `data` reply contains the same bytes as a state file. |
+| `recall <slot>` | Restore a slot. The reply is `ok loaded <frames> <cycles>`. |
+| `trial <slot> <pad0> <pad1>` | Restore the slot and run one frame with the two hexadecimal pad bytes. |
+| `trial <pad0> <pad1>` | Run one more trial frame from the current state. |
+| `branches <slot> <workers> <pairs>` | Evaluate 1–64 inputs independently from the slot, using 1–16 workers. |
+
+Slots are decimal 0–255 and local to the process. The combined limit on
+serialized bytes is 16 MiB. Saving again replaces that slot. An over-budget
+request keeps the old contents and returns `err snapshot budget exceeded`.
+Unfilled slots cannot be recalled. As with `load`, recall resets the audio
+resampler and leaves the movie cursor in place. Recalling the initial
+zero-cycle state also resets the cursor and clears the partial picture.
+
+The first `trial` sends a `frame` reply with zero audio bytes. Each subsequent
+trial sends another frame, or `ok same <frames> <cycles>` if all pixels equal
+the preceding **trial** picture. Other commands do not change this reference.
+Both replies advance the machine. Identical pictures can hide different RAM
+or timing, so compare full snapshots before merging paths. To reproduce
+continuous audio, replay the selected movie with ordinary frame steps.
+
+For example, `branches 2 4 000001000080` tries idle, A on the first pad,
+then Right on the second. Each group of four hex digits is a pair of
+controller bytes, player one first. Every branch runs one frame from slot
+2 with a clean output buffer. This command leaves the live machine, movie
+cursor, snapshots and previous trial picture unchanged. At a mid-frame
+snapshot the part of the picture before that point therefore stays blank.
+
+The reply starts with `branches 3\n` in this example, followed by three
+records in input order. Each record has this layout.
+
+```text
+child <state_bytes> <offset> <picture_bytes>\n<state><picture>end\n
+```
+
+Read exactly the two indicated lengths before the four-byte trailer.
+The first child has a complete 122,880-byte picture. Each later child can
+replace a span of that **previous child's** picture, starting at byte
+`offset`. Copy whole rows (512 bytes per row). Zero picture bytes means
+an identical picture. A full state is always present. There is no audio.
+Read the whole reply before issuing another command.
+
+For keyboard cartridges, images over 16 MiB or snapshots over 128 KiB,
+the pipe returns `err branches unavailable`. Use individual `trial` commands
+in that case or if an older pipe returns `err unknown command`.
+
 ### `step <pad0> <pad1>`
 
 Steps one frame via `Nes::run_frame` with `Input { pads: [pad0, pad1], reset: false }` and returns

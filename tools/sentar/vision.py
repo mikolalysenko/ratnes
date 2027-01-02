@@ -5,8 +5,9 @@ from bisect import bisect_right
 from collections import OrderedDict
 from functools import lru_cache
 
-from tools.video.pipe_client import VIDEO_BYTES, pixels_to_rgb24
-from .capture import HEIGHT, WIDTH, RGB_SIZE
+from tools.video import pixels as picture
+from tools.video.pipe_client import VIDEO_BYTES
+from .capture import HEIGHT, WIDTH
 
 
 class Renderer:
@@ -14,18 +15,12 @@ class Renderer:
 
     def __init__(self, lut):
         self.lut = lut
-        self.channels = [bytes(c[i] for c in lut[:256]) for i in range(3)]
+        self.palette = b"".join(lut)
 
     def rgb(self, video):
         if len(video) != VIDEO_BYTES:
             raise ValueError("invalid video length from ratnes pipe")
-        if video[1::2].count(0) != WIDTH * HEIGHT:
-            return pixels_to_rgb24(video, self.lut)
-        indices = video[::2]
-        result = bytearray(RGB_SIZE)
-        for i, table in enumerate(self.channels):
-            result[i::3] = indices.translate(table)
-        return bytes(result)
+        return picture.rgb24(video, self.palette)
 
 
 # A byte per channel, with one guard bit so that a packed subtraction cannot
@@ -53,6 +48,8 @@ def lanes(size):
 
 def luma(rgb):
     """Rounded 77:150:29 luma. Each weighted sum, including rounding, fits in 16 bits."""
+    if type(rgb) is bytes and len(rgb) >= 256 and picture.native():
+        return picture.native().luma(rgb)
     size = len(rgb) // 3
     mask, guard = lanes(size)
     channels = [int.from_bytes(rgb[c::3], "little") for c in range(3)]
@@ -70,6 +67,8 @@ def absolute(a, b):
     size = len(a)
     if len(b) != size:
         raise ValueError("mismatched picture sizes")
+    if size >= 256 and type(a) is bytes and type(b) is bytes and picture.native():
+        return picture.native().delta(a, b)
     mask, guard = lanes(size)
     x, y = int.from_bytes(a, "little"), int.from_bytes(b, "little")
     result = 0
@@ -396,6 +395,14 @@ class Matcher:
         self.renderer = renderer
         self.groups = groups
         self.tolerance = options.exhaustive
+        # With a fixed RGB alignment we can look up colors and score them
+        # together. Other metrics and shifts use the full comparison below.
+        view = self.view
+        self.direct = None
+        if (type(renderer) is Renderer and not view.luma and not view.edges
+                and view.tile_limit is None and len(view.shifts) == 1):
+            self.direct = picture.native()
+        self.mask = None if view.pixels == WIDTH * HEIGHT else bytes(view.mask)
         self.cache = OrderedDict()
         # Repeatedly evicting the first picture during a long repair can
         # force every subsequent observation to be decoded again.
@@ -429,10 +436,17 @@ class Matcher:
         key = (tuple(indices), video)
         if key in self.cache:
             return self.cache[key]
-        pixels, high, features = self.prepare(self.renderer.rgb(video))
+        direct = self.direct if type(video) is bytes else None
+        if not direct:
+            pixels, high, features = self.prepare(self.renderer.rgb(video))
         total = 0
         for index in indices:
-            score, _ = self.observe(index).compare(pixels, high, self.tolerance, features)
+            observation = self.observe(index)
+            if direct:
+                score = direct.compare(video, self.renderer.palette, observation.rgb, self.mask,
+                                       self.tolerance, self.view.outliers)
+            else:
+                score, _ = observation.compare(pixels, high, self.tolerance, features)
             if score is None:
                 total = None
                 break

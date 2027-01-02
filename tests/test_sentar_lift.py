@@ -19,6 +19,31 @@ from tools.sentar.search import Directions, opposing
 
 
 class SentarVideoLift(unittest.TestCase):
+    def test_cached_branches_equal_file_replay_after_eviction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rom, movie = Path(folder, "game.nes"), Path(folder, "initial.rnm")
+            rom.write_bytes(sprite_rom())
+            movie.write_text("rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+                             "port0 gamepad\nport1 gamepad\nport2 none\n")
+            with Machine([RATNES], str(rom), movie, folder) as m:
+                pid = m.proc.pid
+                first = m.branch(m.cold, 0)
+                self.assertIs(first, m.branch(m.cold, 0))
+                self.assertEqual(pid, m.proc.pid)
+                m._capacity = 3
+                m.step_n(6)
+                parent = m.save()
+                video = m.branch(parent, 0x0881)
+                child = m.save()
+                self.assertFalse(m.source.exists() or m.target.exists())
+                m.play(0x01)
+                m.save()  # evicts parent
+                self.assertEqual(m.branch(parent, 0x0881), video)
+                self.assertTrue(m.source.exists())
+                self.assertEqual(m.save(), child)
+                self.assertEqual(m.branch(m.cold, 0), first)
+                self.assertEqual(pid, m.proc.pid)
+
     def test_profiles_bind_a_single_cartridge_and_only_nominate_ram(self):
         config = game_lift.profile("smb")
         self.assertNotEqual(config["rom_sha256"], game_lift.profile("smb-combo")["rom_sha256"])
