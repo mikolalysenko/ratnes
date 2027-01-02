@@ -20,6 +20,24 @@ class Checkpoints(unittest.TestCase):
             with self.subTest(name=path.name):
                 replay.load(int(path.stem))
 
+    def test_ground_extensions(self):
+        records = [
+            (2322, 2321, 13, 2440301835,
+             "d4afcdfafb2ba36d4be1788f27b2dfb317bdf190e63646748278d831ad6609dd"),
+        ]
+        for n, previous, count, size, digest in records:
+            with self.subTest(bound=n):
+                before = {h for _, _, h in replay.load(previous)["files"]}
+                record = replay.load(n)
+                new = [b for _, b, h in record["files"] if h not in before]
+                self.assertEqual((len(new), sum(new)), (count, size))
+                self.assertEqual(record["manifest_sha256"], digest)
+                claim = record["checks"]["claim"]
+                self.assertEqual(claim["args"].count("--gate-joint") + 7, len(record["files"]))
+                self.assertNotIn("--receipts", claim["args"])
+                self.assertIn(f"entry_l_min=152 remaining={n - 152} ", claim["result"])
+                self.assertIn("initial_shifts=any tables=1 exits=0", claim["result"])
+
     def test_2321_inputs(self):
         previous = {h for _, _, h in replay.load(2319)["files"]}
         record = replay.load(2321)

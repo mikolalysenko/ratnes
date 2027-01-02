@@ -3,16 +3,15 @@
 Each JSON file records a completed check of a lower bound **in frames from Start**.
 The [proof notes](../../../docs/optimality.md) describe the machine model, the
 goal and the limits of this result. The bound applies to the full game.
-The records for 2,319, 2,275, 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020, 1,965, 1,803, 1,421 and 769 are
-new certificates. The ones for 2,319, 2,275, 2,251, 2,239, 2,214, 2,192, 2,115, 2,051, 2,020 and 1,965 cover
-all of World 1-1 and the beginning of 1-2. The ones for
-1,803 and 1,421 end where the player controls Mario in 1-2, and the one for 769 at
-the flagpole of 1-1.
+From 1,965 onward the certificates cover all of World 1-1 and the beginning
+of 1-2. Those for 1,803 and 1,421 end where the player controls Mario in
+1-2, and the one for 769 at the flagpole of 1-1.
 The [parent directory](../README.md) explains how they are put
 together. The records from 424 to 435 belong to an older series of certificates.
 
 | Frames | Split | Inputs including controls | Bytes | Claim time |
 | ---: | ---: | ---: | ---: | ---: |
+| [2,322](2322.json) | 152 + 2,170 | 121 | 6,399,184,519 | 1,359.9 s |
 | [2,321](2321.json) | 152 + 2,169 | 121 | 6,401,295,593 | 1,362.6 s |
 | [2,319](2319.json) | 152 + 2,167 | 118 | 6,387,569,816 | 3,875.3 s |
 | [2,275](2275.json) | 152 + 2,123 | 114 | 5,718,670,236 | 2,124.1 s |
@@ -40,6 +39,13 @@ together. The records from 424 to 435 belong to an older series of certificates.
 | [426](426.json) | 152 + 274 | 71 | 5,673,327,397 | 2,199.01 s |
 | [425](425.json) | 152 + 273 | 67 | 5,307,945,465 | 2,078.54 s |
 | [424](424.json) | 152 + 272 | 65 | 5,184,871,380 | 2,022.58 s |
+
+The 2,322-frame packet prices eight sections of World 1-1 more precisely.
+The [proved checker](https://github.com/mikolalysenko/ratnes/actions/runs/53344249791)
+checked all 114 books from Start in 1,359.921 seconds on 14 threads.
+It refused both altered versions. The packet shares 108 inputs
+with 2,321 by digest. The other 13 total 2,440,301,835 bytes.
+The files are held privately.
 
 The 2,321-frame packet adds three books in 1-2. It distinguishes two
 ways to start moving and charges a wait at the far end of the proof.

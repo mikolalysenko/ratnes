@@ -9,14 +9,14 @@ controllers and is never reset ([the exact statement](../../docs/optimality.md#t
 
 Updated 2 January 2027.
 
-- **Checked: at least 2,321 frames** ([what was checked](../../docs/optimality.md#the-2321-frame-check)).
+- **Checked: at least 2,322 frames** ([what was checked](../../docs/optimality.md#the-2322-frame-check)).
   The proof follows everything the game can do from the first Start press through all of World 1-1
   and on into 1-2, until Mario is at x 623 there, including play, the pipe and the bonus room,
   lost lives, falling, the restart half way, game over, the title screen, the flagpole, the castle and
   the screens before 1-2. It counts the game clock and how far Mario is: until x 1,088
   of 1-1, in the bonus room and behind the pipe for those who take it, and again in 1-2.
 - **Fastest known finish: 3,389 frames**, [Elián’s replay](../../docs/optimality.md#the-3389-frame-replay).
-  That leaves 1,068 frames between the two.
+  That leaves 1,067 frames between the two.
 - **Checked: no ending before frame 5,839 unless 1-1 was finished before**
   ([what was checked](../../docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames)).
   So a shortcut out of 1-1, known or not, can't beat the fastest known finish. This was checked on a
@@ -46,9 +46,10 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 12 | x 512 in 1-2 | the same, and that he starts from rest in 1-2 as well | 2,275 | **accepted** |
 | 13 | x 623 in 1-2 | follow the first two goombas and the lost lives farther | 2,319 | **accepted** |
 | 14 | x 623 in 1-2 | charge the first moves more precisely and count the wait for the next interrupt | 2,321 | **accepted** |
-| 15 | farther over the ground in 1-1 | use Mario's position past x 1,088 | up to about 110 more | in progress |
+| 15 | x 623 in 1-2 | charge a little more for horizontal movement in eight sections of 1-1 | 2,322 | **accepted** |
+| 16 | farther over the ground in 1-1 | use Mario's position past x 1,088 | up to about 110 more | in progress |
 
-The first fourteen bounds are proved. The amount in the last row is an estimate.
+The first 15 bounds are proved. The amount in the last row is an estimate.
 
 There are two ways through 1-1, over the ground and through the pipe. The proof lets the flagpole be
 touched after 1,048 frames on the first and after 1,154 on the second. The bound follows the way that ends
