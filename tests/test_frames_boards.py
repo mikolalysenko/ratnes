@@ -777,6 +777,24 @@ class Boards(Compared):
                 with self.subTest(mapper=mapper, sub=sub, prg=prg, switch=switch, region=region):
                     self.both(rom, "--region", region, headless=True)
 
+    def test_slot_ram(self):
+        """Read both 4 KiB pages with the work RAM enabled, disabled, protected or banked."""
+        # https://www.nesdev.org/wiki/INES_Mapper_176
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_268
+        regs = [(0xA001, 0, 0xE3, 0), (0xA001, 0, 0, 0x80), (0xA001, 0, 3, 0xA0)]
+        # Change both ends and bytes either side of the boundary, and mix in what is
+        # actually read back. Some writes overlap the AA6023's registers.
+        memory = []
+        for addr in (0x6000, 0x6FFF, 0x7000, 0x70DC, 0x7FFF):
+            lo, hi = addr & 255, addr >> 8
+            # Add a different byte before XOR. Successful readback alone
+            # would always cancel the seed and make the same picture.
+            memory += NUMBER + [0x8D, lo, hi, 0xAD, lo, hi, 0x65, 0x11] + MIX
+        for mapper, sub, shift in ((176, 0, 7), (176, 2, 9), (523, 0, 9), (268, 0, 7), (268, 2, 7)):
+            rom = board_rom(mapper, sub, 256, 256, regs, TXSROM_ENDS, ram=shift, first=TXSROM_FIRST, more=memory)
+            with self.subTest(mapper=mapper, sub=sub):
+                self.both(rom, headless=True)
+
     def test_ppu_pic_lines(self):
         """Accumulate live bus addresses and pulse /IRQ while the picture chip can run behind."""
         # https://www.nesdev.org/wiki/NES_2.0_Mapper_355
