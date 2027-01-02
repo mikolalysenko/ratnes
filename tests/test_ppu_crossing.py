@@ -98,7 +98,30 @@ RESPONSES = (
 )
 
 
+# Same accesses later, in the first pattern fetch. Even allowing a shift
+# to any of the twelve tested cycles, Mesen 2.1.1 returned different rows
+# (docs/compare-probes.md). These are NTSC switch results, with no console
+# measurement of the external latch's response time.
+LATE = (
+    (0x2185, False, 1715,
+     "0000b859a209b98662 00e5b859a209b98662 00f9ceb859a2098662 00dfceb859a2098662"),
+    (0x23FF, False, 1714,
+     "0033588cf0d81a262c 0074588cf0d81a262c 008410588cf0d8262c 00002e10588cf0262c"),
+    (0x23FF, True, 1714,
+     "bf00588cf0d81a262c bf00588cf0d81a262c bf0010588cf0d8262c bf002e10588cf0262c"),
+)
+
+
 class PreRenderBus(unittest.TestCase):
+    def test_first_tile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for addr, write, cycle, row in LATE:
+                for pos, want in enumerate(row.split()):
+                    with self.subTest(addr=hex(addr), write=write, cycle=cycle, position=pos):
+                        code = crossing(addr, 1, write, cycle)
+                        got = ram_after(tmp, "late", code, cycle + 100, pos)
+                        self.assertEqual(got[RESULTS:RESULTS + 9].hex(), want)
+
     def test_increment_and_memory(self):
         jobs = []
         with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:

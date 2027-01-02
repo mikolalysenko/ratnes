@@ -165,6 +165,35 @@ nmi   ratnes: [01,01,01,01,00,00,00,01,01,01,01,01,01,01]
 nmi   mesen : [01,01,01,01,00,00,00,01,01,01,01,01,01,01]
 ```
 
+### PPUDATA at the first nametable fetch
+
+Run [`crossing`](../tests/test_ppu_crossing.py) for addresses `$2185`,
+`$23FF`, `$3F1F`, `$1FFF`, `$2000`, and `$3EEF`, steps 1 and 32, reads
+and writes, on cycles 1704 through 1715. The program turns rendering off,
+saves the accumulator and five `$2007` reads, rewinds the address and
+saves three more. The [boot program](../tests/test_clock_edges.py) fills
+the memories first. These are cycles from the jump into the probe.
+
+The coupled 2A03/2C02 simulation and ratnes agree on all nine bytes for
+all 288 programs in each of four clock positions. Mesen 2.1.1 with the
+NTSC zero-RAM setup and both sprite options off or both on gave the
+same results in the two runs. For 46 reads and 23 writes its nine bytes
+differed from all four positions. For 20 reads and four writes the
+result never appeared in any position at **any of the twelve cycles**
+for the same address, step and operation. Three examples with step 1
+are pinned in `test_first_tile`.
+
+| Operation | Cycle | 2A03/2C02 position 2 | Mesen 2.1.1 |
+| --- | ---: | --- | --- |
+| Read at `$2185` | 1715 | `00 F9 CE B8 59 A2 09 86 62` | `00 20 CE B8 59 A2 09 86 62` |
+| Read at `$23FF` | 1714 | `00 84 10 58 8C F0 D8 26 2C` | `00 26 10 58 8C F0 D8 26 2C` |
+| Write `$BF` at `$23FF` | 1714 | `BF 00 10 58 8C F0 D8 26 2C` | `BF 00 10 58 8C F0 D8 FF 2C` |
+
+The first two disagree on the read buffer, the last on the byte left
+in CIRAM. A console test with known clock alignment and memory speed
+would help distinguish the physical behaviour from bus delay and
+boot timing assumptions in either model.
+
 ### 2. `p02_vbl_clear` — `$2002` read around pre-render clear (`261, 1`)
 
 Docs: <https://www.nesdev.org/wiki/PPU_frame_timing>
