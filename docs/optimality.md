@@ -160,6 +160,24 @@ Changing the hint to 963 or the tail limit to zero should instead
 report an inconclusive check. [`CheckpointCost.two-bytes`](../crates/exact/proofs/CheckpointCost.antt)
 relates a successful exclusion to the inclusive bill from Start.
 
+On 2 January the [checked executable](https://github.com/mikolalysenko/ratnes/actions/runs/53357712319)
+(SHA-256 `888248533b8c5412b2e9aad6ebcb04c1dd41675afd33fe061dd2a79ee5f547ae`)
+printed `excluded frame=3427 cycles_mod64=102055411 silent=962 tail=32000`
+after 502 seconds. Both changed commands returned exit code 3,
+`checkpoint inconclusive`. The following separate check on the same build
+reported `independent pairs=65536 limit=5000000` for this power-on setting.
+
+```sh
+ratnes opening smb.nes --region ntsc --power-on-get-first 0 --power-on-dot-offset 0 \
+    --initial-shifts --cycles 5000000
+```
+
+This last check removes dependence on the two controller shift bytes left
+over at power-on. The [prefix argument](semantics-search.md#checking-a-single-closing-frame)
+also covers prefixes that agree on the input bits used by the machine
+and have the same first Start frame. It does not address a different
+power-on picture or a different route to victory.
+
 ## What the theorem trusts
 
 - The bytes of the cartridge image, by hash.
