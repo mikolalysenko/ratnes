@@ -1,0 +1,189 @@
+//! A bounded forward search on exact CPU cycles. Each edge chooses the
+//! next observable buttons, then consumes up to a caller-selected number
+//! of silent cycles. A state is retired only at the requested vblank.
+//! https://www.nesdev.org/wiki/Standard_controller
+//! https://www.nesdev.org/wiki/Controller_reading
+//! https://www.nesdev.org/wiki/DMA
+#![dialect(Rust)]
+
+use nes::{Input, Nes, Output};
+use crate::inputs::Sample;
+use crate::rules::{Cond, is_goal};
+
+struct Node {
+    nes: Nes,
+    left: usize,
+}
+
+fn copy(nes: &Nes, left: usize) -> Node
+    ensures known { (result.nes ≡ nes.now) × (result.left ≡ left) }
+{
+    Node { nes: nes.clone(), left }
+}
+
+// The quick case avoids making a second copy of the console during
+// long stretches of cycles in which no new input can be observed.
+fn kind(nes: &Nes, out: &mut Output) -> Sample
+    ensures sight { specs.first.Sight nes.now result }
+{
+    if !nes.ports.out_strobe {
+        return Sample::Silent;
+    }
+    crate::silent::trial(nes, out)
+}
+
+fn step(node: &mut Node, out: &mut Output, goals: &[Cond], pair: [u8; 2]) -> bool
+    ensures witnessed {
+        result ≡ true → specs.dag.Stepped node.old goals.now pair node.new
+    }
+{
+    if node.left == 0 {
+        return false;
+    }
+    let initial = node.nes.counters.vblanks;
+    node.nes.cycle(Input { pads: pair, reset: false }, out);
+    if node.nes.counters.vblanks != initial {
+        node.left -= 1;
+        return !is_goal(&node.nes.ram, goals);
+    }
+    true
+}
+
+fn advance(node: &mut Node, out: &mut Output, goals: &[Cond], stride: usize) -> bool
+    ensures pending {
+        result ≡ true → specs.dag.Pending node.old goals.now node.new
+    }
+{
+    let mut i = 0usize;
+    while i < stride {
+        if node.left == 0 {
+            return true;
+        }
+        match kind(&node.nes, out) {
+            Sample::Silent => {}
+            _ => return true,
+        }
+        if !step(node, out, goals, [0, 0]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// The hash table supplies candidates only. A collision or stale hint
+// may require another slot, but cannot authorize deleting a branch.
+fn insert(
+    dest: &mut Vec<Node>, hints: &mut [usize; 4096], child: Node, cap: usize,
+) -> bool
+    ensures kept { result ≡ true → specs.dag.Scheduled dest.old dest.new child }
+{
+    if child.left == 0 {
+        return true;
+    }
+    let mut key = Vec::new();
+    child.nes.key(&mut key);
+    let tag = (hash::murmur3::hash128(&key).0 as usize) % 4096;
+    let i = hints[tag];
+    if i < dest.len() {
+        let old = &dest[i];
+        if old.left == child.left && crate::compare::equal(&old.nes, &child.nes) {
+            return true;
+        }
+    }
+    if dest.len() >= cap {
+        return false;
+    }
+    hints[tag] = dest.len();
+    dest.push(child);
+    true
+}
+
+fn column(
+    node: &Node, out: &mut Output, goals: &[Cond], pair: [u8; 2],
+    dest: &mut Vec<Node>, hints: &mut [usize; 4096], cap: usize, stride: usize,
+) -> bool
+    ensures checked {
+        result ≡ true → specs.dag.Column node.now goals.now pair dest.old dest.new
+    }
+{
+    let mut child = copy(&node.nes, node.left);
+    if !step(&mut child, out, goals, pair) {
+        return false;
+    }
+    if !advance(&mut child, out, goals, stride) {
+        return false;
+    }
+    insert(dest, hints, child, cap)
+}
+
+fn cover(
+    node: &Node, out: &mut Output, goals: &[Cond], mode: Sample,
+    dest: &mut Vec<Node>, hints: &mut [usize; 4096], cap: usize, stride: usize,
+) -> bool
+    ensures checked {
+        result ≡ true → specs.dag.Columns node.now goals.now mode
+            (specs.width mode true) dest.old dest.new
+    }
+{
+    let limit = crate::inputs::count(mode, true);
+    let mut i = 0u32;
+    while i < limit {
+        let pair = crate::inputs::input(mode, true, i as u16);
+        if !column(node, out, goals, pair, dest, hints, cap, stride) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn layer(
+    src: &[Node], out: &mut Output, goals: &[Cond],
+    dest: &mut Vec<Node>, hints: &mut [usize; 4096], cap: usize, stride: usize,
+) -> bool
+    ensures checked {
+        result ≡ true → specs.dag.Carried src.now goals.now dest.new
+    }
+{
+    let mut i = 0usize;
+    while i < src.len() {
+        let mode = kind(&src[i].nes, out);
+        if !cover(&src[i], out, goals, mode, dest, hints, cap, stride) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Exclude all goals through the next `frames` vblanks. Every cycle
+/// may use another pair of standard pad bytes. Reset stays released.
+/// Capacity, stride and round count affect only the work we can do.
+/// Returning false gives no bound, including on resource exhaustion.
+pub fn exclude(
+    start: &Nes, out: &mut Output, goals: &[Cond], frames: usize,
+    rounds: usize, cap: usize, stride: usize,
+) -> bool
+    ensures excluded { result ≡ true → specs.dag.Excluded start.now goals.now frames }
+{
+    if frames == 0 {
+        return true;
+    }
+    let mut current = Vec::new();
+    current.push(copy(start, frames));
+    let mut hints = [0usize; 4096];
+    let mut i = 0usize;
+    while i < rounds {
+        if current.is_empty() {
+            return true;
+        }
+        let mut dest = Vec::new();
+        if !layer(&current, out, goals, &mut dest, &mut hints, cap, stride) {
+            return false;
+        }
+        current = dest;
+        i += 1;
+    }
+    current.is_empty()
+}

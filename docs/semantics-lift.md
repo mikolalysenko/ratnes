@@ -2611,6 +2611,28 @@ certificate uses masks of 255. A raw byte equal to the target satisfies
 that mask test. The implication only needs the two target values to
 fit in bytes.
 
+### Extending all cuts by several frames
+
+[`Closing.Through`](../crates/nes/specs/Closing.antt) excludes a RAM
+predicate at **every** close through a finite horizon `h`.
+[`DagExport.two-bytes`](../crates/exact/proofs/DagExport.antt) exports
+this statement for the same two equality tests from a successful
+[cycle search](semantics-search.md#merging-paths-between-controller-observations)
+at a valid console.
+
+With Start already held at least once, the horizon costs exactly
+`h` billed frames. [`R1Next.horizon`](../crates/lift/proofs/R1Next.antt)
+therefore gives a continuation bound of `h + 1`. Each point can supply
+that check directly or use a representative through
+[`R1Keyed.Covers`](../crates/lift/proofs/R1Keyed.antt). This second
+route needs equality of the console fields that can affect the future,
+the counter range hypotheses, and the clock implication.
+
+`R1Next.pair-horizon` combines an earlier `d + 1` bound with this
+evidence at **all** active cuts of cost `d`. It concludes
+`d + h + 1` for the same pair of raw byte goals. Coverage of those
+cuts remains a premise. One run can establish only some of them.
+
 ## 8. Ruling out a RAM value on a family of MMC1 consoles
 
 [`lift::explore`](../crates/lift/src/explore.rt) answers a small question
