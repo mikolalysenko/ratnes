@@ -55,7 +55,9 @@ from Rattle.ppu.specs.Units use
 from Rattle.ppu.specs.Watch use
     OnWay, SkipsShort, Watches, a12, arrive, dot_levels, dot_levels_add, dot_levels_suc,
     dot_levels_zero, line_level, next-step, see, see_stays, tiles_high, turn
-from Rattle.ppu.specs.Weave use Fetching, fetching_from, seen_fetches
+from Rattle.ppu.specs.Slot use
+    SlotCount, SlotHere, attached, placed, slot_chip, slot_here, slot_of, slot_self, slot_wires
+from Rattle.ppu.specs.Weave use Fetching, fetching_from, seen_fetches, seen_fetches_with
 from Rattle.ppu.specs.Woven use
     clocked, clocked_steps, own_steps, own_steps_add, own_steps_suc, own_steps_zero, woven_dot,
     woven_dot_suc, woven_dot_zero, woven_tick, woven_ticks_are_dots
@@ -74,6 +76,7 @@ from Rattle.quick.specs.Rambo use
     rambo_watches
 from Rattle.quick.specs.RamboPlain use
     IsRambo, RamboHere, rambo_banks_clocks, rambo_beside_here, rambo_here, rambo_is_plain
+from Rattle.quick.specs.SlotLines use SlotBoard, inner_chip, slot_source
 from Rattle.quick.specs.Strip use StripReady
 from Rattle.quick.specs.Waiting use Turned, turned_dot
 from Rattle.quick.specs.WaitsMmc5 use InFrame
@@ -1386,6 +1389,108 @@ piece_turns_woven r w n g u_old h u k p c c0 vid s0 tr hready hk hfits hfilt pag
     woven-dot-shift-beat r w n h u x k p c c0 vid td.0 hu.0 hu.1 hk td.1 ∙ dots_pair.1 in
   ( ap (λ (y : Ppu × Cart × Video). restore_a12 y.1 (save_a12 c0)) it_eq ∙ dots_pair.0
   , (λ i. ((it_eq i).0, part_eq i, (it_eq i).2))
+    ∙ ap fades (sym shift_eq)
+    ∙ sym w_eq
+  )
+
+-- In the middle of a line the slot cannot be inferred from the
+-- scroll register. Retain it from the real reads and replace just the
+-- counter with the result of clocking A12 at the sparse transitions.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+-- https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+
+abbrev pub slot_result : Cart → Mmc3 → Cart
+slot_result c m = placed c m (slot_of c.board)
+
+pub turned_slot :
+  {d g u h v : ℕ} {c k : Cart} →
+  Turned d g u c h v k → SlotBoard c × CartPaged c → SlotBoard k × CartPaged k
+turned_slot {c = c} (inl (_, _, _, hc)) (hf, hp) =
+  let change : SlotBoard (cart_beside 1 c) × CartPaged (cart_beside 1 c) =
+    elim c.board as (λ (bd : Board).
+      let a = record c { board = bd } in
+      SlotBoard a → CartPaged a → SlotBoard (cart_beside 1 a) × CartPaged (cart_beside 1 a)) [
+        Board.Mmc3Port b ↦ λ s p. ((refl, same-kind b.mmc3 (mmc3_clocks 1 b.mmc3) (clocks-keep 1 b.mmc3).0 s.1), p)
+        | Board.Mmc3Ext b ↦ λ s p. ((refl, same-kind b.mmc3 (mmc3_clocks 1 b.mmc3) (clocks-keep 1 b.mmc3).0 s.1), p)
+        | _ ↦ λ s _. absurd (true≢false (sym s.0))
+    ] hf hp in
+  subst (λ x. SlotBoard x × CartPaged x) (sym hc) change
+turned_slot (inr (_, _, _, hc)) fp = subst (λ x. SlotBoard x × CartPaged x) (sym hc) fp
+
+pub slot_piece_woven :
+  (r : Region) (w n g u_old h u k : ℕ) (p : Ppu) (c c0 : Cart) (vid : Video) →
+  Stands r w n g u_old → Turned (timing_spec r).cpu_div g u_old c h u c0 →
+  StripReady p → 1 ≤ k → p.dot + k ≤ 257 →
+  SlotBoard c0 → CartPaged c0 →
+  ByteList c0.rom.chr → ByteList c0.chr_ram → ByteList p.ciram → ByteList c0.vram →
+  p.addr_latch < 256 → p.bg.latch_nt < 256 →
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  let beat : Beat = record { wait = u; step = step; length = d; from = p.dot } in
+  let turns = (u + (k - 1) * step - 1) / d in
+  let it = iter_tick k p c0 vid in
+  (record (part_over beat (tiles_high p) k turns (slot_source c0)) { board = c0.board } ≡ c0)
+  × ((it.0, slot_result it.1 (inner_chip (part_over beat (tiles_high p) k turns (slot_source c0)).board), it.2)
+      ≡ woven_tick (λ j. between r w (n + j)) k p c vid)
+slot_piece_woven r w n g u_old h u k p c c0 vid s0 tr hready hk hfits host paged rom ram ciram vram ha hn =
+  let x = p.dot in
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  let beat : Beat = record { wait = u; step = step; length = d; from = x } in
+  let turns = (u + (k - 1) * step - 1) / d in
+  let td = turned_dot r w n g u_old h u c c0 s0 tr in
+  let hu = turned-u-bounds r w n g u_old h u c c0 s0 tr in
+  let sp = stands_piece_turns r w n g u_old h u x k c c0 s0 tr hk hready.1 hready.2 in
+  let hbeat : PartBeat beat = sp.1 in
+  let turns_past : turns ≡ past beat (x + k) = sp.2 in
+  let sprites : ℕ → Bool = λ _. false in
+  let level = line_level (tiles_high p) sprites in
+  let quiet : (eqb x 1 && p.spr.counting_reset_pending) ≡ false =
+    (λ i. eqb x 1 && hready.4 i) ∙ and_false (eqb x 1) in
+  let fetch : Fetching p x p = fetching_from p x hready.5 hready.3 refl ha hn quiet in
+  let bytes : Bytes p c0 = paged-bytes-here p c0 paged rom ram ciram vram in
+  let sh = slot_source c0 in
+  let part_eq : part_over beat (tiles_high p) k turns sh ≡ arrive (steps beat) (x + k) (part_joined beat (tiles_high p) k sh) =
+    let z : turns - past beat (x + k) ≡ 0 = omega (turns_past) in
+    ap (λ m. cart_beside m (arrive (steps beat) (x + k) (part_joined beat (tiles_high p) k sh))) z
+    ∙ cart_beside_none (arrive (steps beat) (x + k) (part_joined beat (tiles_high p) k sh)) in
+  let b = slot_chip c0.board in
+  let here = SlotHere c0 b in
+  let counts = SlotCount c0 b in
+  let ok = slot_wires c0 b (past beat) host.0 in
+  let quick = mmc3_skips_short sh b (past beat) refl (part_past_next beat hbeat) (part_past_slow beat hbeat) in
+  let hc : here c0 = slot_here c0 host.0 in
+  let hd : counts sh = mmc3_counts sh b refl refl host.1 in
+  let ans = answers-here here ok.0 p c0 hc bytes in
+  let w1 = seen_fetches_with here counts (steps beat) attached ok sprites k x p c0 sh vid
+             hc hd ans hready.0 hready.1 hfits fetch in
+  let turn_eq = part-in-turns counts beat ok.1 (tiles_high p) sprites k sh hready.1 hk hfits hd
+          (λ _. mmc3-skip-tiles counts (steps beat) ok.1 quick level x (x + k) sh) in
+  let start : c0 ≡ attached c0 sh =
+    λ i. record c0 { board = sym (slot_self c0.board host.0) i } in
+  let chip = part_over beat (tiles_high p) k turns sh in
+  let counted : counts chip = subst counts (turn_eq ∙ sym part_eq) w1.0.2 in
+  let same : board_mmc3 chip.board ≡ inner_chip chip.board =
+    ap (λ (z : Cart). board_mmc3 z.board) counted.1
+    ∙ sym (ap (λ (z : Cart). inner_chip z.board) counted.1) in
+  let drawn = iter_dot k p c0 vid in
+  let dots_eq : woven_dot (λ j. steps beat (x + j)) k p c0 vid
+      ≡ (drawn.0, slot_result drawn.1 (inner_chip chip.board), drawn.2) =
+    ap (λ z. woven_dot (λ j. steps beat (x + j)) k p z vid) start ∙ w1.0.0
+    ∙ ap (λ z. (drawn.0, attached drawn.1 z, drawn.2)) (turn_eq ∙ sym part_eq)
+    ∙ ap (λ z. (drawn.0, slot_result drawn.1 z, drawn.2)) same in
+  let hidle = settled_is_idle p hready.5 in
+  let fades : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (decay_dots (0 + k) y.0, y.1, y.2) in
+  let it_eq : iter_tick k p c0 vid ≡ fades (iter_dot k p c0 vid) =
+    ap (λ q. iter_tick k q c0 vid) (sym (decay_dots_zero p))
+    ∙ ticks_are_dots k 0 p c0 vid hidle in
+  let w_eq : woven_tick (λ j. between r w (n + j)) k p c vid
+      ≡ fades (woven_dot (λ j. between r w (n + j)) k p c vid) =
+    ap (λ q. woven_tick (λ j. between r w (n + j)) k q c vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (λ j. between r w (n + j)) k 0 p c vid hidle in
+  let shift_eq = woven-dot-shift-beat r w n h u x k p c c0 vid td.0 hu.0 hu.1 hk td.1 ∙ dots_eq in
+  ( ap (λ (x : Cart). record x { board = c0.board }) counted.1
+  , (λ i. ((it_eq i).0, slot_result (it_eq i).1 (inner_chip chip.board), (it_eq i).2))
     ∙ ap fades (sym shift_eq)
     ∙ sym w_eq
   )

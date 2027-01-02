@@ -793,6 +793,21 @@ class Boards(Compared):
             with self.subTest(region=region):
                 self.both(rom + program, "--region", region, headless=True)
 
+    def test_ppu_slot_pieces(self):
+        """Cross tile boundaries with IRQs active and stop in the middle of fetches."""
+        # https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+        # https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+        # Change the table used for the background, wait a variable number of CPU
+        # cycles, then force the graphics and address latch up to date with $2007.
+        reads = (NUMBER + [0x29, 0x10, 0x09, 0x80, 0x8D, 0, 0x20]
+                 + NUMBER + [0x29, 0x0F, 0xAA] + again(BNE, [0xCA]) + [0xAD, 7, 0x20] + MIX)
+        regs = [(0x8000, 0, 0x87, 0), (0x8001, 0, 0xFF, 0), (0xC000, 0, 15, 2)]
+        for mapper in (268, 516):
+            rom = board_rom(mapper, 0, 256, 256, regs, TXSROM_ENDS, first=TXSROM_FIRST, more=reads)
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(mapper=mapper, region=region):
+                    self.both(rom, "--region", region, headless=True)
+
     def test_ppu_slot_lines(self):
         """Span whole scanlines, then read the board between runs with changing scroll and banks."""
         # The fast path lends the IRQ counter to the scanline code. A long DEX/BNE without

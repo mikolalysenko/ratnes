@@ -536,9 +536,80 @@ fn step_one(
     added
 }
 
-/// Takes four tail dots when ready on an MMC3-hosted or MMC5 board, or else one dot, with the
-/// intervening CPU cycles in their places. Advances `*n` by 4 or 1 and returns how many CPU cycles
-/// ended.
+// As in step_piece_turns, with a latch for the last slot in addition
+// to the filtered transitions of A12. The real fetches set the latch.
+// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+// https://www.nesdev.org/wiki/NES_2.0_Mapper_268
+fn step_slot(
+    ppu: &mut Ppu,
+    cart: &mut Cart,
+    video: &mut Video,
+    region: Region,
+    k: u16,
+    wait: &mut u64,
+) -> u32
+    requires ready { specs.StripReady ppu.old }
+    requires some { 1 ≤ k }
+    requires fits { ppu.old.dot + k ≤ 257 }
+    requires board { specs.SlotBoard cart.old × specs.Paged cart.old }
+    requires wait_ok { (0 < wait.old) × (wait.old ≤ (specs.timing_spec region).cpu_div + specs.ppu_div region) }
+    ensures small { result ≤ 129 }
+    ensures sem {
+        (w n g : ℕ) → specs.Stands region w n g wait.old →
+        specs.Stands region w (n + k) (g + result) wait.new
+        × ((ppu.new, cart.new, video.new)
+            ≡ specs.woven_tick (λ j. specs.between region w (n + j)) k ppu.old cart.old video.old)
+    }
+{
+    let timing = clock::timing(region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let added = turn_before(cart, length, wait);
+    let u = *wait;
+    let turns = cycles_before(region, u, k as u64 - 1);
+    let beat = Beat { wait: u as u32, step: step as u32, length: length as u32, from: ppu.dot as u32 };
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let saved = detach(cart);
+    clocks::line_part(cart, &beat, tiles, k as u32, turns as u32);
+    let m = restore_slot(cart, saved);
+    let none: Option<Look> = None;
+    strip::run(ppu, cart, &none, video, k);
+    set_chip(cart, &m);
+    *wait = u + k as u64 * step - turns * length;
+    added + turns as u32
+}
+
+fn set_chip(cart: &mut Cart, m: &Mmc3)
+    ensures sem { cart.new ≡ specs.slot_result cart.old m.now }
+{
+    match &mut cart.board {
+        Board::Mmc3Port(b) => b.mmc3 = *m,
+        Board::Mmc3Ext(b) => b.mmc3 = *m,
+        _ => {}
+    }
+}
+
+fn slot_piece(ppu: &Ppu, cart: &Cart, left: u64) -> u16
+    ensures within { result ≤ left }
+    ensures ok {
+        0 < result →
+        (16 ≤ result)
+        × specs.StripReady ppu.now
+        × (ppu.now.dot + result ≤ 257)
+        × specs.SlotBoard cart.now
+        × specs.Paged cart.now
+    }
+{
+    if left < strip::LEAST || !can_use_slot(cart) || !strip::ready(ppu) || !look::covers(cart) {
+        return 0;
+    }
+    let room = 257 - ppu.dot as u64;
+    let k = if room < left { room } else { left };
+    if k < strip::LEAST { 0 } else { k as u16 }
+}
+
+/// Take a piece with a slot latch, four tail dots, or one dot.
+/// Return how many CPU cycles ended.
 #[inline]
 fn step_rest(
     ppu: &mut Ppu,
@@ -560,6 +631,11 @@ fn step_rest(
             ≡ specs.woven_tick (λ j. specs.between region w (n.old + j)) (n.new - n.old) ppu.old cart.old video.old)
     }
 {
+    let k = slot_piece(ppu, cart, count - *n);
+    if k != 0 {
+        *n += k as u64;
+        return step_slot(ppu, cart, video, region, k, wait);
+    }
     let kind = tail_kind(ppu, cart, count - *n);
     if kind != 0 {
         *n += tail::DOTS as u64;
