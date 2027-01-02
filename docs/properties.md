@@ -194,15 +194,15 @@ except the last, which says so.
 | blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | **all 18 pass** (three alternate-revision ROMs run with `--board-revision alt`) |
 | blargg `pal_apu_tests` | The APU on a PAL console | **all 10 pass** (run with `--region pal`) |
 | `dmc_tests` & `volume_tests` (`audio.txt`) | DMC waveform/status and nonlinear APU mixer ratios | **all 5 pass** (`tests/expected/audio.txt`) |
-| Other ROMs that report only on screen or by sound (83 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
+| Other ROMs that report only on screen or by sound (82 of them) | Much else | Awaiting verdicts in `tests/expected/screen.txt` |
 | AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **147 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) |
 | `holy-mapperel` v0.02, `Famicom-Tests/saxtest`, `full_nes_palette`, Tengen RAMBO-1 | Banking/WRAM/mirroring across 16 mappers, `SAX` addressing modes, 448-patch composite palette, mapper 64 | **40 of 40**, **1 of 1**, **1 of 1**, and **6 RAMBO-1 ROMs pass** ([`holy_mapperel.txt`](../tests/expected/holy_mapperel.txt), [`famicom_tests.txt`](../tests/expected/famicom_tests.txt), [`demos.txt`](../tests/expected/demos.txt), `tests/test_board_rambo.py`) |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)
 (verdicts that a ROM leaves in memory: 112 of 115 pass, 0 unsupported, 1 unreadable),
-[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 72
-of 72 pass, including `dmc_dma_during_read4/double_2007_read.nes`), and
+[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 73
+of 73 pass, including `dmc_dma_during_read4/double_2007_read.nes` and `nrom368/test1.nes`), and
 [`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 15 of 15 pass,
 including `nmi_sync/demo_ntsc.nes` and `exram/mmc5exram.nes`), which record what every ROM of
 [the collection](../tools/fetch-test-roms.sh) does, pass or not. `tests/test_blargg.py` and

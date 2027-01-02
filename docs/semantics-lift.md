@@ -2513,3 +2513,47 @@ chain, with Start required in the prefix. The application must supply
 the actual intervals, any necessary entry or exit argument, and separate
 coverage of partial observations. Neither a mandatory route nor a price
 for an unfinished instruction follows from a table.
+
+## 8. Ruling out a RAM value on a family of MMC1 consoles
+
+[`lift::explore`](../crates/lift/src/explore.rt) answers a small question
+about a running console. Can RAM byte `cell` equal `value` at any of the
+next `ticks` frame ends? A `true` return **rules out** the value at all of
+those samples. A `false` return is inconclusive. It can mean that the value
+is possible, the cycle budget ran out, or the program used a feature that
+the analysis cannot handle. A value reached between samples can go unseen.
+
+For example, start with a supported MMC1 console `n` with a quiet APU.
+Suppose RAM byte `$10` starts at zero except for two unknown bits and the
+program copies it to `$20` before the first frame ends, then spins.
+
+```rust
+use lift::explore::{Aim, Known, Way, explore};
+
+let mut known = Known {
+    ram: vec![255; 2048], work: vec![255; 8192], names: vec![false; 2048],
+};
+known.ram[16] = 0x7E;
+let start = Way { nes: n, known, ticks: 0 };
+let aim = Aim { cell: 32, value: 2, ticks: 2 };
+let excluded = explore(start, &aim, 300000);
+```
+
+Here the only copies are `00`, `01`, `80` and `81` in hex. The analysis
+excludes `02`. A one bit in a RAM or work RAM mask means known. In the
+nametable flags, `true` means an entire byte is unknown. A read of a
+partially known RAM byte splits the search on each missing bit. A write can
+establish its value without splitting. The budget counts emulated CPU
+cycles across all branches. The [test driver](../tests/test_lift_explore.py)
+includes setup, mirrored addresses, work RAM and failure cases.
+
+The [soundness theorem](../crates/lift/proofs/ExploreCalls.antt) gives
+`FlatBound.CallsFrom` at `ticks + 1` with no wait for Start. It quantifies
+over legal inputs without reset and well-formed consoles related by
+[`TwinNear`](../crates/nes/specs/TwinsNear.antt), with both vblank counters
+in range and [APUs with frame IRQ inhibited and DMC quiet](../crates/apu/specs/Hush.antt).
+The emulator can use idle pads internally because the check stops on
+accesses to `$4000–$401F`, including either controller. It also checks for
+idle DMA and safe nametable accesses. This is a library API for a bounded
+interval. A longer route claim needs a separate argument connecting its
+starting states and goal to that interval.

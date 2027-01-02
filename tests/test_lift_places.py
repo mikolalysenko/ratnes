@@ -475,7 +475,7 @@ class Plays(PlacesCase):
     between two instructions."""
 
     CODE = bytes([0x78, 0xA9, 0x1F, 0x8D, 0x15, 0x40, 0x4C, 0x06, 0xC0])
-    CAP = 29866
+    CAP = 30005
 
     def loop(self, **words):
         return Node(0xC006, **{"a": (0x1F, 255), "loud": 1, "loan": 1, "soon": 2, "lo": 0, "hi": self.CAP, **words})

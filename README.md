@@ -19,7 +19,30 @@ A formally verified, cycle-accurate NES emulator written in [Rattle](https://git
 
 ## Quick start
 
-### Building
+### Run the example
+
+Download the [release archive](https://github.com/mikolalysenko/ratnes/releases) for Linux x86-64,
+Windows x64, Apple silicon or Intel Mac. Check its SHA-256 and extract the entire folder.
+The [walkthrough](docs/quickstart.md) includes PowerShell commands and expected results.
+You can generate your first game and recording locally with no external downloads.
+
+```sh
+./sentar demo example
+./sentar example/dots.nes example/clip.rgb --raw --start 7 --pads all --exhaustive 0 -o example/guess.rnm --review example/review.html
+./ratnes run example/dots.nes --movie example/guess.rnm --time --hash --png example/last.png
+```
+
+Open `example/review.html` to compare all twelve pictures. For route planning on any
+supported standard-controller cartridge, start with [`ratnes search`](docs/search.md).
+Use `--beam` and `--score` for a multi-core search. On supported NTSC boards,
+[`ratnes-route`](docs/route.md) uses a local C compiler to translate the game for faster
+searches. Try `./ratnes-route search example/press.txt -o example/translated.fm2`.
+
+The checked Rattle emulator and `liftcheck` ship in the Linux archive. The native Mac and Windows
+emulators use the same sources with an **unverified** Rust build. On every platform, sentar
+and the translated planner are outside the proof. See [release builds and cross-platform tests](tools/release/README.md).
+
+### Building from source
 
 The Rattle compiler runs on x86-64-v3 Linux. Keep the unaudited preview compiler inside a sandbox (`tools/sandbox.sh`).
 
@@ -241,10 +264,10 @@ Other emulators (Mesen, Nestopia, FCEUmm, QuickNES) are used only as differentia
 | **[SingleStepTests (`nes6502`)](https://github.com/SingleStepTests/65x02)** | **2,560,000 / 2,560,000** | Every bus cycle of all 256 opcodes ([test_cpu.py](tests/test_cpu.py)) |
 | **[`nestest`](https://github.com/christopherpow/nes-test-roms/blob/95d8f621ae55cee0d09b91519a8989ae0e64753b/other/nestest.txt)** by Kevin Horton | **8,991 / 8,991** | Official and unofficial opcodes, flags, and cycle counts |
 | **[TASVideos NESAccuracyTests](https://tasvideos.org/EmulatorResources/NESAccuracyTests)** | **155 / 156** (`99.4%` of 156 judged) | `1` failure ([a console fails it too](docs/test-roms.md#two-tests-that-consoles-fail)), `0` unsupported mappers, `0` unjudged ([docs/comparison.md](docs/comparison.md)) |
-| **[`nes-test-roms`](https://github.com/christopherpow/nes-test-roms)** | **199 / 201** judged + **5 / 5** audio | `112` using blargg’s protocol · `72` onscreen · `15` picture · `5` audio ([one unreadable, 83 unjudged](docs/test-roms.md#overall-summary)) |
+| **[`nes-test-roms`](https://github.com/christopherpow/nes-test-roms)** | **200 / 202** judged + **5 / 5** audio | `112` using blargg’s protocol · `73` onscreen · `15` picture · `5` audio ([one unreadable, 82 unjudged](docs/test-roms.md#overall-summary)) |
 | **[External hardware suites](docs/test-roms.md#test-programs-of-many-authors)** | **111 / 111** judged | Expansion audio, submappers, VRC2/4/6/7, MMC1A, MMC3B, MMC5, N163, `INC $2007` across 4 clock phases |
 | **Netlist clock-edge suite** | **201 / 201** × 4 phases | Switch-level 2A03/2C02 register & OAM timing ([test_clock_edges.py](tests/test_clock_edges.py), [test_ppu_eval_stop.py](tests/test_ppu_eval_stop.py)) |
-| **[Our own test ROMs](docs/test-roms.md#test-roms-from-the-chips-themselves)** | **4,628 / 4,628** × 4 phases | Five ROMs whose expected bytes come from simulated 2A03/2C02 chips across CPU, PPU, OAM, bus, and CHR-ROM ([test_hwtests.py](tests/test_hwtests.py), [other emulators](docs/test-roms.md#other-emulators)) |
+| **[Our own test ROMs](docs/test-roms.md#test-roms-from-the-chips-themselves)** | **4,636 / 4,636** × 4 phases | Five ROMs whose expected bytes come from simulated 2A03/2C02 chips across CPU, PPU, OAM, bus, and CHR-ROM ([test_hwtests.py](tests/test_hwtests.py), [other emulators](docs/test-roms.md#other-emulators)) |
 | **[`holy-mapperel`](https://github.com/pinobatch/holy-mapperel) + [`saxtest`](https://github.com/HeeminTV/Famicom-Tests) + [`full_nes_palette`](https://forums.nesdev.org/viewtopic.php?t=1209)** | **40 / 40** + **1 / 1** + **1 / 1** | Plus `6` [RAMBO-1 ROMs](https://github.com/teaguecl/nes_tengen_rambo1_research). `49` board modules cover `607` mappers (`472` documented, `135` experimental; [docs/boards.md](docs/boards.md)) |
 
 All `2,182` commercial images of our library, across 132 mappers, run without a crash. For the `2,168` that Mesen can play we compared both emulators' pictures over 30 seconds: **`2,117`** games show the same (`206` of them once ratnes does three things as Mesen does, `42` from another state at power-on), `12` have at most two colours in either, and `39` differ. [Each of those is listed with its cause, or as open](docs/compare-sweep.md#012-the-whole-library-in-pictures-2026-12-31).
