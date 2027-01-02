@@ -632,6 +632,14 @@ class Boards(Compared):
                         with open(self.path("cycles.state"), "rb") as cycles:
                             self.assertEqual(silent.read(), cycles.read(), "headless replay")
 
+    def test_karaoke_pages(self):
+        # With and without the expansion, including a write selecting
+        # an unpopulated socket. https://www.nesdev.org/wiki/NES_2.0_Mapper_515
+        for size, region in ((1024, "ntsc"), (1152, "pal"), (1056, "dendy")):
+            with self.subTest(size=size, region=region):
+                rom = board_rom(515, 0, size, 0, anywhere(), calls=(0x20, 0xC0))
+                self.both(rom, "--region", region)
+
     def test_latches(self):
         self.each(LATCHES)
 
