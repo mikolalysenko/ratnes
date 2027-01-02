@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -53,7 +54,7 @@ class Rom:
         self.fixed, self.names = self.runner(1, 0)
 
     def source(self):
-        return open(os.path.join(HERE, "runner.s")).read()
+        return Path(HERE, "runner.s").read_text(encoding="utf-8")
 
     def last(self):
         """Code behind everything that a test can depend on."""
@@ -61,7 +62,7 @@ class Rom:
 
     def runner(self, banks, single, start=0):
         text = self.source()
-        text = text.replace("        .include screen\n", open(os.path.join(HERE, "screen.s")).read())
+        text = text.replace("        .include screen\n", Path(HERE, "screen.s").read_text(encoding="utf-8"))
         names = ["group%d: .byte %s,0" % (i, '"%s"' % g) for i, g in enumerate(self.groups)]
         text += "\n".join(["numbers: .byte " + ",".join(map(str, range(64))), "banks: .byte %d" % banks,
                            "groups: .byte %d" % len(self.groups),
@@ -187,7 +188,7 @@ def checksum(code, at):
 def read_expected():
     table = {}
     if os.path.exists(EXPECTED):
-        for line in open(EXPECTED):
+        for line in Path(EXPECTED).read_text(encoding="utf-8").splitlines():
             if line.strip() and line[0] != "#":
                 key, check, cycles, want = line.rstrip("\n").split("|")
                 table[key] = (check, None, b"") if cycles == "stopped" else (check, int(cycles), bytes.fromhex(want))

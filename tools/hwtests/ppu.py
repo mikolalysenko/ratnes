@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import zlib
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -67,10 +68,10 @@ class Rom(build.Rom):
     WAKE = "again"
 
     def source(self):
-        return open(os.path.join(HERE, "ppu.s")).read() + waits()
+        return Path(HERE, "ppu.s").read_text(encoding="utf-8") + waits()
 
     def last(self):
-        return open(os.path.join(HERE, "again.s")).read()
+        return Path(HERE, "again.s").read_text(encoding="utf-8")
 
     def asked(self, case, code):
         want = self.expected(case, code)[1] if self.expected else bytes(PLACES * case.count)
@@ -152,7 +153,7 @@ def run_chips(folder, cases, jobs, checks, most=200000):
     rom = Rom(cases, None)
     answers = {c.key: [None] * PLACES for c in cases}
     journal = os.path.join(folder, "journal-%s-%s.txt" % (made_of(folder), runners(cases[0])[2]))
-    for line in open(journal) if os.path.exists(journal) else ():
+    for line in Path(journal).read_text(encoding="utf-8").splitlines() if os.path.exists(journal) else ():
         key, check, place, left = line.rstrip("\n").split("|")
         if key in answers and checks[key] == check:
             answers[key][int(place)] = bytes.fromhex(left)
@@ -204,7 +205,7 @@ def run_chips(folder, cases, jobs, checks, most=200000):
 def read_expected(which):
     table = {}
     if os.path.exists(path_of(which)):
-        for line in open(path_of(which)):
+        for line in Path(path_of(which)).read_text(encoding="utf-8").splitlines():
             if line.strip() and line[0] != "#":
                 key, check, want = line.rstrip("\n").split("|")
                 table[key] = (check, 0, b"".join(bytes.fromhex(w) for w in want.split(" ")))
