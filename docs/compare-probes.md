@@ -258,6 +258,32 @@ positions. The test pins this digital simulation. Which OAM rows a
 physical console copies, including the effect of charge sharing, remains
 UNPINNED. The setting therefore stays optional.
 
+#### Restarting during sprite fetches
+
+For each of the 50 [restart programs](../tests/test_ppu_hit_gate.py),
+I compared the first sample with $2002 D6 high, counting from sample
+zero. The two tables in that test are from the coupled 2A03 and 2C02G
+simulation. Ratnes matches all four phases with row copies on.
+
+Mesen 2.1.1 ran the same images in its headless test runner. I used
+the NTSC, zero-RAM, NES-001 [settings](../tools/compare/mesen_trace.py)
+with a fresh portable home for every run. I ran each program twice,
+first with both `enablePpuOamRowCorruption` and `enablePpuSpriteEvalBug`
+off, then with both on. These four results differed from every phase
+in both runs. A dash means no hit in 18 samples.
+
+| Line | Cycle at final $2001 store | Netlist positions 0, 1, 2, 3 | Mesen 2.1.1 |
+| --- | ---: | --- | ---: |
+| 1 | 2046 | –, –, –, – | 15 |
+| 2 | 2131 | –, 0, –, – | 4 |
+| 2 | 2134 | –, 0, –, – | 4 |
+| 2 | 2135 | –, –, –, – | 4 |
+
+The late transfer between [the two sprite-zero latches](semantics-ppu.md#sprite-zero-identity-when-rendering-resumes)
+is visible on internal nodes. No console measurement is available for
+these programs. The comparison includes differences in boot timing
+and OAM behaviour between the machines.
+
 ### 5. `p05_nmi_enable_delay` — `$2000` NMI enable/disable and 1-instruction delay
 
 Docs: <https://www.nesdev.org/wiki/NMI>
