@@ -1615,6 +1615,14 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    **The end of the search.** Evaluation ends when OAMADDR steps out of the last sprite, whoever makes it step
    (`SpriteState::eval_end`). Only the clear of a rendered line, up to dot 64, takes that back:
    - the pulse of a write in the search ends it if OAMADDR was `$FC` or more (with a step by one, `$FF`);
+   - in an even dot of evaluation this comparison uses the address just loaded. The counter
+     advances once and the pulse can still expose carry from that new address to node 272.
+     For example, with OAMADDR set to `$F0` before evaluation, position 0 and a CPU write to `$2004`
+     ending at dot 67, the shared load takes `$F8` to `$FC`. The end flag goes up on the odd
+     dot before the last sprite can write its Y. The next read returns `$FF`, not `$F0`.
+     [The sweep](../tests/test_ppu_write_carry.py) covers 105 programs in all four clock
+     positions. The observation comes from the coupled netlists. UNPINNED on physical consoles,
+     the 2C07 and the UA6538.
    - so does a store in byte `$FF` in the vertical blank, which every sprite DMA from OAMADDR 0 ends with. That
      doesn't show as long as rendering comes on before a line's clear is over. If it comes on later, that
      line finds no sprites.
@@ -1786,6 +1794,15 @@ What is known about the values that differ, and what is not modelled:
 - **A faster memory.** The simulated one answers in 140 ns. With one that answers within half a dot
   (93 ns) some bytes read under a raised ALE are different ones, and so is sometimes the byte that
   the second of two reads in neighbouring cycles returns.
+- **`INC $2007` outside rendering.** The switch simulation with a digital address latch can
+  miss the extra write through the external latch even when it sees the correct CPU write
+  data. Changing the memory time from four through eight half master clocks did not
+  reproduce the complete [console alignment table](https://github.com/100thCoin/NES-INC2007Alignment).
+  `tests/test_clock_edges.py` checks the measured console. The [additional tests](../tests/test_ppu_rmw_addresses.py)
+  check the destination of the extra byte, including carry across a page, and the two
+  palette checks in [RMW2007Test](https://github.com/100thCoin/NES-INC2007Alignment/blob/main/source/RMW2007Test.asm).
+  In the second palette case the assembly primes the buffer with `$10` and checks only the colour.
+  A write behind that palette address remains UNPINNED.
 
 ## Sprite-zero identity when rendering resumes
 

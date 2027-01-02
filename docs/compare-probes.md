@@ -308,6 +308,24 @@ position 3. The [write pulse](semantics-ppu.md#the-last-write-to-secondary-oam)
 also depends on clock position. These are end-to-end comparisons.
 They do not isolate a cause in Mesen. Physical readings are outstanding.
 
+#### A CPU write near the end of OAM evaluation
+
+The [105 OAM carry programs](../tests/test_ppu_write_carry.py) use
+the same sequence of four reads, here following a write to `$2004` with
+rendering still enabled. I used the same two Mesen settings above.
+Mesen 2.1.1 gave identical results with both settings. In 98 cases
+the four bytes differed from all simulated positions. Looking at only
+the two `$2004` bytes, 40 pairs still differed from every position.
+For example, leave `$2003` alone and store `$13` at cycle 1885. Mesen
+read `5C 08` from `$2004`. The netlists gave `08 F0`, `08 F0`,
+`89 14`, and `C8 F0` respectively.
+
+Ratnes matched the four reads in all 420 runs. Comparing the 256
+primary and 32 secondary bytes at a common time in sprite fetch
+(1921 CPU cycles after the boot program) also gave equal results.
+The test pins the CPU reads. The internal memories were checked
+separately. UNPINNED on physical hardware.
+
 ### 5. `p05_nmi_enable_delay` — `$2000` NMI enable/disable and 1-instruction delay
 
 Docs: <https://www.nesdev.org/wiki/NMI>
