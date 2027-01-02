@@ -259,6 +259,18 @@ class VsPanelTests(unittest.TestCase):
         # It watches the second CPU only.
         self.assertEqual(starts(False, 200, "--panel", "main"), 1)
 
+    def test_seven_bit_device_number(self):
+        # https://www.nesdev.org/wiki/NES_2.0#Default_Expansion_Device
+        # $05 denotes the left stick. $45 is the Gigggle TV Pump.
+        # Even on a mismatched image that number must not swap sticks.
+        row = "|0|.......A|........||\n"
+        header = "version 3\nport0 1\nport1 1\nport2 0\n|0|........|........||\n"
+        movie = self.write("stick.fm2", (header + row * 4).encode())
+        for number, left in ((5, True), (0x85, True), (0x45, False), (0xC5, False)):
+            with self.subTest(number=number):
+                got = self.ports("--movie", movie, "--force", device=number)
+                self.assertEqual([b & 1 for b in got], [0, 1] if left else [1, 0])
+
     def test_sticks(self):
         """The left stick is on $4017. Whoever has it, buttons 1 to 4 stay where they are."""
         # Both players hold one thing each at a time, in the order of the shift register.

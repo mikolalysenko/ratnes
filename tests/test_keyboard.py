@@ -112,6 +112,15 @@ class Keyboard(unittest.TestCase):
     def test_no_key_is_down(self):
         self.assertEqual(self.scan("--keyboard", "none"), UP)
 
+    def test_seven_bit_device_number(self):
+        # https://www.nesdev.org/wiki/NES_2.0#Default_Expansion_Device
+        image = bytearray(sold_with_a_keyboard(scanner()))
+        for number, expected in ((0x23, UP), (0xA3, UP), (0x63, [0] * (OFF + 1)), (0xE3, [0] * (OFF + 1))):
+            with self.subTest(number=number):
+                image[15] = number
+                self.save(image)
+                self.assertEqual(self.scan(), expected)
+
     def test_every_key(self):
         self.assertEqual(len(KEYS), 72)
         for name, _, _ in KEYS:

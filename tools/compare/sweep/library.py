@@ -97,7 +97,8 @@ def has_keyboard(game):
     """Whether ratnes plugs the keyboard of Family BASIC in for it (`keyboard::comes_with`)."""
     data = common.load_rom_spec(game["local_rom"])[0]
     if data[7] & 0x0C == 8:
-        return data[15] & 0x3F == 0x23
+        # https://www.nesdev.org/wiki/NES_2.0#Default_Expansion_Device
+        return data[15] & 0x7F == 0x23
     with open(os.path.join(ROOT, "src", "known.rt"), encoding="utf-8") as source:
         rows = source.read().split("const KEYBOARD")[1].split("];")[0]
     return "0x%08X" % zlib.crc32(data[16:]) in rows

@@ -133,6 +133,18 @@ class TestPadFormat(unittest.TestCase):
 
 
 class TestRomSpec(unittest.TestCase):
+    def test_sweep_uses_seven_device_bits(self):
+        # https://www.nesdev.org/wiki/NES_2.0#Default_Expansion_Device
+        from sweep import library
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "keys.nes")
+            for device, expected in ((0x23, True), (0xA3, True), (0x63, False), (0xE3, False)):
+                header = b"NES\x1A" + bytes([1, 0, 0, 8]) + bytes(7) + bytes([device])
+                with open(path, "wb") as f:
+                    f.write(header + bytes(16384))
+                self.assertEqual(library.has_keyboard({"local_rom": path}), expected, device)
+
     def test_nes_and_zip_specs(self):
         rom = ines(b"\xEA")
         with tempfile.TemporaryDirectory() as tmp:
