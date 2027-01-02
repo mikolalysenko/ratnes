@@ -51,7 +51,7 @@ class Sweep(unittest.TestCase):
     def test_all_members_including_bad_images(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            args = SimpleNamespace(exe=harness.RATNES, against=None, games=folder,
+            args = SimpleNamespace(exe=harness.RATNES, against=None, games=folder, rows=[],
                                    frames=5, repeat=1, seed=17, details=False, check=True, check_only=False)
             with zipfile.ZipFile(folder / "private.zip", "w") as z:
                 z.writestr("a.nes", harness.ines([0x4C, 0, 0x80]))
@@ -65,6 +65,23 @@ class Sweep(unittest.TestCase):
             self.assertEqual(failures, 2)
             self.assertNotIn("private", output.getvalue())
             self.assertIn("3 images", output.getvalue())
+
+    def test_subset_keeps_row_numbers_and_rejects_missing_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            args = SimpleNamespace(games=folder, rows=[2, 5], details=False)
+            with zipfile.ZipFile(folder / "private.zip", "w") as z:
+                z.writestr("first.nes", b"first")
+                z.writestr("second.nes", b"second")
+            rom = folder / "image.nes"
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                with patch.object(sweep, "measure", return_value=(0, 1001, 1)):
+                    rows, failures = sweep.sweep(args, rom)
+            self.assertEqual(rom.read_bytes(), b"second")
+            self.assertEqual(rows, [(1001, 2, 0, 1)])
+            self.assertEqual(failures, 1)
+            self.assertIn("Subset", output.getvalue())
+            self.assertIn("row 5 missing", output.getvalue())
 
     def test_check_only_and_missing_or_different_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,6 +8,7 @@ archive, failed run, incomplete replay or missed minimum makes the command fail.
 Only row numbers, mapper numbers and summary statistics are printed by default.
 With --check, run separate untimed comparisons against cycle-by-cycle execution
 and, if supplied, the old build. Use --check-only for a correctness pass alone.
+Use --rows to reproduce individual results on an unchanged library.
 """
 import argparse
 from fractions import Fraction
@@ -116,6 +117,9 @@ def measure(args, rom):
 def sweep(args, rom):
     archives = sorted(p for p in args.games.iterdir() if p.suffix.lower() == ".zip")
     rows, errors, empty, count = [], 0, 0, 0
+    selected = set(args.rows)
+    if selected:
+        print(f"Subset of {len(selected)} requested image rows", flush=True)
     for index, path in enumerate(archives, 1):
         try:
             with zipfile.ZipFile(path) as z:
@@ -124,6 +128,8 @@ def sweep(args, rom):
                     empty += 1
                 for member in members:
                     count += 1
+                    if selected and count not in selected:
+                        continue
                     try:
                         rom.write_bytes(z.read(member))
                         mapper, rate, gain = measure(args, rom)
@@ -139,8 +145,11 @@ def sweep(args, rom):
         except (OSError, zipfile.BadZipFile) as error:
             errors += 1
             print(f"archive {index} failed ({type(error).__name__})", flush=True)
-        if index % 200 == 0:
+        if not selected and index % 200 == 0:
             print(f"{index}/{len(archives)} archives, {errors} failures", flush=True)
+    for row in sorted(r for r in selected if r < 1 or r > count):
+        print(f"row {row} missing")
+        errors += 1
     print(f"{len(archives)} archives, {empty} without .nes files, {count} images, {errors} failures")
     return rows, errors
 
@@ -171,6 +180,7 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--seed", type=int, default=17, help="as in speed.py, 0 leaves both pads idle")
     parser.add_argument("--minimum", type=int, default=1000)
+    parser.add_argument("--rows", type=int, nargs="+", default=[], help="only run these image rows (one-based)")
     verify_mode = parser.add_mutually_exclusive_group()
     verify_mode.add_argument("--check", action="store_true", help="compare state, pictures and audio before timing")
     verify_mode.add_argument("--check-only", action="store_true", help="only compare state, pictures and audio")
