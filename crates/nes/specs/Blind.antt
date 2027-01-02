@@ -1,0 +1,551 @@
+-- Running one blind console in place of many twins.
+--
+-- `TwinWork known known_work` is an equivalence relation (`twin_work_self`, `twin_work_back`,
+-- `twin_work_through`) and is monotone in the masks (`twin_work_less`). Fixing the APU to a single
+-- hushed state (`rest_apu`, with `hush_rest_apu`), masking internal RAM and 8 KiB MMC1 work RAM
+-- down to their known bits, and erasing counters/ports/unkeyed PPU fields yields `blind`. Every
+-- console is a twin of its blind image (`blind_twin`), `blind` keeps well-formedness
+-- (`blind_well_formed`), and two well-formed consoles are twins iff their blind images are equal
+-- (`blind_same`, `blind_same_back`).
+--
+-- When a program needs to branch on an unknown bit `w ∈ {1, 2, 4, ..., 128}` of RAM or work RAM,
+-- `twin_fork` and `twin_fork_work` split `TwinWork` into the cleared-bit and set-bit branches.
+-- Stepping one cycle under the conditions of `twins_work` keeps the real console a twin of the
+-- re-blinded next state of the blind console (`blind_step`).
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/APU_Frame_Counter
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/MMC1
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_power_on, frame_power_on
+from Rattle.apu.specs.Hush use Hush
+from Rattle.apu.types use Apu
+from Rattle.cart.specs.Range use ByteList, byte_list_set
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.nes.specs.EqualFutures use nes_cycle_lines_fn, no_counts
+from Rattle.nes.specs.Lines use no_lines
+from Rattle.nes.specs.Ports use ports_power_on
+from Rattle.nes.specs.Twins use
+    Mmc1Cart, RamTwin, TwinWork, WorkTwin, after, after_work, allowed_work, cycle_mmc1_board,
+    cycle_mmc1_prg_ram_bytes, cycle_mmc1_prg_ram_length, cycle_ram_bytes, cycle_ram_length,
+    rest_cart, rest_of, rest_work, twins_work
+from Rattle.nes.types use Input, Nes, Output, Wires
+from Rattle.ppu.specs.Choice use elim_bool
+from Rattle.ppu.specs.Keyed use keyed
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, length, ltb, not, refl, true, ◌&&◌, ◌≡◌,
+    ◌⊎◌, ◌||◌
+from native.Bits use
+    bit_and-le_left, bit_and_assoc, bit_and_comm, bit_and_self, bit_not, bit_not_of_lt,
+    bit_or-lt-two-pow, eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_not,
+    test_bit-bit_or, test_bit-two-pow, test_bit_of_lt-two-pow, two-pow-lt-two-pow, zero-bit_and
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff
+from native.List use ext_get_or, get_or, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use add-suc, add-zero, suc-add, zero-add
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Part 3.1: Equivalence and monotonicity of `TwinWork` ----
+
+-- `TwinWork` is reflexive.
+pub twin_work_self :
+  (known known_work : ℕ → ℕ) (a : Nes) → TwinWork known known_work a a
+twin_work_self _ _ _ = (refl, λ _ _. refl, λ _ _. refl)
+
+-- `TwinWork` is symmetric.
+pub twin_work_back :
+  (known known_work : ℕ → ℕ) (a b : Nes)
+  → TwinWork known known_work a b → TwinWork known known_work b a
+twin_work_back _ _ _ _ h = (sym h.0, λ i hi. sym (h.1 i hi), λ i hi. sym (h.2 i hi))
+
+-- `TwinWork` is transitive.
+pub twin_work_through :
+  (known known_work : ℕ → ℕ) (a b c : Nes)
+  → TwinWork known known_work a b → TwinWork known known_work b c
+  → TwinWork known known_work a c
+twin_work_through _ _ _ _ _ ab bc =
+  (ab.0 ∙ bc.0, λ i hi. ab.1 i hi ∙ bc.1 i hi, λ i hi. ab.2 i hi ∙ bc.2 i hi)
+
+-- Agreement on a wider mask implies agreement on any submask.
+bit-and-submask :
+  (x y m k : ℕ) → bit_and m k ≡ m → bit_and x k ≡ bit_and y k → bit_and x m ≡ bit_and y m
+bit-and-submask x y m k sub eq =
+  ap (bit_and x) (sym sub)
+  ∙ ap (bit_and x) (bit_and_comm m k)
+  ∙ sym (bit_and_assoc x k m)
+  ∙ ap (λ z. bit_and z m) eq
+  ∙ bit_and_assoc y k m
+  ∙ ap (bit_and y) (bit_and_comm k m)
+  ∙ ap (bit_and y) sub
+
+-- Forgetting known bits preserves `TwinWork`.
+pub twin_work_less :
+  (known known_work less less_work : ℕ → ℕ) (a b : Nes)
+  → ((i : ℕ) → i < 2048 → bit_and (less i) (known i) ≡ less i)
+  → ((i : ℕ) → i < 8192 → bit_and (less_work i) (known_work i) ≡ less_work i)
+  → TwinWork known known_work a b → TwinWork less less_work a b
+twin_work_less known known_work less less_work a b hram hwork tw =
+  ( tw.0
+  , λ i hi. bit-and-submask (get_or a.ram i 0) (get_or b.ram i 0) (less i) (known i)
+      (hram i hi) (tw.1 i hi)
+  , λ i hi. bit-and-submask (get_or a.cart.prg_ram i 0) (get_or b.cart.prg_ram i 0)
+      (less_work i) (known_work i) (hwork i hi) (tw.2 i hi) )
+
+-- Twins share the same cartridge board, `allowed_work`, and `after`.
+pub twin_work_mmc1 :
+  (known known_work : ℕ → ℕ) (a b : Nes)
+  → TwinWork known known_work a b → Mmc1Cart a.cart → Mmc1Cart b.cart
+twin_work_mmc1 _ _ _ _ tw hm =
+  (hm.0, ap (λ (n : Nes). n.cart.board) (sym tw.0) ∙ hm.1)
+
+pub allowed_work_twin :
+  (known known_work : ℕ → ℕ) (a b : Nes)
+  → TwinWork known known_work a b
+  → allowed_work known known_work a ≡ allowed_work known known_work b
+allowed_work_twin known known_work _ _ tw = ap (allowed_work known known_work) tw.0
+
+pub after_twin :
+  (known known_work : ℕ → ℕ) (a b : Nes)
+  → TwinWork known known_work a b → after known a ≡ after known b
+after_twin known _ _ _ tw = ap (after known) tw.0
+
+-- ---- Part 3.2: Fixed hushed APU and the blind console ----
+
+-- One fixed hushed APU: power-on state with frame counter IRQ inhibited.
+-- https://www.nesdev.org/wiki/APU_Frame_Counter
+abbrev pub rest_apu : Apu
+rest_apu = record (apu_power_on false) {
+  frame = record (frame_power_on false) { irq_inhibit = true };
+}
+
+-- `rest_apu` satisfies `Hush`.
+pub hush_rest_apu : Hush rest_apu
+hush_rest_apu = (refl, refl, refl, refl)
+
+-- Mask each byte of a list by `k` starting at index `base`.
+abbrev pub mask_from : (ℕ → ℕ) → ℕ → List ℕ → List ℕ
+mask_from _ _ [] = []
+mask_from k base (x ∷ xs) = bit_and x (k base) ∷ mask_from k (suc base) xs
+
+-- Mask each byte of a list at index `i` by `k i`.
+abbrev pub mask_bytes : (ℕ → ℕ) → List ℕ → List ℕ
+mask_bytes k xs = mask_from k 0 xs
+
+-- `n` reduced to its canonical blind representative: RAM and work RAM cut down to their known
+-- bits, unkeyed PPU fields erased, counters zeroed, ports reset, and APU set to `rest_apu`.
+abbrev pub blind : (ℕ → ℕ) → (ℕ → ℕ) → Nes → Nes
+blind known known_work n = record n {
+  counters = no_counts;
+  ppu = keyed n.ppu;
+  apu = rest_apu;
+  ram = mask_bytes known n.ram;
+  ports = ports_power_on;
+  cart = record n.cart { prg_ram = mask_bytes known_work n.cart.prg_ram };
+}
+
+-- Well-formedness of an MMC1 console for `TwinWork`: 2 KiB internal RAM of bytes, 8 KiB
+-- cartridge work RAM of bytes, and `Board.Mmc1`.
+abbrev pub WellFormed : Nes → Type 0
+WellFormed n =
+  (length n.ram ≡ 2048)
+  × ByteList n.ram
+  × (length n.cart.prg_ram ≡ 8192)
+  × ByteList n.cart.prg_ram
+  × Mmc1Cart n.cart
+
+length-mask-from :
+  (k : ℕ → ℕ) (base : ℕ) (xs : List ℕ) → length (mask_from k base xs) ≡ length xs
+length-mask-from _ _ [] = refl
+length-mask-from k base (_ ∷ xs) = ap suc (length-mask-from k (suc base) xs)
+
+byte-list-mask-from :
+  (k : ℕ → ℕ) (base : ℕ) (xs : List ℕ) → ByteList xs → ByteList (mask_from k base xs)
+byte-list-mask-from _ _ [] _ _ = omega
+byte-list-mask-from k base (x ∷ _) h zero = omega (bit_and-le_left x (k base), h zero)
+byte-list-mask-from k base (_ ∷ xs) h (suc i) =
+  byte-list-mask-from k (suc base) xs (λ j. h (suc j)) i
+
+get_or-mask-from :
+  (k : ℕ → ℕ) (base i : ℕ) (xs : List ℕ)
+  → get_or (mask_from k base xs) i 0 ≡ bit_and (get_or xs i 0) (k (base + i))
+get_or-mask-from k base i [] = sym (zero-bit_and (k (base + i)))
+get_or-mask-from k base zero (x ∷ _) = ap (λ j. bit_and x (k j)) (sym (add-zero base))
+get_or-mask-from k base (suc i) (_ ∷ xs) =
+  get_or-mask-from k (suc base) i xs
+  ∙ ap (λ j. bit_and (get_or xs i 0) (k j)) (suc-add base i ∙ sym (add-suc base i))
+
+get_or-mask-bytes :
+  (k : ℕ → ℕ) (i : ℕ) (xs : List ℕ)
+  → get_or (mask_bytes k xs) i 0 ≡ bit_and (get_or xs i 0) (k i)
+get_or-mask-bytes k i xs =
+  get_or-mask-from k 0 i xs ∙ ap (λ j. bit_and (get_or xs i 0) (k j)) (zero-add i)
+
+bit-and-idemp : (x m : ℕ) → bit_and (bit_and x m) m ≡ bit_and x m
+bit-and-idemp x m = bit_and_assoc x m m ∙ ap (bit_and x) (bit_and_self m)
+
+-- Every console is a twin of its blind representative.
+pub blind_twin :
+  (known known_work : ℕ → ℕ) (n : Nes)
+  → TwinWork known known_work n (blind known known_work n)
+blind_twin known known_work n =
+  ( refl
+  , λ i _. sym (ap (λ v. bit_and v (known i)) (get_or-mask-bytes known i n.ram)
+      ∙ bit-and-idemp (get_or n.ram i 0) (known i))
+  , λ i _. sym (ap (λ v. bit_and v (known_work i)) (get_or-mask-bytes known_work i n.cart.prg_ram)
+      ∙ bit-and-idemp (get_or n.cart.prg_ram i 0) (known_work i)) )
+
+-- `blind` preserves RAM length, work RAM length, `ByteList`, `Mmc1Cart`, and gives `Hush`.
+pub blind_ram_length :
+  (known known_work : ℕ → ℕ) (n : Nes) → length (blind known known_work n).ram ≡ length n.ram
+blind_ram_length known _ n = length-mask-from known 0 n.ram
+
+pub blind_ram_bytes :
+  (known known_work : ℕ → ℕ) (n : Nes) → ByteList n.ram → ByteList (blind known known_work n).ram
+blind_ram_bytes known _ n h = byte-list-mask-from known 0 n.ram h
+
+pub blind_prg_ram_length :
+  (known known_work : ℕ → ℕ) (n : Nes)
+  → length (blind known known_work n).cart.prg_ram ≡ length n.cart.prg_ram
+blind_prg_ram_length _ known_work n = length-mask-from known_work 0 n.cart.prg_ram
+
+pub blind_prg_ram_bytes :
+  (known known_work : ℕ → ℕ) (n : Nes)
+  → ByteList n.cart.prg_ram → ByteList (blind known known_work n).cart.prg_ram
+blind_prg_ram_bytes _ known_work n h = byte-list-mask-from known_work 0 n.cart.prg_ram h
+
+pub blind_mmc1 :
+  (known known_work : ℕ → ℕ) (n : Nes) → Mmc1Cart n.cart → Mmc1Cart (blind known known_work n).cart
+blind_mmc1 _ _ _ h = h
+
+pub blind_hush : (known known_work : ℕ → ℕ) (n : Nes) → Hush (blind known known_work n).apu
+blind_hush _ _ _ = hush_rest_apu
+
+pub blind_well_formed :
+  (known known_work : ℕ → ℕ) (n : Nes) → WellFormed n → WellFormed (blind known known_work n)
+blind_well_formed known known_work n wf =
+  ( blind_ram_length known known_work n ∙ wf.0
+  , blind_ram_bytes known known_work n wf.1
+  , blind_prg_ram_length known known_work n ∙ wf.2
+  , blind_prg_ram_bytes known known_work n wf.3
+  , wf.4 )
+
+-- One cycle preserves `WellFormed` whenever the CPU data pin is a byte (< 256).
+pub cycle_well_formed :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → WellFormed n → (cpu_pins_fn n.cpu).«data» < 256
+  → WellFormed (nes_cycle_lines_fn n out input lines).0
+cycle_well_formed n out input lines wf hdata =
+  ( cycle_ram_length n out input lines ∙ wf.0
+  , cycle_ram_bytes n out input lines wf.1 hdata
+  , cycle_mmc1_prg_ram_length n out input lines wf.4 ∙ wf.2
+  , cycle_mmc1_prg_ram_bytes n out input lines wf.4 wf.3 hdata
+  , cycle_mmc1_board n out input lines wf.4 )
+
+abbrev BytesTwin : ℕ → (ℕ → ℕ) → List ℕ → List ℕ → Type 0
+BytesTwin bound k r s =
+  (i : ℕ) → i < bound → bit_and (get_or r i 0) (k i) ≡ bit_and (get_or s i 0) (k i)
+
+mask-bytes-same :
+  (bound : ℕ) (k : ℕ → ℕ) (r s : List ℕ)
+  → length r ≡ bound → length s ≡ bound → BytesTwin bound k r s
+  → mask_bytes k r ≡ mask_bytes k s
+mask-bytes-same bound k r s hr hs htw =
+  let lr : length (mask_bytes k r) ≡ bound = length-mask-from k 0 r ∙ hr in
+  let ls : length (mask_bytes k s) ≡ bound = length-mask-from k 0 s ∙ hs in
+  ext_get_or 0 (mask_bytes k r) (mask_bytes k s) (lr ∙ sym ls) (λ i hi.
+    let hib : i < bound = subst (λ n. i < n) lr hi in
+    get_or-mask-bytes k i r ∙ htw i hib ∙ sym (get_or-mask-bytes k i s))
+
+-- Two twins with 2 KiB RAM and 8 KiB work RAM have equal blind consoles.
+pub blind_same :
+  (known known_work : ℕ → ℕ) (a b : Nes)
+  → length a.ram ≡ 2048 → length b.ram ≡ 2048
+  → length a.cart.prg_ram ≡ 8192 → length b.cart.prg_ram ≡ 8192
+  → TwinWork known known_work a b
+  → blind known known_work a ≡ blind known known_work b
+blind_same known known_work a b hla hlb hlaw hlbw tw =
+  let hram = mask-bytes-same 2048 known a.ram b.ram hla hlb tw.1 in
+  let hwork = mask-bytes-same 8192 known_work a.cart.prg_ram b.cart.prg_ram hlaw hlbw tw.2 in
+  λ t. record (tw.0 t) {
+    apu = rest_apu;
+    ram = hram t;
+    cart = record (tw.0 t).cart { prg_ram = hwork t };
+  }
+
+-- Converse: equal blind consoles imply `TwinWork` (even without length hypotheses).
+pub blind_same_back :
+  (known known_work : ℕ → ℕ) (a b : Nes)
+  → blind known known_work a ≡ blind known known_work b
+  → TwinWork known known_work a b
+blind_same_back known known_work a b eq =
+  twin_work_through known known_work a (blind known known_work b) b
+    (subst (TwinWork known known_work a) eq (blind_twin known known_work a))
+    (twin_work_back known known_work b (blind known known_work b)
+      (blind_twin known known_work b))
+
+-- ---- Part 3.3: Forking on an unknown bit (`twin_fork` and `twin_fork_work`) ----
+
+-- `w` is one of the eight single-bit weights {1, 2, 4, 8, 16, 32, 64, 128}.
+abbrev pub IsBit : ℕ → Type 0
+IsBit w = (b : ℕ) × (b < 8) × (w ≡ 2 ^ b)
+
+-- Mask `known` with bit(s) `w` of byte `i` also marked known.
+abbrev pub with_known : (ℕ → ℕ) → (i w : ℕ) → (ℕ → ℕ)
+with_known known i w = λ j. cond (eqb j i) (bit_or (known j) w) (known j)
+
+-- Clear / set bit(s) `w` in byte `i` of a byte list.
+abbrev pub clear_byte_bit : List ℕ → (i w : ℕ) → List ℕ
+clear_byte_bit xs i w = set xs i (bit_and (get_or xs i 0) (255 - w))
+
+abbrev pub set_byte_bit : List ℕ → (i w : ℕ) → List ℕ
+set_byte_bit xs i w = set xs i (bit_or (get_or xs i 0) w)
+
+-- Console `m` with bit `w` of internal RAM byte `i` cleared / set.
+abbrev pub with_ram_clear : Nes → (i w : ℕ) → Nes
+with_ram_clear m i w = record m { ram = clear_byte_bit m.ram i w }
+
+abbrev pub with_ram_set : Nes → (i w : ℕ) → Nes
+with_ram_set m i w = record m { ram = set_byte_bit m.ram i w }
+
+-- Console `m` with bit `w` of cartridge work RAM byte `i` cleared / set.
+abbrev pub with_work_clear : Nes → (i w : ℕ) → Nes
+with_work_clear m i w =
+  record m { cart = record m.cart { prg_ram = clear_byte_bit m.cart.prg_ram i w } }
+
+abbrev pub with_work_set : Nes → (i w : ℕ) → Nes
+with_work_set m i w =
+  record m { cart = record m.cart { prg_ram = set_byte_bit m.cart.prg_ram i w } }
+
+-- Well-formedness preservation for the four bit-branching edits.
+pub with_ram_clear_well_formed :
+  (m : Nes) (i w : ℕ) → WellFormed m → WellFormed (with_ram_clear m i w)
+with_ram_clear_well_formed m i w wf =
+  ( length-set m.ram i _ ∙ wf.0
+  , byte_list_set m.ram i _ wf.1 (omega (bit_and-le_left (get_or m.ram i 0) (255 - w), wf.1 i))
+  , wf.2, wf.3, wf.4 )
+
+pub with_ram_set_well_formed :
+  (m : Nes) (i w : ℕ) → IsBit w → WellFormed m → WellFormed (with_ram_set m i w)
+with_ram_set_well_formed m i w (b, hb, hw) wf =
+  let hlt : w < 256 = subst (λ v. v < 256) (sym hw) (two-pow-lt-two-pow b 8 hb) in
+  ( length-set m.ram i _ ∙ wf.0
+  , byte_list_set m.ram i _ wf.1 (bit_or-lt-two-pow 8 (get_or m.ram i 0) w (wf.1 i) hlt)
+  , wf.2, wf.3, wf.4 )
+
+pub with_work_clear_well_formed :
+  (m : Nes) (i w : ℕ) → WellFormed m → WellFormed (with_work_clear m i w)
+with_work_clear_well_formed m i w wf =
+  ( wf.0, wf.1
+  , length-set m.cart.prg_ram i _ ∙ wf.2
+  , byte_list_set m.cart.prg_ram i _ wf.3
+      (omega (bit_and-le_left (get_or m.cart.prg_ram i 0) (255 - w), wf.3 i))
+  , wf.4 )
+
+pub with_work_set_well_formed :
+  (m : Nes) (i w : ℕ) → IsBit w → WellFormed m → WellFormed (with_work_set m i w)
+with_work_set_well_formed m i w (b, hb, hw) wf =
+  let hlt : w < 256 = subst (λ v. v < 256) (sym hw) (two-pow-lt-two-pow b 8 hb) in
+  ( wf.0, wf.1
+  , length-set m.cart.prg_ram i _ ∙ wf.2
+  , byte_list_set m.cart.prg_ram i _ wf.3
+      (bit_or-lt-two-pow 8 (get_or m.cart.prg_ram i 0) w (wf.3 i) hlt)
+  , wf.4 )
+
+-- Byte-level bit split: if `x` has bit `b` clear (`b < 8`) and agrees with `y` on `k`, then `x`
+-- agrees with `y & (255 - 2 ^ b)` on `k | 2 ^ b`.
+fork-clear-byte :
+  (x y k b : ℕ) → b < 8 → x < 256 → y < 256
+  → bit_and x k ≡ bit_and y k → test_bit x b ≡ false
+  → bit_and x (bit_or k (2 ^ b)) ≡ bit_and (bit_and y (255 - 2 ^ b)) (bit_or k (2 ^ b))
+fork-clear-byte x y k b hb hx hy heq hclr =
+  let hw : 2 ^ b < 256 = two-pow-lt-two-pow b 8 hb in
+  let hnot : bit_not 8 (2 ^ b) ≡ 255 - 2 ^ b = bit_not_of_lt 8 (2 ^ b) hw in
+  rw (← hnot)
+    (eq_of_test_bit-eq _ _ (λ j.
+      let hj : (test_bit x j && test_bit k j) ≡ (test_bit y j && test_bit k j) =
+        sym (test_bit-bit_and x k j) ∙ ap (λ z. test_bit z j) heq ∙ test_bit-bit_and y k j in
+      let lhs : test_bit (bit_and x (bit_or k (2 ^ b))) j
+          ≡ (test_bit x j && (test_bit k j || eqb j b)) =
+        test_bit-bit_and x (bit_or k (2 ^ b)) j
+        ∙ ap (λ c. test_bit x j && c)
+            (test_bit-bit_or k (2 ^ b) j ∙ ap (λ c. test_bit k j || c) (test_bit-two-pow b j)) in
+      let rhs : test_bit (bit_and (bit_and y (bit_not 8 (2 ^ b))) (bit_or k (2 ^ b))) j
+          ≡ ((test_bit y j && (ltb j 8 && not (eqb j b))) && (test_bit k j || eqb j b)) =
+        test_bit-bit_and (bit_and y (bit_not 8 (2 ^ b))) (bit_or k (2 ^ b)) j
+        ∙ (λ t.
+            (test_bit-bit_and y (bit_not 8 (2 ^ b)) j
+              ∙ ap (λ c. test_bit y j && c)
+                  (test_bit-bit_not 8 (2 ^ b) j
+                    ∙ ap (λ c. ltb j 8 && not c) (test_bit-two-pow b j))) t
+            && (test_bit-bit_or k (2 ^ b) j
+              ∙ ap (λ c. test_bit k j || c) (test_bit-two-pow b j)) t) in
+      lhs
+      ∙ elim_bool (ltb j 8)
+          (λ h8.
+            elim_bool (eqb j b)
+              (λ hjb.
+                let ejb : j ≡ b = (eqb-eq-true_iff j b).0 hjb in
+                let hxj : test_bit x j ≡ false = ap (test_bit x) ejb ∙ hclr in
+                rw (h8, hjb, hxj) grind_qf)
+              (λ njb. rw (h8, njb) (grind_qf (hj))))
+          (λ n8.
+            let hge : 8 ≤ j = (ltb-eq-false_iff j 8).0 n8 in
+            let hxj : test_bit x j ≡ false = test_bit_of_lt-two-pow 8 x j hx hge in
+            let hyj : test_bit y j ≡ false = test_bit_of_lt-two-pow 8 y j hy hge in
+            rw (n8, hxj, hyj) refl)
+      ∙ sym rhs))
+
+-- Byte-level bit split: if `x` has bit `b` set and agrees with `y` on `k`, then `x` agrees with
+-- `y | 2 ^ b` on `k | 2 ^ b`.
+fork-set-byte :
+  (x y k b : ℕ) → bit_and x k ≡ bit_and y k → test_bit x b ≡ true
+  → bit_and x (bit_or k (2 ^ b)) ≡ bit_and (bit_or y (2 ^ b)) (bit_or k (2 ^ b))
+fork-set-byte x y k b heq hset =
+  eq_of_test_bit-eq _ _ (λ j.
+    let hj : (test_bit x j && test_bit k j) ≡ (test_bit y j && test_bit k j) =
+      sym (test_bit-bit_and x k j) ∙ ap (λ z. test_bit z j) heq ∙ test_bit-bit_and y k j in
+    let lhs : test_bit (bit_and x (bit_or k (2 ^ b))) j
+        ≡ (test_bit x j && (test_bit k j || eqb j b)) =
+      test_bit-bit_and x (bit_or k (2 ^ b)) j
+      ∙ ap (λ c. test_bit x j && c)
+          (test_bit-bit_or k (2 ^ b) j ∙ ap (λ c. test_bit k j || c) (test_bit-two-pow b j)) in
+    let rhs : test_bit (bit_and (bit_or y (2 ^ b)) (bit_or k (2 ^ b))) j
+        ≡ ((test_bit y j || eqb j b) && (test_bit k j || eqb j b)) =
+      test_bit-bit_and (bit_or y (2 ^ b)) (bit_or k (2 ^ b)) j
+      ∙ (λ t.
+          (test_bit-bit_or y (2 ^ b) j
+            ∙ ap (λ c. test_bit y j || c) (test_bit-two-pow b j)) t
+          && (test_bit-bit_or k (2 ^ b) j
+            ∙ ap (λ c. test_bit k j || c) (test_bit-two-pow b j)) t) in
+    lhs
+    ∙ elim_bool (eqb j b)
+        (λ hjb.
+          let ejb : j ≡ b = (eqb-eq-true_iff j b).0 hjb in
+          let hxj : test_bit x j ≡ true = ap (test_bit x) ejb ∙ hset in
+          rw (hjb, hxj) grind_qf)
+        (λ njb. rw njb (grind_qf (hj)))
+    ∙ sym rhs)
+
+fork-bytes :
+  (bound : ℕ) (known : ℕ → ℕ) (r s : List ℕ) (i w : ℕ)
+  → i < bound → IsBit w → length s ≡ bound → ByteList r → ByteList s
+  → BytesTwin bound known r s
+  → BytesTwin bound (with_known known i w) r (clear_byte_bit s i w)
+    ⊎ BytesTwin bound (with_known known i w) r (set_byte_bit s i w)
+fork-bytes bound known r s i w hi (b, hb, hw) hs hbr hbs htw =
+  let hi_s : i < length s = subst (λ n. i < n) (sym hs) hi in
+  let x = get_or r i 0 in
+  let y = get_or s i 0 in
+  elim_bool (test_bit x b)
+    (λ hset.
+      let v = bit_or y w in
+      let hcore : bit_and x (bit_or (known i) w) ≡ bit_and v (bit_or (known i) w) =
+        subst (λ u. bit_and x (bit_or (known i) u) ≡ bit_and (bit_or y u) (bit_or (known i) u))
+          (sym hw) (fork-set-byte x y (known i) b (htw i hi) hset) in
+      inr (λ j hj.
+        elim_bool (eqb j i)
+          (λ same.
+            let e : j ≡ i = (eqb-eq-true_iff j i).0 same in
+            let er : get_or r j 0 ≡ x = ap (λ k. get_or r k 0) e in
+            let es : get_or (set s i v) j 0 ≡ v =
+              ap (λ k. get_or (set s i v) k 0) e ∙ get_or-set_same s i v 0 hi_s in
+            let em : with_known known i w j ≡ bit_or (known i) w =
+              rw same (ap (λ k. bit_or (known k) w) e) in
+            (λ t. bit_and (er t) (em t)) ∙ hcore ∙ (λ t. bit_and (sym es t) (sym em t)))
+          (λ diff.
+            let ne : i ≢ j = λ e. (eqb-eq-false_iff j i).0 diff (sym e) in
+            let es : get_or (set s i v) j 0 ≡ get_or s j 0 = get_or-set-ne s i j v 0 ne in
+            let em : with_known known i w j ≡ known j = rw diff refl in
+            ap (bit_and (get_or r j 0)) em
+            ∙ htw j hj
+            ∙ (λ t. bit_and (sym es t) (sym em t)))))
+    (λ hclr.
+      let v = bit_and y (255 - w) in
+      let hcore : bit_and x (bit_or (known i) w) ≡ bit_and v (bit_or (known i) w) =
+        subst (λ u. bit_and x (bit_or (known i) u)
+              ≡ bit_and (bit_and y (255 - u)) (bit_or (known i) u))
+          (sym hw) (fork-clear-byte x y (known i) b hb (hbr i) (hbs i) (htw i hi) hclr) in
+      inl (λ j hj.
+        elim_bool (eqb j i)
+          (λ same.
+            let e : j ≡ i = (eqb-eq-true_iff j i).0 same in
+            let er : get_or r j 0 ≡ x = ap (λ k. get_or r k 0) e in
+            let es : get_or (set s i v) j 0 ≡ v =
+              ap (λ k. get_or (set s i v) k 0) e ∙ get_or-set_same s i v 0 hi_s in
+            let em : with_known known i w j ≡ bit_or (known i) w =
+              rw same (ap (λ k. bit_or (known k) w) e) in
+            (λ t. bit_and (er t) (em t)) ∙ hcore ∙ (λ t. bit_and (sym es t) (sym em t)))
+          (λ diff.
+            let ne : i ≢ j = λ e. (eqb-eq-false_iff j i).0 diff (sym e) in
+            let es : get_or (set s i v) j 0 ≡ get_or s j 0 = get_or-set-ne s i j v 0 ne in
+            let em : with_known known i w j ≡ known j = rw diff refl in
+            ap (bit_and (get_or r j 0)) em
+            ∙ htw j hj
+            ∙ (λ t. bit_and (sym es t) (sym em t)))))
+
+-- Splitting `TwinWork` on bit `w` of internal RAM byte `i` (< 2048). Holds even without requiring
+-- `bit_and (known i) w ≡ 0`.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+pub twin_fork :
+  (known known_work : ℕ → ℕ) (n m : Nes) (i w : ℕ)
+  → i < 2048 → IsBit w → length m.ram ≡ 2048 → ByteList n.ram → ByteList m.ram
+  → TwinWork known known_work n m
+  → TwinWork (with_known known i w) known_work n (with_ram_clear m i w)
+    ⊎ TwinWork (with_known known i w) known_work n (with_ram_set m i w)
+twin_fork known known_work n m i w hi hw hlm hbn hbm tw =
+  elim (fork-bytes 2048 known n.ram m.ram i w hi hw hlm hbn hbm tw.1) [
+    inl hc ↦ inl (tw.0, hc, tw.2)
+    | inr hs ↦ inr (tw.0, hs, tw.2)
+  ]
+
+-- Splitting `TwinWork` on bit `w` of MMC1 work RAM byte `i` (< 8192). Holds even without requiring
+-- `bit_and (known_work i) w ≡ 0`.
+-- https://www.nesdev.org/wiki/MMC1
+pub twin_fork_work :
+  (known known_work : ℕ → ℕ) (n m : Nes) (i w : ℕ)
+  → i < 8192 → IsBit w → length m.cart.prg_ram ≡ 8192
+  → ByteList n.cart.prg_ram → ByteList m.cart.prg_ram
+  → TwinWork known known_work n m
+  → TwinWork known (with_known known_work i w) n (with_work_clear m i w)
+    ⊎ TwinWork known (with_known known_work i w) n (with_work_set m i w)
+twin_fork_work known known_work n m i w hi hw hlm hbn hbm tw =
+  elim (fork-bytes 8192 known_work n.cart.prg_ram m.cart.prg_ram i w hi hw hlm hbn hbm tw.2) [
+    inl hc ↦ inl (tw.0, tw.1, hc)
+    | inr hs ↦ inr (tw.0, tw.1, hs)
+  ]
+
+-- ---- Part 3.4: Stepping a program that keeps only the blind console ----
+
+-- One cycle of `n` and `m` under the conditions of `twins_work` keeps `n'` a twin of the
+-- re-blinded next state `blind (after known m) (after_work known_work m) m'`, with both APUs
+-- hushed.
+pub blind_step :
+  (known known_work : ℕ → ℕ) (n m : Nes) (i j : Input) (o u : Output)
+  → i.reset ≡ false → j.reset ≡ false
+  → length n.ram ≡ 2048 → length m.ram ≡ 2048
+  → ByteList n.ram → ByteList m.ram
+  → length n.cart.prg_ram ≡ 8192 → length m.cart.prg_ram ≡ 8192
+  → ByteList n.cart.prg_ram → ByteList m.cart.prg_ram
+  → Mmc1Cart m.cart
+  → TwinWork known known_work n m → Hush n.apu → Hush m.apu
+  → allowed_work known known_work m ≡ true
+  → let n' = (nes_cycle_lines_fn n o i no_lines).0 in
+    let m' = (nes_cycle_lines_fn m u j no_lines).0 in
+    let k' = after known m in
+    let kw' = after_work known_work m in
+    TwinWork k' kw' n' (blind k' kw' m') × Hush n'.apu × Hush (blind k' kw' m').apu
+blind_step known known_work n m i j o u hi hj hln hlm hbn hbm hlnw hlmw hbnw hbmw hm tw hn hmu ok =
+  let step = twins_work known known_work m n j i u o hj hi hlm hln hbm hbn hlmw hlnw hbmw hbnw hm
+    (twin_work_back known known_work n m tw) hmu hn ok in
+  let n' = (nes_cycle_lines_fn n o i no_lines).0 in
+  let m' = (nes_cycle_lines_fn m u j no_lines).0 in
+  let k' = after known m in
+  let kw' = after_work known_work m in
+  ( twin_work_through k' kw' n' m' (blind k' kw' m')
+      (twin_work_back k' kw' m' n' step.0)
+      (blind_twin k' kw' m')
+  , step.2
+  , hush_rest_apu )

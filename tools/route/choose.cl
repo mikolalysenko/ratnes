@@ -10,9 +10,12 @@
  *   used    takes winners out of the race, when others have to be found for some of them
  *   above   puts those that are not among the best of their niche behind the others
  *   count, gather   the winners in their order, and their keys into the table of earlier layers
+ *   crowd, offer, levels   with `share` (layer.h): how many each niche has, now and in earlier layers; how many all offer up to each
+ *           level; how many of each may have that level
+ *   note    counts the winners in their niches
  */
 typedef __global volatile u32 *Table;
-enum { S_NO = 0, S_YES = 1, S_WAITS = 2, S_TWIN = 3, S_OLD = 4, S_WON = 5, S_LOST = 6 };
+enum { S_NO = 0, S_YES = 1, S_WAITS = 2, S_TWIN = 3, S_OLD = 4, S_WON = 5, S_LOST = 6, S_LAST = 7 /* in the last level that fits */ };
 enum { F_FRAMES, F_ERRORS, F_GOALS, F_GOAL_SCORE, F_GOAL_AT, F_TWINS, F_OLD, F_TOP, F_LEFT, F_WON, F_LOST, F_COUNT };
 #define BLOCK_SIZE 256u
 
@@ -153,3 +156,41 @@ __kernel void gather(__global const Child *child, __global const uchar *state, u
         seen[2u * p + 1u] = child[i].key[1];
     }
 }
+
+#if SEEK_SHARE
+/* A niche is two words here, by its lower 16 bits: its states in this layer, and those that earlier ones had. */
+__kernel void crowd(__global const Child *child, __global const uchar *state, __global const u32 *had, u32 mask, Table niche) {
+    const u32 i = get_global_id(0);
+    if (state[i] != S_YES) return;
+    const u32 key = niche_key(child[i].niche), g = child[i].info & 0xFFFFu;
+    u32 p = key >> 4 & mask;
+    while (had[2u * p] && had[2u * p] != key) p = (p + 1u) & mask;
+    atomic_inc(niche + 2u * g);
+    if (had[2u * p]) atomic_max(niche + 2u * g + 1u, had[2u * p + 1u]);
+}
+__kernel void offer(__global const u32 *niche, u32 quota, Table offers) {
+    const u32 g = get_global_id(0), n = niche[2u * g];
+    if (n) for (u32 l = 0; l < LEVELS; l++) atomic_add(offers + l, min(n, offered(niche[2u * g + 1u], quota, l)));
+}
+/* What tally and narrow then look for. A niche whose equal ranks didn't fit below the last level has their places left in it. */
+__kernel void levels(__global const u32 *niche, u32 quota, u32 level, u32 again, __global u32 *group) {
+    const u32 g = get_global_id(0), had = niche[2u * g + 1u];
+    const u32 all = offered(had, quota, level), before = again && level ? offered(had, quota, level - 1u) : 0u, left = again && level ? group[4u * g + 2u] : 0u;
+    group[4u * g] = group[4u * g + 1u] = group[4u * g + 3u] = 0;
+    group[4u * g + 2u] = all - before + left;
+}
+/* offers[LEVELS] counts the niches in the table. new_ones: is there room for more? */
+__kernel void note(__global const Child *child, __global const uchar *state, Table had, u32 mask, u32 new_ones, Table offers) {
+    const u32 i = get_global_id(0);
+    if (state[i] != S_WON) return;
+    const u32 key = niche_key(child[i].niche);
+    for (u32 p = key >> 4 & mask;; p = (p + 1u) & mask) {
+        const u32 old = new_ones ? atomic_cmpxchg(had + 2u * p, 0u, key) : had[2u * p];
+        if (!old && !new_ones) return;
+        if (!old) atomic_inc(offers + LEVELS);
+        if (old && old != key) continue;
+        atomic_inc(had + 2u * p + 1u);
+        return;
+    }
+}
+#endif

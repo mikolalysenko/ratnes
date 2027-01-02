@@ -1,4 +1,4 @@
-"""Branch a real ratnes pipe session. All files here are private to this invocation."""
+"""Branch a ratnes pipe session, falling back to private files on older pipes or cache misses."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -101,7 +101,7 @@ def format_input(pad, players):
 
 
 class Machine(PipeSession):
-    """A pair of scratch filenames suffices even for a wide search."""
+    """Keep the boot state and a bounded ring of recent branch points on the pipe."""
 
     def __init__(self, command, rom, movie, folder):
         self.source = Path(folder, "parent")
@@ -109,9 +109,23 @@ class Machine(PipeSession):
         self.written = None
         self.opening = (command, rom, str(movie))
         super().__init__(command, rom, movie=str(movie))
-        self.cold = self.save()
+        self._trials = True
+        self._slots = {}
+        self._states = {}
+        self._next = 0
+        self._capacity = 256
+        self._previous = None
+        try:
+            self.cold = self.save()
+        except Exception:
+            self.close()
+            raise
 
     def save(self):
+        if self._trials:
+            state = self._snapshot()
+            if state is not None:
+                return state
         self._send(f"save {self.target}")
         reply = self._readline()
         if not reply.startswith("ok saved "):
@@ -121,7 +135,44 @@ class Machine(PipeSession):
             raise PipeClientError("short savestate")
         return state
 
+    def _snapshot(self):
+        slot = self._next
+        self._send(f"snapshot {slot}")
+        reply = self._readline()
+        if (reply == "err unknown command" and slot == 0) or reply == "err snapshot budget exceeded":
+            self._trials = False
+            self._slots.clear()
+            self._states.clear()
+            return None
+        fields = reply.split()
+        if len(fields) != 2 or fields[0] != "data" or not fields[1].isdigit() or not 0 < int(fields[1]) <= 16 << 20:
+            raise PipeClientError(f"snapshot failed: {reply}")
+        state = self._read_exact(int(fields[1]))
+        self._read_trailer()
+        if not slot:
+            self._capacity = min(256, (16 << 20) // len(state))
+        # Only complete, byte-equal states can share a slot. Keep slot zero
+        # pinned for the partial power-on frame. Eviction only costs a load.
+        old = self._states.pop(slot, None)
+        if old is not None and self._slots.get(old) == slot:
+            del self._slots[old]
+        if not slot or state != self.cold:
+            self._states[slot] = state
+            self._slots[state] = slot
+        self._next = slot + 1 if slot + 1 < self._capacity else 1
+        return state
+
     def restore(self, state):
+        slot = self._slots.get(state)
+        if slot is not None:
+            self._send(f"recall {slot}")
+            fields = self._readline().split()
+            if len(fields) != 4 or fields[:2] != ["ok", "loaded"]:
+                raise PipeClientError(f"recall failed: {fields}")
+            self.frame, self.cycles = map(int, fields[2:])
+            if self.cycles == 0:
+                self.movie_cursor = 0
+            return
         # Output is deliberately absent from savestates (docs/design.md). The
         # partial power-on frame can leave pixels in the host buffer untouched.
         # A clean pipe gives exactly the same initial picture as movie replay.
@@ -139,8 +190,28 @@ class Machine(PipeSession):
             raise PipeClientError(f"load failed: {reply}")
 
     def branch(self, state, pad):
+        slot = self._slots.get(state)
+        if slot is not None:
+            return self._trial(pad, slot)
         self.restore(state)
         return self.play(pad)
 
     def play(self, pad):
+        if self._trials:
+            return self._trial(pad)
         return self.step(pad & 255, pad >> 8)[0]
+
+    def _trial(self, pad, slot=None):
+        prefix = "" if slot is None else f"{slot} "
+        self._send(f"trial {prefix}{pad & 255:02x} {pad >> 8 & 255:02x}")
+        reply = self._readline()
+        if reply.startswith("ok same "):
+            fields = reply.split()
+            if self._previous is None or len(fields) != 4:
+                raise PipeClientError(f"invalid repeated picture: {reply}")
+            self.frame, self.cycles = map(int, fields[2:])
+        else:
+            self._previous, _ = self._finish_frame_reply(reply)
+        if slot == 0:
+            self.movie_cursor = 0
+        return self._previous

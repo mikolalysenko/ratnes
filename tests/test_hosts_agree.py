@@ -216,6 +216,7 @@ class Skipping(Case):
             for _ in range(count):
                 a.step_movie()
             self.assertEqual(b.cmd(f"skip_movie {count}").split()[2:4], [str(count)] * 2)
+            self.assertEqual(a.cmd("hash"), b.cmd("hash"), count)
             self.assertEqual(a.step_movie(), b.step_movie(), count)
             self.assertEqual(a.cmd("movie"), b.cmd("movie"))
 
@@ -226,6 +227,10 @@ class Skipping(Case):
         s = self.pipe(rom, "--movie", movie)
         self.assertEqual(s.cmd("skip_movie 0").split()[:4], ["ok", "skipped", "0", "0"])
         self.assertEqual(s.cmd("skip_movie 99").split()[:5], ["ok", "skipped", "5", "5", "5"])
+        stepped = self.pipe(rom, "--movie", movie)
+        for _ in range(5):
+            stepped.step_movie()
+        self.assertEqual(s.cmd("hash"), stepped.cmd("hash"))
         self.assertEqual(s.cmd("skip_movie 1"), "err end of movie")
         self.assertEqual(s.cmd("skip_movie x"), "err invalid frame count")
         self.assertEqual(self.pipe(rom).cmd("skip_movie 1"), "err no movie loaded")
@@ -269,6 +274,17 @@ class OneBus(Case):
                           "--buttons", "-", "--goal", "eq:0010:57", "--max-depth", 0, *more)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn(b"one bus", done.stderr)
+
+    def test_beam_replays_with_one_bus(self):
+        path = self.write("start.rnm", make_rnm(self.image, ["f . ........ -"]))
+        done = ratnes("search", self.rom, "--start-movie", path, "--start-frames", 0,
+                      "--buttons", "-,R,L,D,U,B,RB,LB,UB,DB,A,RA,LA,UA,DA,AB",
+                      "--goal", "eq:0010:57", "--max-depth", 8, "--beam", 8,
+                      "--score", "0010", "--threads", 2, "--write-movie", self.out)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn(b"found depth", done.stdout)
+        self.assertNotIn(b"Every sequence", done.stdout)
+        self.replays()
 
     def test_opening_refuses_them(self):
         """Its checked model has another board here, for which it would state a bound that this console breaks."""

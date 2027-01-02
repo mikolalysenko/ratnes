@@ -391,10 +391,10 @@ static u32 shorter(u32 b) {
 
 static u32 count_in(void) { u32 n = 0; for (u32 p = 0; p < RT_PRG; p++) n += stays[p]; return n; }
 static void on_all(void *(*f)(void *)) {
-    pthread_t t[256];
+    RtThread t[256];
     next_run = 0;
-    for (u32 i = 0; i < threads; i++) if (pthread_create(&t[i], 0, f, 0)) exit(2);
-    for (u32 i = 0; i < threads; i++) pthread_join(t[i], 0);
+    for (u32 i = 0; i < threads; i++) if (rt_start(&t[i], f, 0)) exit(2);
+    for (u32 i = 0; i < threads; i++) rt_join(t[i]);
 }
 
 /* For the search of a fault: the first step of the runs at which the two programs part, among those that stay. */
