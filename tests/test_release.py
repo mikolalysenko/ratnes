@@ -1,0 +1,41 @@
+"""The release walkthrough must also work with a checkout and a checked executable."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import harness
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools.release import native, smoke
+from tools.sentar import __version__
+
+
+class Quickstart(unittest.TestCase):
+    def test_example(self):
+        exe = str(Path(harness.RATNES).resolve())
+        env = dict(os.environ, RATNES=exe)
+        sentar = [sys.executable, "-B", str(ROOT / "tools/sentar")]
+        with tempfile.TemporaryDirectory(prefix="ratnes docs ") as folder:
+            root = Path(folder)
+            self.assertEqual(smoke.run([*sentar, "--version"], root, env).strip(), "sentar " + __version__)
+            self.assertTrue(smoke.run([exe, "--version"], root, env).startswith("ratnes " + __version__))
+            smoke.example(root, exe, sentar, env)
+
+    def test_translation_preserves_code(self):
+        text = """#![dialect(Rust)]
+#[total]
+fn add(n: u8) -> u8
+    ensures { result ≡ n }
+{
+    prove! { { x } };
+    n
+}
+"""
+        self.assertEqual(native.translate(text).splitlines(), ["", "", "fn add(n: u8) -> u8", "", "{", "", "    n", "}"])
+        for wrong in ("ensures { unfinished", "ghost { x } let n = 3;", "prove! { x } }"):
+            with self.assertRaises(ValueError):
+                native.translate(wrong)

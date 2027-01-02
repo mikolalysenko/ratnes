@@ -191,9 +191,12 @@ class Search:
         value = self.matcher.compare(i, video)
         self.stats["trials"] += 1
         if value is None:
-            return
+            return chain
+        if chain is None:
+            chain = extend(parent.chain, video)
         state = self.machine.save() if count and not self.terminal else parent.state
         self.accept(table, parent, (pad,), count, video, chain, state, value)
+        return chain
 
     def accept(self, table, parent, pads, count, video, chain, state, value):
         pad = pads[0]
@@ -238,11 +241,18 @@ class Search:
             slack = self.options.jitter if i > getattr(self.options, "lead", 0) and self.matcher.groups[i] else 0
             if slack and drift > -slack:
                 self.insert(table, parent, i, parent.pad, 0, parent.video, parent.chain)
+            previous = chain = None
             for pad in self.schedule[i] if self.schedule else self.options.pads:
                 video = self.machine.branch(parent.state, pad)
-                chain = extend(parent.chain, video)
-                self.insert(table, parent, i, pad, 1, video, chain)
+                # Sibling inputs can give exactly the same picture. Reuse
+                # its digest only with the same parent and immutable bytes.
+                if video is not previous or not isinstance(video, bytes):
+                    chain = None
+                previous = video
+                chain = self.insert(table, parent, i, pad, 1, video, chain)
                 if slack and drift < slack:
+                    if chain is None:
+                        chain = extend(parent.chain, video)
                     video = self.machine.play(pad)
                     self.insert(table, parent, i, pad, 2, video, extend(chain, video))
                 if self.exhaustive and len(table) > self.options.max_states:

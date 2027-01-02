@@ -109,7 +109,7 @@ LIFTED void lifted_write(Ctx *c, u32 ad, u32 m, u32 cyc) {
 #define WRAM_SET(ad) {}
 #endif
 /* plain.h: what $2002 gives, and the writes that do next to nothing. They stay in the block. */
-#if RT_PLAIN
+#if !RT_TIMED
 #define STATUS_READ(ad) ((ad) < 0x4000u && ((ad) & 7u) == 2u)
 #define STATUS { m = (u32)HOME->flag << 7 | (u32)HOME->turn << 6; HOME->flag = 0; HOME->turn ^= 1u; }
 #define SMALL_WRITE(ad) ((ad) - 0x2000u < 0x2018u && (ad) != 0x4014u && (ad) != 0x4016u && !((ad) < 0x4000u && !((ad) & 7u) && HOME->flag))
