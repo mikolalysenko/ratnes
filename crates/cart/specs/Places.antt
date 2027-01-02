@@ -63,6 +63,11 @@ from Rattle.cart.specs.Mmc5 use
 from Rattle.cart.specs.Outer use outer_page
 from Rattle.cart.specs.Multi use multi_bank, multi_fixed_bank, multi_layout, multi_lines, multi_page, multi_reg
 from Rattle.cart.specs.ManyMmc3vram use blind_vram
+from Rattle.cart.specs.Mmc3ext use
+    mmc3ext_has, mmc3ext_is_aa6023, mmc3ext_middle_aa6023, mmc3ext_prg_aa6023,
+    mmc3ext_prg_page, mmc3ext_reg
+from Rattle.cart.specs.Mmc3port use mmc3port_prg_page
+from Rattle.cart.specs.Sides use ext_sided, port_sided
 from Rattle.cart.specs.Mmc3vram use mmc3vram_prg_page
 from Rattle.cart.specs.Sides use mmc3_unheard
 from Rattle.cart.specs.Multichip use multichip_joined, multichip_prg_page
@@ -79,6 +84,8 @@ from Rattle.cart.specs.Vrc5 use vrc5_prg_page, vrc5_ram_addr, vrc5_reg
 from Rattle.cart.types use
     board-counted-CountedKind as CountedKind,
     board-mmc3vram-Mmc3Vram as Mmc3Vram,
+    board-mmc3ext-Mmc3Ext as Mmc3Ext,
+    board-mmc3port-Mmc3Port as Mmc3Port, board-mmc3port-Mmc3PortKind as Mmc3PortKind,
     Board, Cart, Rom, board-event-Event as Event, board-fcg-Fcg as Fcg, board-fcg-FcgKind as FcgKind,
     board-fme7-Fme7 as Fme7, board-latch-Latch as Latch, board-latch-LatchKind as LatchKind,
     board-outer-Outer as Outer, board-outer-OuterKind as OuterKind,
@@ -128,6 +135,15 @@ outer_paged kind = elim kind [
 ]
 
 -- The boards that this is about.
+-- Only use paired CPU addresses for the AA6023 if the extra line A25
+-- wraps onto the same bank. With 8 KiB pages that is a period of 4096.
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_268
+abbrev pub paired : Board → (len : ℕ) → Bool
+paired b len = elim b [
+    Board.Mmc3Ext u ↦ not (mmc3ext_is_aa6023 u) || (leb 8192 len && eqb (4096 % (len / 8192)) 0)
+    | _ ↦ true
+]
+
 abbrev pub rom_paged : Board → Bool
 rom_paged b = elim b [
     Board.Nrom ↦ true
@@ -158,6 +174,8 @@ rom_paged b = elim b [
     | Board.Mmc3x _ ↦ true
     | Board.MultiChip u ↦ multichip_paged u
     | Board.Mmc3Vram u ↦ true
+    | Board.Mmc3Port u ↦ port_sided u.kind
+    | Board.Mmc3Ext u ↦ ext_sided u
     | Board.Counted u ↦ counted_sided u.kind
     | Board.Lone u ↦ lone_sided u.kind
     | Board.Outer u ↦ outer_paged u.kind
@@ -412,6 +430,14 @@ rom_here b len vram addr = elim b [
 ]
 
 -- Where in `len` bytes of program ROM the board puts `addr`.
+-- Neither of the selected modes uses the PPU's last address. Canonicalize
+-- the slot so these page numbers also agree on either side of a PPU step.
+abbrev pub port_page : Mmc3Port → (slot : ℕ) → ℕ
+port_page b slot = mmc3port_prg_page (record b { place = 0 }) slot
+
+abbrev pub ext_page : Mmc3Ext → (slot : ℕ) → ℕ
+ext_page b slot = mmc3ext_prg_page (record b { place = 0 }) slot false
+
 abbrev pub rom_place : (mmc1a : Bool) → Board → (len : ℕ) → (vram : List ℕ) → (addr : ℕ) → ℕ
 rom_place mmc1a b len vram addr = elim b [
     Board.Mmc1 u ↦ mmc1_place mmc1a u len addr
@@ -439,6 +465,8 @@ rom_place mmc1a b len vram addr = elim b [
     | Board.Mmc3x u ↦ bank_offset len 8192 (mmc3x_prg_page u (bit_and (addr / 8192) 3)) addr
     | Board.MultiChip u ↦ bank_offset len 8192 (multichip_prg_page u (bit_and (addr / 8192) 3)) addr
     | Board.Mmc3Vram u ↦ bank_offset len 8192 (mmc3vram_prg_page u (bit_and (addr / 8192) 3)) addr
+    | Board.Mmc3Port u ↦ bank_offset len 8192 (port_page u (bit_and (addr / 8192) 3)) addr
+    | Board.Mmc3Ext u ↦ bank_offset len 8192 (ext_page u (bit_and (addr / 8192) 3)) addr
     | Board.Counted u ↦ bank_offset len 8192 (counted_prg_page u (bit_and (addr / 8192) 3)) addr
     | Board.Lone u ↦ lone_place u len addr
     | Board.Outer u ↦ outer_place u len addr
@@ -769,6 +797,49 @@ outer_reads c b a pages here h0 h1 =
         | _ ↦ λ _ _. rw (h0, h1) (outer_byte _)
     ] pages here
 
+port_place : (b : Mmc3Port) (slot : ℕ) → port_sided b.kind ≡ true
+    → mmc3port_prg_page b slot ≡ port_page b slot
+port_place b slot s =
+    elim b.kind as (λ (k : Mmc3PortKind). let u = record b { kind = k } in
+        port_sided k ≡ true → mmc3port_prg_page u slot ≡ port_page u slot) [
+        Mmc3PortKind.M353 ↦ λ bad. absurd (cc only (bad))
+        | Mmc3PortKind.M383 ↦ λ bad. absurd (cc only (bad))
+        | _ ↦ λ _. refl
+    ] s
+
+-- Either setting of the extra address line gives the same physical byte.
+line_wrap : (banks base : ℕ) (on : Bool) → 4096 % banks ≡ 0
+    → (base + cond on 4096 0) % banks ≡ base % banks
+line_wrap banks base true h =
+    let turn : base + 4096 ≡ 4096 + base = omega in
+    let empty : 0 + base ≡ base = omega in
+    ap (λ x. x % banks) turn ∙ sym (mod-add-mod 4096 banks base)
+    ∙ ap (λ x. (x + base) % banks) h
+    ∙ ap (λ x. x % banks) empty
+line_wrap banks base false h =
+    let empty : base + 0 ≡ base = omega in
+    ap (λ x. x % banks) empty
+
+both_wrapped : (banks base : ℕ) (x y : Bool) → 4096 % banks ≡ 0
+    → (base + cond x 4096 0) % banks ≡ (base + cond y 4096 0) % banks
+both_wrapped banks base x y h = line_wrap banks base x h ∙ sym (line_wrap banks base y h)
+
+ext_place : (b : Mmc3Ext) (len slot a : ℕ) (odd : Bool)
+    → ext_sided b ≡ true → paired (Board.Mmc3Ext b) len ≡ true
+    → bank_offset len 8192 (mmc3ext_prg_page b slot odd) a ≡ bank_offset len 8192 (ext_page b slot) a
+ext_place b len slot a odd s pair =
+    let no : mmc3ext_has b 5 16 ≡ false = grind only (s) in
+    let banks = len / 8192 in
+    let wrap : mmc3ext_prg_page b slot odd % banks ≡ ext_page b slot % banks =
+        elim (either (mmc3ext_is_aa6023 b)) [
+            inl aa ↦
+                let period : 4096 % banks ≡ 0 = grind only (aa, pair) in
+                rw (aa, no, ext_page, mmc3ext_prg_page, mmc3ext_prg_aa6023, mmc3ext_middle_aa6023)
+                    (both_wrapped banks _ _ _ period)
+            | inr other ↦ rw (other, ext_page, mmc3ext_prg_page) refl
+        ] in
+    rw (wrap, bank_offset) refl
+
 pub rom_read :
     (c : Cart) (a : ℕ)
     → rom_paged c.board ≡ true
@@ -776,15 +847,16 @@ pub rom_read :
     → 32768 ≤ a
     → a < rom_top c.board
     → 0 < length c.rom.prg
+    → paired c.board (length c.rom.prg) ≡ true
     → cart_cpu_read c a ≡ get_elem? c.rom.prg (cart_rom_place c a)
-rom_read c a hb here ha under hl =
+rom_read c a hb here ha under hl pair =
     let h0 : leb 32768 a ≡ true = grind (ha) in
     let h1 : eqb (length c.rom.prg) 0 ≡ false = grind (hl) in
     let low : ltb a 32768 ≡ false = grind (ha) in
     let P : Board → Type 0 = λ k.
         cart_cpu_read (record c { board = k }) a
             ≡ get_elem? c.rom.prg (rom_place (has_mmc1a c) k (length c.rom.prg) c.vram a) in
-    elim c.board as (λ k. rom_paged k ≡ true → rom_here k (length c.rom.prg) c.vram a ≡ true → a < rom_top k → P k) [
+    elim c.board as (λ k. rom_paged k ≡ true → rom_here k (length c.rom.prg) c.vram a ≡ true → (a < rom_top k) × (paired k (length c.rom.prg) ≡ true) → P k) [
         Board.Nrom ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Mmc1 b ↦ λ _ settled _. mmc1_reads c b a settled h0 h1
         | Board.Uxrom _ ↦ λ _ _ _. rw (h0, h1) refl
@@ -802,7 +874,7 @@ rom_read c a hb here ha under hl =
         | Board.Unrom180 _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Latch _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Multi b ↦ λ _ ans _. multi_reads c b a ans h0 h1
-        | Board.Paged b ↦ λ w _ lt. paged_reads c b a w lt h0 h1
+        | Board.Paged b ↦ λ w _ lt. paged_reads c b a w lt.0 h0 h1
         | Board.Vrc24 _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Fcg _ ↦ λ _ _ _. rw (h0, h1) refl
         | Board.Fme7 _ ↦ λ _ _ _. rw (h0, h1) refl
@@ -816,6 +888,14 @@ rom_read c a hb here ha under hl =
                 unflipped (multichip_joined b) (both_second (multichip_hosted b) (not (multichip_joined b)) s) in
             rw (h0, h1, split) refl
         | Board.Mmc3Vram _ ↦ λ _ _ _. rw (h0, h1) refl
+        | Board.Mmc3Port b ↦ λ s _ _. rw (h0, h1, port_place b (bit_and (a / 8192) 3) s) refl
+        | Board.Mmc3Ext b ↦ λ s _ limits.
+            let off : (eqb (mmc3ext_reg b 15) 6 || eqb (mmc3ext_reg b 15) 7) ≡ false = grind only (s) in
+            let one : (mmc3ext_is_aa6023 b && (eqb (mmc3ext_reg b 15) 6 || eqb (mmc3ext_reg b 15) 7)
+                && ltb 0 (length c.rom.prg / 2)) ≡ false = grind only (off) in
+            let place = ext_place b (length c.rom.prg) (bit_and (a / 8192) 3) a
+                (not (eqb (bit_and a 1) 0)) s limits.1 in
+            rw (h0, h1, one, place) refl
         | Board.Counted b ↦ λ s _ _.
             let strong : counted_weak b a ≡ false =
                 elim b.kind as (λ (k : CountedKind). counted_sided k ≡ true
@@ -829,7 +909,7 @@ rom_read c a hb here ha under hl =
         | Board.Event _ ↦ λ whole _ _. rw (low, h1, whole) refl
         | Board.Vrc5 b ↦ λ _ ans _. vrc5_reads c b a ans h0 h1
         | _ ↦ λ bad _ _. absurd (cc only (bad))
-    ] hb here under
+    ] hb here (under, pair)
 
 -- Registers that answer a read at $4020 to $7FFF: these have some.
 -- https://www.nesdev.org/wiki/INES_Mapper_132
@@ -898,6 +978,8 @@ hollow board =
         | Board.Outer _ ↦ false
         | Board.MultiChip _ ↦ false
         | Board.Mmc3Vram _ ↦ false
+        | Board.Mmc3Port _ ↦ false
+        | Board.Mmc3Ext _ ↦ false
         | Board.Counted _ ↦ false
         | Board.Mmc5 _ ↦ false
         | _ ↦ true
@@ -1071,6 +1153,8 @@ low_read c b a hb hh hl =
         | Board.Outer _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.MultiChip _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Mmc3Vram _ ↦ λ _ bad. absurd (cc only (bad))
+        | Board.Mmc3Port _ ↦ λ _ bad. absurd (cc only (bad))
+        | Board.Mmc3Ext _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Counted _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Lone u ↦ λ _ m. lone_low c u a m hl
         | Board.Event _ ↦ λ _ _. rw (lt32, h0, h1) refl
@@ -1155,6 +1239,8 @@ opened len large snrom mmc1a board = elim board [
     | Board.Outer _ ↦ false
     | Board.MultiChip _ ↦ false
     | Board.Mmc3Vram _ ↦ false
+    | Board.Mmc3Port _ ↦ false
+    | Board.Mmc3Ext _ ↦ false
     | Board.Counted _ ↦ false
     | Board.Paged b ↦ paged_ram_open b
     | Board.Vrc24 b ↦ vrc24_is_vrc2 b.variant || ltb 4096 len
@@ -1235,6 +1321,8 @@ ram_writes board = elim board [
     | Board.Outer _ ↦ false
     | Board.MultiChip _ ↦ false
     | Board.Mmc3Vram _ ↦ false
+    | Board.Mmc3Port _ ↦ false
+    | Board.Mmc3Ext _ ↦ false
     | Board.Counted _ ↦ false
     | Board.Paged b ↦ paged_ram_writable b
     | Board.Ntbank b ↦ ntbank_ram_writes b
@@ -1487,6 +1575,8 @@ ram_read c a hb ho ha hl hprg_pos some =
         | Board.Outer _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.MultiChip _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Mmc3Vram _ ↦ λ _ bad. absurd (cc only (bad))
+        | Board.Mmc3Port _ ↦ λ _ bad. absurd (cc only (bad))
+        | Board.Mmc3Ext _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Counted _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Multi _ ↦ λ _ bad. absurd (cc only (bad))
         | Board.Paged b ↦ λ _ o. paged_ram_read c b a o h0 h1 h2
@@ -2053,6 +2143,8 @@ ram_write c a v hb ho hw ha hl some =
         | Board.Outer _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.MultiChip _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.Mmc3Vram _ ↦ λ _ bad _. absurd (cc only (bad))
+        | Board.Mmc3Port _ ↦ λ _ bad _. absurd (cc only (bad))
+        | Board.Mmc3Ext _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.Counted _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.Multi _ ↦ λ _ bad _. absurd (cc only (bad))
         | Board.Paged b ↦ λ _ o w. paged_writes c b a v o w h0 h1 h2 h4
@@ -2578,6 +2670,14 @@ rom_place_page mmc1a b len vram a here ha hl hlen =
             let slot : a / 8192 ≡ page_of a / 8192 = omega in
             place_8k len (mmc3vram_prg_page u (bit_and (a / 8192) 3)) a hl hlen
             ∙ ap (λ (s : ℕ). bank_offset len 8192 (mmc3vram_prg_page u (bit_and s 3)) (page_of a) + a % 4096) slot
+        | Board.Mmc3Port u ↦ λ _.
+            let slot : a / 8192 ≡ page_of a / 8192 = omega in
+            place_8k len (port_page u (bit_and (a / 8192) 3)) a hl hlen
+            ∙ ap (λ (s : ℕ). bank_offset len 8192 (port_page u (bit_and s 3)) (page_of a) + a % 4096) slot
+        | Board.Mmc3Ext u ↦ λ _.
+            let slot : a / 8192 ≡ page_of a / 8192 = omega in
+            place_8k len (ext_page u (bit_and (a / 8192) 3)) a hl hlen
+            ∙ ap (λ (s : ℕ). bank_offset len 8192 (ext_page u (bit_and s 3)) (page_of a) + a % 4096) slot
         | Board.Counted u ↦ λ _.
             let slot : a / 8192 ≡ page_of a / 8192 = omega in
             place_8k len (counted_prg_page u (bit_and (a / 8192) 3)) a hl hlen
@@ -2971,6 +3071,8 @@ rom_place_lt mmc1a b len vram a here hl =
         | Board.Mmc3x u ↦ λ _. bank_offset_lt_len len 8192 (mmc3x_prg_page u (bit_and (a / 8192) 3)) a hl
         | Board.MultiChip u ↦ λ _. bank_offset_lt_len len 8192 (multichip_prg_page u (bit_and (a / 8192) 3)) a hl
         | Board.Mmc3Vram u ↦ λ _. bank_offset_lt_len len 8192 (mmc3vram_prg_page u (bit_and (a / 8192) 3)) a hl
+        | Board.Mmc3Port u ↦ λ _. bank_offset_lt_len len 8192 (port_page u (bit_and (a / 8192) 3)) a hl
+        | Board.Mmc3Ext u ↦ λ _. bank_offset_lt_len len 8192 (ext_page u (bit_and (a / 8192) 3)) a hl
         | Board.Counted u ↦ λ _. bank_offset_lt_len len 8192 (counted_prg_page u (bit_and (a / 8192) 3)) a hl
         | Board.Lone u ↦ λ ans.
             elim (lone_rom_page u len (bit_and (a / 8192) 3)) as (λ (o : Option ℕ).
@@ -3174,6 +3276,12 @@ rom_place_half mmc1a b len vram a here ha h8 hl hlen plain =
         | Board.Mmc3Vram u ↦ λ _ _.
             place_8k_half len (mmc3vram_prg_page u (bit_and ((a + 4096) / 8192) 3)) a h8 hl hlen
             ∙ ap (λ (s : ℕ). bank_offset len 8192 (mmc3vram_prg_page u (bit_and s 3)) a + 4096) s8
+        | Board.Mmc3Port u ↦ λ _ _.
+            place_8k_half len (port_page u (bit_and ((a + 4096) / 8192) 3)) a h8 hl hlen
+            ∙ ap (λ (s : ℕ). bank_offset len 8192 (port_page u (bit_and s 3)) a + 4096) s8
+        | Board.Mmc3Ext u ↦ λ _ _.
+            place_8k_half len (ext_page u (bit_and ((a + 4096) / 8192) 3)) a h8 hl hlen
+            ∙ ap (λ (s : ℕ). bank_offset len 8192 (ext_page u (bit_and s 3)) a + 4096) s8
         | Board.Counted u ↦ λ _ _.
             place_8k_half len (counted_prg_page u (bit_and ((a + 4096) / 8192) 3)) a h8 hl hlen
             ∙ ap (λ (s : ℕ). bank_offset len 8192 (counted_prg_page u (bit_and s 3)) a + 4096) s8
@@ -3334,6 +3442,18 @@ rom_paged_eq b =
         | Board.Mmc1 _ ↦ refl
         | _ ↦ refl
     ]
+
+paired_bare : (b : Board) (len : ℕ) → paired (bare b) len ≡ paired b len
+paired_bare b len = elim b as (λ k. paired (bare k) len ≡ paired k len) [
+    Board.Mmc1 _ ↦ refl
+    | _ ↦ refl
+]
+
+pub same_paired : (c k : Cart) → Like c k → paired k.board (length k.rom.prg) ≡ paired c.board (length c.rom.prg)
+same_paired c k h =
+    sym (paired_bare k.board (length k.rom.prg))
+    ∙ (λ i. paired (h.0 i) (length (h.1 i).prg))
+    ∙ paired_bare c.board (length c.rom.prg)
 
 pub same_rom_paged : (c k : Cart) → Like c k → rom_paged k.board ≡ rom_paged c.board
 same_rom_paged c k h =

@@ -757,6 +757,26 @@ class Boards(Compared):
                 with self.subTest(mapper=mapper, region=region):
                     self.both(rom, "--region", region, headless=True)
 
+    def test_ppu_slot_pages(self):
+        """Keep the last PPU slot, including switches into CPU modes that depend on it."""
+        for mapper, sub, prg, switch, mask in (
+            (176, 0, 256, 0x5010, 0xFF),
+            (523, 0, 256, 0x5011, 0xFF),
+            (268, 0, 256, 0x6001, 0xFF),
+            (268, 0, 384, 0x6001, 0xFF),  # A25 does not wrap to the same page.
+            (268, 0, 256, 0x6003, 0x7F),  # Small-game mode masks IRQ.
+            (268, 0, 256, 0x6005, 0x10),  # PRG follows the PPU.
+            (268, 6, 256, 0x6000, 0xFF),  # Separate PRG chips.
+            (516, 0, 256, 0x801A, 0xFF),
+        ):
+            regs = mmc3x_regs(switch, mask)
+            if mapper == 516:
+                regs = [(0x8010, 15, 255, 0) if r[0] == switch else r for r in regs]
+            rom = board_rom(mapper, sub, prg, 256, regs, TXSROM_ENDS, first=TXSROM_FIRST, chr_ram=7)
+            for region in ("ntsc", "pal"):
+                with self.subTest(mapper=mapper, sub=sub, prg=prg, switch=switch, region=region):
+                    self.both(rom, "--region", region, headless=True)
+
     def test_mmc3x(self):
         """Board::Mmc3x: TQROM (119, mixed CHR ROM/RAM), mappers 37/47, and PRG/WRAM/port variants."""
         for name, (mapper, sub, prg, chr_, regs, ends, ram, first, chr_ram) in MMC3X_BOARDS.items():

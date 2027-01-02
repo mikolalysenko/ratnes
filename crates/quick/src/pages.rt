@@ -10,6 +10,8 @@ use cart::board::mmc1::Mmc1;
 use cart::board::mmc1multi::{Mmc1Multi, Mmc1MultiKind};
 use cart::board::mmc24::Mmc24;
 use cart::board::mmc3::{Mmc3, Mmc3Revision};
+use cart::board::mmc3ext::Mmc3Ext;
+use cart::board::mmc3port::{Mmc3Port, Mmc3PortKind};
 use cart::board::mmc3multi::own_page;
 use cart::board::mmc3vram::{Mmc3Vram, Mmc3VramKind};
 use cart::board::mmc3x::{Mmc3x, Mmc3xKind};
@@ -46,6 +48,7 @@ pub fn covers(cart: &Cart) -> bool
     let len = cart.rom.prg.len();
     rom_paged(&cart.board) && len > 0 && len % 4096 == 0 && len < NONE as usize
         && cart.prg_ram.len() < NONE as usize && cooldown(&cart.board) <= 2 && !hears(cart)
+        && paired(&cart.board, len)
 }
 
 /// Whether an MMC5 sends each byte that the program reads to its converter.
@@ -85,9 +88,64 @@ fn rom_paged(board: &Board) -> bool
         Board::MultiChip(b) => multichip_paged(b),
         Board::Counted(b) => counted_sided(b),
         Board::Mmc3Vram(_) => true,
+        Board::Mmc3Port(b) => port_sided(b),
+        Board::Mmc3Ext(b) => ext_sided(b),
         Board::Event(b) => b.mmc1.control & 0x10 == 0,
         _ => false,
     }
+}
+
+/// The AA6023 can use CPU A0 to switch 32 MiB halves. Only treat
+/// even and odd addresses alike when they wrap onto the same banks.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_268
+fn paired(board: &Board, len: usize) -> bool
+    ensures sem { result ≡ specs.paired board.now len }
+{
+    match board {
+        Board::Mmc3Ext(b) => !b.is_aa6023() || (len >= 8192 && 4096 % (len / 8192) == 0),
+        _ => true,
+    }
+}
+
+/// 353 and 383 wire the PPU's memory selection back to the CPU.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_353
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_383
+fn port_sided(b: &Mmc3Port) -> bool
+    ensures sem { result ≡ specs.port_sided b.now.kind }
+{
+    match b.kind {
+        Mmc3PortKind::M353 | Mmc3PortKind::M383 => false,
+        _ => true,
+    }
+}
+
+/// Avoid PRG modes that watch CHR lines, and the small-game IRQ mask.
+/// https://www.nesdev.org/wiki/INES_Mapper_176
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_268
+fn ext_sided(b: &Mmc3Ext) -> bool
+    ensures sem { result ≡ specs.ext_sided b.now }
+{
+    !b.has(5, 0x10) && !(b.byte(15) == 6 || b.byte(15) == 7) && !b.small_game()
+}
+
+// The selected modes are independent of the PPU slot. Match the
+// canonical page number in the specification without changing the latch.
+fn port_page(b: &Mmc3Port, slot: usize) -> usize
+    requires inside { slot < 4 }
+    ensures sem { result ≡ specs.port_page b.now slot }
+{
+    let mut fixed = *b;
+    fixed.place = 0;
+    fixed.prg_page(slot)
+}
+
+fn ext_page(b: &Mmc3Ext, slot: usize) -> usize
+    requires inside { slot < 4 }
+    ensures sem { result ≡ specs.ext_page b.now slot }
+{
+    let mut fixed = *b;
+    fixed.place = 0;
+    fixed.prg_page(slot, false)
 }
 
 /// These boards count CPU cycles independently of the PPU's A12 input.
@@ -304,6 +362,7 @@ fn hollow(board: &Board) -> bool
         Board::Mmc3x(b) => mmc3x_mute(b),
         Board::Lone(b) => lone_mute(b),
         Board::Outer(_) | Board::MultiChip(_) | Board::Counted(_) | Board::Mmc3Vram(_) => false,
+        Board::Mmc3Port(_) | Board::Mmc3Ext(_) => false,
         Board::Mmc5(_) => false,
         _ => true,
     }
@@ -410,6 +469,8 @@ fn rom_page(cart: &Cart, addr: u16) -> u32
         Board::MultiChip(b) => bank_offset(len, 0x2000, b.prg_page(((addr as usize) >> 13) & 0x03), addr),
         Board::Counted(b) => bank_offset(len, 0x2000, b.prg_page(((addr as usize) >> 13) & 0x03), addr),
         Board::Mmc3Vram(b) => bank_offset(len, 0x2000, vram_page(b, ((addr as usize) >> 13) & 3), addr),
+        Board::Mmc3Port(b) => bank_offset(len, 0x2000, port_page(b, ((addr as usize) >> 13) & 3), addr),
+        Board::Mmc3Ext(b) => bank_offset(len, 0x2000, ext_page(b, ((addr as usize) >> 13) & 3), addr),
         Board::Vrc5(b) => vrc5_rom(b, len, addr),
         Board::Event(b) => bank_offset(len, 0x4000, event_bank(b, addr), addr),
         _ => wrapped((addr - 0x8000) as usize, len),
@@ -780,6 +841,7 @@ fn ram_open(cart: &Cart) -> bool
         Board::Mmc3(b) => !is_mmc6(b) && b.prg_ram_enable,
         Board::Latch(b) => latch_has_ram(b.kind),
         Board::Multi(_) | Board::Outer(_) | Board::MultiChip(_) | Board::Counted(_) | Board::Mmc3Vram(_) => false,
+        Board::Mmc3Port(_) | Board::Mmc3Ext(_) => false,
         Board::Paged(b) => paged_roomy(b) && b.ram_readable(),
         // A VRC4 with less than 8 KiB doesn't show it in the upper half.
         // https://www.nesdev.org/wiki/VRC2_and_VRC4
@@ -876,6 +938,7 @@ fn ram_writes(board: &Board) -> bool
         Board::Nina001(_) => false,
         Board::Latch(b) => !latch_spread(b),
         Board::Multi(_) | Board::Outer(_) | Board::MultiChip(_) | Board::Counted(_) | Board::Mmc3Vram(_) => false,
+        Board::Mmc3Port(_) | Board::Mmc3Ext(_) => false,
         Board::Paged(b) => b.ram_writable(),
         Board::Ntbank(b) => ntbank_ram_writes(b),
         Board::Mmc5(b) => b.prg_ram_writable(),
