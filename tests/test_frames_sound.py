@@ -153,6 +153,32 @@ class FramesWithSound(unittest.TestCase):
             with self.subTest(region):
                 self.both("--region", region, "--frames", "25")
 
+    def test_noise_groups_without_sound(self):
+        # Cycle through every period in each mode. The timer keeps running
+        # across writes, giving full groups and partial groups of shifts.
+        # https://www.nesdev.org/wiki/APU_Noise
+        code = bytearray([0x78])
+        for addr, value in ((0x4015, 8), (0x400C, 0x3F), (0x400F, 8)):
+            code.extend([0xA9, value, 0x8D, addr & 255, addr >> 8])
+        code.extend([0xA0, 0])
+        again = len(code)
+        code.extend([0x98, 0x29, 0x8F, 0x8D, 0x0E, 0x40,   # $400E = Y & $8F
+                     0xA2, 0, 0xCA, 0xD0, 0xFD, 0xC8,       # wait, INY
+                     0x4C, again, 0xC0])
+        prg = bytearray([0xEA] * 16384)
+        prg[:len(code)] = code
+        prg[-6:] = bytes([0, 0xC0] * 3)
+        with open(self.rom, "wb") as f:
+            f.write(ines(prg))
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(region):
+                options = ["--region", region, "--frames", 23]
+                reference = self.run_it("cycles", "--coverage", self.path("coverage.txt"), *options)
+                self.assertEqual(self.run_it("blocks", *options), reference)
+                run = ratnes("run", self.rom, *options, "--save-state", self.path("silent.state"))
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.read("silent.state"), reference[1])
+
     def test_other_pads_do_not_change_the_sound(self):
         # These consoles' pads are wired in another way, and their frames go cycle by cycle. A Famicom's sound goes
         # through other parts on its way out, so this is the sound before them.
