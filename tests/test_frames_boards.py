@@ -710,6 +710,27 @@ class Boards(Compared):
                 with self.subTest(name=name, region=region):
                     self.both(board_rom(*board, first=TXSROM_FIRST), *region)
 
+    def test_multichip_pages(self):
+        """Switch away from the MMC3 and back while rendering, banking and counting interrupts."""
+        # https://www.nesdev.org/wiki/INES_Mapper_014
+        # https://www.nesdev.org/wiki/INES_Mapper_116
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_351
+        # https://www.nesdev.org/wiki/NES_2.0_Mapper_556
+        for mapper, sub, switch, mask, start in (
+            (14, 0, 0xA131, 0xAA, 2),
+            (116, 0, 0x4100, 7, 1),
+            (116, 2, 0x4100, 7, 5),
+            (351, 0, 0x5000, 0xFF, 0),
+            (351, 0, 0x5002, 0x7F, 0),  # Includes joined memory, with PRG large enough for every bank.
+            (556, 0, 0x5000, 0xFF, 0),
+        ):
+            first = (store(start, switch) if start else []) + TXSROM_FIRST
+            rom = board_rom(mapper, sub, 256, 256, mmc3x_regs(switch, mask), TXSROM_ENDS,
+                            first=first, chr_ram=7 if mapper == 351 else None)
+            for region in ("ntsc", "pal"):
+                with self.subTest(mapper=mapper, sub=sub, switch=switch, region=region):
+                    self.both(rom, "--region", region, headless=True)
+
     def test_mmc3x(self):
         """Board::Mmc3x: TQROM (119, mixed CHR ROM/RAM), mappers 37/47, and PRG/WRAM/port variants."""
         for name, (mapper, sub, prg, chr_, regs, ends, ram, first, chr_ram) in MMC3X_BOARDS.items():
