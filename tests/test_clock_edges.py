@@ -131,14 +131,14 @@ def write(path, content):
         f.write(content)
 
 
-def ram_after(folder, name, program, cycles, position):
+def ram_after(folder, name, program, cycles, position, *options):
     """The console's RAM when `program` has run `cycles` cycles."""
     rom, mov = (os.path.join(folder, name + end) for end in (".nes", ".rnm"))
     write(rom, image(program))
     write(mov, movie(POSITIONS[position], 12).encode())
     # The 2C02G of the netlist is one of the chips on which a write to $2003 can copy rows of OAM.
     # https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
-    command = [RATNES, "pipe", rom, "--movie", mov, "--oam-addr-copies", "on"]
+    command = [RATNES, "pipe", rom, "--movie", mov, "--oam-addr-copies", "on", *options]
     script = f"step_cycles {STARTS[position] + cycles} 00 00\npeek 0000 2048\nquit\n"
     r = subprocess.run(command, input=script, capture_output=True, text=True)
     lines = [line for line in r.stdout.split("\n") if line.startswith("ok peek")]

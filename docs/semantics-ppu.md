@@ -1612,17 +1612,23 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
      bus would be the Y of a sprite on this line (`sprites::counts_up`);
    - in an even dot of evaluation the counter is loaded anyway, so OAMADDR does what it would have done.
 
+   <a id="end-of-oam"></a>
+
    **The end of the search.** Evaluation ends when OAMADDR steps out of the last sprite, whoever makes it step
    (`SpriteState::eval_end`). Only the clear of a rendered line, up to dot 64, takes that back:
    - the pulse of a write in the search ends it if OAMADDR was `$FC` or more (with a step by one, `$FF`);
-   - in an even dot of evaluation this comparison uses the address just loaded. The counter
-     advances once and the pulse can still expose carry from that new address to node 272.
-     For example, with OAMADDR set to `$F0` before evaluation, position 0 and a CPU write to `$2004`
-     ending at dot 67, the shared load takes `$F8` to `$FC`. The end flag goes up on the odd
-     dot before the last sprite can write its Y. The next read returns `$FF`, not `$F0`.
+   - in an even dot of evaluation the pulse overlaps the normal load. A carry from the new
+     address appears briefly at the latch (nodes 288, 460 and 272). With
+     [the estimated delay](../tools/hwtests/README.md) this pulse ends before the latch
+     can turn. This is the default, `--oam-carry delayed`. The option `--oam-carry ideal`
+     models an instantaneous switch. Neither setting advances the counter twice.
+     For example, set OAMADDR to `$F0` before evaluation, in position 0, and end a CPU
+     write to `$2004` at dot 67. The shared load takes `$F8` to `$FC`. The delayed latch
+     allows the last sprite's Y through, giving `$F0` on the next read. With the ideal
+     switch the flag goes up early and that read returns `$FF`.
      [The sweep](../tests/test_ppu_write_carry.py) covers 105 programs in all four clock
-     positions. The observation comes from the coupled netlists. UNPINNED on physical consoles,
-     the 2C07 and the UA6538.
+     positions with both delays. Six sets of reads change. The latch delay is UNPINNED
+     on physical consoles, the 2C07 and the UA6538.
    - so does a store in byte `$FF` in the vertical blank, which every sprite DMA from OAMADDR 0 ends with. That
      doesn't show as long as rendering comes on before a line's clear is over. If it comes on later, that
      line finds no sprites.

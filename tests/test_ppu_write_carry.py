@@ -1,6 +1,6 @@
 """When the CPU and sprite evaluation both load OAMADDR on the same dot.
 
-All 420 readings are from the Visual 2A03 and Visual 2C02G simulation
+All 420 programs are from the Visual 2A03 and Visual 2C02G simulation
 described in test_clock_edges, without filtering on agreement. Each row
 is the next CPU cycle for the store to $2004. The groups in a row are
 the four positions of the clocks. Each group gives $2004, $2002, $2004,
@@ -10,10 +10,13 @@ https://www.nesdev.org/wiki/PPU_registers#OAMDATA
 https://www.nesdev.org/wiki/Visual_2C02
 """
 import concurrent.futures
+from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
-from test_clock_edges import ram_after
+from harness import RATNES, ratnes
+from test_clock_edges import image, ram_after
 
 
 READS = (
@@ -163,8 +166,22 @@ def program(address, cycle):
     return bytes(code), cycle + 37
 
 
+# Repeating the sweep in chips2-1230 with ends=8, the delay of node 460
+# used for tools/hwtests/oam_expected.txt, changes exactly these six.
+# With ends=0 a short carry during the overlap can also set the latch.
+DELAYED = {
+    (None, 1895, 0): "f0083313",
+    (0xDC, 1855, 3): "08100510",
+    (0xE4, 1850, 0): "f008f005",
+    (0xE8, 1853, 3): "08100510",
+    (0xF0, 1846, 0): "f008f005",
+    (0xF8, 1848, 2): "08020502",
+}
+
+
 class WriteCarry(unittest.TestCase):
-    def test_end_of_primary_oam(self):
+    def check_carry(self, ideal):
+        options = ("--oam-carry", "ideal") if ideal else ()
         jobs = []
         with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(2) as pool:
             for addr, first, rows in READS:
@@ -174,9 +191,43 @@ class WriteCarry(unittest.TestCase):
                     self.assertEqual(len(groups), 4)
                     for pos, hex_bytes in enumerate(groups):
                         name = f"wrap-{addr}-{cycle}-{pos}"
-                        sample = pool.submit(ram_after, tmp, name, code, n, pos)
+                        sample = pool.submit(ram_after, tmp, name, code, n, pos, *options)
+                        if not ideal:
+                            hex_bytes = DELAYED.get((addr, cycle, pos), hex_bytes)
                         jobs.append((addr, cycle, pos, bytes.fromhex(hex_bytes), sample))
             self.assertEqual(len(jobs), 420)
             for addr, cycle, pos, expected, sample in jobs:
                 with self.subTest(address=addr, cycle=cycle, position=pos):
                     self.assertEqual(sample.result()[0x300:0x304], expected)
+
+    def test_end_of_primary_oam(self):
+        self.check_carry(True)
+
+    def test_latch_delay(self):
+        self.check_carry(False)
+
+    def test_key_and_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rom = Path(tmp) / "test.nes"
+            rom.write_bytes(image(program(0xF0, 1846)[0]))
+            states, keys = [], []
+            for copies in ("off", "on"):
+                for setting in ("delayed", "ideal"):
+                    state = Path(tmp) / "state"
+                    key = Path(tmp) / "key"
+                    again = Path(tmp) / "loaded"
+                    done = ratnes("run", rom, "--cycles", 60, "--oam-carry", setting,
+                                  "--oam-addr-copies", copies, "--save-state", state, "--save-key", key)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    states.append(state.read_bytes())
+                    keys.append(key.read_bytes())
+                    load = subprocess.run([RATNES, "pipe", rom], text=True, capture_output=True,
+                                          input=f"load {state}\nsave {again}\nquit\n", timeout=30)
+                    self.assertIn("ok loaded", load.stdout, load.stderr)
+                    self.assertEqual(again.read_bytes(), states[-1])
+            for versions in (states, keys):
+                self.assertEqual(len(set(versions)), 4)
+                changes = [v for v in zip(*versions) if len(set(v)) > 1]
+                self.assertEqual(changes, [(0, 128, 1, 129)])
+            for verb in ("run", "pipe"):
+                self.assertGreater(ratnes(verb, rom, "--oam-carry", "unknown").returncode, 0)

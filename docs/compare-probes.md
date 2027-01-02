@@ -320,9 +320,13 @@ For example, leave `$2003` alone and store `$13` at cycle 1885. Mesen
 read `5C 08` from `$2004`. The netlists gave `08 F0`, `08 F0`,
 `89 14`, and `C8 F0` respectively.
 
-Ratnes matched the four reads in all 420 runs. Comparing the 256
+With `--oam-carry ideal`, ratnes matched the four reads in all 420 runs.
+The [delay-aware simulator](../tools/hwtests/README.md) gives six different
+sets of reads. Ratnes with its default `--oam-carry delayed` matched
+that second sweep in all 420 runs. Comparing the 256
 primary and 32 secondary bytes at a common time in sprite fetch
-(1921 CPU cycles after the boot program) also gave equal results.
+(1921 CPU cycles after the boot program) also gave equal results in
+the ideal-switch setting.
 The test pins the CPU reads. The internal memories were checked
 separately. UNPINNED on physical hardware.
 
