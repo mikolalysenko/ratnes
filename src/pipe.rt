@@ -40,6 +40,7 @@ struct Options {
     power_on_dmc_reload: Option<String>,
     power_on_dot_offset: Option<String>,
     movie: Option<String>,
+    movie_ports: bool,
     force: bool,
     record: Option<String>,
     save_ram: Option<String>,
@@ -70,6 +71,9 @@ struct Session {
     bytes: Vec<u8>,
     /// Optional, bounded scratch space for branches of a video search.
     trials: Trials,
+    marks: Vec<Option<Mark>>,
+    extra: crate::plugged::Plugged,
+    accessory: String,
     /// The last `step_subframe` ended on a vertical blank that also ended
     /// the record after its last one, after zero cycles: the next
     /// `step_subframe` consumes its first record for that. Every other
@@ -81,6 +85,7 @@ struct Session {
 
 /// How far the movie has been played. The cycles are those of its own frames, and go on when the power is
 /// switched, as the numbers of its `e` lines do.
+#[derive(Clone, Copy)]
 struct Place {
     frame: usize,
     event: usize,
@@ -109,7 +114,7 @@ pub fn command(args: &[String]) -> ExitCode {
                 [--console nes-001|nes-101|famicom|av-famicom]
                 [--reset-wiring front-loader|ignored] [--reset-dot-offset N] [--power-on-get-first 0|1] [--power-on-dot-offset N]
                 [--power-on-unexpected-dmc-reload 0|1]");
-            crate::say(" [--movie FILE] [--force] [--record FILE.rnm] [--save-ram FILE] [--fds-bios FILE]\n");
+            crate::say(" [--movie FILE] [--movie-ports] [--force] [--record FILE.rnm] [--save-ram FILE] [--fds-bios FILE]\n");
             return ExitCode::FAILURE;
         }
     };
@@ -131,12 +136,14 @@ fn parse_args(args: &[String]) -> Option<Options> {
         rom: String::new(), region: None, power_on_palette: None, ppu_warmup: None, ppu: None, oam_addr_copies: None, oam_carry: None, slow_rise: None, console: None, reset_wiring: None, reset_dot_offset: None,
         power_on_get_first: None,
         power_on_dmc_reload: None,
-        power_on_dot_offset: None, movie: None, force: false, record: None, save_ram: None, fds_bios: None,
+        power_on_dot_offset: None, movie: None, movie_ports: false, force: false, record: None, save_ram: None, fds_bios: None,
     };
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--force" {
+        if arg == "--movie-ports" {
+            opts.movie_ports = true;
+        } else if arg == "--force" {
             opts.force = true;
         } else if arg == "--region" || arg == "--power-on-palette" || arg == "--power-on-get-first" || arg == "--power-on-unexpected-dmc-reload"
             || arg == "--ppu-warmup" || arg == "--ppu" || arg == "--oam-addr-copies" || arg == "--oam-carry" || arg == "--slow-rise" || arg == "--console" || arg == "--reset-wiring"
@@ -259,6 +266,19 @@ fn init_session(options: &Options) -> Option<Session> {
         }
     }
     let resampler = resampler_for(&nes, crate::console::circuit(reset.pads));
+    let mut extra = crate::plugged::Plugged::nothing();
+    let mut accessory = String::new();
+    if let Some(ref movie) = loaded_movie {
+        if crate::plugged::asked_by(movie) {
+            if reset.pads.wired && !movie.header.fourscore {
+                crate::say("ratnes: a Famicom light gun needs the expansion port\n");
+                return None;
+            }
+            let adapter = if reset.pads.wired { nes::fourpads::Adapter::Simple } else { nes::fourpads::Adapter::FourScore };
+            extra = crate::plugged::Plugged::new(&None, &[], adapter, Some(movie), reset.pads.wired, nes.region);
+            accessory = "movie".to_string();
+        }
+    }
     let mut out = Output::new();
     out.want_audio = true;
     Some(Session {
@@ -272,7 +292,7 @@ fn init_session(options: &Options) -> Option<Session> {
         chip,
         slow_bits,
         reset,
-        loaded_movie,
+        loaded_movie, accessory, extra, marks: Vec::new(),
         place: Place { frame: 0, event: 0, cycles: 0, held: Input::none() },
         disks: crate::fds::Changes::none(),
         record_path: options.record.clone(),
@@ -349,7 +369,7 @@ fn load_optional_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Opt
     };
     // There is no panel for the coins of a Vs. System here.
     let m = crate::run::load_replayable(path, options.force, crate::run::disk_commands(rom), image, rom)?;
-    if crate::plugged::asked_by(&m) {
+    if crate::plugged::asked_by(&m) && (!options.movie_ports || options.record.is_some()) {
         crate::say("ratnes: pipe has two standard controllers, and this movie has a light gun or four controllers; use ratnes run --movie\n");
         return Err(());
     }
@@ -482,6 +502,12 @@ fn has_control_byte(bytes: &[u8]) -> bool {
 }
 
 fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()> {
+    if !s.accessory.is_empty() {
+        let head = line.split(' ').next().unwrap_or("");
+        if !live_command(&s.accessory, head) {
+            return write_err(out, "command incompatible with active accessory");
+        }
+    }
     if line.starts_with("save ") {
         return cmd_save(s, &line[5..line.len()], out);
     }
@@ -493,7 +519,13 @@ fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()
         return write_err(out, "invalid spacing");
     }
     let cmd = parts[0];
-    if cmd == "step" {
+    if cmd == "input" {
+        input_command(s, &parts, out)
+    } else if cmd == "mark" || cmd == "resume" {
+        mark_command(s, &parts, out)
+    } else if cmd == "sram" {
+        sram(s, &parts, out)
+    } else if cmd == "step" {
         cmd_step(s, &parts, out)
     } else if cmd == "snapshot" || cmd == "recall" || cmd == "trial" || cmd == "branches" {
         trial_command(s, &parts, out)
@@ -530,6 +562,132 @@ fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()
     } else {
         write_err(out, "unknown command")
     }
+}
+
+/// Saved at a frame boundary. The ordinary state format deliberately
+/// excludes the movie position, host audio filters and previous picture.
+struct Mark {
+    state: Vec<u8>,
+    place: Place,
+    disks: crate::fds::Changes,
+    keyboard: Option<crate::keyboard::Keyboard>,
+    sound: crate::wav::Resampler,
+    picture: Vec<u16>,
+}
+
+const MAX_MARKS: usize = 128;
+const MAX_MARK_BYTES: usize = 160 * 1024;
+
+fn mark_command<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 2 || s.record_path.is_some() {
+        return write_err(out, "expected one bookmark number outside of recording");
+    }
+    let slot = match trial_slot(parts[1]) {
+        Some(slot) => slot,
+        None => MAX_MARKS,
+    };
+    if slot >= MAX_MARKS { return write_err(out, "invalid bookmark"); }
+    if parts[0] == "resume" {
+        if slot >= s.marks.len() { return write_err(out, "empty bookmark"); }
+        let Some(ref m) = s.marks[slot] else { return write_err(out, "empty bookmark") };
+        if s.nes.restore(&m.state).is_err() { return write_err(out, "cannot restore bookmark"); }
+        s.place = m.place;
+        s.disks = m.disks.clone();
+        s.fast.keyboard = m.keyboard.clone();
+        s.resampler = m.sound.clone();
+        s.owed_vblank_record = false;
+        s.out.video.pixels.copy_from_slice(&m.picture);
+        s.out.audio.clear();
+        s.resampler.samples.clear();
+        return reply_frame(s, out);
+    }
+    let mut state = Vec::new();
+    s.nes.save(&mut state);
+    if state.len() > MAX_MARK_BYTES { return write_err(out, "bookmark budget exceeded"); }
+    let mut picture = Vec::with_capacity(PIXEL_COUNT);
+    picture.extend_from_slice(&s.out.video.pixels);
+    let saved = Mark {
+        state, picture, place: s.place, disks: s.disks.clone(),
+        sound: s.resampler.clone(), keyboard: s.fast.keyboard.clone(),
+    };
+    while s.marks.len() <= slot { s.marks.push(None); }
+    s.marks[slot] = Some(saved);
+    write_ok(out, "marked")
+}
+
+/// External port state has no encoding in the machine savestate. Keep it
+/// separate and make incompatible commands fail instead of losing it.
+fn live_command(name: &str, cmd: &str) -> bool {
+    match cmd {
+        "time" | "peek" | "ppu" | "hash" | "movie" | "palette" | "sram" | "quit" => true,
+        "input" => name != "movie",
+        "step_movie" | "skip_movie" => name == "movie",
+        _ => false,
+    }
+}
+
+/// Change only host switches. Port clocks, light sensing and audio use
+/// the same per-cycle path as the corresponding ratnes run options.
+fn switches(s: &mut Session, name: &str, pads: [u8; 2], value: &str) -> bool {
+    if value.find('=').is_some() || value.find(',').is_some() { return false; }
+    if !s.accessory.is_empty() && s.accessory != name { return false; }
+    if name == "pads" { return value == "none"; }
+    if s.record_path.is_some() { return false; }
+    if name == "keyboard" {
+        if let Some(ref mut keyboard) = s.fast.keyboard {
+            if !keyboard.hold(value) { return false; }
+        } else {
+            let mut keyboard = crate::keyboard::Keyboard::untouched();
+            if !keyboard.hold(value) { return false; }
+            s.fast.keyboard = Some(keyboard);
+        }
+    } else if s.accessory.is_empty() {
+        if s.fast.keyboard.is_some() { return false; }
+        let Some(mut plug) = crate::plugged::Plugged::live(name, s.fast.pads.wired, s.nes.region) else { return false };
+        if !plug.hold(pads, value) { return false; }
+        s.extra = plug;
+    } else {
+        return s.extra.hold(pads, value);
+    }
+    s.accessory = name.to_string();
+    true
+}
+
+fn input_command<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 6 {
+        return write_err(out, "usage: input PAD1 PAD2 FLAGS DEVICE SWITCHES");
+    }
+    let Some(first) = parse_hex_byte(parts[1]) else { return write_err(out, "invalid pad 1") };
+    let Some(second) = parse_hex_byte(parts[2]) else { return write_err(out, "invalid pad 2") };
+    let Some(flags) = parse_hex_byte(parts[3]) else { return write_err(out, "invalid flags") };
+    let pads = [first, second];
+    let disk = flags & (movie::CMD_FDS_INSERT | movie::CMD_FDS_SELECT);
+    if flags & !1 != disk || (disk != 0 && !crate::fds::has_drive(&s.nes.cart.rom)) {
+        return write_err(out, "invalid reset or disk flags");
+    }
+    if !switches(s, parts[4], pads, parts[5]) {
+        return write_err(out, "invalid switches or unavailable device on this console");
+    }
+    run_frame(s, Frame { pads, reset: flags & 1 != 0, power: false, extra_commands: disk });
+    reply_frame(s, out)
+}
+
+fn sram<W: Write>(s: &Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 { return write_err(out, "usage: sram"); }
+    let data = crate::run::snapshot_nvram(&s.nes);
+    out.write_all(format!("data {}\n", data.len()).as_bytes())?;
+    out.write_all(&data)?;
+    write_flushed(out, b"end\n")
+}
+
+fn next_cycle(s: &mut Session, input: Input) {
+    if s.extra.is_empty() {
+        crate::vt::cycle(&mut s.nes, &mut s.fast, input, &mut s.out);
+    } else {
+        let at = if s.accessory == "movie" { s.place.frame.saturating_sub(1) } else { 0 };
+        s.extra.cycle(&mut s.nes, &mut s.fast, input, at as u64, &mut s.out);
+    }
+    crate::cartsound::hear(&s.nes, &mut s.out, &mut s.resampler);
 }
 
 /// Splits on single ASCII spaces, rejecting leading, trailing, or doubled spaces.
@@ -809,7 +967,7 @@ fn hidden_prefix(s: &Session, count: u64) -> u64 {
         Some(m) => m,
         None => return 0,
     };
-    if !movie.events.is_empty() || s.place.frame >= movie.frames.len() { return 0; }
+    if !s.extra.is_empty() || !movie.events.is_empty() || s.place.frame >= movie.frames.len() { return 0; }
     let n = count.min((movie.frames.len() - s.place.frame) as u64);
     if n < 2 { return 0; }
     let mut i = s.place.frame;
@@ -866,7 +1024,8 @@ fn next_frame(s: &Session) -> Result<Frame, &'static str> {
 
 /// Runs it, as `ratnes run` does (docs/movie-format.md, "Cycle events").
 fn movie_frame(s: &mut Session) -> Result<(), &'static str> {
-    let frame = next_frame(s)?;
+    let mut frame = next_frame(s)?;
+    frame.pads = s.extra.first_two(s.place.frame as u64, frame.pads);
     s.place.frame += 1;
     if frame.power && !power_cycle(s) {
         return Err("failed to power cycle ROM");
@@ -910,8 +1069,7 @@ fn frame_with_events(s: &mut Session, start: Input) -> Result<(), &'static str> 
             return Err("failed to power cycle ROM");
         }
         frame = s.nes.frames();
-        crate::vt::cycle(&mut s.nes, &mut s.fast, input, &mut s.out);
-        crate::cartsound::hear(&s.nes, &mut s.out, &mut s.resampler);
+        next_cycle(s, input);
         s.place.cycles += 1;
     }
     s.place.held = input;
@@ -944,7 +1102,14 @@ fn begin_frame(s: &mut Session, frame: Frame) {
 fn run_frame(s: &mut Session, frame: Frame) {
     begin_frame(s, frame);
     let input = Input { pads: frame.pads, reset: frame.reset };
-    crate::cartsound::run_frame(&mut s.nes, &mut s.fast, input, &mut s.out, &mut s.resampler);
+    if s.extra.is_empty() {
+        crate::cartsound::run_frame(&mut s.nes, &mut s.fast, input, &mut s.out, &mut s.resampler);
+    } else {
+        let before = s.nes.frames();
+        while before == s.nes.frames() {
+            next_cycle(s, input);
+        }
+    }
     if s.record_path.is_some() {
         s.recorded.push(frame);
     }
