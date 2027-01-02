@@ -639,6 +639,38 @@ last frame there are no matching constraints. These theorems cover
 the specified inputs. A global lower bound still needs coverage of
 the other prefixes.
 
+### Merging paths between controller observations
+
+The internal checker in [`dag.rt`](../crates/exact/src/dag.rt) starts
+at a concrete console and tests a finite horizon of completed frames.
+Each entry owns a console and its remaining frame count. Every branch
+takes a physical CPU cycle. It then follows released buttons through
+the next stretch of silent cycles, stopping at the next observation
+or a work limit. The caller can set that limit to zero for cycle steps.
+
+A frame closes on a change of the vblank counter, including a wrap.
+The checker tests RAM at **every** close before dropping a finished
+entry. Within the next layer, a hash supplies a possible duplicate.
+Reuse requires structural equality of both consoles, including the
+cartridge and counters, and the same remaining count. A stale hint
+can consume capacity. It cannot justify dropping a different state.
+The two working layers replace the complete history.
+
+A positive answer excludes the RAM goal through the requested number
+of closes for every sequence of standard controller pairs. It assumes
+valid port state and no Reset.
+[DagFacts](../crates/exact/proofs/DagFacts.antt) projects arbitrary
+per-cycle inputs onto the enumerated choices, and uses the fact that
+output buffers cannot affect the console. [DagCost](../crates/exact/proofs/DagCost.antt)
+converts an exclusion of `h` frames after Start into a lower bound of
+`h + 1` paid frames on every successful continuation. An exhausted
+capacity, insufficient rounds or an observed hit all return false.
+
+This bound is conditional on the starting console. A global proof
+still needs coverage of every possible prefix that reaches a cut.
+Full latches can have 65,536 distinct successors. Two states that join
+after a particular fixed input may differ under other continuations.
+
 ### Cycles in which no button can be seen
 
 [`silent.rt`](../crates/exact/src/silent.rt) uses the first row of that table
