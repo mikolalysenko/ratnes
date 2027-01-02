@@ -179,6 +179,8 @@ pub struct Options {
     /// Decode `--png` pictures from the composite signal (`src/ntsc.rt`), for a console whose
     /// colour phase at power-on is this third of a cycle (`0`, `1` or `2`).
     pub ntsc: Option<String>,
+    /// HVC-032 shutter output, one eye or a stereo view.
+    pub glasses: Option<String>,
 }
 
 impl Options {
@@ -247,6 +249,7 @@ impl Options {
             peer_png: None,
             disk: None,
             ntsc: None,
+            glasses: None,
         }
     }
 }
@@ -1126,7 +1129,8 @@ fn validate_options(options: &Options) -> bool {
             return false;
         }
     }
-    validate_disk(options)
+    crate::glasses::valid(options)
+        && validate_disk(options)
         && validate_vaus(options)
         && validate_zappers(options)
         && validate_keyboard(options)
@@ -1156,6 +1160,9 @@ fn ntsc_phase(text: &str) -> Option<u64> {
 
 /// The last finished frame as a PNG file: the palette's colours, or the composite picture.
 fn png_bytes(nes: &Nes, out: &Output, state: &RunState, options: &Options) -> Option<Vec<u8>> {
+    if let Some(ref glasses) = state.plugged.devices.glasses {
+        return Some(glasses.picture());
+    }
     let phase = match options.ntsc {
         Some(ref text) => ntsc_phase(text),
         None => {
@@ -1177,10 +1184,24 @@ fn png_bytes(nes: &Nes, out: &Output, state: &RunState, options: &Options) -> Op
         crate::say("ratnes: --ntsc is only for an NTSC console\n");
         return None;
     }
+    Some(crate::png::encode_rgb(&composite(nes, out, state.total_master, phase.unwrap_or(0))))
+}
+
+fn composite(nes: &Nes, out: &Output, master: u64, phase: u64) -> Vec<u8> {
     let timing = nes::clock::timing(nes.region);
-    let dots = (state.total_master + nes.clock.ppu_wait) / timing.ppu_div;
-    let start = crate::ntsc::frame_start(dots, nes.ppu.scanline, nes.ppu.dot, phase.unwrap_or(0));
-    Some(crate::png::encode_rgb(&crate::ntsc::picture(&out.video.pixels, start)))
+    let dots = (master + nes.clock.ppu_wait) / timing.ppu_div;
+    let start = crate::ntsc::frame_start(dots, nes.ppu.scanline, nes.ppu.dot, phase);
+    crate::ntsc::picture(&out.video.pixels, start)
+}
+
+fn develop_views(nes: &Nes, out: &Output, state: &mut RunState, options: &Options) {
+    if let Some(ref mut glasses) = state.plugged.devices.glasses {
+        let rgb = match options.ntsc {
+            Some(ref text) => composite(nes, out, state.total_master, ntsc_phase(text).unwrap_or(0)),
+            None => crate::png::rgb(&out.video.pixels, nes.region),
+        };
+        glasses.develop(&rgb);
+    }
 }
 
 /// A recording has a movie's commands, which can't say all that `--disk` can.
@@ -1733,6 +1754,7 @@ fn finish_frame(
         state.recorded.push(cur_frame);
     }
     state.completed_frames += 1;
+    develop_views(nes, out, state, options);
     on_frame_boundary(nes, out, state, options)
 }
 
@@ -2011,6 +2033,21 @@ fn begin_frame(
     true
 }
 
+fn fit_glasses(state: &mut RunState, region: Region, options: &Options) -> bool {
+    if options.glasses.is_some() {
+        if state.cabinet.is_some() || state.playchoice {
+            crate::say("ratnes: --glasses needs a home console\n");
+            return false;
+        }
+        if options.ntsc.is_some() && region != Region::Ntsc {
+            crate::say("ratnes: --ntsc is only for an NTSC console\n");
+            return false;
+        }
+        state.plugged.devices.glasses = crate::glasses::open(options);
+    }
+    true
+}
+
 fn run_normal(
     nes: &mut Nes,
     out: &mut Output,
@@ -2026,6 +2063,9 @@ fn run_normal(
 ) -> ExitCode {
     let mut state = new_run_state(nes, image, options, split_specs, intervals, overrides, loaded_movie);
     state.partner = partner;
+    if !fit_glasses(&mut state, nes.region, options) {
+        return ExitCode::FAILURE;
+    }
     if !state.plugged.devices.connect(options, nes) {
         return ExitCode::FAILURE;
     }
@@ -2064,6 +2104,7 @@ fn run_normal(
             play.in_frame = false;
         }
     }
+    if play.in_frame { develop_views(nes, out, &mut state, options); }
     finish_outputs(nes, out, image, power_on, overrides.palette, loaded_movie, &state, options, play.in_frame, plan.by_cycle, play.active)
 }
 

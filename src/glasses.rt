@@ -1,0 +1,121 @@
+//! HVC-032 output and presentation. The adapter only watches OUT1.
+//! https://www.nesdev.org/wiki/Famicom_3D_System
+#![dialect(Rust)]
+
+use crate::png::{HEIGHT, WIDTH};
+use nes::Nes;
+
+#[derive(Clone, Copy)]
+enum View {
+    Pair,
+    Left,
+    Right,
+    RedCyan,
+}
+
+fn view(text: &str) -> Option<View> {
+    match text {
+        "pair" => Some(View::Pair),
+        "left" => Some(View::Left),
+        "right" => Some(View::Right),
+        "red-cyan" => Some(View::RedCyan),
+        _ => None,
+    }
+}
+
+pub fn valid(options: &crate::run::Options) -> bool {
+    if let Some(ref text) = options.glasses {
+        if view(text).is_none() || options.png.is_none() {
+            crate::say("ratnes: --glasses expects pair|left|right|red-cyan and needs --png\n");
+            return false;
+        }
+        if options.blargg {
+            crate::say("ratnes: --glasses cannot be used with --blargg\n");
+            return false;
+        }
+    }
+    true
+}
+
+/// Zero means that the beam has yet to reach this pixel in this field.
+/// A lens keeps its most recent exposure until the beam visits it again.
+pub struct Glasses {
+    view: View,
+    eye: Vec<u8>,
+    left: Vec<u8>,
+    right: Vec<u8>,
+}
+
+pub fn open(options: &crate::run::Options) -> Option<Glasses> {
+    let mode = match &options.glasses {
+        Some(text) => view(text)?,
+        None => return None,
+    };
+    Some(Glasses {
+        view: mode,
+        eye: vec![0; WIDTH * HEIGHT],
+        left: vec![0; WIDTH * HEIGHT * 3],
+        right: vec![0; WIDTH * HEIGHT * 3],
+    })
+}
+
+impl Glasses {
+    /// The PPU emits column x in dot x+5. No cycle crossing a line boundary
+    /// can contain an active pixel. Sample the pins before the end of GET.
+    /// UNPINNED shutter delay, assumed instantaneous at that edge.
+    pub fn expose(&mut self, nes: &Nes, from: (u16, u16), right: bool) {
+        let (line, mut dot) = from;
+        if line >= 240 || line != nes.ppu.scanline {
+            return;
+        }
+        while dot < nes.ppu.dot {
+            if dot >= 5 && dot < 261 {
+                self.eye[line as usize * WIDTH + (dot - 5) as usize] = if right { 2 } else { 1 };
+            }
+            dot += 1;
+        }
+    }
+
+    /// Apply the shutter after composite decoding, so the filter always
+    /// sees the full signal. This also handles a run stopped mid-scanline.
+    pub fn develop(&mut self, rgb: &[u8]) {
+        for i in 0..self.eye.len() {
+            if self.eye[i] != 0 {
+                for j in 3 * i..3 * i + 3 {
+                    if self.eye[i] == 1 {
+                        self.left[j] = rgb[j];
+                    } else {
+                        self.right[j] = rgb[j];
+                    }
+                }
+                self.eye[i] = 0;
+            }
+        }
+    }
+
+    pub fn picture(&self) -> Vec<u8> {
+        match self.view {
+            View::Left => crate::png::encode_rgb(&self.left),
+            View::Right => crate::png::encode_rgb(&self.right),
+            View::Pair => {
+                let mut pair = Vec::with_capacity(WIDTH * HEIGHT * 6);
+                for y in 0..HEIGHT {
+                    let start = y * WIDTH * 3;
+                    let end = start + WIDTH * 3;
+                    pair.extend_from_slice(&self.left[start..end]);
+                    pair.extend_from_slice(&self.right[start..end]);
+                }
+                crate::png::encode_width(&pair, WIDTH * 2)
+            }
+            View::RedCyan => {
+                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                for i in 0..WIDTH * HEIGHT {
+                    rgb.push(self.left[i * 3]);
+                    rgb.push(self.right[i * 3 + 1]);
+                    rgb.push(self.right[i * 3 + 2]);
+                }
+                crate::png::encode_rgb(&rgb)
+            }
+        }
+    }
+}
